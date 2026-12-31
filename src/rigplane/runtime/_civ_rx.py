@@ -2558,7 +2558,9 @@ class CivRuntime:
                 _rx_name = _rs.active
             _rx = _rs.receiver(_rx_name)
         try:
-            if frame.command in (0x03, 0x00):
+            if self._plain_frame_names_no_receiver(frame):
+                pass  # the cache is MAIN's
+            elif frame.command in (0x03, 0x00):
                 # Frequency: 0x03 = response to GET, 0x00 = unsolicited (e.g. VFO knob)
                 if len(frame.data) != _FREQ_BCD_LEN:
                     # Truncated/partial freq frame (flaky serial). Skip quietly
@@ -3937,20 +3939,22 @@ class CivRuntime:
 
         return receiver_id, receiver_name
 
-    def _plain_frame_files_main(self, frame: CivFrame) -> bool:
-        """Whether a plain 00/01/03/04 frame would be filed under MAIN where
-        it says nothing about MAIN (``main_has_own_read``).
-
-        Such a frame names the panel-selected receiver without saying which.
-        One that resolves to SUB is still filed as SUB.
-        """
+    def _plain_frame_names_no_receiver(self, frame: CivFrame) -> bool:
+        """Whether this is a plain 00/01/03/04 frame that says nothing about
+        MAIN (``main_has_own_read``): it is the panel-selected receiver's,
+        without saying which."""
         profile = getattr(self._host, "_profile", None)
-        if (
-            profile is None
-            or frame.receiver is not None
-            or frame.command not in (0x00, 0x01, 0x03, 0x04)
-            or not main_has_own_read(profile, control_transport_of(self._host))
-        ):
+        return (
+            profile is not None
+            and frame.receiver is None
+            and frame.command in (0x00, 0x01, 0x03, 0x04)
+            and main_has_own_read(profile, control_transport_of(self._host))
+        )
+
+    def _plain_frame_files_main(self, frame: CivFrame) -> bool:
+        """Whether such a frame would be filed under MAIN; one that resolves
+        to SUB is still filed as SUB."""
+        if not self._plain_frame_names_no_receiver(frame):
             return False
         receiver_id, _ = self._receiver_context(frame)
         return receiver_id == "0"

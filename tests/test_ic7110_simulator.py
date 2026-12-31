@@ -654,6 +654,13 @@ async def test_unasked_selected_frames_do_not_reach_main(
             )
             assert radio.radio_state.main.freq == _FREQ_MAIN
             assert radio.radio_state.main.mode == "USB"
+            # Nor do they reach the values that stand in for a MAIN answer: a
+            # 26 00 answer without a filter gives no filter, not SUB's.
+            assert radio.state_cache.freq != _FREQ_SUB
+            assert radio.state_cache.mode != "CW"
+            fake.hold(b"\x26\x00", b"\x01\x00")
+            assert await _read(clock, radio.get_mode(0)) == ("USB", None)
+            assert await _read(clock, radio.get_filter(0)) is None
             # Such a frame is still a sign of life.
             heard = radio.last_valid_frame_monotonic
             await clock.elapse(1.0)
@@ -1144,10 +1151,10 @@ async def test_out_of_range_frame_does_no_harm(
 
 @virtual_clock
 @pytest.mark.timeout(60)
-async def test_disable_and_disconnect_restore_panel_and_output(
+async def test_disable_restores_panel_and_output(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """(g) disable_scope() and disconnect restore what the radio had:
+    """(g) disable_scope() restores what the radio had:
     off before stays off (written back), on before is left on."""
     with _virtual_backend_time(monkeypatch, clock):
         # Off before: the panel starts off, the wave output starts off.

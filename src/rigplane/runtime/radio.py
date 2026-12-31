@@ -2640,6 +2640,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_freq")
         if self._sub_direct_route(receiver, "get_unselected_freq"):
             return await self._get_unselected_freq()
+        # MAIN's own read does not need the selection, but the meters' answers
+        # are filed by it and nothing else asks for it on a plain connection.
         selected = await self._establish_receiver_selection()
         if receiver == RECEIVER_MAIN and main_has_own_read(
             self._profile, control_transport_of(self)
