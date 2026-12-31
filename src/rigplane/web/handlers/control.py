@@ -44,6 +44,7 @@ from ...runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
+    received_in_doubt,
 )
 from ...core.state_store import FreshnessState, StateStore
 from ..monitor_mute import MonitorMuteState, apply_monitor_mute  # noqa: TID251
@@ -864,6 +865,8 @@ class _PendingControlCommand:
     stop: _Stop | None = None
     #: For CW text and tune: whether no forced release came since.
     is_current: Callable[[], bool] | None = None
+    #: Whether the controller link was in doubt when the frame was received.
+    in_doubt: bool = False
 
 
 def _starts_local_tx_work(msg: Mapping[str, Any]) -> bool:
@@ -1381,9 +1384,11 @@ class ControlHandler:
                     await self._send_superseded(msg.get("id", ""))
                     continue
             scope = received_work_is_current.set(item.is_current)
+            doubt = received_in_doubt.set(item.in_doubt)
             try:
                 await self._handle_message(msg, ptt_key=ptt_key)
             finally:
+                received_in_doubt.reset(doubt)
                 received_work_is_current.reset(scope)
                 if ptt_key is not None and self._managed_tx_authority is not None:
                     self._managed_tx_authority.drop_key(ptt_key)
@@ -1591,6 +1596,8 @@ class ControlHandler:
                     authority.receive_work()
                     if authority is not None and _starts_local_tx_work(msg)
                     else None,
+                    self._ticket is not None
+                    and self._ticket.authority.link_in_doubt(self._ticket),
                 )
             )
 
@@ -2309,6 +2316,14 @@ class ControlHandler:
             # Reads, CW stop, and typed transmission ends bypass ticket capture.
             return None
         ticket = controller.capture()
+        if received_in_doubt.get() and (
+            name == "send_cw_text"
+            or (name == "set_tuner_status" and params.get("value") == 2)
+        ):
+            # Nobody holds these: the operator saw them fail in the cut, and
+            # they would go on the air seconds later (MOR-6805).
+            logger.warning("control: %s refused: sent before or in a link gap", name)
+            raise ControllerError("controller_not_ready", 503)
         # Break-in arms CW keying (MOR-3537), so enabling it is a TX start.
         # Raw CI-V and transmit_on have their own managed-TX checks.
         starts_tx = (

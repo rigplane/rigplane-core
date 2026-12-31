@@ -114,6 +114,7 @@ from ..runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
+    received_in_doubt,
     without_controller_ticket,
 )
 from ..runtime.local_tx_work import received_work_is_current
@@ -7138,16 +7139,24 @@ class WebServer:
 
     @contextlib.contextmanager
     def received_http_work(self) -> Iterator[None]:
-        """A forced release from here on stops CW or a tune this request asks for."""
+        """A forced release from here on stops CW or a tune this request asks for.
+
+        Whether its sender's link is in doubt is noted here too.
+        """
         authority = self._managed_tx_authority()
         received = received_work_is_current.set(
             authority.receive_work()
             if isinstance(authority, ManagedTxAuthority)
             else None
         )
+        controller = getattr(self, "_controller", None)
+        doubt = received_in_doubt.set(
+            isinstance(controller, ControllerAuthority) and controller.link_in_doubt()
+        )
         try:
             yield
         finally:
+            received_in_doubt.reset(doubt)
             received_work_is_current.reset(received)
 
     async def _handle_http_commands(
