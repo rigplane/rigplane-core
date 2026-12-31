@@ -14,14 +14,17 @@ from collections.abc import AsyncIterator
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
 from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
+from rigplane.tci.server import TciServer, TciSession
 from rigplane.testing.timing import VirtualClock
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebServer
 from rigplane.web.transport import Connection
+from rigplane.ws import WS_OP_TEXT
 from test_rigctl_ws_channel import (
     _OWNER,
     _channel,
@@ -30,6 +33,7 @@ from test_rigctl_ws_channel import (
     blocked_tuner,  # noqa: F401
     managed_ingress,  # noqa: F401
 )
+from test_tci_adapter_tx import _program_digu, _seam
 
 pytestmark = pytest.mark.timeout(30)
 
@@ -333,3 +337,101 @@ async def test_a_press_received_after_the_release_keys(desk: SimpleNamespace) ->
     await web.dispatch()
     assert desk.holder() == _OWNER
     assert desk.operations() == [_ON]
+
+
+async def test_closing_the_holder_keeps_another_owners_pending_key(
+    desk: SimpleNamespace,
+    blocked_tuner: tuple[asyncio.Event, asyncio.Event],  # noqa: F811
+) -> None:
+    entered, free = blocked_tuner
+    holder, waiting = desk.cat(_OTHER_OWNER), desk.cat()
+    try:
+        await holder.send("T 1")
+        assert desk.holder() == _OTHER_OWNER
+        await waiting.send("U TUNER 0")
+        assert entered.is_set()
+        await waiting.send("T 1")
+        await holder.close()
+        assert desk.holder() is None
+    finally:
+        free.set()
+    await desk.clock.elapse(0)
+    assert waiting.ws.sent == ["RPRT 0\n", "RPRT 0\n"]
+    assert desk.holder() == _OWNER
+
+
+@pytest.fixture
+async def tci(virtual_clock: VirtualClock) -> AsyncIterator[SimpleNamespace]:
+    """A real TCI session loop and adapter behind a command that can park."""
+    handler, authority, lane, _queue = _seam()
+    await _program_digu(handler)
+    gate = asyncio.Event()
+    on_command = handler.on_command
+
+    async def parked(name: str, args: tuple[str, ...]) -> Any:
+        if name == "vfo":
+            await gate.wait()
+        return await on_command(name, args)
+
+    handler.on_command = parked
+    server = cast(TciServer, SimpleNamespace(_fanout=lambda *_, **__: None))
+    session = TciSession(
+        handler.owner,
+        asyncio.StreamReader(),
+        cast(asyncio.StreamWriter, SimpleNamespace()),
+        handler,
+        server,
+        virtual_clock,
+    )
+    session.finish = AsyncMock()  # type: ignore[method-assign]
+    loop = asyncio.create_task(session._dispatch_loop())  # noqa: SLF001
+
+    async def receive(line: str) -> None:
+        session._inbox.put_nowait((WS_OP_TEXT, line.encode()))  # noqa: SLF001
+        await virtual_clock.elapse(0)
+
+    yield SimpleNamespace(
+        authority=authority,
+        lane=lane,
+        gate=gate,
+        clock=virtual_clock,
+        receive=receive,
+        operations=lambda: [effect.operation for effect in lane.effects],
+    )
+    gate.set()
+    await virtual_clock.elapse(0)
+    loop.cancel()
+    await asyncio.gather(loop, return_exceptions=True)
+    await (await authority.submit_force_off()).wait_settlement()
+    await authority.close()
+
+
+async def test_tci_release_does_not_wait_for_a_parked_command(
+    tci: SimpleNamespace,
+) -> None:
+    await tci.receive("trx:0,true;")
+    assert tci.operations() == [_ON]
+    await tci.receive("vfo:0,0,14074000;")
+    await tci.receive("trx:0,false;")
+    assert not tci.gate.is_set()
+    assert tci.operations() == [_ON, _OFF]
+
+
+async def test_forced_release_revokes_a_received_tci_key(tci: SimpleNamespace) -> None:
+    await tci.receive("vfo:0,0,14074000;")
+    await tci.receive("trx:0,true;")
+    await (await tci.authority.submit_force_off()).wait_settlement()
+    tci.gate.set()
+    await tci.clock.elapse(0)
+    assert _ON not in tci.operations()
+
+
+async def test_tci_release_revokes_the_key_received_before_it(
+    tci: SimpleNamespace,
+) -> None:
+    await tci.receive("vfo:0,0,14074000;")
+    await tci.receive("trx:0,true;")
+    await tci.receive("trx:0,false;")
+    tci.gate.set()
+    await tci.clock.elapse(0)
+    assert _ON not in tci.operations()
