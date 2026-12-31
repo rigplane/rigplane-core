@@ -12,7 +12,7 @@ export function freqTickDecimals(tickSpacingHz: number): number {
 // --- Wheel tuning ---
 const TAIL_MIN_PACKETS = 4;
 const TAIL_RATIO = 0.75;
-const TAIL_RISE_PX = 1;
+const TAIL_MIN_DROP_PX = 1;
 
 type WheelRun = Readonly<{ start: number; lastY: number; length: number; tail: boolean }>;
 
@@ -53,13 +53,13 @@ export function wheelPacket(event: Pick<WheelEvent,
 
 function advanceWheelRun(run: WheelRun | null, y: number): WheelRun {
   const size = Math.abs(y);
-  if (!run || run.lastY * y < 0 || size > Math.abs(run.lastY) + TAIL_RISE_PX) {
+  // Any growth starts a new run: finger jitter and a slow push both grow, momentum does not.
+  if (!run || run.lastY * y < 0 || size > Math.abs(run.lastY)) {
     return { start: size, lastY: y, length: 1, tail: false };
   }
   const length = run.length + 1;
-  // A 4/3 px alternating scroll reaches the ratio on jitter alone.
   const tail = run.tail || (length >= TAIL_MIN_PACKETS && size <= run.start * TAIL_RATIO
-    && run.start - size > TAIL_RISE_PX);
+    && run.start - size > TAIL_MIN_DROP_PX);
   return { start: run.start, lastY: y, length, tail };
 }
 

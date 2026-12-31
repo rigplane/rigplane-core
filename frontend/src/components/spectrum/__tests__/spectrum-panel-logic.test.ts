@@ -68,12 +68,24 @@ describe('Panorama wheel sequences', () => {
       .toEqual([-1, -1, -1, -1, -1]);
   });
 
-  it('tolerates a 1 px rebound in a tail and resumes on a push, reversal or fresh gesture', () => {
+  it('resumes on any growth, reversal or fresh gesture after a tail', () => {
     const wheel = sequence();
     expect([48, 44, 40, 36, 37, 39, 38, 35, 28, -28, -4].map((y, i) => wheel(i * 10, 0, y)))
-      .toEqual([-1, -1, -1, 0, 0, -1, -1, -1, 0, 0, 1]);
+      .toEqual([-1, -1, -1, 0, -1, -1, -1, -1, 0, 0, 1]);
     expect([64, 56, 48, 40].map((y, i) => wheel(110 + i * 10, 0, y))).toEqual([-1, -1, -1, 0]);
     expect(wheel(390, 0, 32)).toBe(-1);
+  });
+
+  it('keeps stepping through a long scroll that jitters between 6 and 8 px', () => {
+    const wheel = sequence();
+    const steps = Array.from({ length: 40 }, (_, i) => wheel(i * 10, 0, -(i === 0 ? 8 : i % 2 ? 6 : 7)));
+    expect(steps.filter(Boolean)).toHaveLength(8);
+  });
+
+  it('resumes when the fingers speed up by 1 px per packet after a tail', () => {
+    const wheel = sequence();
+    expect([48, 44, 40, 36].map((y, i) => wheel(i * 10, 0, y))).toEqual([-1, -1, -1, 0]);
+    expect([20, 21, 22, 23].map((y, i) => wheel(40 + i * 10, 0, y))).toEqual([0, 0, -1, 0]);
   });
 
   it('keeps stepping through a long slow scroll with 1 px jitter', () => {
