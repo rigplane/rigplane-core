@@ -411,7 +411,8 @@ milliseconds and `offset` the smallest `(arrival - stamp)` seen from the
 peer in the last 60 s (a window, because clocks drift). No clock comparison
 between machines happens.
 
-A stamped command is judged when it arrives: `control` commands (except
+A stamped command is judged when it arrives (an `api` request when its `END`
+arrives): `control` commands (except
 reads, transmission ends and stops) are refused with `controller_not_ready`
 (a stale `ptt_on` registers no waiting key, cancels nothing and ends
 nothing); `api` POST commands are refused with HTTP 503

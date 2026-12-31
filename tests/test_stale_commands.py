@@ -67,9 +67,14 @@ class _Peer:
             self.sent += load
             self.link.sample(self.received, self.sent)
 
+    def stamp(self, *, age: float) -> int:
+        """Of a message sent ``age`` s ago; the path itself takes 40 ms."""
+        return round((self.now - age - 0.04 + self.skew) * 1000)
+
     def arrives(self, *, age: float) -> Arrival:
-        """A message sent ``age`` s ago; the path itself takes 40 ms."""
-        return self.link.judge(round((self.now - age - 0.04 + self.skew) * 1000))
+        arrival = self.link.judge(self.stamp(age=age))
+        assert arrival is not None
+        return arrival
 
 
 def _after_a_cut(seconds: float, *, load: int = 5) -> _Peer:
@@ -131,6 +136,15 @@ def test_clocks_that_drift_apart_do_not_age_fresh_commands() -> None:
     peer.run(3, heard=False)
     assert not peer.arrives(age=0).stale
     assert peer.arrives(age=1).stale
+
+
+def test_nothing_is_judged_while_the_counters_are_not_read() -> None:
+    peer = _Peer()
+    assert peer.link.judge(peer.stamp(age=0)) is None
+    peer.run(1)
+    assert peer.link.judge(peer.stamp(age=0)) == Arrival(0, stale=False)
+    peer.now += 1.5
+    assert peer.link.judge(peer.stamp(age=0)) is None
 
 
 async def test_a_mark_judges_the_next_text_and_never_reaches_the_handler() -> None:
@@ -376,6 +390,56 @@ async def test_an_api_command_is_judged_by_its_stamp(
         assert status == 503
         assert json.loads(frames[1].payload)["error"] == "controller_not_ready"
     assert radio.send_cw_text.await_count == int(admitted)
+
+
+@pytest.mark.parametrize("cut", [0.0, 3.0], ids=["steady", "cut-before-the-end"])
+async def test_an_api_request_is_judged_when_its_end_arrives(
+    station: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    cut: float,
+) -> None:
+    """Its head can arrive before a break and the rest seconds later."""
+    server, _ = station
+    radio = make_mock_radio()
+    radio._controller_authority = server._controller
+    radio.capabilities = {CAP_CW}
+    radio.send_cw_text = AsyncMock()
+    monkeypatch.setattr(server, "_radio", radio)
+    server.command_queue.bind_connection_generation(lambda: 1)
+    key, _ = open_session(server._controller, "a")
+    peer = _Peer()
+    peer.run(1)
+    sent: list[bytes] = []
+
+    async def send_binary(data: bytes) -> None:
+        sent.append(data)
+
+    handler = ApiChannelHandler(
+        SimpleNamespace(send_binary=send_binary, peer_link=peer.link),  # type: ignore[arg-type]
+        server,
+        ("stub", 0),
+    )
+    head = ApiRequestHead(
+        "POST",
+        "/api/v1/radio/cw/send",
+        {},
+        {"x-rigplane-controller": key},
+        sent_ms=peer.stamp(age=0),
+    )
+
+    async def receive(kind: ApiMessageType, data: bytes) -> None:
+        await handler._handle_message(WS_OP_BINARY, ApiFrame(kind, 1, data).encode())
+
+    await receive(ApiMessageType.REQ_HEAD, head.encode())
+    peer.arrives(age=0)
+    peer.run(cut, heard=False)
+    task = handler._requests[1].task
+    await receive(ApiMessageType.REQ_BODY, b'{"text":"CQ"}')
+    await receive(ApiMessageType.END, b"")
+    await task
+    status = json.loads(ApiFrame.parse(sent[0]).payload)["status"]
+    assert status == (503 if cut else 200)
+    assert radio.send_cw_text.await_count == (0 if cut else 1)
 
 
 # ── the whole station ────────────────────────────────────────────────────

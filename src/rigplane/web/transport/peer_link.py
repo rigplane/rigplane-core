@@ -25,6 +25,8 @@ _QUIET_BREAK_S: Final = 2.0
 _STALE_AGE_S: Final = 0.3
 #: The two clocks drift apart: the offset is the smallest one seen lately.
 _OFFSET_WINDOW_S: Final = 60.0
+#: Without a sample for so long nothing is known about breaks.
+_SAMPLE_LOST_S: Final = 1.0
 
 
 class Arrival(NamedTuple):
@@ -44,12 +46,13 @@ class PeerLink:
         self._sent_when_heard = 0
         self._in_break = False
         self._break_ended_at: float | None = None
+        self._sampled_at: float | None = None
         #: ``(arrival, arrival - stamp)``, offsets rising: the first is the smallest.
         self._offsets: deque[tuple[float, float]] = deque()
 
     def sample(self, received: int, sent: int) -> None:
         """Take the peer's packet counters; called about ten times a second."""
-        now = self._clock()
+        now = self._sampled_at = self._clock()
         if received != self._received:
             if self._in_break:
                 self._in_break = False
@@ -63,8 +66,12 @@ class PeerLink:
         if silence >= (_LOADED_BREAK_S if loaded else _QUIET_BREAK_S):
             self._in_break = True
 
-    def judge(self, stamp_ms: int) -> Arrival:
-        """Judge the message with this stamp, which arrives now."""
+    def judge(self, stamp_ms: int) -> Arrival | None:
+        """Judge the message with this stamp, which arrives now.
+
+        ``None`` when the counters are not being read: the message then counts
+        as one without a stamp.
+        """
         now = self._clock()
         offset = now - stamp_ms / 1000
         while self._offsets and self._offsets[-1][1] >= offset:
@@ -72,6 +79,8 @@ class PeerLink:
         self._offsets.append((now, offset))
         while now - self._offsets[0][0] > _OFFSET_WINDOW_S:
             self._offsets.popleft()
+        if self._sampled_at is None or now - self._sampled_at > _SAMPLE_LOST_S:
+            return None
         age = offset - self._offsets[0][1]
         # The first messages after a break come before the next sample.
         ended_at = now if self._in_break else self._break_ended_at

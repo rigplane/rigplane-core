@@ -1047,9 +1047,6 @@ class ApiChannelHandler:
             return
         self._highest_id = request_id
         state = _RequestState(head)
-        link = getattr(self._conn, "peer_link", None)
-        if head.sent_ms is not None and isinstance(link, PeerLink):
-            state.arrival = link.judge(head.sent_ms)
         self._requests[request_id] = state
         self._in_flight += 1
         state.task = asyncio.ensure_future(self._serve_request(request_id, state))
@@ -1090,6 +1087,10 @@ class ApiChannelHandler:
                 "x-rigplane-controller"
             )
         )
+        # Judged now, not at the head: a break can part the two.
+        link = getattr(self._conn, "peer_link", None)
+        if state.head.sent_ms is not None and isinstance(link, PeerLink):
+            state.arrival = link.judge(state.head.sent_ms)
         if state.arrival is not None:  # knows better than the heartbeats
             state.received = state.received._replace(in_doubt=False)
         state.end_event.set()
