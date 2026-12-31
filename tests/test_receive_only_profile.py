@@ -24,7 +24,7 @@ import pathlib
 
 import pytest
 
-from rigplane.commands import CONTROLLER_ADDR
+from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
 from rigplane.commands.command_map import CommandMap
 from rigplane.core.exceptions import CommandError
 from rigplane.profiles import RadioProfile, ReceiveOnlySpec
@@ -96,6 +96,14 @@ for _model, (_stem, _addr) in MODEL_FILES.items():
     }
 
 
+def _write_rig(path: pathlib.Path, text: str) -> pathlib.Path:
+    """Write a rig variant beside the shared catalogs its TOML refers to."""
+    for shared in RIGS_DIR.glob("_*.toml"):
+        (path.parent / shared.name).write_text(shared.read_text())
+    path.write_text(text)
+    return path
+
+
 def _hex_body(body: bytes) -> str:
     return "[" + ", ".join(f"0x{byte:02X}" for byte in body) + "]"
 
@@ -115,8 +123,10 @@ def _load_receive_only_profile(
 ) -> RadioProfile:
     filename, _ = MODEL_FILES[model]
     stem = filename.removesuffix(".toml")
-    path = tmp_path / f"{stem}-receive-only.toml"
-    path.write_text(_receive_only_toml(model, allowed=allowed))
+    path = _write_rig(
+        tmp_path / f"{stem}-receive-only.toml",
+        _receive_only_toml(model, allowed=allowed),
+    )
     config = load_rig(path)
     assert "tx" not in config.capabilities
     profile = config.to_profile()
@@ -372,6 +382,20 @@ class TestReceiveOnlyRuntimeSeats:
             assert excinfo.value.reason_code == "receive_only", key
             assert transport.sent_packets == [], key
 
+    @pytest.mark.parametrize("model", sorted(MODEL_FILES))
+    async def test_wire_seat_refuses_on_its_own(
+        self, tmp_path: pathlib.Path, model: str
+    ) -> None:
+        """The last seat holds even for a caller that skipped the earlier ones."""
+        radio, transport = _connected_radio(_load_receive_only_profile(tmp_path, model))
+        frame = FRAMES[model]["ptt_on_cmd29"]
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio._civ_runtime._send_ptt_accounted(  # noqa: SLF001
+                transport, frame, parse_civ_frame(frame), frame
+            )
+        assert excinfo.value.reason_code == "receive_only"
+        assert transport.sent_packets == []
+
 
 class TestReceiveOnlyAdmittedPass:
     """Reads, stops, releases and allowed writes still reach the transport."""
@@ -494,16 +518,16 @@ class TestReceiveOnlyAdmittedPass:
         radio, transport = _connected_radio(profile)
         await radio.set_ptt(True)
         assert transport.sent_packets[-1].endswith(FRAMES[model]["ptt_on"])
-        await radio.send_civ(0x05, data=bytes.fromhex("0040071400"))
+        await radio.send_civ(
+            0x05, data=bytes.fromhex("0040071400"), wait_response=False
+        )
         assert transport.sent_packets[-1].endswith(FRAMES[model]["freq_write"])
 
 
 def _write_loader_variant(
     tmp_path: pathlib.Path, base: str, extra: str, name: str
 ) -> pathlib.Path:
-    path = tmp_path / name
-    path.write_text(base + extra)
-    return path
+    return _write_rig(tmp_path / name, base + extra)
 
 
 class TestReceiveOnlyLoader:
