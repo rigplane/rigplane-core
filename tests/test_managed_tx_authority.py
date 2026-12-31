@@ -355,7 +355,9 @@ async def test_repeats_do_not_end_on_releases_that_were_not_sent() -> None:
     lane.delivered = False
     await _retry_ticks(clock, wakeup, 10)
     assert (await managed.snapshot()).state.release_required
-    await managed.force_off()
+    lane.delivered = True
+    await _retry_ticks(clock, wakeup, 6)
+    assert not (await managed.snapshot()).state.release_required
     await managed.close()
 
 

@@ -526,10 +526,11 @@ async def _handle_route_radio_post(
     if path == "/api/v1/civ/transaction":
         await server._handle_http_civ_transaction(writer, headers, reader)
         return
-    if path.startswith("/api/v1/commands"):
-        await server._handle_http_commands(path, writer, headers, reader)
-    else:
-        await server._handle_radio_control(path, writer, headers, reader)
+    with server.received_http_work():
+        if path.startswith("/api/v1/commands"):
+            await server._handle_http_commands(path, writer, headers, reader)
+        else:
+            await server._handle_radio_control(path, writer, headers, reader)
 
 
 async def _handle_route_band_plan_config(

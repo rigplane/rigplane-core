@@ -1505,7 +1505,7 @@ class CommandQueue:
             connection_generation=connection_generation,
             controller_ticket=controller_ticket,
             _channel_closed=_rigctl_channel_closed.get(),
-            _work_is_current=received_work_is_current.get(),
+            _work_is_current=self._received_work(cmd),
         )
         if isinstance(cmd, SetFreq):
             # A tuning segment ends at a command that can change the target.
@@ -1579,12 +1579,19 @@ class CommandQueue:
             positive_tx_submission=positive_tx_submission,
             controller_ticket=controller_ticket,
             _channel_closed=_rigctl_channel_closed.get(),
-            _work_is_current=received_work_is_current.get(),
+            _work_is_current=self._received_work(cmd),
         )
         self._segments.append(_CommandQueueSegment.ordered_entry(entry))
         self._notify.set()
         self._watch_pending_reply(entry)
         return entry
+
+    @staticmethod
+    def _received_work(cmd: Command | None) -> Callable[[], bool] | None:
+        """A forced release cancels a waiting tune, never an ordinary command."""
+        if not isinstance(cmd, SetTunerStatus):
+            return None
+        return received_work_is_current.get()
 
     def _watch_pending_reply(self, entry: CommandQueueEntry) -> None:
         future = entry.future
