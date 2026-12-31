@@ -2636,6 +2636,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         self._check_connected()
         self._require_receiver(receiver, operation="get_freq")
+        if receiver == RECEIVER_MAIN and self._addresses_main_directly():
+            return await self._get_frequency_main_direct(bypass_cache=bypass_cache)
         if self._sub_direct_route(receiver, "get_unselected_freq"):
             return await self._get_unselected_freq()
         if await self._establish_receiver_selection() == receiver:
@@ -2771,6 +2773,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         self._check_connected()
         self._require_receiver(receiver, operation="get_mode_info")
+        if receiver == RECEIVER_MAIN and self._addresses_main_directly():
+            return await self._get_mode_info_main_direct(update_cache=True)
         if self._sub_direct_route(receiver, "get_unselected_mode"):
             return await self._get_unselected_mode()
         if await self._establish_receiver_selection() == receiver:

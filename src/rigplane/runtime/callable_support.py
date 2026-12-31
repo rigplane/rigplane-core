@@ -57,6 +57,36 @@ def _vfo_readback_for_transport(
     return profile.vfo_readback_for_transport(transport)
 
 
+def is_main_addressed(
+    profile: RadioProfile, transport: RadioTransport | None = None
+) -> bool:
+    """Whether 25 00 / 26 00 always read MAIN on this connection.
+
+    A MAIN-addressed profile has more than one receiver, resolves its
+    0x25/0x26 readback to ``selected_unselected`` on this transport, and
+    declares the ``get_selected_freq`` / ``get_selected_mode`` pair as
+    exactly ``25 00`` / ``26 00``. On such a profile CI-V 03/04 (and the
+    unsolicited 00/01) name the panel-selected receiver without saying
+    which, so MAIN is addressable only through 25 00 / 26 00. Profile
+    data only; no model names.
+    """
+    if profile.receiver_count <= 1:
+        return False
+    if _vfo_readback_for_transport(profile, transport) != "selected_unselected":
+        return False
+    command_map = profile.command_map
+    if command_map is None:
+        return False
+    if not command_map.has("get_selected_freq"):
+        return False
+    if not command_map.has("get_selected_mode"):
+        return False
+    return tuple(command_map.get("get_selected_freq")) == (
+        0x25,
+        0x00,
+    ) and tuple(command_map.get("get_selected_mode")) == (0x26, 0x00)
+
+
 def _absolute_vfo_frequency_readback(
     profile: RadioProfile, transport: RadioTransport | None = None
 ) -> bool:

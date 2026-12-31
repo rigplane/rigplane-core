@@ -59,6 +59,7 @@ from rigplane.profiles import RadioProfile
 from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
+    is_main_addressed,
     split_tx_routes_unselected_selector,
     unselected_selector_is_sub,
 )
@@ -439,6 +440,48 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 return self._state_cache.freq  # type: ignore[no-any-return]
             raise
 
+    def _addresses_main_directly(self) -> bool:
+        """Whether MAIN is read through 25 00 / 26 00 on this connection."""
+        return is_main_addressed(self._profile, control_transport_of(self))
+
+    async def _get_frequency_main_direct(
+        self, *, bypass_cache: bool = False, update_cache: bool = True
+    ) -> int:
+        """Read MAIN frequency through 25 00, whatever is selected.
+
+        A MAIN-addressed profile's 25 00 always names MAIN's selected VFO,
+        so no selection needs to be known first. Cache semantics match
+        :meth:`_get_frequency_main`: dedupe unless bypassed, cache update,
+        and the fresh-cache fallback on timeout.
+        """
+        civ = self._commands.get_selected_freq(to_addr=self._radio_addr)
+        try:
+            resp = await self._send_civ_expect(
+                civ,
+                key="get_frequency",
+                dedupe=not bypass_cache,
+                label="get_selected_freq",
+            )
+            receiver, freq = _parse_selected_freq_response(resp)
+            if receiver != 0:
+                raise CommandError("selected frequency readback selector mismatch")
+            if (
+                update_cache
+                and self._civ_runtime._operating_frequency_path(resp) is not None
+            ):
+                self._state_cache.update_freq(freq)
+            return freq
+        except TimeoutError:
+            if update_cache and self._state_cache.is_fresh(
+                "freq", self._cache_ttl_freq
+            ):
+                logger.debug(
+                    "get_frequency: timeout, returning cached %d Hz",
+                    self._state_cache.freq,
+                )
+                return self._state_cache.freq  # type: ignore[no-any-return]
+            raise
+
     async def _set_frequency_main(
         self, freq_hz: int, *, update_cache: bool = True
     ) -> None:
@@ -688,6 +731,37 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         try:
             resp = await self._send_civ_expect(civ, label="get_mode_info_main")
             mode, filt = parse_mode_response(resp)
+            if update_cache:
+                if filt is not None:
+                    self._filter_width = filt
+                self._state_cache.update_mode(mode.name, filt)
+            return mode, filt
+        except TimeoutError:
+            if update_cache and self._state_cache.is_fresh(
+                "mode", self._cache_ttl_mode
+            ):
+                logger.debug(
+                    "get_mode_info: timeout, returning cached %s",
+                    self._state_cache.mode,
+                )
+                return Mode[self._state_cache.mode], self._state_cache.filter_width
+            raise
+
+    async def _get_mode_info_main_direct(
+        self, *, update_cache: bool = True
+    ) -> tuple[Mode, int | None]:
+        """Read MAIN mode/filter through 26 00, whatever is selected.
+
+        A MAIN-addressed profile's 26 00 always names MAIN's selected VFO,
+        so no selection needs to be known first. Cache semantics match
+        :meth:`_get_mode_info_main`.
+        """
+        civ = self._commands.get_selected_mode(to_addr=self._radio_addr)
+        try:
+            resp = await self._send_civ_expect(civ, label="get_selected_mode")
+            receiver, mode, _data_mode, filt = _parse_selected_mode_response(resp)
+            if receiver != 0:
+                raise CommandError("selected mode readback selector mismatch")
             if update_cache:
                 if filt is not None:
                     self._filter_width = filt

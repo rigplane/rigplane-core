@@ -112,6 +112,7 @@ from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
 from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
+    is_main_addressed,
 )
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
@@ -2571,10 +2572,12 @@ class CivRuntime:
                     receiver_id, _ = self._receiver_context(frame)
                     if self._operating_frequency_path(frame) == self._freq_mode_path(
                         receiver_id=receiver_id, name="freq_hz"
-                    ):
+                    ) and not self._plain_frame_files_main(frame):
                         freq = parse_frequency_response(frame)
                         host._state_cache.update_freq(freq)
-            elif frame.command in (0x04, 0x01):
+            elif frame.command in (0x04, 0x01) and not self._plain_frame_files_main(
+                frame
+            ):
                 mode_name, filt = self._mode_status(frame)
                 host._state_cache.update_mode(mode_name, filt)
                 if mode_name == UNKNOWN_STATUS:
@@ -3223,7 +3226,11 @@ class CivRuntime:
 
         if frame.command in (0x00, 0x03):
             path = self._operating_frequency_path(frame)
-            if len(frame.data) == _FREQ_BCD_LEN and path is not None:
+            if (
+                len(frame.data) == _FREQ_BCD_LEN
+                and path is not None
+                and not self._plain_frame_files_main(frame)
+            ):
                 observations.append(
                     self._observation(
                         path,
@@ -3231,7 +3238,7 @@ class CivRuntime:
                         frame=frame,
                     )
                 )
-        elif frame.command in (0x01, 0x04):
+        elif frame.command in (0x01, 0x04) and not self._plain_frame_files_main(frame):
             mode_name, filt = self._mode_status(frame)
             observations.append(
                 self._observation(
@@ -3922,6 +3929,27 @@ class CivRuntime:
 
         return receiver_id, receiver_name
 
+    def _plain_frame_files_main(self, frame: CivFrame) -> bool:
+        """Whether a selection-named 00/01/03/04 frame resolves to MAIN here.
+
+        On a MAIN-addressed profile (see
+        ``runtime.callable_support.is_main_addressed``) a receiver-less
+        00/01/03/04 frame names the panel-selected receiver without saying
+        which, so one resolving to MAIN carries no MAIN fact: MAIN comes
+        only from 25 00 / 26 00. A frame that resolves to SUB is still
+        filed as SUB by the present rule, as is every frame on a profile
+        without this data.
+        """
+        profile = getattr(self._host, "_profile", None)
+        if profile is None or frame.receiver is not None:
+            return False
+        if frame.command not in (0x00, 0x01, 0x03, 0x04):
+            return False
+        if not is_main_addressed(profile, control_transport_of(self._host)):
+            return False
+        receiver_id, _ = self._receiver_context(frame)
+        return receiver_id == "0"
+
     def _tx_receiver_for_transceiver_wide_reply(
         self, selected: TxReceiver
     ) -> tuple[TxReceiver, None] | tuple[None, TxTargetUnknownReason]:
@@ -4186,6 +4214,8 @@ class CivRuntime:
         rs: "RadioState",
     ) -> None:
         # cmd 0x03 (GET freq response) and 0x00 (unsolicited freq).
+        if self._plain_frame_files_main(frame):
+            return
         if len(frame.data) != _FREQ_BCD_LEN:
             # Truncated/partial freq frame (flaky serial — MOR-237). Skip quietly
             # before the 5-byte BCD decoder rather than raising/logging per poll.
@@ -4223,6 +4253,8 @@ class CivRuntime:
         rs: "RadioState",
     ) -> None:
         # cmd 0x04 (GET mode response) and 0x01 (unsolicited mode).
+        if self._plain_frame_files_main(frame):
+            return
         rx.mode, filt = self._mode_status(frame)
         if filt is not None:
             rx.filter = filt
