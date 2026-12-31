@@ -875,6 +875,21 @@ def tx_device_refusal(exc: BaseException) -> dict[str, str] | None:
     }
 
 
+RxOpusProfile = Literal["auto", "digital"]
+
+
+def _rx_opus_profile(msg: dict[str, Any]) -> RxOpusProfile | None:
+    # Older servers only see the explicitly requested PCM fallback.
+    if msg.get("preferred_rx_codec") != "pcm16":
+        return None
+    profile = msg.get("rx_opus_profile")
+    if profile == "auto":
+        return "auto"
+    if profile == "digital":
+        return "digital"
+    return None
+
+
 def _parse_preferred_rx_codec(msg: dict[str, Any]) -> int | None:
     value = msg.get("preferred_rx_codec")
     if value in ("pcm16", "pcm", "raw"):
@@ -994,6 +1009,9 @@ class AudioBroadcaster:
         self._clients: dict[int, asyncio.Queue[bytes]] = {}
         self._client_ws: dict[int, Connection] = {}
         self._client_rx_codec: dict[int, int] = {}
+        self._rx_profiles: dict[int, RxOpusProfile] = {}
+        # A radio packet can yield zero or several 20 ms Opus packets.
+        self._rx_wire_seq: dict[int, int] = {}
         self._listening_pipeline_factory = listening_pipeline_factory
         self._client_listening: dict[int, _ClientListeningState] = {}
         # Stable per-browser identity supplied by the client on audio_start
@@ -1105,6 +1123,7 @@ class AudioBroadcaster:
         ws: Connection | None = None,
         *,
         preferred_rx_codec: int | None = None,
+        rx_opus_profile: RxOpusProfile | None = None,
         identity: str | None = None,
         retry_start: bool = False,
         rx_noise_suppression: bool = False,
@@ -1158,9 +1177,17 @@ class AudioBroadcaster:
                 self._client_ws[client_id] = ws
             if identity is not None:
                 self._client_identity[client_id] = identity
-            if preferred_rx_codec is not None:
+            if rx_opus_profile is not None:
+                self._rx_profiles[client_id] = rx_opus_profile
+                self._rx_wire_seq[client_id] = self._seq
+                self._client_rx_codec[client_id] = AUDIO_CODEC_OPUS
+            elif preferred_rx_codec is not None:
                 self._client_rx_codec[client_id] = preferred_rx_codec
-            if self._adaptive_egress and preferred_rx_codec == AUDIO_CODEC_OPUS:
+            if (
+                rx_opus_profile is None
+                and self._adaptive_egress
+                and preferred_rx_codec == AUDIO_CODEC_OPUS
+            ):
                 # Adaptive eligibility (MOR-588): only clients that
                 # DECLARED Opus decode capability adapt; explicit-PCM16
                 # and no-preference clients keep the static MOR-584
@@ -1233,6 +1260,8 @@ class AudioBroadcaster:
         self._clients.pop(client_id, None)
         self._client_identity.pop(client_id, None)
         self._client_rx_codec.pop(client_id, None)
+        self._rx_profiles.pop(client_id, None)
+        self._rx_wire_seq.pop(client_id, None)
         listening = self._client_listening.pop(client_id, None)
         if listening is not None:
             self._close_listening_pipelines(listening)
@@ -2211,6 +2240,43 @@ class AudioBroadcaster:
         self._ack_tasks.add(task)
         task.add_done_callback(self._ack_tasks.discard)
 
+    def _digital_rx(self) -> bool:
+        """Follow fresh data indications. Plain USB alone says nothing about data."""
+        store = self._state_store
+        if store is None:
+            return False
+        active = derive_active_receiver_value(store) or "MAIN"
+        receivers = ("MAIN", "SUB") if self._channels == 2 else (active,)
+        for receiver in receivers:
+            for key in _LISTENING_RECEIVER_IDS.get(receiver, ()):
+                mode = self._fresh_monitor_value(
+                    FieldPath.active(key, "freq_mode", "mode")
+                )
+                data = self._fresh_monitor_value(
+                    FieldPath.active(key, "freq_mode", "data_mode")
+                )
+                if isinstance(data, int) and data > 0:
+                    return True
+                if isinstance(mode, str) and mode in (
+                    "DATA-U",
+                    "DATA-L",
+                    "DATA-FM",
+                    "USB-D",
+                    "LSB-D",
+                    "DIGU",
+                    "DIGL",
+                    "PKTUSB",
+                    "PKTLSB",
+                    "RTTY",
+                    "RTTY-R",
+                    "PSK",
+                    "PSK-R",
+                    "FT8",
+                    "FT4",
+                ):
+                    return True
+        return False
+
     def _encode_client_rx_frame(
         self,
         client_id: int,
@@ -2220,9 +2286,8 @@ class AudioBroadcaster:
         """Apply ONE client's RX transport encoding after PCM consumers run.
 
         Sits downstream of the PCM spine (decode → DSP → tap fan-out):
-        only browser WS clients reach here.  The AudioBridge, FFT scope
-        and other taps consume PCM upstream and never touch these
-        encoders (T1a digital-path invariant).
+        only network subscribers reach here. Local bus subscribers and
+        taps consume PCM upstream and never touch these encoders.
 
         Returns 0..N ``(codec, frame_ms, payload)`` frames.  PCM16 and
         Opus-native pass-through stay strictly 1:1; Opus egress on PCM
@@ -2240,6 +2305,9 @@ class AudioBroadcaster:
         frame_bytes = (
             self._sample_rate * OPUS_EGRESS_FRAME_MS // 1000 * self._channels * 2
         )
+        pending = self._client_opus_pcm_buffers.setdefault(client_id, bytearray())
+        # Keep uncommitted input until the entire batch succeeds. A failed
+        # bitrate change must not discard a partial frame from the previous call.
         try:
             entry = self._client_opus_transcoders.get(client_id)
             if entry is None or entry[1] != key:
@@ -2252,14 +2320,17 @@ class AudioBroadcaster:
                     key,
                 )
                 self._client_opus_transcoders[client_id] = entry
-            buf = self._client_opus_pcm_buffers.setdefault(client_id, bytearray())
-            buf.extend(pcm_data)
+            profile = self._rx_profiles.get(client_id)
+            if profile is not None:
+                digital = profile == "digital" or self._digital_rx()
+                entry[0].set_opus_bitrate(128000 if digital else 64000)
+            data = bytes(pending) + pcm_data
+            complete = len(data) - len(data) % frame_bytes
             frames: list[tuple[int, int, bytes]] = []
-            while len(buf) >= frame_bytes:
-                chunk = bytes(buf[:frame_bytes])
-                del buf[:frame_bytes]
-                opus = entry[0].pcm_to_opus(chunk)
+            for start in range(0, complete, frame_bytes):
+                opus = entry[0].pcm_to_opus(data[start : start + frame_bytes])
                 frames.append((AUDIO_CODEC_OPUS, OPUS_EGRESS_FRAME_MS, opus))
+            pending[:] = data[complete:]
             return frames
         except Exception as exc:
             if not self._browser_opus_warned:
@@ -2270,6 +2341,18 @@ class AudioBroadcaster:
                 self._browser_opus_warned = True
             self._client_opus_transcoders.pop(client_id, None)
             self._client_opus_pcm_buffers.pop(client_id, None)
+            if self._rx_profiles.pop(client_id, None) is not None:
+                self._client_rx_codec[client_id] = AUDIO_CODEC_PCM16
+                self._send_format_ack(client_id)
+                if pending:
+                    duration = max(
+                        1,
+                        len(pending) * 1000 // (2 * self._sample_rate * self._channels),
+                    )
+                    return [
+                        (AUDIO_CODEC_PCM16, duration, bytes(pending)),
+                        (AUDIO_CODEC_PCM16, frame_ms, pcm_data),
+                    ]
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
 
     async def _apply_phones_mix_off(self) -> None:
@@ -2598,7 +2681,7 @@ class AudioBroadcaster:
                 # frame per codec and stay strictly 1:1; Opus transcodes
                 # are per-client and N:M — the reframing accumulator may
                 # emit 0..N exact 20 ms frames per radio packet (MOR-596),
-                # all carrying this packet's seq.
+                # legacy clients use the source seq, profiled clients count wire frames.
                 shared_frames: dict[int, bytes] = {}
                 dead_ids: list[int] = []
                 for client_id, q in list(self._clients.items()):
@@ -2618,13 +2701,18 @@ class AudioBroadcaster:
                         _frame_ms,
                     )
                     for codec, hdr_frame_ms, payload in out_frames:
-                        shared = payload is audio_data
+                        sequence = self._rx_wire_seq.get(client_id)
+                        shared = sequence is None and payload is audio_data
+                        if sequence is None:
+                            sequence = self._seq
+                        else:
+                            self._rx_wire_seq[client_id] = (sequence + 1) & 0xFFFF
                         frame = shared_frames.get(codec) if shared else None
                         if frame is None:
                             frame = encode_audio_frame(
                                 MSG_TYPE_AUDIO_RX,
                                 codec,
-                                self._seq,
+                                sequence,
                                 self._sample_rate // 100,
                                 self._channels,
                                 hdr_frame_ms,
@@ -2909,6 +2997,7 @@ class AudioHandler:
                     await self._on_audio_start("rx", identity)
                 await self._start_rx(
                     preferred_rx_codec=_parse_preferred_rx_codec(msg),
+                    rx_opus_profile=_rx_opus_profile(msg),
                     identity=identity,
                     rx_noise_suppression=suppression["rx_noise_suppression"],
                     listening_settings=suppression.get("settings", ListeningSettings()),
@@ -3555,6 +3644,7 @@ class AudioHandler:
         self,
         *,
         preferred_rx_codec: int | None = None,
+        rx_opus_profile: RxOpusProfile | None = None,
         identity: str | None = None,
         rx_noise_suppression: bool = False,
         listening_settings: ListeningSettings = ListeningSettings(),
@@ -3578,6 +3668,7 @@ class AudioHandler:
         self._frame_queue = await self._broadcaster.subscribe(
             ws=self._ws,
             preferred_rx_codec=preferred_rx_codec,
+            rx_opus_profile=rx_opus_profile,
             identity=identity,
             retry_start=True,
             rx_noise_suppression=rx_noise_suppression,
