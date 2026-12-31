@@ -1290,6 +1290,16 @@ class ReceiveOnlyCapable(Protocol):
     without this protocol behaves as today.
     """
 
+    @property
+    def is_receive_only(self) -> bool:
+        """Whether this radio's profile forbids transmit (MOR-7010).
+
+        A read-only fact for layers that must announce it before any
+        command (e.g. TCI ``receive_only``/``tx_enable``) without reading
+        the profile from another layer.
+        """
+        ...
+
     def refuse_tx_if_receive_only(self, operation: str) -> None:
         """Raise the receive-only refusal when this radio refuses TX audio.
 

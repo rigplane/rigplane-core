@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..audio.route import profile_data_mode_count
+from ..core.radio_protocol import ReceiveOnlyCapable
 from ..core.state_pipeline_contracts import FieldPath
 from ..core.state_store import SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
@@ -39,6 +40,7 @@ __all__ = [
     "modulation_line",
     "profile_cw_mode_target",
     "project_state",
+    "radio_is_receive_only",
     "store_power_to_percent",
     "supports_data_mode",
     "tx_role_raw",
@@ -614,6 +616,18 @@ def _bool(value: bool) -> str:
     return "true" if value else "false"
 
 
+def radio_is_receive_only(radio: Any) -> bool:
+    """Whether *radio* publishes a receive-only profile (MOR-7010).
+
+    The small typed read behind the ``receive_only``/``tx_enable``
+    announcements: the radio's own ``ReceiveOnlyCapable`` fact, never the
+    profile from this layer. A radio without the protocol behaves as today.
+    """
+    if isinstance(radio, ReceiveOnlyCapable):
+        return bool(radio.is_receive_only)
+    return False
+
+
 def _cache_key(line: str) -> str:
     """Stable notification key: command plus selectors, never the value.
 
@@ -673,7 +687,7 @@ class TciNotifier:
         lines = [
             f"protocol:{TCI_PROTOCOL_NAME},{TCI_PROTOCOL_VERSION};",
             f"device:{device};",
-            f"receive_only:{_bool(not self._managed_present)};",
+            f"receive_only:{_bool(radio_is_receive_only(self._radio) or not self._managed_present)};",
             f"trx_count:{TCI_TRX_COUNT};",
             f"channels_count:{TCI_CHANNELS_COUNT};",
         ]
@@ -703,7 +717,7 @@ class TciNotifier:
             f"split_enable:0,{_bool(state.split)};",
             f"rit_offset:0,{state.rit_freq};",
             f"xit_offset:0,{state.rit_freq};",
-            f"tx_enable:0,{_bool(self._managed_present)};",
+            f"tx_enable:0,{_bool(self._managed_present and not radio_is_receive_only(self._radio))};",
             f"tx_frequency:{tx};",
         ]
 

@@ -615,6 +615,11 @@ class _HttpCommandCollector:
 
 
 def _command_error_code(exc: BaseException) -> str:
+    if isinstance(exc, TxInterlockRefusal):
+        # A TX-interlock refusal (e.g. a receive-only profile) already names
+        # its stable reason; the batch execute path reports it, not the
+        # generic failure code.
+        return str(exc.reason_code)
     if isinstance(
         exc,
         (

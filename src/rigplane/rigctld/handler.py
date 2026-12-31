@@ -2108,6 +2108,18 @@ class RigctldHandler:
                 # BackgroundSendDropped, a local cap) stay on EINTERNAL.
                 logger.warning("rigctld: %s refused by the radio", cmd.long_cmd)
                 return _err(HamlibError.ERJCTED)
+            except tx_interlock.TxInterlockRefusal as exc:
+                # A receive-only profile refuses TX before the wire on every
+                # seat (managed, unmanaged, deferred): a refusal, not an
+                # internal error. Other interlock reasons keep today's
+                # answer. PTT off never raises, so polling goes on.
+                if getattr(exc, "reason_code", None) == "receive_only":
+                    logger.warning(
+                        "rigctld: %s refused: radio profile is receive-only",
+                        cmd.long_cmd,
+                    )
+                    return _err(HamlibError.ERJCTED)
+                raise
             except ReceiverNotSelectedError:
                 # MOR-3591: the target receiver is not the selected one and
                 # has no per-receiver address, so Core refused it before the

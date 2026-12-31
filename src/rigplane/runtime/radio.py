@@ -89,6 +89,7 @@ from rigplane.runtime.managed_tx_state import (
 from rigplane.runtime.tx_interlock import (
     check_receive_only_frame,
     receive_only_refusal,
+    TxInterlockRefusal,
 )
 
 # Import split modules
@@ -4334,6 +4335,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         resp = await self._send_civ_expect(civ, label="get_alc_meter")
         return parse_meter_response(resp)
 
+    @property
+    def is_receive_only(self) -> bool:
+        """Whether this radio's profile forbids transmit (MOR-7010).
+
+        ``ReceiveOnlyCapable`` surface: the same fact the refusal helper
+        reads, for layers that announce it before any command.
+        """
+        return self._profile.receive_only_bodies is not None
+
     def refuse_tx_if_receive_only(self, operation: str) -> None:
         """Refuse transmit audio on a receive-only profile (MOR-7010).
 
@@ -4463,6 +4473,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 )
             except CommandRejectedError:
                 return ActuationResult.REJECTED
+            except TxInterlockRefusal as exc:
+                # A receive-only profile refuses before the wire: carry
+                # the refusal to the lane unwrapped so the final outcome
+                # keeps its "receive_only" reason — never reworded here.
+                if getattr(exc, "reason_code", None) == "receive_only":
+                    raise
+                raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
             except (StaleBeforeWireError, CommandError) as exc:
                 raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
             acknowledged = None if reply is None else parse_ack_nak(reply)

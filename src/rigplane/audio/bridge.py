@@ -783,7 +783,14 @@ class AudioBridge:
                     self._tx_lease = await session.acquire_tx("audio-bridge")
                 except Exception as exc:
                     # MOR-6241: no playback device → RX-only, like below.
-                    if classify_audio_start_failure(exc).missing_direction != "tx":
+                    # A receive-only profile refuses TX the same way: the
+                    # session carries the refusal, never the wire, so RX
+                    # goes on. The reason is read off the exception (the
+                    # audio tier may not import the runtime refusal type).
+                    if (
+                        classify_audio_start_failure(exc).missing_direction != "tx"
+                        and getattr(exc, "reason_code", None) != "receive_only"
+                    ):
                         raise
                     self._tx_enabled = self._tx_started = False
                     logger.warning(
@@ -834,6 +841,19 @@ class AudioBridge:
                     "%s: radio rejected TX start (%s); running RX-only",
                     self._label,
                     exc,
+                )
+            except Exception as exc:
+                # A receive-only profile refuses TX audio with a CommandError
+                # the narrow clause above does not catch: RX-only, like the
+                # session path. The reason is read off the exception (the
+                # audio tier may not import the runtime refusal type).
+                if getattr(exc, "reason_code", None) != "receive_only":
+                    raise
+                self._tx_enabled = False
+                self._tx_started = False
+                logger.warning(
+                    "%s: radio profile is receive-only; running RX-only",
+                    self._label,
                 )
             else:
                 tx_armed = True

@@ -2207,6 +2207,11 @@ class ControlHandler:
         if isinstance(exc, CwTextSendCancelledError):
             # MOR-3700: a CW stop or a transmit abort ended the send.
             error = "command_cancelled"
+        elif isinstance(exc, TxInterlockRefusal):
+            # A TX-interlock refusal (e.g. a receive-only profile) already
+            # names its stable reason; the socket reports it, not the
+            # generic failure code, and the session keeps receiving.
+            error = exc.reason_code
         elif isinstance(
             exc,
             (
