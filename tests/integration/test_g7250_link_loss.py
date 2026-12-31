@@ -241,6 +241,12 @@ async def _connect_lane(stack: _Stack, lane: str) -> _LaneClient:
     return client
 
 
+async def _reconnect_lane(stack: _Stack, lane: str, client: _LaneClient) -> _LaneClient:
+    """Attach again: a lost radio link revokes the web control session."""
+    await client.close()
+    return await _connect_lane(stack, lane)
+
+
 async def _key_lane(cell_id: str, client: _LaneClient) -> None:
     if isinstance(client, _WsKeyClient):
         keyed = await client.key(f"{cell_id}-key")
@@ -423,6 +429,7 @@ async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
         assert sim.login_count == logins, "the held session was logged into again"
         await _wait_released(stack.composition)
         print(f"[{cell_id}] released first on return; session held, no re-key")
+        client = await _reconnect_lane(stack, lane, client)
         await _key_lane(f"{cell_id}-again", client)
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
         await _unkey_lane(f"{cell_id}-again", client)
@@ -483,6 +490,7 @@ async def test_lan_cut_first_off_lost_is_resent_until_receive(
         assert sim.login_count == logins, "the held session was logged into again"
         await _wait_released(stack.composition)
         print(f"[{cell_id}] lost OFF resent ({plan.offs_seen} seen), no re-key")
+        client = await _reconnect_lane(stack, lane, client)
         await _key_lane(f"{cell_id}-again", client)
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
         await _unkey_lane(f"{cell_id}-again", client)
@@ -829,6 +837,7 @@ async def test_serial_vanish_while_keyed_releases_first_on_return(
         assert not fake.ptt
         await _wait_released(stack.composition)
         print(f"[{cell_id}] released first on return; no re-key")
+        client = await _reconnect_lane(stack, lane, client)
         await _key_lane(f"{cell_id}-again", client)
         await _wait_serial_ptt(fake, True, _KEY_DEADLINE_S)
         await _unkey_lane(f"{cell_id}-again", client)
