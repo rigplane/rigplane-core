@@ -42,21 +42,49 @@ export interface EibiStation {
 /**
  * One `/api/v1/eibi/identify` reply (`eibi.py: EiBiIdentifyResponse`): the
  * scheduled entries near the asked frequency, the asked frequency echoed
- * back, and whether it is in an amateur segment of the server's band-plan
- * region. All three are always present — never optional — so a reply that
- * lost one cannot name a station from the schedule alone.
+ * back, whether it is in an amateur segment of the server's band-plan
+ * region, and the region the server classified with. All four are always
+ * present — never optional — so a reply that lost one cannot name a station
+ * from the schedule alone.
  */
 export interface EibiResult {
   stations: EibiStation[];
   freq_hz: number;
   /** The frequency is in an amateur segment of the band-plan region. */
   amateur: boolean;
+  /** The server's band-plan region the `amateur` flag was classified with. */
+  region: string;
 }
 
+/**
+ * One entry's card contract, checked on the way in (MOR-6492): every field
+ * the card reads. `on_air_for_s` stays optional — the FCC fallback names no
+ * schedule — but when present it must be a finite number, so a corrupt
+ * expiry such as `"unknown"` cannot slip through and re-arm the lookup at
+ * once through `NaN`.
+ */
 function isEibiStation(value: unknown): value is EibiStation {
   if (typeof value !== 'object' || value === null) return false;
   const station = value as Record<string, unknown>;
-  return typeof station['station'] === 'string' && typeof station['freq_khz'] === 'number';
+  const isText = (key: string): boolean => typeof station[key] === 'string';
+  const isOptionalText = (key: string): boolean =>
+    station[key] === undefined || typeof station[key] === 'string';
+  return isText('station')
+    && typeof station['freq_khz'] === 'number'
+    && Number.isFinite(station['freq_khz'])
+    && isText('language_name')
+    && isText('country')
+    && isText('target')
+    && isText('remarks')
+    && isText('band')
+    && isText('days')
+    && isText('time_str')
+    && typeof station['on_air'] === 'boolean'
+    && (station['on_air_for_s'] === undefined
+      || (typeof station['on_air_for_s'] === 'number' && Number.isFinite(station['on_air_for_s'])))
+    && isOptionalText('city')
+    && isOptionalText('state')
+    && isOptionalText('source');
 }
 
 /** The producer's reply contract, checked on the way in (MOR-6492). */
@@ -67,7 +95,9 @@ export function isEibiResult(value: unknown): value is EibiResult {
     && reply['stations'].every(isEibiStation)
     && typeof reply['freq_hz'] === 'number'
     && Number.isFinite(reply['freq_hz'])
-    && typeof reply['amateur'] === 'boolean';
+    && typeof reply['amateur'] === 'boolean'
+    && typeof reply['region'] === 'string'
+    && reply['region'] !== '';
 }
 
 export class SystemController {

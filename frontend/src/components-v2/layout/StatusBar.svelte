@@ -111,7 +111,7 @@
   import SendReportDialog from '../dialogs/SendReportDialog.svelte';
   import { runtime, type EibiStation } from '$lib/runtime';
   import { watchCarrier } from '$lib/runtime/carrier-watch';
-  import { rfState } from '$lib/semantic/rx-tx-surface';
+  import { rfState } from '../../semantic/rx-tx-surface';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { t } from '$lib/i18n';
   import {
@@ -128,7 +128,7 @@
   import { deriveRadioHealthLabel } from '$lib/runtime/adapters/radio-health-label';
   import { getAudioState } from '$lib/stores/audio.svelte';
   import { isRxRestoring } from '$lib/stores/rx-silence.svelte';
-  import { getBandPlanRegion } from '$lib/stores/band-plan-region.svelte';
+  import { getBandPlanRegion, loadBandPlanConfig } from '$lib/stores/band-plan-region.svelte';
   import { hasAnyScope, hasAudio, hasSpectrum, hasCapability } from '$lib/stores/capabilities.svelte';
   import { getLayoutMode, setLayoutMode, type LayoutMode } from '$lib/stores/layout.svelte';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
@@ -401,12 +401,41 @@
     lastIdentifiedRegion = region;
     const result = await runtime.system.identifyFrequency(freq);
     if (epoch !== identifyEpoch) return; // a later lookup owns the hint
-    // The reply echoes its asked frequency; a mismatch is not ours. And the
-    // `amateur` flag follows the region asked for: if the region moved on
-    // mid-flight (no newer lookup owns the hint yet, e.g. an open popup
-    // held it), the flag belongs to the old region — drop it and let the
-    // poll effect ask again for the current one.
-    if (result !== null && (result.freq_hz !== freq || getBandPlanRegion() !== region)) return;
+    if (result !== null) {
+      // Bind the reply to the tuning at receipt, not at request: the
+      // operator may have tuned away while the reply was in flight, and with
+      // no newer lookup owning the hint yet (the 800 ms debounce, or no
+      // lookup at all once the frequency is unknown) the epoch above cannot
+      // tell. A lost frequency arms nothing further, so it also clears the
+      // stale hint now.
+      const current = getActiveFrequencyHz();
+      if (!current || Math.abs(current - freq) >= 500) {
+        if (!current) {
+          identified = null;
+          identifiedAmateur = false;
+          identifiedEndsAt = null;
+        }
+        return;
+      }
+      // The reply echoes its asked frequency and the region it was
+      // classified with; a mismatch is not ours. The server's region moves
+      // under every tab at once (another tab's region switch), while this
+      // tab's copy only moves with it after a config reload — so a reply
+      // from a region we did not ask with, or a local region that moved on
+      // mid-flight (an open popup held the lookup), is dropped and the poll
+      // effect asks again for the current one. On first load no region was
+      // claimed yet, so there is nothing to contradict; the config load
+      // still re-asks once it reports the region.
+      if (result.freq_hz !== freq
+        || (region !== null && result.region !== region)
+        || getBandPlanRegion() !== region) {
+        // The server already runs the new region — most likely another tab
+        // switched it — so reload our copy: the poll effect below then sees
+        // the change and re-asks with the new classification.
+        if (region !== null && result.region !== getBandPlanRegion()) void loadBandPlanConfig();
+        return;
+      }
+    }
     identified = result?.stations[0] ?? null;
     identifiedAmateur = result?.amateur ?? false;
     identifiedEndsAt = identified?.on_air_for_s === undefined
@@ -434,9 +463,26 @@
     // `null` is "not observed"; `0` was never a real tuned frequency. Both
     // mean "nothing to identify" — the same short-circuit this guard applied
     // before A15 replaced the store read, so the idle render is unchanged.
+    // A lost frequency must also drop the stale hint now: with no lookup
+    // armed, no reply will ever replace it.
+    if (!freq) {
+      identified = null;
+      identifiedAmateur = false;
+      identifiedEndsAt = null;
+      lastIdentifiedFreq = 0;
+      return;
+    }
     // The reply's `amateur` follows the band-plan region.
-    const sameRegion = getBandPlanRegion() === lastIdentifiedRegion;
-    if (!freq || (sameRegion && Math.abs(freq - lastIdentifiedFreq) < 500)) return;
+    const region = getBandPlanRegion();
+    if (region === lastIdentifiedRegion && Math.abs(freq - lastIdentifiedFreq) < 500) return;
+    // A region switch (ours, or another tab's, reloaded above) invalidates
+    // the shown classification at once: the re-ask below replaces it, but
+    // until then the bar must not keep the old one.
+    if (region !== lastIdentifiedRegion) {
+      identified = null;
+      identifiedAmateur = false;
+      identifiedEndsAt = null;
+    }
 
     // Debounce: wait 800ms after freq stops changing
     if (identifyTimer) clearTimeout(identifyTimer);

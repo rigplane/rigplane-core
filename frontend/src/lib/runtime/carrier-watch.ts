@@ -66,16 +66,24 @@ function carrierStrength(frame: ScopeFrame, channelHz: number): number | null {
  * The shared stream delivers one sink the lines of every subscribed slot, so
  * the watch follows the panorama's own selection (`selectedSlot`): lines of
  * any other slot are ignored, and a slot or session change drops the
- * accumulated window (MOR-6492).
+ * accumulated window (MOR-6492). Resets and staleness arrive on the stream's
+ * own `geometry` — `null` when the panorama is reset under the watch, `stale`
+ * once its lines stop — so the window drops at once instead of waiting for
+ * the next frame. The countdown below is only for the case the stream keeps
+ * flowing but its lines cannot measure the channel (a span too coarse to
+ * place a carrier, an audio FFT, out of range): arriving lines keep re-arming
+ * the stream-silence timer, while `CARRIER_LOST_MS` without one usable line
+ * drops the window on its own count.
  */
 export function watchCarrier(
-  stream: Pick<ScopeStream, 'subscribe' | 'selectedSlot' | 'sessionEpoch'>,
+  stream: Pick<ScopeStream, 'subscribe' | 'selectedSlot' | 'sessionEpoch' | 'geometry'>,
   channelHz: number,
   { transmitting, onChange }: { transmitting: () => boolean; onChange: (present: boolean) => void },
 ): () => void {
   let lines: { at: number; strength: number }[] = [];
   let since = 0;
   let present = false;
+  let lastUsableAt = 0;
   let silence: ReturnType<typeof setTimeout> | undefined;
   let watchedSlot: string | null = stream.selectedSlot;
   let watchedEpoch: number = stream.sessionEpoch;
@@ -83,9 +91,11 @@ export function watchCarrier(
   const report = (next: boolean) => { if (next !== present) { present = next; onChange(next); } };
   const forget = () => { lines = []; report(false); };
 
-  const unsubscribe = stream.subscribe((frame, slotKey) => {
+  const unsubscribeFrames = stream.subscribe((frame, slotKey) => {
     // The panorama moved on (or the session restarted under it): the old
     // lines belong to another picture — drop them, then follow the new one.
+    // The geometry subscription below already dropped them when the stream
+    // reset; this stays as the backstop for a stream that never publishes.
     if (stream.selectedSlot !== watchedSlot || stream.sessionEpoch !== watchedEpoch) {
       watchedSlot = stream.selectedSlot;
       watchedEpoch = stream.sessionEpoch;
@@ -93,13 +103,18 @@ export function watchCarrier(
     }
     if (slotKey !== stream.selectedSlot) return;
     if (transmitting()) { forget(); return; }
-    const strength = carrierStrength(frame, channelHz);
-    if (strength === null) return;
-    const at = performance.now();
-    if (lines.length === 0) since = at;
-    lines = [...lines.filter((line) => at - line.at < CARRIER_WINDOW_MS), { at, strength }];
+    // The stream is alive: its own staleness reporting owns stream silence.
     clearTimeout(silence);
     silence = setTimeout(forget, CARRIER_LOST_MS);
+    const strength = carrierStrength(frame, channelHz);
+    if (strength === null) {
+      if (lines.length > 0 && performance.now() - lastUsableAt >= CARRIER_LOST_MS) forget();
+      return;
+    }
+    const at = performance.now();
+    lastUsableAt = at;
+    if (lines.length === 0) since = at;
+    lines = [...lines.filter((line) => at - line.at < CARRIER_WINDOW_MS), { at, strength }];
     // A fading carrier reads weaker on some lines (15..56 steps above the
     // floor across the real 40 m recording); every line above the floor
     // counts the same. Keyed and voiced signals still fail the share itself.
@@ -107,5 +122,8 @@ export function watchCarrier(
     report(present ? share >= STAY_SHARE
       : lines.length >= MIN_LINES && at - since >= CARRIER_WINDOW_MS && share >= APPEAR_SHARE);
   });
-  return () => { clearTimeout(silence); unsubscribe(); };
+  const unsubscribeGeometry = stream.geometry.subscribe((geometry) => {
+    if (geometry === null || geometry.freshness === 'stale') forget();
+  });
+  return () => { clearTimeout(silence); unsubscribeFrames(); unsubscribeGeometry(); };
 }

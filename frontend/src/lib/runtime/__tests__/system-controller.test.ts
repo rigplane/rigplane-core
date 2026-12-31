@@ -343,24 +343,50 @@ describe('SystemController identifyFrequency reply contract (MOR-6492)', () => {
   }
 
   it('passes a contracted reply through', async () => {
-    reply({ stations: [station], freq_hz: 14_074_000, amateur: true });
+    reply({ stations: [station], freq_hz: 14_074_000, amateur: true, region: 'US' });
     await expect(controller.identifyFrequency(14_074_000)).resolves.toEqual({
-      stations: [station], freq_hz: 14_074_000, amateur: true,
+      stations: [station], freq_hz: 14_074_000, amateur: true, region: 'US',
+    });
+  });
+
+  it('passes an FCC fallback entry with no schedule expiry through', async () => {
+    const fcc = { ...station, city: 'Chicago', state: 'IL', source: 'FCC', time_str: 'local' };
+    reply({ stations: [fcc], freq_hz: 780_000, amateur: false, region: 'US' });
+    await expect(controller.identifyFrequency(780_000)).resolves.toEqual({
+      stations: [fcc], freq_hz: 780_000, amateur: false, region: 'US',
     });
   });
 
   it.each([
-    ['no freq_hz', { stations: [station], amateur: true }],
-    ['no amateur', { stations: [station], freq_hz: 14_074_000 }],
-    ['amateur as string', { stations: [station], freq_hz: 14_074_000, amateur: 'yes' }],
-    ['stations as null', { stations: null, freq_hz: 14_074_000, amateur: true }],
-    ['stations as object', { stations: {}, freq_hz: 14_074_000, amateur: true }],
-    ['nameless entry', { stations: [{ freq_khz: 14074 }], freq_hz: 14_074_000, amateur: true }],
-    ['frequencyless entry', { stations: [{ station: 'Station A' }], freq_hz: 14_074_000, amateur: true }],
-    ['a bare array', [{ stations: [station], freq_hz: 14_074_000, amateur: true }]],
+    ['no freq_hz', { stations: [station], amateur: true, region: 'US' }],
+    ['no amateur', { stations: [station], freq_hz: 14_074_000, region: 'US' }],
+    ['no region', { stations: [station], freq_hz: 14_074_000, amateur: true }],
+    ['empty region', { stations: [station], freq_hz: 14_074_000, amateur: true, region: '' }],
+    ['amateur as string', { stations: [station], freq_hz: 14_074_000, amateur: 'yes', region: 'US' }],
+    ['stations as null', { stations: null, freq_hz: 14_074_000, amateur: true, region: 'US' }],
+    ['stations as object', { stations: {}, freq_hz: 14_074_000, amateur: true, region: 'US' }],
+    ['nameless entry', { stations: [{ freq_khz: 14074 }], freq_hz: 14_074_000, amateur: true, region: 'US' }],
+    ['frequencyless entry', { stations: [{ station: 'Station A' }], freq_hz: 14_074_000, amateur: true, region: 'US' }],
+    ['entry without its card fields', { stations: [{ station: 'Station A', freq_khz: 14074 }], freq_hz: 14_074_000, amateur: true, region: 'US' }],
+    ['a bare array', [{ stations: [station], freq_hz: 14_074_000, amateur: true, region: 'US' }]],
     ['null', null],
   ])('rejects %s: names no station', async (_name, body) => {
     reply(body);
+    await expect(controller.identifyFrequency(14_074_000)).resolves.toBeNull();
+  });
+
+  // A corrupt expiry must not reach the bar: `"unknown"` reads `NaN` in the
+  // `Date.now() + on_air_for_s * 1000` re-arm and fires the next lookup at
+  // once (MOR-6492).
+  it.each([
+    ['a string expiry', 'unknown'],
+    ['NaN', NaN],
+    ['Infinity', Infinity],
+  ])('rejects an entry with %s: names no station', async (_name, on_air_for_s) => {
+    reply({
+      stations: [{ ...station, on_air_for_s }],
+      freq_hz: 14_074_000, amateur: true, region: 'US',
+    });
     await expect(controller.identifyFrequency(14_074_000)).resolves.toBeNull();
   });
 });

@@ -186,19 +186,72 @@ _LANG_NAMES: dict[str, str] = {
 }
 
 
+class EiBiIdentifyEntry(TypedDict):
+    """One scheduled entry of the identify reply (MOR-6492).
+
+    :meth:`EiBiStation.to_dict` plus ``on_air_for_s`` — the seconds until
+    the entry leaves the schedule. Every field is always present; the card
+    reads them all.
+    """
+
+    freq_khz: float
+    freq_hz: int
+    time_start: int
+    time_end: int
+    time_str: str
+    days: str
+    country: str
+    station: str
+    language: str
+    language_name: str
+    target: str
+    remarks: str
+    band: str
+    on_air: bool
+    on_air_for_s: int
+
+
+class FccIdentifyEntry(TypedDict):
+    """One US AM entry of the identify reply (MOR-6492).
+
+    The FCC fallback (``_parse_fcc_pipe``): it names the city and state and
+    the ``FCC`` source instead of a schedule, so it carries no
+    ``on_air_for_s`` and ``time_str`` is ``"local"``. Every other field the
+    card reads is always present.
+    """
+
+    freq_khz: float
+    freq_hz: int
+    station: str
+    city: str
+    state: str
+    country: str
+    language: str
+    language_name: str
+    target: str
+    remarks: str
+    band: str
+    time_str: str
+    days: str
+    on_air: bool
+    source: str
+
+
 class EiBiIdentifyResponse(TypedDict):
     """The `/api/v1/eibi/identify` reply (MOR-6492).
 
     ``stations`` are the scheduled entries within tolerance of ``freq_hz``,
-    ``freq_hz`` echoes the asked frequency, and ``amateur`` says whether that
-    frequency is in an amateur segment of the server's band-plan region. All
-    three fields are always present; a client must reject a reply without
-    them instead of naming a station from the schedule alone.
+    ``freq_hz`` echoes the asked frequency, ``amateur`` says whether that
+    frequency is in an amateur segment of the server's band-plan region, and
+    ``region`` names the region the server classified with. All four fields
+    are always present; a client must reject a reply without them instead of
+    naming a station from the schedule alone.
     """
 
-    stations: list[dict[str, Any]]
+    stations: list[EiBiIdentifyEntry | FccIdentifyEntry]
     freq_hz: int
     amateur: bool
+    region: str
 
 
 @dataclass
@@ -303,8 +356,8 @@ class EiBiStation:
         # Unknown format — assume daily
         return True
 
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize for JSON API."""
+    def to_dict(self) -> EiBiIdentifyEntry:
+        """Serialize for JSON API (``on_air_for_s`` added by `identify`)."""
         return {
             "freq_khz": self.freq_khz,
             "freq_hz": self.freq_hz,
@@ -376,13 +429,13 @@ def _load_cache_files_sync(
 
 _FCC_AM_URL = "https://transition.fcc.gov/fcc-bin/amq"
 # Cache: freq_khz → list of station dicts, TTL 24h
-_fcc_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+_fcc_cache: dict[int, tuple[float, list[FccIdentifyEntry]]] = {}
 _FCC_CACHE_TTL = 86400
 
 
-def _parse_fcc_pipe(raw: str) -> list[dict[str, Any]]:
+def _parse_fcc_pipe(raw: str) -> list[FccIdentifyEntry]:
     """Parse FCC pipe-delimited AM/FM query results."""
-    results: list[dict[str, Any]] = []
+    results: list[FccIdentifyEntry] = []
     seen: set[str] = set()  # dedupe by callsign
     for line in raw.split("\n"):
         parts = [p.strip() for p in line.split("|")]
@@ -445,7 +498,9 @@ def _curl_download(url: str) -> str:
     return result.stdout
 
 
-async def fcc_identify(freq_hz: int, tolerance_hz: int = 1000) -> list[dict[str, Any]]:
+async def fcc_identify(
+    freq_hz: int, tolerance_hz: int = 1000
+) -> list[FccIdentifyEntry]:
     """Look up US AM stations by frequency via FCC AM Query."""
     freq_khz = round(freq_hz / 1000)
 
@@ -819,7 +874,7 @@ class EiBiProvider:
         freq_hz: int,
         tolerance_hz: int = IDENTIFY_TOLERANCE_HZ,
         region: str | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[EiBiIdentifyEntry]:
         """Name the stations scheduled now on the channel at a frequency.
 
         Returns entries within tolerance, sorted by distance from freq, then

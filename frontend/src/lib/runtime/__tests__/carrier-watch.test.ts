@@ -32,18 +32,30 @@ describe('watchCarrier (MOR-6492)', () => {
   let transmitting = false;
   const changes: boolean[] = [];
   let stop = () => {};
+  const geometryListeners = new Set<(geometry: { freshness: string } | null) => void>();
   const stream = {
     subscribe: (next: (frame: ScopeFrame, slotKey: string) => void) => {
       sink = next;
       return () => { sink = null; };
     },
+    geometry: {
+      subscribe: (run: (geometry: { freshness: string } | null) => void) => {
+        geometryListeners.add(run);
+        run(null);
+        return () => { geometryListeners.delete(run); };
+      },
+    },
     selectedSlot: 'radio:0' as string | null,
     sessionEpoch: 1,
+  };
+  const publishGeometry = (geometry: { freshness: string } | null): void => {
+    for (const run of [...geometryListeners]) run(geometry);
   };
 
   function watch(channelHz: number): void {
     stop();
     changes.length = 0;
+    geometryListeners.clear();
     stream.selectedSlot = 'radio:0';
     stream.sessionEpoch = 1;
     stop = watchCarrier(stream, channelHz,
@@ -212,5 +224,34 @@ describe('watchCarrier (MOR-6492)', () => {
     stream.sessionEpoch = 2;
     play(steady(6));
     expect(changes).toEqual([true, false, true]);
+  });
+
+  it('drops the window on the stream reset or staleness, with no new frame', () => {
+    watch(CHANNEL_HZ);
+    play(steady(6));
+    expect(changes).toEqual([true]);
+    // The panorama resets under the watch: the hint goes at once, without
+    // waiting for the next frame (which may never come).
+    publishGeometry(null);
+    expect(changes).toEqual([true, false]);
+    play(steady(6));
+    expect(changes).toEqual([true, false, true]);
+    // Its lines stop: the stream reports stale, and the hint goes at once.
+    publishGeometry({ freshness: 'stale' });
+    expect(changes).toEqual([true, false, true, false]);
+  });
+
+  it('drops the window when the stream keeps flowing but its lines turn unusable', () => {
+    watch(CHANNEL_HZ);
+    play(steady(6));
+    expect(changes).toEqual([true]);
+    // The span widens past what can place a carrier: every arriving line
+    // re-arms the stream-silence timer, so only the unusable-lines count can
+    // drop the hint — after CARRIER_LOST_MS without one usable line.
+    const wide = { ...withSignal!, viewStartHz: CHANNEL_HZ - 169.5 * 2_105, viewEndHz: CHANNEL_HZ + 305.5 * 2_105 };
+    play(Array<ScopeFrame>(8).fill(wide));
+    expect(changes).toEqual([true]);
+    play(Array<ScopeFrame>(12).fill(wide));
+    expect(changes).toEqual([true, false]);
   });
 });

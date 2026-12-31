@@ -133,12 +133,14 @@ def _render_host_api_v3_documents() -> Any:
     fields = server.build_public_state()["fieldStatus"]
     return {
         # The station reply mirrors the `/api/v1/eibi/identify` contract
-        # (`EiBiIdentifyResponse`): the asked frequency echoed back and its
-        # amateur flag always ride along with the entries.
+        # (`EiBiIdentifyResponse`): the asked frequency echoed back, its
+        # amateur flag, and the region it was classified with always ride
+        # along with the entries.
         "station": {
             "stations": [_eibi_station(14_074, "Host Test Station")],
             "freq_hz": 14_074_000,
             "amateur": True,
+            "region": "US",
         },
         "fields": {"main.freqHz": fields["main.freqHz"]},
     }

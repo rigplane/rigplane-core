@@ -155,6 +155,57 @@ async def test_stations_of_one_channel_rank_by_target_area(
     assert [entry["station"] for entry in entries] == [*order, "Next channel"]
 
 
+async def test_identify_expiry_is_a_finite_int(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every entry carries a numeric ``on_air_for_s`` (MOR-6492).
+
+    The card re-arms its lookup with ``Date.now() + on_air_for_s * 1000``: a
+    non-numeric expiry would read ``NaN`` and fire the next lookup at once.
+    """
+    _set_utc(monkeypatch, _NOON)
+    provider = await _provider(tmp_path, _CATALOGUE)
+    entries = provider.identify(9_420_000)
+    assert entries
+    for entry in entries:
+        assert isinstance(entry["on_air_for_s"], int)
+
+
+def _fcc_line() -> str:
+    parts = [""] * 27
+    parts[1] = "WBBM"
+    parts[2] = "780 kHz"
+    parts[10] = "Chicago"
+    parts[11] = "IL"
+    parts[14] = "50 kW"
+    parts[26] = "Audacy"
+    return "|".join(parts)
+
+
+def test_fcc_entry_carries_every_field_the_card_reads() -> None:
+    """The FCC fallback entry satisfies the card contract without a schedule."""
+    from rigplane.web.eibi import _parse_fcc_pipe
+
+    (entry,) = _parse_fcc_pipe(_fcc_line())
+    assert entry["station"] == "WBBM"
+    assert entry["freq_khz"] == 780.0
+    for field in (
+        "language_name",
+        "country",
+        "target",
+        "remarks",
+        "band",
+        "days",
+        "time_str",
+    ):
+        assert isinstance(entry[field], str), field
+    assert entry["on_air"] is True
+    assert entry["city"] == "Chicago"
+    assert entry["state"] == "IL"
+    assert entry["source"] == "FCC"
+    assert "on_air_for_s" not in entry
+
+
 async def test_equal_distance_keeps_channel_order_before_regional_priority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

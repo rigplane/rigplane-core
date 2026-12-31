@@ -642,6 +642,7 @@ async def _handle_route_eibi_identify(
         "stations": matches,
         "freq_hz": freq,
         "amateur": server._band_plan.in_amateur_segment(freq),
+        "region": server._band_plan.region,
     }
     body = json.dumps(
         body_obj,

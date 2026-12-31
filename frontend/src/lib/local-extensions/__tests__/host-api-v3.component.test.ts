@@ -59,7 +59,12 @@ vi.mock('$lib/audio/audio-manager', async () => {
 let app: ReturnType<typeof mount> | undefined;
 let caps: Capabilities;
 let powerFails = false;
-const station: EibiResult = (hostApiV3Documents as unknown as { station: EibiResult }).station;
+// These tests are about host ownership, not the hint policy: an amateur-segment
+// hint would also need a carrier on the panorama, so the reply is read as broadcast.
+const station: EibiResult = {
+  ...(hostApiV3Documents as unknown as { station: EibiResult }).station,
+  amateur: false,
+};
 const frequencyFields: ServerState['fieldStatus'] =
   (hostApiV3Documents as unknown as { fields: ServerState['fieldStatus'] }).fields;
 const requests: Array<{ url: string; init?: RequestInit }> = [];
@@ -125,7 +130,9 @@ beforeEach(() => {
   });
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     requests.push({ url, init });
-    const body = url.startsWith('/api/v1/eibi/identify?') ? station : url.endsWith('/capabilities') ? caps : url.endsWith('/controller')
+    const body = url.startsWith('/api/v1/eibi/identify?')
+      // The server echoes the frequency it was asked about.
+      ? { ...station, freq_hz: Number(new URL(url, 'http://host').searchParams.get('freq')) } : url.endsWith('/capabilities') ? caps : url.endsWith('/controller')
       ? init?.method === 'POST' ? mockControllerGrant : mockLocalControllerStatus
       : url.endsWith('/info') ? info : url.endsWith('/radio/power')
         ? powerFails ? { error: 'power unavailable' } : hostWire.power.response : {};

@@ -19,7 +19,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
-import type { EibiResult } from '$lib/runtime/system-controller';
+import type { EibiResult, EibiStation } from '$lib/runtime/system-controller';
 import eibiIdentifyReplies from './fixtures/eibi-identify-replies.json';
 
 vi.mock('$lib/stores/connection.svelte', () => ({
@@ -111,17 +111,54 @@ const STATION_A_HZ = 14_074_000;
 const STATION_B_HZ = 7_074_000;
 /** Outside the amateur segments; the other two are inside. */
 const STATION_C_HZ = 9_420_000;
+/** Broadcast in IARU-R1, an amateur segment in US: the region-switch frequency. */
+const REGION_SWITCH_HZ = 7_270_000;
 
 /** One reply per frequency, built by Core itself. */
 const identifyReplies = eibiIdentifyReplies as unknown as Record<number, EibiResult>;
 
-const fetchMock = vi.fn(async (input: string | URL | Request): Promise<Response> => {
+/** The server's band-plan region — another tab switches it behind this one's back. */
+let serverRegion = 'US';
+
+function regionSwitchEntry(onAirForS: number): EibiStation {
+  return {
+    station: 'Evening Service', freq_khz: 7270,
+    language_name: 'English', country: 'GRC', target: 'Eu', remarks: '',
+    band: '41m', days: '', time_str: '0000-2400',
+    on_air: true, on_air_for_s: onAirForS,
+  };
+}
+
+const fetchMock = vi.fn(async (input: string | URL | Request, init?: { method?: string; body?: unknown }): Promise<Response> => {
   const url = new URL(String(input), 'http://station.test');
-  const reply = url.pathname === '/api/v1/eibi/identify'
-    ? identifyReplies[Number(url.searchParams.get('freq'))] : undefined;
-  return reply === undefined
-    ? new Response('not found', { status: 404 })
-    : new Response(JSON.stringify(reply), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  if (url.pathname === '/api/v1/band-plan/config') {
+    // The shared server config: a POST from any tab moves it for every tab.
+    if (String(init?.method).toUpperCase() === 'POST') {
+      try {
+        const asked = (JSON.parse(String(init?.body)) as { region?: unknown }).region;
+        if (typeof asked === 'string' && asked !== '') serverRegion = asked;
+      } catch { /* keep the current region */ }
+    }
+    return new Response(
+      JSON.stringify({ region: serverRegion, availableRegions: ['US', 'IARU-R1', 'IARU-R2', 'IARU-R3'] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+  if (url.pathname === '/api/v1/eibi/identify') {
+    const freq = Number(url.searchParams.get('freq'));
+    const fixture = identifyReplies[freq];
+    if (fixture !== undefined) {
+      // The committed reply, classified with the region currently in effect.
+      return new Response(JSON.stringify({ ...fixture, region: serverRegion }), { status: 200 });
+    }
+    if (freq === REGION_SWITCH_HZ) {
+      return new Response(JSON.stringify({
+        stations: [regionSwitchEntry(2)], freq_hz: freq,
+        amateur: serverRegion === 'US', region: serverRegion,
+      }), { status: 200 });
+    }
+  }
+  return new Response('not found', { status: 404 });
 });
 
 /** The identification requests the status bar sent, in order. */
@@ -137,6 +174,7 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
     vi.useFakeTimers();
     fetchMock.mockClear();
     vi.stubGlobal('fetch', fetchMock);
+    serverRegion = 'US';
     activeFrequencyProbe.frequencyHz = STATION_A_HZ;
     activeFrequencyProbe.mode = 'AM';
     resetBandPlanRegionForTests();
@@ -247,7 +285,7 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
       expect(target!.querySelector('.np-station')?.textContent).toBe('Station A');
       // The next answer: nothing is scheduled any more.
       fetchMock.mockImplementationOnce(async () => new Response(
-        JSON.stringify({ stations: [], freq_hz: STATION_A_HZ, amateur: true }), { status: 200 },
+        JSON.stringify({ stations: [], freq_hz: STATION_A_HZ, amateur: true, region: 'US' }), { status: 200 },
       ));
     });
 
@@ -348,7 +386,6 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
 
     it('asks again when the band-plan region changes', async () => {
       await tuned(STATION_B_HZ, 'LSB');
-      fetchMock.mockImplementationOnce(async () => new Response('{}', { status: 200 }));
       expect(await selectBandPlanRegion('IARU-R1')).toBe(true);
       flushSync();
       await vi.advanceTimersByTimeAsync(800);
@@ -365,26 +402,133 @@ describe('StatusBar Now Playing debounce (MOR-4213)', () => {
       fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }));
       await vi.advanceTimersByTimeAsync(800);
       expect(identifyRequests()).toHaveLength(1);
-      fetchMock.mockImplementationOnce(async () => new Response('{}', { status: 200 }));
       expect(await selectBandPlanRegion('IARU-R1')).toBe(true);
       flushSync();
       let resolveSecond!: (response: Response) => void;
       fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveSecond = resolve; }));
       await vi.advanceTimersByTimeAsync(800);
       expect(identifyRequests()).toHaveLength(2);
-      const replyFor = (station: string) => new Response(JSON.stringify({
+      const replyFor = (station: string, region: string) => new Response(JSON.stringify({
         stations: [{ ...identifyReplies[STATION_B_HZ].stations[0], station }],
-        freq_hz: STATION_B_HZ, amateur: true,
+        freq_hz: STATION_B_HZ, amateur: true, region,
       }), { status: 200 });
-      resolveSecond(replyFor('Station R1'));
+      resolveSecond(replyFor('Station R1', 'IARU-R1'));
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
       expect(shownStation()).toBe('Station R1');
-      resolveFirst(replyFor('Station US'));
+      resolveFirst(replyFor('Station US', 'US'));
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
       expect(shownStation()).toBe('Station R1');
       expect(identifyRequests()).toHaveLength(2);
+    });
+
+    it('another tab region switch re-classifies the frequency and drops the old hint', async () => {
+      // Tab A (this bar): IARU-R1 locally and on the server. 7.270 MHz LSB
+      // is broadcast there, so the hint shows with no carrier at all.
+      expect(await selectBandPlanRegion('IARU-R1')).toBe(true);
+      activeFrequencyProbe.frequencyHz = REGION_SWITCH_HZ;
+      activeFrequencyProbe.mode = 'LSB';
+      mountBar();
+      await vi.advanceTimersByTimeAsync(800);
+      flushSync();
+      expect(shownStation()).toBe('Evening Service');
+      // Tab B switches the shared server region to US, where 7.270 MHz is
+      // an amateur segment. This tab learns it from its next lookup: the
+      // entry's expiry re-asks under the old region, the reply carries the
+      // new one, the stale classification is dropped, the config reloads,
+      // and the re-ask under US needs a carrier — the old hint is gone.
+      serverRegion = 'US';
+      await vi.advanceTimersByTimeAsync(2000);
+      flushSync();
+      await vi.advanceTimersByTimeAsync(800);
+      flushSync();
+      expect(identifyRequests()).toHaveLength(3);
+      expect(shownStation()).toBeNull();
+      // And the new classification confirms on a carrier, as a probable one.
+      for (let i = 0; i < 25; i += 1) {
+        scopeLines.send(REGION_SWITCH_HZ, REGION_SWITCH_HZ);
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      flushSync();
+      expect(shownStation()).toBe('Probably: Evening Service');
+    });
+
+    it('drops a late reply for the frequency already left', async () => {
+      activeFrequencyProbe.frequencyHz = STATION_A_HZ;
+      activeFrequencyProbe.mode = 'AM';
+      mountBar();
+      let resolveFirst!: (response: Response) => void;
+      fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(identifyRequests()).toEqual([`/api/v1/eibi/identify?freq=${STATION_A_HZ}`]);
+      // Away to B while the A reply is still in flight. The B request only
+      // leaves after its own 800 ms debounce, so the epoch cannot catch the
+      // late A reply — the tuning at receipt can.
+      activeFrequencyProbe.frequencyHz = STATION_B_HZ;
+      activeFrequencyProbe.deliver();
+      flushSync();
+      await vi.advanceTimersByTimeAsync(799);
+      expect(identifyRequests()).toHaveLength(1);
+      resolveFirst(new Response(JSON.stringify(identifyReplies[STATION_A_HZ]), { status: 200 }));
+      await vi.advanceTimersByTimeAsync(0);
+      flushSync();
+      expect(target!.querySelector('.np-station')).toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      flushSync();
+      expect(identifyRequests()).toEqual([
+        `/api/v1/eibi/identify?freq=${STATION_A_HZ}`,
+        `/api/v1/eibi/identify?freq=${STATION_B_HZ}`,
+      ]);
+      expect(target!.querySelector('.np-station')?.textContent).toBe('Station B');
+    });
+
+    it('losing the frequency clears the stale hint with no new request', async () => {
+      mountBar();
+      await vi.advanceTimersByTimeAsync(800);
+      flushSync();
+      expect(target!.querySelector('.np-station')?.textContent).toBe('Station A');
+      expect(identifyRequests()).toHaveLength(1);
+      // The entry's expiry re-asks under a held reply; the frequency is
+      // lost while it is in flight. The late reply has no tuning to bind
+      // to, and with no lookup armed nothing will replace it — so it is
+      // dropped, and the stale hint is already gone.
+      let resolveLate!: (response: Response) => void;
+      fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveLate = resolve; }));
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(identifyRequests()).toHaveLength(2);
+      activeFrequencyProbe.frequencyHz = null;
+      activeFrequencyProbe.deliver();
+      flushSync();
+      resolveLate(new Response(JSON.stringify(identifyReplies[STATION_A_HZ]), { status: 200 }));
+      await vi.advanceTimersByTimeAsync(0);
+      flushSync();
+      expect(target!.querySelector('.now-playing')).toBeNull();
+      await vi.advanceTimersByTimeAsync(10_000);
+      flushSync();
+      expect(identifyRequests()).toHaveLength(2);
+      // Back on the frequency: the cleared tracking re-asks instead of
+      // staying dead on the old frequency.
+      activeFrequencyProbe.frequencyHz = STATION_A_HZ;
+      activeFrequencyProbe.deliver();
+      flushSync();
+      await vi.advanceTimersByTimeAsync(800);
+      flushSync();
+      expect(identifyRequests()).toHaveLength(3);
+      expect(target!.querySelector('.np-station')?.textContent).toBe('Station A');
+    });
+
+    it('a panorama reset drops the probable hint with no new lines', async () => {
+      await tuned(STATION_B_HZ, 'LSB');
+      for (let i = 0; i < 25; i += 1) {
+        scopeLines.send(STATION_B_HZ, STATION_B_HZ);
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      flushSync();
+      expect(shownStation()).toBe('Probably: Station B');
+      scopeLines.publishGeometry(null);
+      flushSync();
+      expect(shownStation()).toBeNull();
     });
 
     it('a confirmed transmission clears the hint with no new panorama lines', async () => {
