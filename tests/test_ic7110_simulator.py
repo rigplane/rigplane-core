@@ -250,7 +250,7 @@ def _radio_for(fake: CivSerialFake) -> Ic9700SerialRadio:
 
 
 # Every read the end-to-end tests below may send, by hand: the 12 reads the
-# capability profile's [receive_only] list admits (command, sub, data).
+# capability profile's [receive_only] list admits, as whole command bodies.
 _ALLOWED_READS = {
     bytes.fromhex(body)
     for body in (
