@@ -461,8 +461,8 @@ class _RxPlayoutBuffer:
         self._block_durations: list[float] = []
         self._fragment_pattern: tuple[float, ...] = ()
         self._fragment_phase = 0
-        # Durations of the last consecutive datagrams of a stream whose idents
-        # do not flag the first fragment of a block (G7250).
+        # Durations of the last consecutive datagrams of a stream that does not
+        # flag the first fragment of a block (G7250, Opus).
         self._run: deque[float] = deque(maxlen=2 * _RX_MAX_FRAGMENTS)
         self._run_next = 0
         # A lost datagram's duration was only a guess.
@@ -685,11 +685,11 @@ class _RxPlayoutBuffer:
             < _RX_MAX_DATAGRAMS
         ):
             self._block_durations.append(duration)
-        if self._block_start is None:
-            self._learn_repetition(seq, duration)
 
     def _learn_repetition(self, seq: int, duration: float) -> None:
-        """Take whole blocks whose fragment sizes came twice in a row."""
+        """Without a flag: take whole blocks whose sizes came twice in a row."""
+        if self._fragment_pattern and self._guess_duration(seq) != duration:
+            self._fragment_pattern = ()
         if seq != self._run_next:
             self._run.clear()
         self._run.append(duration)
@@ -937,7 +937,10 @@ class _RxPlayoutBuffer:
             self._last_duration = duration
             self._last_ident = datagram.packet.ident
             self._opus_plc = datagram.opus_plc
-            self._learn_fragments(seq, datagram.packet.ident, duration)
+            if self._frame_bytes:
+                self._learn_fragments(seq, datagram.packet.ident, duration)
+            if self._block_start is None:
+                self._learn_repetition(seq, duration)
             self._silence_elapsed = 0.0
             if not expired:
                 self._resuming = False
