@@ -412,6 +412,8 @@
   }
 
   .eibi-modal {
+    /* MOR-6686: Safari 17.4 and older drops light-dark(); those words take this. */
+    color: var(--v2-text-primary, #ccc);
     background: var(--v2-bg-card);
     border: 1px solid var(--v2-border, #2a2a3e);
     border-radius: 8px;
@@ -472,7 +474,7 @@
   }
 
   .eibi-fetch-btn:disabled {
-    opacity: 0.5;
+    opacity: var(--btn-disabled-opacity, 0.5);
     cursor: not-allowed;
   }
 
@@ -487,7 +489,7 @@
   }
 
   .eibi-close-btn:hover {
-    color: #ff4444;
+    color: var(--v2-text-danger);
     border-color: rgba(255, 68, 68, 0.3);
   }
 
@@ -722,7 +724,7 @@
   }
 
   .page-btn:disabled {
-    opacity: 0.3;
+    opacity: var(--btn-disabled-opacity, 0.3);
     cursor: not-allowed;
   }
 

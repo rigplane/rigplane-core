@@ -62,7 +62,7 @@
 }
 
 .desktop-control-face .semantic-control-panel section :is(button, input, select):disabled {
-  opacity: 0.45;
+  opacity: var(--btn-disabled-opacity, 0.45);
   cursor: not-allowed;
 }
 
