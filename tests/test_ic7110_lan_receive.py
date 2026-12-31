@@ -150,20 +150,28 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
             first = await _collect(clock, sub, 9, "RX audio at the client")
             assert {len(packet.data) for packet in first} == set(_RX_PACKET_LENS)
 
-            # (3) the link drops while sound runs, then returns.
+            # (3) the link drops while sound runs, then returns: a second
+            # login, not the first session living on.
+            assert sim.login_count == 1
             sim.reboot(at=0.0, down_for=2.0, busy_for=0.5)
             sim._frequency = _FREQ_LATER  # noqa: SLF001
 
             async def _wait_later() -> None:
                 while True:
                     try:
-                        if await radio.get_freq(bypass_cache=True) == _FREQ_LATER:
+                        freq = await radio.get_freq(bypass_cache=True)
+                        if sim.login_count == 2 and freq == _FREQ_LATER:
                             return
                     except Exception:  # noqa: BLE001 — reads fail while down
                         pass
                     await asyncio.sleep(0.5)
 
             await _bounded(clock, "relogin after the drop", _wait_later(), 90.0)
+            assert sim.reboot_count == 1
+            assert await _bounded(clock, "get_mode", radio.get_mode(), 30.0) == (
+                "USB",
+                1,
+            )
             _drain(sub)  # what the first stream had delivered
             await _collect(clock, sub, 3, "RX audio after the return")
             # How old the sound is when it leaves the receive buffer.
@@ -178,6 +186,8 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
                 lambda: radio.start_tx(),
                 lambda: radio.start_audio_tx_pcm(),
                 lambda: radio.start_audio_tx_opus(),
+                lambda: radio.start_audio_opus(lambda _: None, tx_enabled=True),
+                lambda: radio.audio_session.acquire_tx("ic7110-lan-receive"),
             ]
             for refuse in refusals:
                 with pytest.raises(TxInterlockRefusal) as excinfo:
