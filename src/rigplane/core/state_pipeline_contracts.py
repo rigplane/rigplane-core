@@ -1232,19 +1232,12 @@ class RfPowerScale:
         The inverse of :meth:`public_raw_for_wire` through whole watts: the
         public byte's stored watts on the profile-level map, written as this
         link's smallest storing raw. A public byte below this link's floor
-        clamps to raw 0, the same clamping the write quantum applies. A
-        public byte that is itself the readback of the next watt up maps to
-        that watt, so a value read over any link writes back the same watts.
+        clamps to raw 0, the same clamping the write quantum applies.
         """
         top = _exact_scale_fraction(self.max_watts)
         if top <= 0:
             return max(0, min(255, public))
         watts = math.floor(Fraction(public) * top / 255)
-        stepped = watts + 1
-        if Fraction(stepped) <= top and (
-            math.floor(Fraction(stepped) * 255 / top) == public
-        ):
-            watts = stepped
         return self.smallest_raw_for_watts(watts)
 
 
