@@ -415,6 +415,8 @@ async def test_sibling_cat_release_with_a_key_pending_keeps_the_web_transmission
         free.set()
     await desk.clock.elapse(0)
     assert keyer.ws.sent == ["RPRT -9\n"]
+    # MOR-6926: the tuner, the cancelled key, the ended transmission.
+    assert sibling.ws.sent == ["RPRT 0\n"] * 3
     assert desk.operations() == [_ON, _OFF]
 
 

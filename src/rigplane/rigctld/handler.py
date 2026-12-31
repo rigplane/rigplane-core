@@ -547,7 +547,8 @@ class _RigctldCommandExecutor:
             and receipt.outcome is ManagedTxOutcome.REJECTED
             and receipt.transition.state.intent.kind is not ManagedTxIntentKind.RX
         ):
-            raise self.handler._refuse_foreign_unkey()
+            holder = receipt.transition.state.intent.owner_token
+            raise self.handler._refuse_foreign_unkey(own_session=holder == owner)
         return CommandExecutionResult()
 
     async def _execute_managed_tuner(
@@ -2790,11 +2791,13 @@ class RigctldHandler:
                 "rigctld: forced unkey failed for session %s", session_id, exc_info=True
             )
 
-    def _refuse_foreign_unkey(self) -> _RigctldCommandFailure:
+    def _refuse_foreign_unkey(self, *, own_session: bool) -> _RigctldCommandFailure:
         """The answer to an unkey under a transmission it does not end (MOR-6926).
 
-        Success would say that the radio receives. So would the next ``t``,
-        for as long as an earlier unkey of this session is still assumed.
+        Success would say that the radio receives. What this session still
+        assumes about its earlier keys goes too, so the next ``t`` answers
+        what the radio reported. With ``own_session`` another channel of it
+        transmits, and that assumed key stays.
         """
         session_id = self._session_id()
         for assumed in self._command_service.pending_overlays(
@@ -2802,7 +2805,7 @@ class RigctldHandler:
             session_id=session_id,
             path=FieldPath.global_("tx_state", "ptt"),
         ):
-            if assumed.value is False:
+            if assumed.value is False or not own_session:
                 self._command_service.expire_command(
                     assumed.command_id, source="rigctld", session_id=session_id
                 )
@@ -2885,7 +2888,7 @@ class RigctldHandler:
             transition.outcome,
         )
         if transition.snapshot.owner is not None:
-            raise self._refuse_foreign_unkey()
+            raise self._refuse_foreign_unkey(own_session=False)
 
     async def _cmd_set_ptt(self, cmd: RigctldCommand) -> RigctldResponse:
         if not cmd.args:

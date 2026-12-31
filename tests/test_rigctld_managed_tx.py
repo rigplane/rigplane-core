@@ -779,6 +779,17 @@ async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
             writers[index].close()
             await writers[index].wait_closed()
 
+    def radio_reports(tx: bool) -> None:
+        rig.store.apply_current(
+            Observation(
+                path=FieldPath.global_("tx_state", "ptt"),
+                value=tx,
+                source=SourceMetadata(source="test", provider="tests"),
+                timestamp_monotonic=asyncio.get_running_loop().time(),
+                max_age=1e9,
+            )
+        )
+
     try:
         assert await exchange(0, "T 1") == "RPRT 0\n"
         assert await exchange(0, "T 0") == "RPRT 0\n"
@@ -788,18 +799,13 @@ async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
         clients = rig.server._client_count  # noqa: SLF001
 
         # MOR-6926: nothing of its own to end, and the radio transmits.
-        rig.store.apply_current(
-            Observation(
-                path=FieldPath.global_("tx_state", "ptt"),
-                value=True,
-                source=SourceMetadata(source="test", provider="tests"),
-                timestamp_monotonic=asyncio.get_running_loop().time(),
-                max_age=1e9,
-            )
-        )
+        radio_reports(True)
         assert await exchange(0, "T 0") == "RPRT -9\n"
-        # Its earlier, successful off no longer answers for the radio.
+        # Neither its earlier off nor its earlier key answers for the radio.
         assert await exchange(0, "t") == "1\n"
+        if not same_session:  # there the sibling's running key is assumed
+            radio_reports(False)
+            assert await exchange(0, "t") == "0\n"
         await close(0)
         await await_until(
             lambda: rig.server._client_count == clients - 1,  # noqa: SLF001
