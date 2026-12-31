@@ -7,7 +7,17 @@ from collections.abc import Callable
 
 import pytest
 
-from rigplane.runtime.local_tx_work import LocalTxWorkRunner
+from rigplane.core.exceptions import CommandError
+from rigplane.runtime._poller_types import (
+    CommandQueue,
+    PttOff,
+    execute_command_queue_entry,
+    validate_command_queue_entry_currency,
+)
+from rigplane.runtime.local_tx_work import (
+    LocalTxWorkRunner,
+    received_work_is_current,
+)
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.testing.timing import await_until
 
@@ -131,3 +141,45 @@ async def test_external_task_cancellation_propagates_and_unregisters() -> None:
         await task
     result = await fence.force_off()
     assert result.failures == ()
+
+
+@pytest.mark.asyncio
+async def test_a_forced_release_stops_work_received_before_it() -> None:
+    """MOR-6862: in the command queue, and between the queue and the radio."""
+    fence, queue, sent = TxAbortFence(), CommandQueue(), []
+    runner = LocalTxWorkRunner(fence)
+    token = fence.issue()
+    scope = received_work_is_current.set(lambda: fence.is_current(token))
+    try:
+        queue.put_ordered(PttOff())
+    finally:
+        received_work_is_current.reset(scope)
+    entry = queue.take_entry()
+    assert entry is not None
+
+    async def work(_is_current: Callable[[], bool]) -> None:
+        sent.append("cw")
+
+    async def execute(_entry: object) -> None:
+        await runner.run(work)
+
+    def validate() -> None:
+        validate_command_queue_entry_currency(
+            entry,
+            now=0.0,
+            provider_generation=None,
+            connection_generation=None,
+            session_is_live=lambda _session: True,
+        )
+
+    validate()
+    await execute_command_queue_entry(entry, execute)
+    assert sent == ["cw"]
+
+    await fence.force_off()
+    with pytest.raises(CommandError, match="forced release"):
+        validate()
+    await execute_command_queue_entry(entry, execute)
+    assert sent == ["cw"]
+    await runner.run(work)
+    assert sent == ["cw", "cw"]

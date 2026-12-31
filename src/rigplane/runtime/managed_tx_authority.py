@@ -519,6 +519,14 @@ class ManagedTxAuthority:
     def key_is_registered(self, key: TxKey) -> bool:
         return self._abort_fence.is_registered(key.token)
 
+    def receive_work(self) -> Callable[[], bool]:
+        """Mark the receipt of a CW or tune frame.
+
+        The returned check turns false with the next forced release. Such work
+        has no owner, so one owner's release does not touch it.
+        """
+        return partial(self._abort_fence.is_current, self._abort_fence.issue())
+
     def _key_is_live(self, key: TxKey) -> bool:
         closed, worker = key.channel.closed, key.worker
         return (

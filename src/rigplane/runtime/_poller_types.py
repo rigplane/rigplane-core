@@ -22,6 +22,7 @@ from rigplane.core.state_pipeline_contracts import (
     FieldPath,
 )
 from rigplane.runtime.controller_authority import ControllerAuthority, ControllerTicket
+from rigplane.runtime.local_tx_work import received_work_is_current
 from rigplane.runtime.managed_tx_state import (
     ActuationOperation,
     ActuationResult,
@@ -1158,6 +1159,7 @@ class CommandQueueEntry:
     positive_tx_submission: asyncio.Task[Any] | None = None
     controller_ticket: ControllerTicket | None = None
     _channel_closed: asyncio.Event | None = None
+    _work_is_current: Callable[[], bool] | None = None
 
 
 def validate_command_queue_entry_currency(
@@ -1176,6 +1178,8 @@ def validate_command_queue_entry_currency(
         raise CommandError("queued command session is no longer active")
     if entry._channel_closed is not None and entry._channel_closed.is_set():
         raise CommandError("queued command rigctl channel is no longer active")
+    if entry._work_is_current is not None and not entry._work_is_current():
+        raise CommandError("queued command was cancelled by a forced release")
     if (
         entry.provider_generation is not None
         and entry.provider_generation != provider_generation
@@ -1254,6 +1258,7 @@ async def execute_command_queue_entry(
             else ModeWriteCorrelation(entry.command_id, entry.source, entry.session_id)
         )
         token = mode_write_correlation.set(correlation)
+        received_work_is_current.set(entry._work_is_current)
         try:
             return await execute(entry)
         finally:
@@ -1500,6 +1505,7 @@ class CommandQueue:
             connection_generation=connection_generation,
             controller_ticket=controller_ticket,
             _channel_closed=_rigctl_channel_closed.get(),
+            _work_is_current=received_work_is_current.get(),
         )
         if isinstance(cmd, SetFreq):
             # A tuning segment ends at a command that can change the target.
@@ -1573,6 +1579,7 @@ class CommandQueue:
             positive_tx_submission=positive_tx_submission,
             controller_ticket=controller_ticket,
             _channel_closed=_rigctl_channel_closed.get(),
+            _work_is_current=received_work_is_current.get(),
         )
         self._segments.append(_CommandQueueSegment.ordered_entry(entry))
         self._notify.set()

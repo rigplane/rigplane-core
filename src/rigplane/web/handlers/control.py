@@ -68,6 +68,7 @@ from ...runtime._poller_types import (
     is_tuner_stop,
 )
 from ...runtime._dual_rx_runtime import require_receiver_for_profile
+from ...runtime.local_tx_work import received_work_is_current
 from ...runtime.tx_interlock import (
     RfState,
     TxInterlockRefusal,
@@ -850,7 +851,26 @@ def _verified_write_memory(radio: "Radio | None") -> MemoryProfile:
 
 _PttRelease = asyncio.Task[ManagedTxSubmission]
 _Stop = asyncio.Task[dict[str, Any]]
-_PendingControlCommand = tuple[dict[str, Any], TxKey | None, _Stop | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingControlCommand:
+    """One received frame and what its receipt fixed."""
+
+    msg: dict[str, Any]
+    #: The registered key of a PTT press.
+    ptt_key: TxKey | None = None
+    #: The CW or tune stop received before this frame.
+    stop: _Stop | None = None
+    #: For CW text and tune: whether no forced release came since.
+    is_current: Callable[[], bool] | None = None
+
+
+def _starts_local_tx_work(msg: Mapping[str, Any]) -> bool:
+    return msg.get("type") == "cmd" and msg.get("name") in (
+        "send_cw_text",
+        "set_tuner_status",
+    )
 
 
 class ControlHandler:
@@ -1348,20 +1368,23 @@ class ControlHandler:
                 if pending_flushes:
                     await asyncio.gather(*pending_flushes, return_exceptions=True)
                 return
-            msg, ptt_key, stop = item
+            msg, ptt_key, stop = item.msg, item.ptt_key, item.stop
             name = msg.get("name")
-            if msg.get("type") == "cmd" and name in (
-                "send_cw_text",
-                "set_tuner_status",
-            ):
+            if _starts_local_tx_work(msg):
                 if stop is not None and not stop.done():
                     await asyncio.wait((stop,))
-                if self._closing or stop is not self._releases.stops.get(name):
+                if (
+                    self._closing
+                    or stop is not self._releases.stops.get(name)
+                    or (item.is_current is not None and not item.is_current())
+                ):
                     await self._send_superseded(msg.get("id", ""))
                     continue
+            scope = received_work_is_current.set(item.is_current)
             try:
                 await self._handle_message(msg, ptt_key=ptt_key)
             finally:
+                received_work_is_current.reset(scope)
                 if ptt_key is not None and self._managed_tx_authority is not None:
                     self._managed_tx_authority.drop_key(ptt_key)
 
@@ -1559,7 +1582,17 @@ class ControlHandler:
         elif commands is None:
             await self._handle_message(msg)
         else:
-            commands.put_nowait((msg, self._receive_ptt_key(msg), stop))
+            authority = self._managed_tx_authority
+            commands.put_nowait(
+                _PendingControlCommand(
+                    msg,
+                    self._receive_ptt_key(msg),
+                    stop,
+                    authority.receive_work()
+                    if authority is not None and _starts_local_tx_work(msg)
+                    else None,
+                )
+            )
 
     def _receive_ptt_key(self, msg: dict[str, Any]) -> TxKey | None:
         """Register a press before it waits behind older commands.

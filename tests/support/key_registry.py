@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from rigplane.runtime.managed_tx_authority import TxChannel, TxKey
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 
@@ -23,6 +25,10 @@ class KeyRegistry:
         key.token = self.fence.issue(key)
         self.fence.register(key.token, lambda: None, scope=channel.owner)
         return key
+
+    def receive_work(self) -> Callable[[], bool]:
+        token = self.fence.issue()
+        return lambda: self.fence.is_current(token)
 
     def key_is_registered(self, key: TxKey) -> bool:
         return self.fence.is_registered(key.token)
