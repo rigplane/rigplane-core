@@ -150,6 +150,7 @@ class WebRtcDataChannelConnection(CloseNotifier):
         self._sent_ms: int | None = None
         #: What the mark said about the message ``recv()`` returned last.
         self.arrival: Arrival | None = None
+        self._accepted_bytes = 0
         self._rigctl_attach_pending = False
         self._rigctl_send_ready = asyncio.Event() if channel.label == "rigctl" else None
         if self._rigctl_send_ready is not None:
@@ -288,9 +289,9 @@ class WebRtcDataChannelConnection(CloseNotifier):
             if not self.is_alive():
                 raise EOFError("rigctl data channel closed")
         if self.text_deflate and len(text) >= TEXT_DEFLATE_MIN_CHARS:
-            self._text_channel.send(encode_deflated_text(text))
+            self._put(self._text_channel, encode_deflated_text(text))
             return
-        self._text_channel.send(text)
+        self._put(self._text_channel, text)
         self._rigctl_attach_pending = False
 
     async def _drain_rigctl(
@@ -304,7 +305,13 @@ class WebRtcDataChannelConnection(CloseNotifier):
 
     async def send_binary(self, data: bytes) -> None:
         """Send a binary message (on the lossy channel when split)."""
-        self._channel.send(data)
+        self._put(self._channel, data)
+
+    def _put(self, channel: RTCDataChannel, data: str | bytes) -> None:
+        before = _buffered_amount(channel)
+        channel.send(data)
+        if channel is self._channel:  # the one ``buffered_bytes`` reports
+            self._accepted_bytes += _buffered_amount(channel) - before
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         """Close ONLY this connection's DataChannel (MOR-4498).
@@ -354,6 +361,10 @@ class WebRtcDataChannelConnection(CloseNotifier):
         channel without that surface) reads as 0, i.e. no backpressure.
         """
         return _buffered_amount(self._channel)
+
+    def accepted_bytes(self) -> int:
+        """All bytes this connection put into the buffer of ``buffered_bytes``."""
+        return self._accepted_bytes
 
     def admits_media(self, size: int, *, after_audio: bool = False) -> bool:
         """Whether a droppable frame of ``size`` bytes may be queued now.

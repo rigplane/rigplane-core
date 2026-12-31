@@ -67,6 +67,14 @@ class BackpressureSource(Protocol):
         """Unsent bytes currently buffered by the transport."""
         ...
 
+    def accepted_bytes(self) -> int:
+        """All bytes the send buffer ever took.
+
+        Less :meth:`buffered_bytes` it is what has left, in sending order: so a
+        sender can tell whether one of its messages is still waiting.
+        """
+        ...
+
     def set_buffer_low_watermark(self, value: int) -> None:
         """Ask the transport to mark the drain-resume level (best effort)."""
         ...

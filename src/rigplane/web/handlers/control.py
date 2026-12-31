@@ -270,10 +270,19 @@ _TX_HOLDER_CONFLICT = "another client is transmitting"
 #: keeps up gets every delta.
 _STATE_BACKLOG_BYTES = 64 * 1024
 #: At or below this many unsent bytes the channel counts as drained, and a state of
-#: any size is sent: small replies that keep passing must not keep the state away.
+#: any size is sent.
 _STATE_DRAINED_BYTES = 4 * 1024
 #: How often a held-back channel is asked whether it has drained.
 _STATE_DRAIN_POLL_S = 0.05
+
+
+def _state_may_follow(source: BackpressureSource, state_end: int) -> bool:
+    """Whether a state of any size may be sent: no earlier one still waits."""
+    waiting = source.buffered_bytes()
+    return (
+        waiting <= _STATE_DRAINED_BYTES
+        or source.accepted_bytes() - waiting >= state_end
+    )
 
 
 class _CwTxHeldByOther(ControllerError):  # type: ignore[misc, unused-ignore]
@@ -1455,10 +1464,13 @@ class ControlHandler:
         A data channel accepts every message at once, so on a slow link state
         updates would pile up in front of heartbeat ACKs and replies. Past
         ``_STATE_BACKLOG_BYTES`` they are dropped instead, and the client gets
-        one full state when the channel has drained (MOR-6805). Every other
-        event is always sent.
+        one full state when the last one sent has left the channel (MOR-6805).
+        Every other event is always sent, and none of them keeps the state away:
+        the channel waits for all channels of the peer, so a radio that reports
+        in many small events never lets it run empty.
         """
         source = self._ws if isinstance(self._ws, BackpressureSource) else None
+        state_end = 0  # ``accepted_bytes`` right behind the last state sent
         baseline_owed = False
         holds = 0
         try:
@@ -1469,7 +1481,7 @@ class ControlHandler:
                     try:
                         event = self._event_queue.get_nowait()
                     except asyncio.QueueEmpty:
-                        if source.buffered_bytes() <= _STATE_DRAINED_BYTES:
+                        if _state_may_follow(source, state_end):
                             # Raises while the radio connection is being replaced.
                             with contextlib.suppress(RuntimeError):
                                 self._server.enqueue_control_state_baseline(
@@ -1489,10 +1501,10 @@ class ControlHandler:
                 event = await self._event_queue.get()
                 if source is not None and event.get("type") == "state_update":
                     text = encode_json(event)
-                    waiting = source.buffered_bytes()
-                    if (
-                        waiting > _STATE_DRAINED_BYTES
-                        and waiting + len(text) > _STATE_BACKLOG_BYTES
+                    if source.buffered_bytes() + len(
+                        text
+                    ) > _STATE_BACKLOG_BYTES and not _state_may_follow(
+                        source, state_end
                     ):
                         holds += 1
                         if holds == 1 or holds % 100 == 0:
@@ -1503,6 +1515,7 @@ class ControlHandler:
                         baseline_owed = True
                         continue
                     await self._ws.send_text(text)
+                    state_end = source.accepted_bytes()
                     continue
                 await self._forward_event(event)
         except asyncio.CancelledError:

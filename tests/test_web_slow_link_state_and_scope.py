@@ -243,6 +243,56 @@ async def test_a_state_larger_than_the_limit_is_sent_once_the_channel_drained() 
 
 
 @virtual_clock
+async def test_small_events_that_keep_waiting_do_not_keep_the_state_away(
+    clock: VirtualClock,
+) -> None:
+    """A radio that reports in many small events never lets the channel run empty:
+    it waits its turn behind the sound and the spectrum of the same peer."""
+    server = WebServer(None, WebConfig(radio_model="IC-7610"))
+    channel = _Channel()
+    handler = _control(server, _connection(channel))
+    server.register_control_event_queue(handler._event_queue, leaf_deltas=True)
+    sender = asyncio.create_task(handler._event_sender_loop())
+    left = 0  # messages that have left, in sending order
+    full_at: list[int] = []
+
+    def leave() -> None:
+        """Let the oldest messages go, but keep 10 kB waiting."""
+        nonlocal left
+        while channel.bufferedAmount - len(channel.sent[left]) >= 10_000:
+            channel.bufferedAmount -= len(channel.sent[left])
+            left += 1
+
+    try:
+        handler._event_queue.put_nowait(
+            {"type": "state_update", "data": {"pad": "x" * _STATE_BACKLOG_BYTES}}
+        )
+        await clock.elapse(0.01)
+        handler._subscribed_streams.add("events")
+        for tick in range(60):
+            for _ in range(2):
+                handler._event_queue.put_nowait(
+                    {"type": "event", "name": "meter", "data": {"pad": "y" * 500}}
+                )
+            _observe(server, 14_070_000 + tick)
+            await clock.elapse(0.1)
+            if tick >= 20:  # until then nothing leaves
+                leave()
+            if tick < 20:
+                assert len([m for m in channel.sent if '"state_update"' in m]) == 1
+            full_at += [
+                tick
+                for m in channel.sent[1:]
+                if not full_at and '"full"' in cast(str, m)[:200]
+            ]
+        assert channel.bufferedAmount >= 10_000
+        assert full_at and full_at[0] <= 22
+    finally:
+        sender.cancel()
+        await sender
+
+
+@virtual_clock
 async def test_a_full_event_queue_keeps_its_transmit_notice_ahead_of_the_state(
     clock: VirtualClock,
 ) -> None:
