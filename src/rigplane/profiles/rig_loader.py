@@ -60,7 +60,7 @@ from rigplane.profiles.control_domain import (
     _public_decimal,
     validate_control_raw_value,
 )
-from rigplane.profiles.probe_checks import RadioFacts, parse_probe_checks
+from rigplane.profiles.probe_checks import RadioFacts, parse_probe_section
 
 __all__ = [
     "RigConfig",
@@ -1060,6 +1060,7 @@ class RigConfig:
     # Typed ``[[probe.checks]]`` write checks (MOR-4464 B1), from the
     # optional top-level ``[probe]`` section. Empty when not declared.
     # Keyword-only so no positional argument shifts.
+    probe_declared_only: bool = field(default=False, kw_only=True)
     probe_checks: tuple[ProbeCheck, ...] = field(default=(), kw_only=True)
     # MOR-4437: per-transport capability gaps
     # (``[capabilities.transport_gaps]``). All-empty (the default) keeps
@@ -5161,6 +5162,23 @@ def load_rig(path: Path) -> RigConfig:
         filter_config,
     )
 
+    probe_section = parse_probe_section(
+        filename,
+        data.get("probe"),
+        facts=RadioFacts(
+            protocol=protocol_type,
+            commands=commands,
+            modes=tuple(modes),
+            mode_codes=None if mode_codes is None else tuple(mode_codes),
+            cmd29_routes=frozenset(cmd29_routes),
+            swap_ab=vfo_swap_ab,
+            swap_main_sub=vfo_swap_main_sub,
+            unselected_is_sub=selector_one_is_sub(receiver_count, split_tx_target),
+            data_modes=data_mode_count,
+            freq_ranges=tuple((r["start_hz"], r["end_hz"]) for r in freq_ranges_data),
+        ),
+    )
+
     return RigConfig(
         id=radio["id"],
         radio_owned_modes=parse_radio_owned_modes(data.get("radio_owned_modes", [])),
@@ -5280,24 +5298,8 @@ def load_rig(path: Path) -> RigConfig:
         cw_text=cw_text,
         usb_identity=usb_identity,
         iq_lan=iq_lan,
-        probe_checks=parse_probe_checks(
-            filename,
-            data.get("probe"),
-            facts=RadioFacts(
-                protocol=protocol_type,
-                commands=commands,
-                modes=tuple(modes),
-                mode_codes=None if mode_codes is None else tuple(mode_codes),
-                cmd29_routes=frozenset(cmd29_routes),
-                swap_ab=vfo_swap_ab,
-                swap_main_sub=vfo_swap_main_sub,
-                unselected_is_sub=selector_one_is_sub(receiver_count, split_tx_target),
-                data_modes=data_mode_count,
-                freq_ranges=tuple(
-                    (r["start_hz"], r["end_hz"]) for r in freq_ranges_data
-                ),
-            ),
-        ),
+        probe_checks=probe_section.checks,
+        probe_declared_only=probe_section.declared_only,
         transport_capability_gaps=transport_capability_gaps,
         receive_only=receive_only,
     )
