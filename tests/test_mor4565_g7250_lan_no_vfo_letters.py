@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.tx_target import UnknownTxTarget
@@ -28,6 +29,7 @@ from rigplane_testkit.sim.serve import build_lan_personality
 from test_g7250_local_api import (
     _G7250OperatorFake,
     _addr,
+    _frequency_writes,
     _http_capabilities,
     _http_state,
     _run,
@@ -484,6 +486,48 @@ async def test_lan_reconnect_forgets_old_selected_readings(
                 snapshot.field(FieldPath.active("0", "freq_mode", name))
         assert await radio.get_freq() == 14_200_000
         assert len(_frames(fake, 0x03)) > reads_03
+
+
+@pytest.mark.asyncio
+async def test_lan_equal_registers_failed_check_restores_the_written_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4565 fix: a failed final check restores the written register.
+
+    Both registers hold the same frequency and the 00 probe is not seen
+    in 03 in time, so 00 is restored and 01 written. When the final 03
+    check still fails, 01 goes back to its old value and the write
+    reports the failure. On the present code 01 keeps the new
+    frequency. The probe order is unchanged.
+    """
+    old, target = 14_200_000, 7_280_000
+    fake = _G7250OperatorFake()
+    fake._slot_hz = (old, old)
+    fake._selected = 0
+    fake._selectors_follow_selection = False
+    fake.frequency_hz = old
+
+    def hide_the_new_selection() -> None:
+        fake.frequency_hz = old
+
+    fake._after_frequency_read = hide_the_new_selection
+    async with _station(monkeypatch, lan=True, fake=fake) as (
+        _web,
+        radio,
+        _fake,
+        _entries,
+        _executed,
+        _poller,
+    ):
+        with pytest.raises(CommandError, match="took 7280000 Hz"):
+            await radio.set_freq(target)
+        assert fake._slot_hz == (old, old)
+        assert _frequency_writes(fake) == [
+            b"\x00" + bcd_encode(target),
+            b"\x00" + bcd_encode(old),
+            b"\x01" + bcd_encode(target),
+            b"\x01" + bcd_encode(old),
+        ]
 
 
 # ── The G7250 over USB serial: unchanged ──────────────────────────────

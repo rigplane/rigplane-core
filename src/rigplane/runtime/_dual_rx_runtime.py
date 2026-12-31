@@ -628,6 +628,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     "the VFO selection changed during the frequency write"
                 )
 
+        previous_hz: int | None
         if slot is None:
             selected = await self._read_selected_frequency()
             slot_a = await self._read_absolute_slot_frequency("A")
@@ -665,6 +666,20 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     raise
                 await self._restore_absolute_slot_frequency("A", slot_a)
                 slot = "B"
+            previous_hz = slot_a if slot == "A" else slot_b
+        else:
+            # The absolute path: the last verified write published the
+            # slot's frequency, so a failed check puts it back with no
+            # extra read on the success path.
+            previous_hz = None
+            try:
+                previous = self._state_store.snapshot().field(
+                    FieldPath.vfo_slot("0", slot, "freq_mode", "freq_hz")
+                )
+            except KeyError:
+                previous = None
+            if previous is not None and type(previous.value) is int:
+                previous_hz = previous.value
         require_selection()
         ack = await self._write_absolute_slot_frequency(slot, freq_hz)
 
@@ -681,9 +696,17 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 raise mismatch(observed)
             return observed
 
-        observed = await FrequencyReadback.settle(freq_hz, read_selected)
-        if observed != freq_hz:
-            raise mismatch(observed)
+        try:
+            observed = await FrequencyReadback.settle(freq_hz, read_selected)
+            if observed != freq_hz:
+                raise mismatch(observed)
+        except CommandError:
+            # The failed write must not leave the new frequency behind:
+            # put the slot back to its old value and report the failure.
+            if previous_hz is not None and previous_hz != freq_hz:
+                with suppress(Exception):
+                    await self._restore_absolute_slot_frequency(slot, previous_hz)
+            raise
         return slot, ack
 
     async def _restore_absolute_slot_frequency(self, slot: str, freq_hz: int) -> None:
