@@ -6160,12 +6160,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             CwTextSendCancelledError: A transmit abort ended the send
                 part-way; no later frame is sent (MOR-3700).
         """
-        admit_cw_text(self.profile, text)
-        self._check_connected()
         if self._profile.receive_only_bodies is not None:
             # Refused here, before the local transmit runner is entered: a
             # refused text must leave no transmission of ours behind.
             raise receive_only_refusal("CW text")
+        admit_cw_text(self.profile, text)
+        self._check_connected()
         frames = self._commands.send_cw(text, to_addr=self._radio_addr)
 
         async def send_frames(

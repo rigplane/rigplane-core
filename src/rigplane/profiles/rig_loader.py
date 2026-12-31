@@ -3780,6 +3780,7 @@ def _parse_receive_only(
     protocol_type: str,
     features: list[str],
     commands: dict[str, CommandSpec],
+    has_cmd29: bool,
 ) -> ReceiveOnlySpec | None:
     """Parse the optional top-level ``[receive_only]`` table (MOR-7002).
 
@@ -3794,9 +3795,14 @@ def _parse_receive_only(
 
     A wrong profile must not key the radio: an ``allowed`` entry whose bare
     body starts or arms a transmission, or that begins with ``0x29``, is a
-    load error. An unlisted command cannot leave, so no rule constrains
-    ``get_*`` declarations. Release must always work: the table above is
-    the only accepted declaration of the three release commands.
+    load error. Release must always work: the table above is the only
+    accepted declaration of the three release commands.
+
+    A profile must not contradict itself: Core polls what a profile
+    declares, and a read refused at every turn would stall the connection
+    or its poll group. So every declared ``get_*`` command must be listed,
+    and ``[cmd29]`` routes, whose wrapped reads can never leave, must be
+    absent.
     """
     if raw is None:
         return None
@@ -3850,18 +3856,35 @@ def _parse_receive_only(
             )
     for name, exact in _RECEIVE_ONLY_RELEASE_DECLARATIONS.items():
         spec = commands.get(name)
-        if not isinstance(spec, CivCommandSpec):
+        if spec is None or isinstance(spec, AbsentCommandSpec):
             if name == "ptt_off":
                 raise RigLoadError(
                     f"{filename}: [receive_only] requires ptt_off = [0x1C, 0x00, 0x00] "
                     "with no value_variants so release always works"
                 )
             continue
-        if bytes(spec.bytes) != exact or spec.value_variants:
+        if (
+            not isinstance(spec, CivCommandSpec)
+            or bytes(spec.bytes) != exact
+            or spec.value_variants
+        ):
             raise RigLoadError(
                 f"{filename}: [receive_only] admits only {name} = "
                 f"[{', '.join(f'0x{byte:02X}' for byte in exact)}] "
                 "with no value_variants"
+            )
+    if has_cmd29:
+        raise RigLoadError(
+            f"{filename}: [receive_only] conflicts with [cmd29] routes: a wrapped read "
+            "can never leave a receive-only profile"
+        )
+    for name, spec in commands.items():
+        if not name.startswith("get_") or isinstance(spec, AbsentCommandSpec):
+            continue
+        if not isinstance(spec, CivCommandSpec) or bytes(spec.bytes) not in bodies:
+            raise RigLoadError(
+                f"{filename}: [receive_only].allowed does not list the declared "
+                f"command {name}: list its body or remove the command"
             )
     return ReceiveOnlySpec(allowed=frozenset(bodies))
 
@@ -4227,6 +4250,7 @@ def load_rig(path: Path) -> RigConfig:
         protocol_type=protocol_type,
         features=features,
         commands=commands,
+        has_cmd29=bool(data.get("cmd29", {}).get("routes")),
     )
     # The FT answer/write map and its commands come as a pair, either way:
     # a command without the map has no declared meaning, and a map with no
