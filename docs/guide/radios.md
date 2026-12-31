@@ -10,6 +10,8 @@ serial CAT radios can use the [Hamlib / external rigctld provider](hamlib-rigctl
 which emits structured discovery candidates and maps Hamlib control into
 RigPlane capabilities through an external `rigctld` process.
 
+Looking for the IC-7110? The [development-only USB check in Radio Probe](radio-probe.md#ic-7110) is separate from the supported radios below.
+
 ## Native Radios
 
 ### IC-7610
