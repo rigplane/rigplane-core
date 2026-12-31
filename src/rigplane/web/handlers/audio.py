@@ -11,6 +11,7 @@ import asyncio
 import inspect
 import logging
 import math
+import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Mapping
 from dataclasses import dataclass, field, replace
@@ -36,6 +37,8 @@ from rigplane.audio._transcoder import PcmOpusTranscoder, create_pcm_opus_transc
 from ...audio import route as audio_route
 from ...audio.bus import STAGE_RX_POST_DSP
 from ...audio.lan_stream import _opus_timing
+from ...audio.media_clock import MediaSpan
+from ...audio.media_wire import encode_timed_rx_frame
 from ...audio.session import AudioSession, RxSubscription
 from ...audio._usb_pairing import AudioCandidate, AudioCandidateList
 from ...audio.usb_driver import (
@@ -510,6 +513,11 @@ DEGRADE_QUEUE_DROP_THRESHOLD = 5
 # per-client PCM is therefore reframed into exact 20 ms frames before encode.
 OPUS_EGRESS_FRAME_MS = 20
 
+# One random marker per station process (MOR-6858): timed RX frames carry
+# it so a client tells a restarted station (new marker, positions restart)
+# from a continuing one.
+_RX_TIMELINE_INCARNATION = secrets.randbits(32)
+
 
 @dataclass
 class _AdaptiveEgressState:
@@ -538,6 +546,22 @@ class _AdaptiveEgressState:
     # underrun delta, ws_queue_drops delta).
     degrade_samples: list[tuple[float, int, int]] = field(default_factory=list)
     degrade_threshold_met: bool = False
+
+
+@dataclass
+class _TimedOpusPartial:
+    """Un-emitted PCM16 input of one timed Opus-egress client (MOR-6858).
+
+    ``start`` is the position of the first buffered sample per channel;
+    each emitted 20 ms frame carries the position of its own first sample.
+    A gap (another generation, or a packet that does not continue where the
+    buffer ends) discards the buffer, so no frame mixes two sides of it.
+    """
+
+    generation: int
+    start: int
+    data: bytearray = field(default_factory=bytearray)
+    concealed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -891,6 +915,25 @@ def _rx_opus_profile(msg: dict[str, Any]) -> RxOpusProfile | None:
     return None
 
 
+def _rx_timeline_enabled(msg: dict[str, Any]) -> bool:
+    """Whether ``audio_start`` turns on timed RX frames (MOR-6858).
+
+    Strict opt-in: exactly the integer 1. ``True``, strings, other numbers
+    and a missing field all keep today's 0x10 frames.
+    """
+    return type(msg.get("rx_timeline")) is int and msg.get("rx_timeline") == 1
+
+
+def _cut_pcm_to_span(pcm: bytes, span: MediaSpan, channels: int) -> bytes:
+    """Cut PCM16 payload to the span's samples per channel (MOR-6858).
+
+    A concealed unit can reach into the next one; what it holds past its
+    own samples is not its position's. A short payload stays as it is.
+    """
+    limit = span.samples * max(1, channels) * 2
+    return pcm[:limit] if len(pcm) > limit else pcm
+
+
 def _parse_preferred_rx_codec(msg: dict[str, Any]) -> int | None:
     value = msg.get("preferred_rx_codec")
     if value in ("pcm16", "pcm", "raw"):
@@ -1011,6 +1054,9 @@ class AudioBroadcaster:
         self._client_ws: dict[int, Connection] = {}
         self._client_rx_codec: dict[int, int] = {}
         self._rx_profiles: dict[int, RxOpusProfile] = {}
+        # Timed-RX (MOR-6858) opt-in per client queue: exact ``1`` in
+        # ``audio_start``. Set in subscribe, dropped in _drop_client.
+        self._rx_timeline: set[int] = set()
         # A radio packet can yield zero or several 20 ms Opus packets.
         self._rx_wire_seq: dict[int, int] = {}
         self._listening_pipeline_factory = listening_pipeline_factory
@@ -1056,6 +1102,9 @@ class AudioBroadcaster:
         # real format change (sample rate / channel moves); a refresh
         # that finds the format unchanged keeps every buffer.
         self._client_opus_pcm_buffers: dict[int, bytearray] = {}
+        # The same for timed (MOR-6858) Opus egress, with the position of
+        # each buffer's first sample. Never shared with the plain path.
+        self._client_timed_opus_partials: dict[int, _TimedOpusPartial] = {}
         # Per-client link-quality state (MOR-585, ADR §3.6): the latest
         # client-reported ``audio_stats`` snapshot plus the server-side
         # drop-oldest eviction counter for the bounded WS queue.  Stats
@@ -1126,6 +1175,7 @@ class AudioBroadcaster:
         *,
         preferred_rx_codec: int | None = None,
         rx_opus_profile: RxOpusProfile | None = None,
+        rx_timeline: bool = False,
         identity: str | None = None,
         retry_start: bool = False,
         rx_noise_suppression: bool = False,
@@ -1183,6 +1233,8 @@ class AudioBroadcaster:
                 self._rx_profiles[client_id] = rx_opus_profile
                 self._rx_wire_seq[client_id] = self._seq
                 self._client_rx_codec[client_id] = AUDIO_CODEC_OPUS
+            if rx_timeline:
+                self._rx_timeline.add(client_id)
             elif preferred_rx_codec is not None:
                 self._client_rx_codec[client_id] = preferred_rx_codec
             if (
@@ -1263,12 +1315,14 @@ class AudioBroadcaster:
         self._client_identity.pop(client_id, None)
         self._client_rx_codec.pop(client_id, None)
         self._rx_profiles.pop(client_id, None)
+        self._rx_timeline.discard(client_id)
         self._rx_wire_seq.pop(client_id, None)
         listening = self._client_listening.pop(client_id, None)
         if listening is not None:
             self._close_listening_pipelines(listening)
         self._client_opus_transcoders.pop(client_id, None)
         self._client_opus_pcm_buffers.pop(client_id, None)
+        self._client_timed_opus_partials.pop(client_id, None)
         self._client_link_quality.pop(client_id, None)
         self._client_queue_drops.pop(client_id, None)
         self._client_adaptive.pop(client_id, None)
@@ -1699,6 +1753,7 @@ class AudioBroadcaster:
             self._channels,
         ):
             self._client_opus_pcm_buffers.clear()
+            self._client_timed_opus_partials.clear()
             if not first:
                 self._refresh_listening_clients()
         # Re-check DSP-on-Opus after the codec may have just flipped.
@@ -2200,6 +2255,7 @@ class AudioBroadcaster:
         if codec != AUDIO_CODEC_OPUS:
             self._client_opus_transcoders.pop(client_id, None)
             self._client_opus_pcm_buffers.pop(client_id, None)
+            self._client_timed_opus_partials.pop(client_id, None)
         logger.info(
             "audio-broadcaster: adaptive egress switch → %s (client=%d)",
             "opus" if codec == AUDIO_CODEC_OPUS else "pcm16",
@@ -2378,6 +2434,132 @@ class AudioBroadcaster:
                         (AUDIO_CODEC_PCM16, frame_ms, pcm_data),
                     ]
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
+
+    def _encode_client_rx_timed_frames(
+        self,
+        client_id: int,
+        pcm_data: bytes,
+        frame_ms: int,
+        span: MediaSpan,
+        concealed: bool,
+    ) -> list[tuple[int, int, bytes, MediaSpan, bool]]:
+        """Timed variant of :meth:`_encode_client_rx_frame` (MOR-6858).
+
+        Same codec choice per client, but every returned frame carries the
+        position of its own first sample and the mark of what made it up.
+        Only for packets with a span; a packet without one keeps today's
+        0x10 path. The plain reframing buffer is never touched here, so a
+        client without the field gets byte for byte what it gets today.
+        """
+        if self._client_egress_codec(client_id) != AUDIO_CODEC_OPUS:
+            cut = _cut_pcm_to_span(pcm_data, span, self._channels)
+            return [(AUDIO_CODEC_PCM16, frame_ms, cut, span, concealed)]
+        if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
+            # Opus-native passthrough: the radio's own packets go out
+            # unchanged, with the packet's span and mark.
+            duration_s, _ = _opus_timing(pcm_data) if pcm_data else (0.0, b"")
+            header_ms = (
+                max(1, min(round(duration_s * 1000), 255))
+                if duration_s > 0
+                else frame_ms
+            )
+            return [(AUDIO_CODEC_OPUS, header_ms, pcm_data, span, concealed)]
+
+        key = (self._sample_rate, self._channels, OPUS_EGRESS_FRAME_MS)
+        frame_bytes = (
+            self._sample_rate * OPUS_EGRESS_FRAME_MS // 1000 * self._channels * 2
+        )
+        cut = _cut_pcm_to_span(pcm_data, span, self._channels)
+        partial = self._client_timed_opus_partials.get(client_id)
+        if (
+            partial is None
+            or partial.generation != span.generation
+            or span.start != partial.start + len(partial.data) // (self._channels * 2)
+        ):
+            # Another generation, or a packet that does not continue where
+            # the buffer ends: drop the partial input and start anew, so no
+            # frame ever mixes sound from two sides of the gap.
+            partial = _TimedOpusPartial(span.generation, span.start)
+            self._client_timed_opus_partials[client_id] = partial
+        pending = bytes(partial.data)
+        pending_mark = partial.concealed
+        partial.data += cut
+        partial.concealed = pending_mark or concealed
+        base = partial.start
+        complete = len(partial.data) - len(partial.data) % frame_bytes
+        try:
+            entry = self._client_opus_transcoders.get(client_id)
+            if entry is None or entry[1] != key:
+                entry = (
+                    create_pcm_opus_transcoder(
+                        sample_rate=self._sample_rate,
+                        channels=self._channels,
+                        frame_ms=OPUS_EGRESS_FRAME_MS,
+                    ),
+                    key,
+                )
+                self._client_opus_transcoders[client_id] = entry
+            profile = self._rx_profiles.get(client_id)
+            if profile is not None:
+                digital = profile == "digital" or self._digital_rx()
+                entry[0].set_opus_bitrate(128000 if digital else 64000)
+            mark = partial.concealed
+            frames: list[tuple[int, int, bytes, MediaSpan, bool]] = []
+            for offset in range(0, complete, frame_bytes):
+                opus = entry[0].pcm_to_opus(
+                    bytes(partial.data[offset : offset + frame_bytes])
+                )
+                first = base + offset // (self._channels * 2)
+                frames.append(
+                    (
+                        AUDIO_CODEC_OPUS,
+                        OPUS_EGRESS_FRAME_MS,
+                        opus,
+                        MediaSpan(
+                            span.generation,
+                            first,
+                            frame_bytes // (self._channels * 2),
+                        ),
+                        mark,
+                    )
+                )
+            del partial.data[:complete]
+            partial.start = base + complete // (self._channels * 2)
+            if complete:
+                partial.concealed = False
+            return frames
+        except Exception as exc:
+            if not self._browser_opus_warned:
+                logger.warning(
+                    "audio: browser Opus transcode unavailable, emitting PCM16: %s",
+                    exc,
+                )
+                self._browser_opus_warned = True
+            self._client_opus_transcoders.pop(client_id, None)
+            self._client_timed_opus_partials.pop(client_id, None)
+            if self._rx_profiles.pop(client_id, None) is not None:
+                self._client_rx_codec[client_id] = AUDIO_CODEC_PCM16
+                self._send_format_ack(client_id)
+                if pending:
+                    duration = max(
+                        1,
+                        len(pending) * 1000 // (2 * self._sample_rate * self._channels),
+                    )
+                    return [
+                        (
+                            AUDIO_CODEC_PCM16,
+                            duration,
+                            pending,
+                            MediaSpan(
+                                partial.generation,
+                                partial.start,
+                                len(pending) // (self._channels * 2),
+                            ),
+                            pending_mark,
+                        ),
+                        (AUDIO_CODEC_PCM16, frame_ms, cut, span, concealed),
+                    ]
+            return [(AUDIO_CODEC_PCM16, frame_ms, cut, span, concealed)]
 
     async def _apply_phones_mix_off(self) -> None:
         """Force Phones L/R Mix = OFF so the LAN stream is separated stereo.
@@ -2708,6 +2890,9 @@ class AudioBroadcaster:
                 # legacy clients use the source seq, profiled clients count wire frames.
                 shared_frames: dict[int, bytes] = {}
                 dead_ids: list[int] = []
+                raw_span = getattr(pkt, "span", None)
+                span = raw_span if isinstance(raw_span, MediaSpan) else None
+                concealed = bool(getattr(pkt, "concealed", False))
                 for client_id, q in list(self._clients.items()):
                     ws = self._client_ws.get(client_id)
                     if ws is not None and not ws.is_alive():
@@ -2719,29 +2904,54 @@ class AudioBroadcaster:
                         self._adaptive_evaluate(client_id)
                     # Listening providers preserve sample count, so frame
                     # duration still describes the processed PCM payload.
-                    out_frames = self._encode_client_rx_frame(
-                        client_id,
-                        self._process_client_listening(client_id, audio_data),
-                        _frame_ms,
-                    )
-                    for codec, hdr_frame_ms, payload in out_frames:
+                    processed = self._process_client_listening(client_id, audio_data)
+                    if client_id in self._rx_timeline and span is not None:
+                        framed = self._encode_client_rx_timed_frames(
+                            client_id, processed, _frame_ms, span, concealed
+                        )
+                    else:
+                        framed = [
+                            (codec, ms, payload, None, False)
+                            for codec, ms, payload in self._encode_client_rx_frame(
+                                client_id, processed, _frame_ms
+                            )
+                        ]
+                    for codec, hdr_frame_ms, payload, frame_span, mark in framed:
                         sequence = self._rx_wire_seq.get(client_id)
-                        shared = sequence is None and payload is audio_data
+                        shared = (
+                            sequence is None
+                            and payload is audio_data
+                            and frame_span is None
+                        )
                         if sequence is None:
                             sequence = self._seq
                         else:
                             self._rx_wire_seq[client_id] = (sequence + 1) & 0xFFFF
                         frame = shared_frames.get(codec) if shared else None
                         if frame is None:
-                            frame = encode_audio_frame(
-                                MSG_TYPE_AUDIO_RX,
-                                codec,
-                                sequence,
-                                self._sample_rate // 100,
-                                self._channels,
-                                hdr_frame_ms,
-                                payload,
-                            )
+                            if frame_span is None:
+                                frame = encode_audio_frame(
+                                    MSG_TYPE_AUDIO_RX,
+                                    codec,
+                                    sequence,
+                                    self._sample_rate // 100,
+                                    self._channels,
+                                    hdr_frame_ms,
+                                    payload,
+                                )
+                            else:
+                                frame = encode_timed_rx_frame(
+                                    codec,
+                                    sequence,
+                                    self._sample_rate // 100,
+                                    self._channels,
+                                    hdr_frame_ms,
+                                    payload,
+                                    incarnation=_RX_TIMELINE_INCARNATION,
+                                    generation=frame_span.generation,
+                                    start=frame_span.start,
+                                    concealed=mark,
+                                )
                             if shared:
                                 shared_frames[codec] = frame
                         try:
@@ -3022,6 +3232,7 @@ class AudioHandler:
                 await self._start_rx(
                     preferred_rx_codec=_parse_preferred_rx_codec(msg),
                     rx_opus_profile=_rx_opus_profile(msg),
+                    rx_timeline=_rx_timeline_enabled(msg),
                     identity=identity,
                     rx_noise_suppression=suppression["rx_noise_suppression"],
                     listening_settings=suppression.get("settings", ListeningSettings()),
@@ -3669,6 +3880,7 @@ class AudioHandler:
         *,
         preferred_rx_codec: int | None = None,
         rx_opus_profile: RxOpusProfile | None = None,
+        rx_timeline: bool = False,
         identity: str | None = None,
         rx_noise_suppression: bool = False,
         listening_settings: ListeningSettings = ListeningSettings(),
@@ -3693,6 +3905,7 @@ class AudioHandler:
             ws=self._ws,
             preferred_rx_codec=preferred_rx_codec,
             rx_opus_profile=rx_opus_profile,
+            rx_timeline=rx_timeline,
             identity=identity,
             retry_start=True,
             rx_noise_suppression=rx_noise_suppression,
