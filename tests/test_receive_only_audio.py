@@ -121,6 +121,18 @@ async def test_network_start_audio_tx_opus_refuses(tmp_path: Path) -> None:
     assert radio._pcm_tx_fmt is None  # noqa: SLF001
 
 
+async def test_network_full_duplex_start_refuses_before_receive(tmp_path: Path) -> None:
+    radio, stream = _network_radio(tmp_path, receive_only=True)
+    with pytest.raises(TxInterlockRefusal) as excinfo:
+        await radio.start_audio_opus(lambda _packet: None)
+    assert excinfo.value.reason_code == "receive_only"
+    assert (stream.start_rx_count, stream.start_tx_count) == (0, 0)
+    # The same entry without its transmit half still listens.
+    await radio.start_audio_opus(lambda _packet: None, tx_enabled=False)
+    assert (stream.start_rx_count, stream.start_tx_count) == (1, 0)
+    await radio.stop_audio_opus()
+
+
 @virtual_clock
 async def test_network_acquire_tx_with_rx_demand_refuses_and_rx_flows(
     clock: VirtualClock, tmp_path: Path
@@ -176,7 +188,9 @@ async def test_network_acquire_tx_refuses_beside_a_held_repair(
     radio, stream = _network_radio(tmp_path, receive_only=True)
     session = radio.audio_session
     sub = await session.subscribe_rx("test")
-    async with session._lock:  # noqa: SLF001 — a repair round holds it
+    session._rx_restore_failed_at = clock.now  # noqa: SLF001 — a failed repair
+    assert session._restoring()  # noqa: SLF001
+    async with session._lock:  # noqa: SLF001 — the next repair round holds it
         with pytest.raises(TxInterlockRefusal):
             await session.acquire_tx("ptt")
         assert session.tx_demand == 0
@@ -239,6 +253,21 @@ async def test_usb_start_audio_tx_pcm_refuses_before_device(tmp_path: Path) -> N
         assert driver.tx_starts == 0
         assert driver.tx_frames == []
         assert radio._pcm_tx_fmt is None  # noqa: SLF001
+    finally:
+        await radio.disconnect()
+
+
+async def test_usb_full_duplex_start_refuses_before_receive(tmp_path: Path) -> None:
+    radio = await _serial_radio(tmp_path, receive_only=True)
+    try:
+        driver = radio._serial_audio_driver  # noqa: SLF001
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio.start_audio_opus(lambda _packet: None)
+        assert excinfo.value.reason_code == "receive_only"
+        assert (driver.rx_starts, driver.tx_starts) == (0, 0)
+        await radio.start_audio_opus(lambda _packet: None, tx_enabled=False)
+        assert (driver.rx_starts, driver.tx_starts) == (1, 0)
+        await radio.stop_audio_opus()
     finally:
         await radio.disconnect()
 

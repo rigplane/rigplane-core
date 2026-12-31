@@ -587,6 +587,9 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         Raises:
             ConnectionError: If not connected or audio port unavailable.
         """
+        if tx_enabled:
+            # Refused before the receive half starts, not after it.
+            self.refuse_tx_if_receive_only("start_audio_opus")
         async with self._audio_tx_admission_lock:
             await self.start_audio_rx_opus(rx_callback, jitter_depth=jitter_depth)
             if tx_enabled:
