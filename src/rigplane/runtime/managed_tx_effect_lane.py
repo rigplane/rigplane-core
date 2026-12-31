@@ -328,7 +328,7 @@ class ManagedTxEffectLane:
         if claim.deadline <= self._clock():
             await self._finish(
                 claim,
-                _Outcome(ActuationResult.REJECTED, "deadline expired before dispatch"),
+                _Outcome(ActuationResult.REJECTED, ATTEMPT_EXPIRED_ERROR),
             )
             return
         repeat = any(not task.done() for task in claim.isolation)

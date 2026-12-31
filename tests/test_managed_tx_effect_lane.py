@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 from rigplane.runtime.managed_tx_effect_lane import (
+    ATTEMPT_EXPIRED_ERROR,
     ManagedTxActuator,
     ManagedTxEffectLane,
 )
@@ -162,7 +163,8 @@ async def test_expired_before_entry_is_rejected_without_provider_call() -> None:
     lane = ManagedTxEffectLane(actuator, clock=lambda: 20.0)
     settled = await lane.settle(effect(), deadline_monotonic=20.0)
     assert settled.result is ActuationResult.REJECTED
-    assert settled.error == "deadline expired before dispatch"
+    # The authority reads this text: such a release never reached the radio.
+    assert settled.error == ATTEMPT_EXPIRED_ERROR
     assert actuator.calls == []
 
 
