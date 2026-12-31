@@ -18,11 +18,7 @@ from ..core.radio_protocol import ReceiveOnlyCapable
 from ..core.state_pipeline_contracts import FieldPath
 from ..core.state_store import SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
-from ..runtime.managed_tx_authority import (
-    ManagedTxAuthority,
-    ReleaseRecord,
-    ReleaseVerdict,
-)
+from ..runtime.managed_tx_authority import RADIO_TX_REFUSAL, ManagedTxAuthority
 from .commands import (
     CANONICAL_TCI_MODE_ORDER,
     TCI_CHANNELS_COUNT,
@@ -42,10 +38,10 @@ __all__ = [
     "announced_modulations",
     "authority_keyed",
     "drive_percent",
-    "kept_transmitting",
     "modulation_line",
     "profile_cw_mode_target",
     "project_state",
+    "radio_kept_transmitting",
     "radio_is_receive_only",
     "store_power_to_percent",
     "supports_data_mode",
@@ -634,18 +630,16 @@ def radio_is_receive_only(radio: Any) -> bool:
     return False
 
 
-def kept_transmitting(authority: ManagedTxAuthority | None) -> ReleaseRecord | None:
-    """The last release, if the radio's own later answer still said transmit.
+def radio_kept_transmitting(authority: ManagedTxAuthority | None) -> bool:
+    """Whether the radio's own answer, given after our release, says transmit.
 
-    The authority's check of a settled release (MOR-6459) is the one source:
-    ``None`` until it has run, and again from the next release on.
+    The authority's one rule for a transmission it neither holds nor owes
+    (MOR-3537): only a reading newer than the end of our own TX counts.
     """
-    if authority is None:
-        return None
-    record = authority.snapshot_nowait().last_release
-    if record is None or record.verdict is not ReleaseVerdict.STILL_TRANSMITTING:
-        return None
-    return record
+    return (
+        authority is not None
+        and authority.radio_tx_refusal_nowait() == RADIO_TX_REFUSAL
+    )
 
 
 def _cache_key(line: str) -> str:
@@ -683,8 +677,8 @@ class TciNotifier:
         self._baseline = store.snapshot()
         self._modulation = "USB"
         self._last_sent: dict[str, str] = {}
-        #: The failed release the clients were already told about (MOR-7035).
-        self._told_kept: ReleaseRecord | None = None
+        #: Whether the clients know that the radio kept transmitting (MOR-7035).
+        self._told_kept = False
 
     @property
     def managed_present(self) -> bool:
@@ -777,7 +771,9 @@ class TciNotifier:
 
         A release is answered ``trx:0,false;`` before the radio is read. If
         the radio then still reads transmit, nothing changed in the store, so
-        ``trx:0,true;`` is sent again, once per release (spec 7.3, MOR-7035).
+        ``trx:0,true;`` is sent again, once (spec 7.3, MOR-7035). Not before
+        the authority has checked the release, about a second after it: a
+        radio may need a moment to drop.
         """
         try:
             delta: SnapshotDelta = self._store.delta_since(self._baseline)
@@ -785,8 +781,12 @@ class TciNotifier:
             delta = self._store.delta_since(StateStore.empty())
         self._baseline = self._store.snapshot()
         watched = set(READ_PATHS)
-        kept = kept_transmitting(self._authority)
-        contradicted = kept is not None and kept is not self._told_kept
+        kept = (
+            radio_kept_transmitting(self._authority)
+            and self._authority.snapshot_nowait().last_release is not None
+        )
+        self._told_kept = self._told_kept and kept
+        contradicted = kept and not self._told_kept
         if (
             not contradicted
             and not delta.requires_full_snapshot
@@ -801,10 +801,9 @@ class TciNotifier:
         if changed & set(_DDS_IF_KEYS):
             # The DDS/IF triple always travels together (spec 5.5).
             changed |= set(_DDS_IF_KEYS)
-        if contradicted:
-            self._told_kept = kept
-            if state.ptt:
-                changed.add(_cache_key("trx:0,true;"))
+        if contradicted and state.ptt:
+            self._told_kept = True
+            changed.add(_cache_key("trx:0,true;"))
         emitted = [fresh[key] for key in fresh if key in changed]
         self._last_sent.update(fresh)
         return emitted

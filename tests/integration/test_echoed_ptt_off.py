@@ -209,20 +209,40 @@ async def _tci(
 
 @pytest.mark.realtime(reason="real UDP simulator, real poll and verdict timing")
 @pytest.mark.parametrize("confirmation", ["echo", "ack"])
+@pytest.mark.parametrize("answers_late", [False, True], ids=["in-time", "late"])
 async def test_tci_programs_are_told_that_the_radio_kept_transmitting(
-    confirmation: str, tmp_path: Path
+    confirmation: str,
+    answers_late: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """``late``: the first own answer comes after the check of the release."""
     async with _tci(tmp_path, confirmation) as (stack, programs):
-        stack.sim.ignored_civ_commands.add((0x1C, 0x00))
+        sim, authority = stack.sim, stack.composition.authority
+        dispatch, silent = sim._dispatch_civ, answers_late  # noqa: SLF001
+
+        def answer(cmd: int, payload: bytes, from_addr: int) -> bytes | None:
+            reply = dispatch(cmd, payload, from_addr)
+            return None if silent and (cmd, payload) == (0x1C, b"\x00") else reply
+
+        monkeypatch.setattr(sim, "_dispatch_civ", answer)
+        sim.ignored_civ_commands.add((0x1C, 0x00))
 
         assert (await programs.send("false")).to_sender == ("trx:0,false;",)
 
-        assert stack.composition.authority.snapshot_nowait().last_release is None
+        async with asyncio.timeout(10):
+            while (release := authority.snapshot_nowait().last_release) is None:
+                await programs.poll()
+        assert release.verdict is (
+            ReleaseVerdict.UNVERIFIED
+            if answers_late
+            else ReleaseVerdict.STILL_TRANSMITTING
+        )
+        if answers_late:
+            assert programs.told[-1] == "trx:0,false;"
+            silent = False
         await programs.wait_told("trx:0,true;", timeout=10)
-        release = stack.composition.authority.snapshot_nowait().last_release
-        assert release is not None
-        assert release.verdict is ReleaseVerdict.STILL_TRANSMITTING
-        assert stack.sim.ptt_on
+        assert sim.ptt_on
         # Said once, not at every poll.
         told = len(programs.told)
         for _ in range(10):
@@ -230,6 +250,16 @@ async def test_tci_programs_are_told_that_the_radio_kept_transmitting(
         assert len(programs.told) == told
         # A second off has nothing left to release: no false receive either.
         assert (await programs.send("false")).to_sender == ("trx:0,true;",)
+
+        # Ended for real, the next transmission ends as any other.
+        sim.ignored_civ_commands.clear()
+        await authority.submit_force_off()
+        await programs.wait_told("trx:0,false;", timeout=10)
+        assert (await programs.send("true")).to_sender == ("trx:0,true;",)
+        await _wait_ptt(sim, True, 5)
+        for _ in range(10):
+            await programs.poll()
+        assert (await programs.send("false")).to_sender == ("trx:0,false;",)
 
 
 @pytest.mark.realtime(reason="real UDP simulator, real poll and verdict timing")
