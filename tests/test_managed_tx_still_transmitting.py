@@ -98,7 +98,8 @@ def _station(probe: object) -> tuple[ManagedTxAuthority, FakeClock, _Radio]:
 
 async def _at(managed: ManagedTxAuthority, clock: FakeClock, now: float) -> None:
     clock.now = now
-    await managed._process_due()
+    for _ in range(3):  # the scheduler takes one due item per pass
+        await managed._process_due()
 
 
 def _read(managed: ManagedTxAuthority, probe: FakeProbe, at: float, tx: bool) -> None:
