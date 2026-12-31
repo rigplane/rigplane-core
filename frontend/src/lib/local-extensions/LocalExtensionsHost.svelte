@@ -1,6 +1,6 @@
 <script lang="ts">
   import { TRANSMIT_CAPABILITIES, TRANSMIT_KEY_CONTROLS_SELECTOR, type TransmitCapability } from '$lib/transmit-capabilities';
-  import { flushSync, onMount, tick, untrack } from 'svelte';
+  import { flushSync, getContext, onMount, tick, untrack } from 'svelte';
   import { hasCapability } from '$lib/stores/capabilities.svelte';
   import { getConnectionStatus, getRadioPowerOn } from '$lib/stores/connection.svelte';
   import { getLayoutMode } from '$lib/stores/layout.svelte';
@@ -91,6 +91,8 @@
     clampLocalExtensionPosition,
     clampLocalExtensionSize,
     defaultLocalExtensionSize,
+    EXTENSION_LAYOUT,
+    type ExtensionLayout,
     getLocalExtensionDockMode,
     getLocalExtensionPosition,
     getLocalExtensionRestoreMode,
@@ -111,6 +113,8 @@
     type LocalExtensionRect,
   } from './dock-layout';
 
+  const layout = getContext<ExtensionLayout | undefined>(EXTENSION_LAYOUT);
+  const phone = $derived(layout?.phone);
   let extensions = $state<LocalExtensionDescriptor[]>([]);
   let renderedExtensions = $state<LocalExtensionDescriptor[]>([]);
   let dockLayout = $state<LocalExtensionDockLayoutState>(loadLocalExtensionDockLayout(null));
@@ -232,7 +236,16 @@
     void renderExtension(extension);
   }
 
+  // A phone choice lasts for this session only. Use manifest order, not
+  // asynchronous script arrival order, for the initial saved open panel.
+  let phoneChoice = $state<string | null | undefined>();
+  const phonePanel = $derived(phoneChoice !== undefined ? phoneChoice : renderedExtensions.find(({ id }) => {
+    const saved = dockLayout.extensions[id];
+    return saved && saved.mode !== 'collapsed' && (saved.mode !== 'floating' || saved.position);
+  })?.id);
+
   function modeFor(id: string): LocalExtensionDockMode {
+    if (phone) return phonePanel === id ? 'floating' : 'collapsed';
     return firstOpen[id] === 'collapsed' ? 'collapsed' : getLocalExtensionDockMode(dockLayout, id);
   }
 
@@ -260,38 +273,10 @@
     });
   }
 
-  // MOR-6398: the phone's landscape overlay bar covers the top of the host,
-  // so the sheet sits below the bar's lower edge (published on the document;
-  // the reserve is that edge minus the host top). Portrait sets no edge and
-  // reserves nothing. A reserve also marks a phone landscape wider than the
-  // sheet breakpoint, which takes the same single sheet; desktop and tablet
-  // never set the edge, so their wide placements are unchanged (CSS clamps).
-  const layoutViewport = $derived.by(() => {
-    if (typeof document === 'undefined') {
-      return viewport;
-    }
-    const edge = Number.parseFloat(
-      getComputedStyle(document.documentElement).getPropertyValue('--m-ls-overlay-bottom'));
-    if (!Number.isFinite(edge) || edge <= 0) {
-      return viewport;
-    }
-    const hostTop = hostElement?.getBoundingClientRect().top ?? 0;
-    return { ...viewport, topReserve: Math.max(0, Math.round(edge - hostTop)) };
-  });
-
-  /** Phone sheet behavior: narrow, or a landscape overlay reserve (MOR-6398). */
-  const phoneSheet = $derived(viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH
-    || (layoutViewport.topReserve ?? 0) > 0);
-
-  /** A real phone layout is mounted (portrait strip or landscape overlay). */
-  function isPhoneLayout(): boolean {
-    return typeof document !== 'undefined'
-      && document.querySelector('.m-tuning-strip, .m-landscape') !== null;
-  }
-
-  const panelRects = $derived(layoutLocalExtensionPanels(layoutPanels(), layoutViewport));
+  const panelRects = $derived(layoutLocalExtensionPanels(layoutPanels(), viewport));
 
   function measureViewport(): void {
+    if (phone) return;
     const width = window.innerWidth;
     const height = hostElement?.clientHeight || window.innerHeight;
     if (width === viewport.width && height === viewport.height) {
@@ -311,6 +296,7 @@
   }
 
   function touch(id: string): void {
+    if (phone) return;
     if (!touched.includes(id)) {
       touched = [...touched, id];
     }
@@ -333,8 +319,8 @@
 
   /**
    * Keep every panel without a saved place off the PTT and UNKEY buttons
-   * (MOR-6412): move it to a clear place or collapse it on narrow screens
-   * or where there is no clear place, unless the user opened it in this session.
+   * (MOR-6412): move it to a clear place or, where there is none, collapse it
+   * unless the user opened it in this session.
    */
   function keepTransmitButtonsVisible(): void {
     const host = hostElement;
@@ -353,14 +339,7 @@
       for (const { id } of renderedExtensions) {
         const section = awaitsFirstOpenPlace(id) ? panelSection(id) : null;
         const covers = section && visibleRect(section, hostRect);
-        // MOR-6398: on narrow screens an untouched panel collapses even
-        // without an overlap, so it never covers the radio controls.
-        const overlaps = covers !== null
-          && buttons.some((button) => localExtensionRectsOverlap(covers, button));
-        const narrowUntouched = covers !== null && buttons.length > 0
-          && viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH
-          && !openedByUser.has(id);
-        if (!covers || (!overlaps && !narrowUntouched)) {
+        if (!covers || !buttons.some((button) => localExtensionRectsOverlap(covers, button))) {
           continue;
         }
         const others = renderedExtensions
@@ -395,7 +374,7 @@
   // buttons are not on the page yet, wait for them, place once more and stop.
   const awaitingFirstOpen = $derived(renderedExtensions.some(({ id }) => awaitsFirstOpenPlace(id)));
   $effect(() => {
-    if (!hostElement || !awaitingFirstOpen) {
+    if (phone || !hostElement || !awaitingFirstOpen) {
       return;
     }
     void [viewport, renderedExtensions, dockLayout];
@@ -418,33 +397,11 @@
     };
   });
 
-  // A stored layout can name two open panels; the phone keeps the first and
-  // collapses the rest, so only one sheet ever shows (MOR-6398).
-  $effect(() => {
-    void [renderedExtensions, dockLayout, firstOpen];
-    if (!isPhoneLayout()) {
-      return;
-    }
-    const open = renderedExtensions.filter(({ id }) => modeFor(id) !== 'collapsed');
-    if (open.length <= 1) {
-      return;
-    }
-    untrack(() => {
-      for (const { id } of open.slice(1)) {
-        if (panelSection(id)?.contains(document.activeElement)) {
-          releasePanelKeyboard(id);
-        }
-        dockLayout = setLocalExtensionDockMode(dockLayout, id, 'collapsed');
-      }
-      saveLocalExtensionDockLayout(dockLayout);
-    });
-  });
-
   // The host element appears only once a panel is registered, so the first
   // measurement in onMount sees the whole window. Measure again when the host
   // binds and whenever its bounds change (app chrome, window, zoom).
   $effect(() => {
-    if (!hostElement) {
+    if (phone || !hostElement) {
       return;
     }
     untrack(measureViewport);
@@ -458,7 +415,7 @@
 
   /** Current floating size: live resize, stored size, else the window-based default. */
   function sizeFor(id: string): LocalExtensionFloatingSize | undefined {
-    if (modeFor(id) !== 'floating' || phoneSheet) {
+    if (phone || modeFor(id) !== 'floating' || viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
       return undefined;
     }
     if (dragSize?.id === id) {
@@ -473,7 +430,7 @@
 
   /** Where a floating panel sits when the user or the first-open check moved it. */
   function freePositionFor(id: string): LocalExtensionFloatingPosition | undefined {
-    if (modeFor(id) !== 'floating' || phoneSheet) {
+    if (phone || modeFor(id) !== 'floating' || viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
       return undefined;
     }
     if (floatingPosition(id)) {
@@ -494,6 +451,7 @@
   }
 
   function bringToFront(id: string): void {
+    if (phone) return;
     if (frontOrder[frontOrder.length - 1] !== id) {
       frontOrder = [...frontOrder.filter((candidate) => candidate !== id), id];
     }
@@ -501,14 +459,14 @@
 
   function onHeaderPointerDown(event: PointerEvent, id: string): void {
     // One pointer owns a drag; a second pointer cannot take it over.
-    if (dragSession || event.button !== 0 || modeFor(id) !== 'floating') {
+    if (phone || dragSession || event.button !== 0 || modeFor(id) !== 'floating') {
       return;
     }
     if ((event.target as Element | null)?.closest('button')) {
       return;
     }
     measureViewport();
-    if (phoneSheet) {
+    if (viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
       return;
     }
     const header = event.currentTarget as HTMLElement;
@@ -581,7 +539,7 @@
       return;
     }
     measureViewport();
-    if (phoneSheet) {
+    if (viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
       return;
     }
     event.stopPropagation();
@@ -661,24 +619,41 @@
     api.setKeyboardScope(null);
   }
 
+  // A layout switch and a Restore both change which panels are visible.
+  // Release a hidden panel's keyboard claim even if focus was elsewhere.
+  let previousOpen: string[] = [];
+  let wasPhone = false;
+  $effect.pre(() => {
+    const open = renderedExtensions.filter(({ id }) => modeFor(id) !== 'collapsed').map(({ id }) => id);
+    if (layout) layout.panels = !renderedExtensions.length ? 'none' : open.length ? 'open' : 'collapsed';
+    if (phone || wasPhone) {
+      untrack(() => {
+        cancelHeaderDrag();
+        cancelResizeDrag();
+        for (const id of previousOpen) {
+          if (!open.includes(id)) releasePanelKeyboard(id);
+        }
+        for (const id of open) {
+          const registration = registrations.get(id);
+          if (registration) void renderExtension(registration);
+        }
+      });
+    }
+    previousOpen = open;
+    wasPhone = !!phone;
+  });
+
   function setDockMode(id: string, mode: LocalExtensionDockMode): void {
+    if (phone) {
+      phoneChoice = mode === 'collapsed' ? null : id;
+      return;
+    }
     // Headers persist across mode changes, so end an active gesture here.
     if (dragSession?.id === id) {
       cancelHeaderDrag();
     }
     if (resizeSession?.id === id) {
       cancelResizeDrag();
-    }
-    if (mode !== 'collapsed' && isPhoneLayout()) {
-      // The phone shows one panel at a time: opening another collapses the first.
-      for (const other of renderedExtensions) {
-        if (other.id !== id && modeFor(other.id) !== 'collapsed') {
-          if (panelSection(other.id)?.contains(document.activeElement)) {
-            releasePanelKeyboard(other.id);
-          }
-          dockLayout = setLocalExtensionDockMode(dockLayout, other.id, 'collapsed');
-        }
-      }
     }
     if (mode !== 'collapsed') {
       // Keep an automatically chosen position across a manual collapse and Restore.
@@ -782,7 +757,15 @@
 </BottomSheet>
 
 {#if renderedExtensions.length > 0}
-  <aside class="local-extension-host" aria-label="Local extensions" bind:this={hostElement}>
+  <aside
+    class="local-extension-host"
+    class:phone={!!phone}
+    style:bottom={phone ? `${phone.bottom}px` : undefined}
+    style:height={phone ? `${phone.height}px` : undefined}
+    style:max-height={phone ? `calc(100dvh - ${phone.headerBottom + phone.bottom}px)` : undefined}
+    aria-label="Local extensions"
+    bind:this={hostElement}
+  >
     <!-- One keyed list: a panel's DOM node is never removed, recreated or re-parented. -->
     {#each renderedExtensions as extension (extension.id)}
       {@const currentMode = modeFor(extension.id)}
@@ -795,10 +778,7 @@
         inert={currentMode === 'collapsed'}
         data-local-extension-mount={extension.mount}
         data-local-extension-dock-mode={currentMode}
-        data-local-extension-restore-mode={currentMode === 'collapsed'
-          ? getLocalExtensionRestoreMode(dockLayout, extension.id)
-          : undefined}
-        style={panelStyle(extension.id)}
+        style={phone ? undefined : panelStyle(extension.id)}
         onpointerdowncapture={() => {
           bringToFront(extension.id);
           touch(extension.id);
@@ -810,7 +790,7 @@
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <header
           class="local-extension-header"
-          class:local-extension-header--draggable={currentMode === 'floating'}
+          class:local-extension-header--draggable={!phone && currentMode === 'floating'}
           data-local-extension-drag-handle
           onpointerdown={(event) => onHeaderPointerDown(event, extension.id)}
           onpointermove={onHeaderPointerMove}
@@ -821,42 +801,44 @@
         >
           <div class="local-extension-title">{title}</div>
           <div class="local-extension-tools" aria-label={`${title} dock placement`}>
-            <button
-              type="button"
-              aria-label={`Float ${title}`}
-              aria-pressed={currentMode === 'floating'}
-              title="Float"
-              onclick={() => floatPanel(extension.id)}
-            >
-              <Move size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              aria-label={`Dock ${title} left`}
-              aria-pressed={currentMode === 'dock-left'}
-              title="Dock left"
-              onclick={() => setDockMode(extension.id, 'dock-left')}
-            >
-              <PanelLeft size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              aria-label={`Dock ${title} right`}
-              aria-pressed={currentMode === 'dock-right'}
-              title="Dock right"
-              onclick={() => setDockMode(extension.id, 'dock-right')}
-            >
-              <PanelRight size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              aria-label={`Dock ${title} bottom`}
-              aria-pressed={currentMode === 'dock-bottom'}
-              title="Dock bottom"
-              onclick={() => setDockMode(extension.id, 'dock-bottom')}
-            >
-              <PanelBottom size={14} aria-hidden="true" />
-            </button>
+            {#if !phone}
+              <button
+                type="button"
+                aria-label={`Float ${title}`}
+                aria-pressed={currentMode === 'floating'}
+                title="Float"
+                onclick={() => floatPanel(extension.id)}
+              >
+                <Move size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label={`Dock ${title} left`}
+                aria-pressed={currentMode === 'dock-left'}
+                title="Dock left"
+                onclick={() => setDockMode(extension.id, 'dock-left')}
+              >
+                <PanelLeft size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label={`Dock ${title} right`}
+                aria-pressed={currentMode === 'dock-right'}
+                title="Dock right"
+                onclick={() => setDockMode(extension.id, 'dock-right')}
+              >
+                <PanelRight size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label={`Dock ${title} bottom`}
+                aria-pressed={currentMode === 'dock-bottom'}
+                title="Dock bottom"
+                onclick={() => setDockMode(extension.id, 'dock-bottom')}
+              >
+                <PanelBottom size={14} aria-hidden="true" />
+              </button>
+            {/if}
             <button
               type="button"
               aria-label={`Collapse ${title}`}
@@ -871,7 +853,7 @@
           class="local-extension-content"
           data-local-extension-container={extension.id}
         ></div>
-        {#if currentMode === 'floating'}
+        {#if !phone && currentMode === 'floating'}
           <!-- Mouse resize; keyboard and touch users keep the dock buttons, narrow sheets hide these. -->
           {#each RESIZE_EDGES as edge (edge)}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -969,22 +951,47 @@
     pointer-events: auto;
   }
 
-  /* Keep the pills above the phone's PTT bar (MOR-6379) and its MOD-input notice (MOR-6531). */
-  :global(:root:has(.m-tuning-strip)) .local-extension-pills {
-    bottom: calc(var(--rp-bottom-bar-height, 0px) + var(--m-mod-notice-height, 0px) + 12px);
+  /* The phone layout reserves this space outside the radio scroller.
+     Stay below the tuning strip (100), pickers and modal sheets. */
+  .local-extension-host.phone {
+    top: auto;
+    z-index: 80;
+    display: flex;
+    flex-direction: column;
+    overflow: clip;
+    contain: paint;
+    margin-inline: 8px;
+  }
+
+  .phone .local-extension-panel {
+    inset: 0;
+    min-height: 0;
+    flex: 1;
+  }
+
+  .phone .local-extension-panel:not(.local-extension-panel--collapsed) {
+    position: relative;
+  }
+
+  .phone .local-extension-pills {
+    position: static;
+    flex: none;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    max-width: 100%;
+    padding-block: 8px;
+    scrollbar-width: none;
+  }
+
+  .phone .local-extension-pill {
+    flex: none;
   }
 
   /* MOR-6379: while a modal bottom sheet (TX settings) is open the
      collapsed pills hide so they cannot cover the sheet's controls. */
   :global(:root:has(.m-sheet-backdrop)) .local-extension-pills {
     visibility: hidden;
-  }
-
-  /* MOR-6398: one row of pills on the phone — a wrapped second row would
-     cover the bottom controls. Extra pills scroll inside the row. */
-  :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-pills {
-    flex-wrap: nowrap;
-    overflow-x: auto;
   }
 
   .local-extension-resize {
@@ -1114,84 +1121,9 @@
       justify-content: flex-end;
     }
 
-    /* The same clearance with the narrow 8px offset. */
-    :global(:root:has(.m-tuning-strip)) .local-extension-pills {
-      bottom: calc(var(--rp-bottom-bar-height, 0px) + var(--m-mod-notice-height, 0px) + 8px);
-    }
-
     /* Touch and narrow layouts keep the sheet behavior: no mouse resize. */
     .local-extension-resize {
       display: none;
-    }
-  }
-
-  /* MOR-6398: keep expanded panels between the phone's bars. Portrait
-     also reserves the MOD-input notice above the tuning strip. */
-  :global(:root:has(.m-tuning-strip)) .local-extension-host {
-    --lx-top-edge: var(--rp-chrome-top, 0px);
-    --lx-bottom-edge: calc(var(--rp-bottom-bar-height, 0px) + var(--m-mod-notice-height, 0px));
-  }
-
-  :global(:root:has(.m-landscape)) .local-extension-host {
-    --lx-top-edge: var(--m-ls-overlay-bottom, calc(var(--rp-chrome-top, 0px) + 56px));
-    --lx-bottom-edge: 0px;
-  }
-
-  :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-host {
-    --lx-available-height: max(0px, calc(100dvh - var(--lx-top-edge) - var(--lx-bottom-edge) - 18px));
-  }
-
-  /* The layout rects are measured against the host, which extends behind the
-     phone's bottom bar: shift portrait panels above it (MOR-6398). In
-     landscape the bottom edge is zero, so this is a no-op there. Gaps need
-     no rule: the host itself ignores pointers, only panels take them. */
-  :global(:root:has(.m-tuning-strip)) .local-extension-panel:not(.local-extension-panel--collapsed) {
-    translate: 0 calc(var(--lx-bottom-edge, 0px) * -1);
-  }
-
-  @media (max-width: 760px) {
-    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel:not(.local-extension-panel--collapsed) {
-      min-height: 0;
-      max-height: min(52dvh, 420px, var(--lx-available-height));
-    }
-
-    /* The sheet sits below the overlay bar; this clamp is the live guard
-       while the bar's edge moves (MOR-6398). */
-    :global(:root:has(.m-landscape)) .local-extension-panel:not(.local-extension-panel--collapsed) {
-      top: max(var(--lx-y, 0px), calc(var(--lx-top-edge) + 6px));
-    }
-  }
-
-  @media (min-width: 761px) {
-    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel[data-local-extension-dock-mode='dock-right'],
-    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel[data-local-extension-dock-mode='dock-left'] {
-      top: max(var(--lx-y, 0px), calc(var(--lx-top-edge) + 6px));
-    }
-
-    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel[data-local-extension-dock-mode='floating'] {
-      min-height: 0;
-      max-height: var(--lx-available-height);
-    }
-
-    /* A collapsed panel keeps its restore height, so the content keeps its
-       scroll place across Collapse and Restore (MOR-6398). */
-    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel--collapsed[data-local-extension-restore-mode='floating'] {
-      min-height: 0;
-      max-height: var(--lx-available-height);
-    }
-
-    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel[data-local-extension-dock-mode='dock-bottom'] {
-      min-height: min(180px, 45dvh, var(--lx-available-height));
-      max-height: min(360px, 45dvh, var(--lx-available-height));
-    }
-
-    /* A panel the user moved keeps its place between the same two edges. */
-    :global(:root:has(.m-tuning-strip, .m-landscape)) .local-extension-panel--free {
-      top: clamp(
-        var(--lx-top-edge) + 6px,
-        var(--rp-chrome-top, 0px) + var(--lx-y, 0px),
-        100dvh - var(--lx-bottom-edge) - 12px - min(var(--lx-h, 0px), var(--lx-available-height))
-      );
     }
   }
 </style>

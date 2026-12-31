@@ -26,6 +26,7 @@ export interface ExtensionPageOptions {
   extensions: LocalExtensionDescriptor[];
   /** Give each expanded fixture panel tall content for scroll and placement checks. */
   contentHeight?: number;
+  onControl?: (send: (frame: unknown) => void) => void;
   /** A stored dock layout (v1 or v2); omitted means a fresh profile. */
   layout?: { version: 1; extensions: Record<string, { mode: LocalExtensionDockMode }> }
     | LocalExtensionDockLayoutState;
@@ -104,6 +105,9 @@ export async function prepareExtensionPage(page: Page, options: ExtensionPageOpt
         return;
       }
       if (frame.type !== 'subscribe') writes.push(String(message));
+      else if (new URL(socket.url()).pathname === '/api/v1/ws') {
+        options.onControl?.((event) => socket.send(JSON.stringify(event)));
+      }
     });
     if (new URL(socket.url()).pathname === '/api/v1/ws') {
       socket.send(JSON.stringify({ type: 'state_update', data: {

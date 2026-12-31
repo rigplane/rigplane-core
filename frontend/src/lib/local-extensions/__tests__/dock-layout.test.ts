@@ -226,51 +226,14 @@ describe('layoutLocalExtensionPanels (MOR-6341)', () => {
     expect(rects.b).toEqual({ x: 648, y: 404, width: 340, height: 384 });
   });
 
-  it('lays one phone sheet below the top of a narrow viewport (MOR-6398)', () => {
-    const rects = layoutLocalExtensionPanels([
-      { id: 'a', mode: 'floating' },
-    ], { width: 700, height: 800 });
-
-    expect(rects.a).toEqual({ x: 8, y: 376, width: 684, height: 416 });
-  });
-
-  it('gives every open phone panel the same single sheet instead of stacking (MOR-6398)', () => {
+  it('stacks both open panels in the 700×800 desktop layout (MOR-6398)', () => {
     const rects = layoutLocalExtensionPanels([
       { id: 'a', mode: 'floating' },
       { id: 'b', mode: 'dock-right' },
     ], { width: 700, height: 800 });
 
-    // The host keeps only one panel open on the phone; the layout itself
-    // never stacks a second sheet beside or over the first.
-    expect(rects.b).toEqual(rects.a);
-    expect(rects.a).toEqual({ x: 8, y: 376, width: 684, height: 416 });
-  });
-
-  it('counts the phone sheet height from below the top bar reserve (MOR-6398)', () => {
-    const rects = layoutLocalExtensionPanels([
-      { id: 'a', mode: 'floating' },
-    ], { width: 700, height: 800, topReserve: 100 });
-
-    // span 700: total min(420, 364, 684) = 364, set up from the bottom.
-    expect(rects.a).toEqual({ x: 8, y: 428, width: 684, height: 364 });
-    expect(rects.a.y).toBeGreaterThanOrEqual(100 + 8);
-  });
-
-  it('takes the single sheet on a wide phone landscape with a top reserve (MOR-6398)', () => {
-    const rects = layoutLocalExtensionPanels([
-      { id: 'a', mode: 'dock-right' },
-    ], { width: 844, height: 390, topReserve: 100 });
-
-    // span 290: total min(420, 151, 274) = 151 — no side dock on the phone.
-    expect(rects.a).toEqual({ x: 8, y: 231, width: 828, height: 151 });
-  });
-
-  it('still side-docks a wide viewport with no top reserve (desktop/tablet)', () => {
-    const rects = layoutLocalExtensionPanels([
-      { id: 'a', mode: 'dock-right' },
-    ], { width: 844, height: 390 });
-
-    expect(rects.a).toEqual({ x: 545, y: 12, width: 287, height: 366 });
+    expect(rects.a).toEqual({ x: 8, y: 376, width: 684, height: 204 });
+    expect(rects.b).toEqual({ x: 8, y: 588, width: 684, height: 204 });
   });
 
   it('offsets never-moved floating panels so every header stays reachable', () => {
@@ -313,11 +276,13 @@ describe('layoutLocalExtensionPanels (MOR-6341)', () => {
     expect(rects.a).toEqual({ x: 708, y: 12, width: 560, height: 116 });
   });
 
-  it('keeps the single phone sheet inside a short narrow host', () => {
+  it('keeps every sheet panel inside a short narrow host', () => {
     const rects = layoutLocalExtensionPanels([
       { id: 'a', mode: 'floating' },
+      { id: 'b', mode: 'floating' },
     ], { width: 700, height: 346 });
-    expect(rects.a).toEqual({ x: 8, y: 158, width: 684, height: 180 });
+    expect(rects.a).toEqual({ x: 8, y: 8, width: 684, height: 161 });
+    expect(rects.b).toEqual({ x: 8, y: 177, width: 684, height: 161 });
   });
 
   it('gives a collapsed panel the rect Restore will give it', () => {

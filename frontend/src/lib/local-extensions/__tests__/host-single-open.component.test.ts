@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
+import { EXTENSION_LAYOUT, LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY, type ExtensionLayout } from '../dock-layout';
+import { isLocalExtensionKeyboardScopeActive } from '../keyboard-scope';
 import LocalExtensionsHost from '../LocalExtensionsHost.svelte';
 import { LOCAL_SUPERVISOR_META_NAME, type LocalExtensionManifest } from '../manifest';
 import type { LocalExtensionHostApiV3, LocalExtensionHostWindow } from '../host-api';
@@ -15,30 +18,15 @@ const manifest: LocalExtensionManifest = {
 
 let app: ReturnType<typeof mount> | undefined;
 
-function setViewport(width: number, height: number) {
-  Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
-  Object.defineProperty(window, 'innerHeight', { configurable: true, value: height });
-}
-
-async function frames() {
-  for (let frame = 0; frame < 3; frame += 1) await new Promise(requestAnimationFrame);
-  flushSync();
-}
-
 const section = (id: string) =>
   document.querySelector(`[data-local-extension-container="${id}"]`)?.closest('section');
 const modeOf = (id: string) => section(id)?.getAttribute('data-local-extension-dock-mode');
 
 beforeEach(() => {
   localStorage.clear();
-  setViewport(390, 844);
   const meta = document.createElement('meta');
   meta.name = LOCAL_SUPERVISOR_META_NAME;
   document.head.append(meta);
-  // A phone layout is mounted: the single-open rule applies.
-  const strip = document.createElement('div');
-  strip.className = 'm-tuning-strip';
-  document.body.append(strip);
   vi.stubGlobal('fetch', vi.fn(async () =>
     new Response(JSON.stringify(manifest), { status: 200, headers: { 'Content-Type': 'application/json' } })));
 });
@@ -49,36 +37,51 @@ afterEach(async () => {
   document.querySelector(`meta[name="${LOCAL_SUPERVISOR_META_NAME}"]`)?.remove();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  setViewport(1024, 768);
 });
 
 describe('one phone panel open at a time (MOR-6398)', () => {
-  it('collapses a stored second open panel and moves the open one on Restore', async () => {
-    localStorage.setItem('rigplane:local-extension-dock-layout:v2', JSON.stringify({
+  it('releases a keyboard claim without focus on entry and on Restore, preserving desktop choices', async () => {
+    const saved = JSON.stringify({
       version: 2,
-      extensions: { alpha: { mode: 'floating' }, beta: { mode: 'floating' } },
-    }));
-    app = mount(LocalExtensionsHost, { target: document.body });
-    await vi.waitFor(() => expect((window as LocalExtensionHostWindow).rigplaneExtensionHost).toBeDefined());
+      extensions: { alpha: { mode: 'dock-left' }, beta: { mode: 'dock-right' } },
+    });
+    localStorage.setItem(LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY, saved);
+    const phone = fromStore(writable<ExtensionLayout['phone']>(null));
+    const layout: ExtensionLayout = { get phone() { return phone.current; }, panels: 'none' };
+    app = mount(LocalExtensionsHost, {
+      target: document.body, context: new Map([[EXTENSION_LAYOUT, layout]]),
+    });
+    await vi.waitFor(() => expect(document.querySelectorAll('script[data-local-extension-id]')).toHaveLength(2));
     const host = (window as LocalExtensionHostWindow).rigplaneExtensionHost as LocalExtensionHostApiV3;
-    host.register({ id: 'alpha', render: () => {} });
-    host.register({ id: 'beta', render: () => {} });
-    flushSync();
-    await frames();
+    const apis = new Map<string, LocalExtensionHostApiV3>();
+    for (const id of ['beta', 'alpha']) {
+      host.register({ id, render: (_, api) => { apis.set(id, api); } });
+    }
+    await vi.waitFor(() => expect(apis.size).toBe(2));
+    expect(modeOf('beta')).toBe('dock-right');
+    apis.get('beta')!.setKeyboardScope('beta');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
 
-    // The phone keeps the first panel and collapses the rest.
+    phone.current = { headerBottom: 60, bottom: 0, height: 160 };
+    flushSync();
     expect(modeOf('alpha')).toBe('floating');
     expect(modeOf('beta')).toBe('collapsed');
-    expect(document.querySelectorAll('.local-extension-pill')).toHaveLength(1);
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
 
-    // Opening the collapsed panel collapses the first one.
+    apis.get('alpha')!.setKeyboardScope('alpha');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
     document.querySelector<HTMLButtonElement>('[aria-label="Restore BETA"]')!.click();
     flushSync();
-    await frames();
-
     expect(modeOf('beta')).toBe('floating');
     expect(modeOf('alpha')).toBe('collapsed');
-    expect(document.querySelectorAll('.local-extension-pill')).toHaveLength(1);
-    expect(document.querySelector('[aria-label="Restore ALPHA"]')).not.toBeNull();
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+    apis.get('alpha')!.setKeyboardScope('alpha');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+
+    phone.current = null;
+    flushSync();
+    expect(modeOf('alpha')).toBe('dock-left');
+    expect(modeOf('beta')).toBe('dock-right');
+    expect(localStorage.getItem(LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY)).toBe(saved);
   });
 });
