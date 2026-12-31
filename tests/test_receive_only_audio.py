@@ -103,7 +103,8 @@ async def test_network_start_audio_tx_pcm_refuses_before_transcoder(
 ) -> None:
     radio, stream = _network_radio(tmp_path, receive_only=True)
     with pytest.raises(TxInterlockRefusal) as excinfo:
-        await radio.start_audio_tx_pcm()
+        # A rate the format check rejects: the refusal must come before it.
+        await radio.start_audio_tx_pcm(sample_rate=1)
     assert excinfo.value.reason_code == "receive_only"
     assert stream.start_tx_count == 0
     assert stream.tx_frames == []
@@ -164,6 +165,21 @@ async def test_network_acquire_tx_without_rx_demand_refuses_and_rx_flows(
         )
         == _RX_PACKET
     )
+    assert stream.start_tx_count == 0
+    await sub.release()
+
+
+@virtual_clock
+async def test_network_acquire_tx_refuses_beside_a_held_repair(
+    clock: VirtualClock, tmp_path: Path
+) -> None:
+    radio, stream = _network_radio(tmp_path, receive_only=True)
+    session = radio.audio_session
+    sub = await session.subscribe_rx("test")
+    async with session._lock:  # noqa: SLF001 — a repair round holds it
+        with pytest.raises(TxInterlockRefusal):
+            await session.acquire_tx("ptt")
+        assert session.tx_demand == 0
     assert stream.start_tx_count == 0
     await sub.release()
 
