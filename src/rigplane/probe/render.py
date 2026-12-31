@@ -141,10 +141,21 @@ one is yours. You can also name the model and port yourself:
 
 
 def start_screen(
-    profile_name: str, port_label: str, n_questions: int, *, checks: bool = False
+    profile_name: str,
+    port_label: str,
+    n_questions: int,
+    *,
+    checks: bool = False,
+    declared_only: bool = False,
 ) -> str:
     """The screen shown before the read pass starts (``checks``: checks follow)."""
     title, promise = ("READ ONLY", "It changes nothing and never transmits.")
+    if declared_only:
+        promise = (
+            "CI-V read requests only. Before opening the port, set USB SEND, "
+            "USB Keying (CW) and USB Keying (RTTY) to OFF. "
+            "The driver may pulse DTR or RTS on open and key the transmitter."
+        )
     if checks:
         title = "read, then optional checks"
         promise = (

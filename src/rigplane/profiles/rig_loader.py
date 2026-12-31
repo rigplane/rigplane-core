@@ -1055,6 +1055,7 @@ class RigConfig:
     # Typed ``[[probe.checks]]`` write checks (MOR-4464 B1), from the
     # optional top-level ``[probe]`` section. Empty when not declared.
     # Keyword-only so no positional argument shifts.
+    probe_declared_only: bool = field(default=False, kw_only=True)
     probe_checks: tuple[ProbeCheck, ...] = field(default=(), kw_only=True)
     # MOR-4437: per-transport capability gaps
     # (``[capabilities.transport_gaps]``). All-empty (the default) keeps
@@ -5173,6 +5174,12 @@ def load_rig(path: Path) -> RigConfig:
                     (r["start_hz"], r["end_hz"]) for r in freq_ranges_data
                 ),
             ),
+        ),
+        probe_declared_only=_strict_policy_bool(
+            filename,
+            "probe",
+            "declared_only",
+            data.get("probe", {}).get("declared_only", False),
         ),
         transport_capability_gaps=transport_capability_gaps,
     )

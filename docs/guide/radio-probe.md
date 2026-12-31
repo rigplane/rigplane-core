@@ -8,9 +8,10 @@ description: Record how your radio answers into one file you can send for suppor
 
 If we ask you to "run the radio probe", this is all it is: a small program asks your radio the same questions RigPlane would ask it, and writes the answers into one file. You then send us that file.
 
-**As normally run, it only listens. It does not change anything.** The
-default run never changes a setting on your radio, never transmits, never
-starts the antenna tuner and never writes to the radio's memory. There is
+**The default probe sends read requests only.** It sends no commands to
+change settings, transmit, start the antenna tuner or write memory. USB
+drivers can briefly activate serial control lines when opening the port.
+Disable USB transmit and keying assignments before connecting. There is
 one opt-in exception: if — and only if — the person who asked you adds
 `--checks` to the command, the program offers extra checks after the
 read-only part, and each check you agree to changes one or more settings
@@ -68,15 +69,20 @@ Then follow steps 5 to 8 above.
 
 ### Experimental IC-7110 USB probe (Core)
 
-This profile records CI-V replies only. It has been tested with simulated
+This profile requests CI-V reads only. It has been tested with simulated
 frames and still needs a physical IC-7110 check. It is available by explicit
 name in `rigplane probe` only. It does not enable automatic detection,
 the control UI, LAN, audio, tuning, PTT or transmission.
 
 Use the RF unit or controller **Serial Port A (CI-V)** over USB-C. For the
 controller choose **COM** under **USB (Controller)** on FUNCTION screen 2.
-Check that the radio uses its default CI-V address `0xBA` and that USB
-control lines are not assigned to keying. Close other radio software.
+Before opening the port, set **USB SEND**, **USB Keying (CW)** and
+**USB Keying (RTTY)** to **OFF** under **USB SEND/Keying**. A
+[driver may pulse DTR or RTS on open](https://pyserial.readthedocs.io/en/latest/pyserial_api.html#serial.Serial.open)
+and trigger transmission even before the first read request.
+Close other radio software. The default CI-V address is `0xBA`. If you
+changed it, supply the radio's actual address, for example `--address 0xB8`.
+The probe accepts individual addresses from `0x01` through `0xDF`.
 Replace `COM5` with your local serial port.
 
 ```shell
@@ -87,14 +93,15 @@ The probe requests the transceiver ID (`19 00`), current frequency (`03`)
 and mode with filter (`04`). Some reads repeat for the before and after
 snapshots. It skips receiver switching, unknown commands and memory reads.
 The `--checks` and `--include-private` options are unavailable. The JSON
-records raw replies. The guide gives no expected model ID bytes, so
+records raw replies and may also contain unsolicited frames such as scope
+waveforms. Review the file before sharing it. The guide gives no expected model ID bytes, so
 `identity_matches_profile` remains false even if the radio responds.
 For hardware acceptance, compare the frequency, mode and filter replies
 with the display, record the firmware and USB connection used, and check
 that the station remained in receive throughout.
 
 Source: [Icom IC-7110 CI-V Reference Guide](https://www.icomjapan.com/support/manual/4823/),
-pp. 3–5, command table and p. 21.
+pp. 3–5, 11, 21 and 33.
 
 ### If something goes wrong
 

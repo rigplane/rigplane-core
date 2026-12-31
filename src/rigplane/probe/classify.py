@@ -10,13 +10,14 @@ is a convenience, never the only record.
 
 from __future__ import annotations
 
-from rigplane.commands import command_carries_sub, parse_civ_frame
+from rigplane.commands import CONTROLLER_ADDR, command_carries_sub, parse_civ_frame
 from rigplane.core.civ import civ_response_matches, request_key_from_frame
-from rigplane.core.types import CivFrame
+from rigplane.core.types import CivFrame, Mode, bcd_decode
 
 __all__ = [
     "cat_reply_closes",
     "civ_reply_matches_request",
+    "civ_reply_for_station",
     "classify_cat",
     "classify_civ",
 ]
@@ -90,6 +91,15 @@ def _request_frame_for_body(body: bytes) -> CivFrame:
     )
 
 
+def civ_reply_for_station(reply: bytes, radio_addr: int) -> bool:
+    """Filter foreign frames before attribution, including ACK and NAK."""
+    try:
+        frame = parse_civ_frame(reply)
+    except ValueError:
+        return True  # retain malformed bytes for the runner
+    return frame.from_addr == radio_addr and frame.to_addr == CONTROLLER_ADDR
+
+
 def civ_reply_matches_request(body: bytes, reply: bytes) -> bool:
     """Single-flight attribution for one CI-V read body and reply chunk.
 
@@ -113,7 +123,9 @@ def civ_reply_matches_request(body: bytes, reply: bytes) -> bool:
     ) and frame.data.startswith(request.data)
 
 
-def classify_civ(body: bytes, reply: bytes | None, *, kind: str = "get") -> str:
+def classify_civ(
+    body: bytes, reply: bytes | None, *, kind: str = "get", strict_values: bool = False
+) -> str:
     """Classify one CI-V answer: data / refused / ack_only / silent / malformed.
 
     A data reply must attribute to the request via
@@ -133,5 +145,24 @@ def classify_civ(body: bytes, reply: bytes | None, *, kind: str = "get") -> str:
     if frame.command == _ACK:
         return "ack_only"
     if kind == "unknown" or civ_reply_matches_request(body, reply):
+        if strict_values:
+            # IC-7110 CI-V Reference Guide p. 21. Keep the raw reply even
+            # when the command matches but the documented value is absent.
+            data = frame.data
+            if body == b"\x03":
+                if len(data) != 5:
+                    return "malformed"
+                try:
+                    bcd_decode(data)
+                except ValueError:
+                    return "malformed"
+            if body == b"\x04" and (
+                len(data) != 2
+                or data[0] not in (*range(9), Mode.DV)
+                or not 1 <= data[1] <= 3
+            ):
+                return "malformed"
+            if body == b"\x19\x00" and not data:
+                return "malformed"
         return "data"
     return "malformed"

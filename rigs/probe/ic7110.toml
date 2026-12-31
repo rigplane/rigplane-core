@@ -23,6 +23,9 @@ list = ["FIL1", "FIL2", "FIL3"]
 [vfo]
 scheme = "main_sub"
 
+[probe]
+declared_only = true
+
 [identity]
 # The guide specifies the ID request but gives no expected response bytes.
 expected_ids = []

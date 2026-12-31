@@ -501,7 +501,8 @@ def _snapshot_value(protocol: str, reply: bytes | None) -> str | None:
     return reply.hex()
 
 
-def _outcome(protocol: str, item: ReadRequest, answer: _Answer) -> str:
+def _outcome(config: RigConfig, item: ReadRequest, answer: _Answer) -> str:
+    protocol = config.protocol_type
     if answer.broken is not None:
         return "transport_error"
     if answer.garbled:
@@ -516,7 +517,9 @@ def _outcome(protocol: str, item: ReadRequest, answer: _Answer) -> str:
             return "malformed"
         return classify_cat(line, text)
     kind = "unknown" if item.kind == "unknown" else "get"
-    return classify_civ(item.body, answer.reply, kind=kind)
+    return classify_civ(
+        item.body, answer.reply, kind=kind, strict_values=config.probe_declared_only
+    )
 
 
 async def run_probe(
@@ -553,9 +556,14 @@ async def run_probe(
     window = timeout_s if timeout_s is not None else _default_timeout(protocol)
     plan = build_read_plan(config, include_private=include_private, siblings=siblings)
     full = list(plan.asked)
-    allowed = {item.body for item in full} | {
-        item.body for item in identity_requests(config)
-    }
+    allowed = {item.body for item in full}
+    if config.probe_declared_only:
+        if checks is not None or include_private:
+            raise ValueError(
+                "Declared-only probes do not allow checks or private reads"
+            )
+    else:
+        allowed.update(item.body for item in identity_requests(config))
     watch = list(full) if items is None else list(items)
     strays = _Strays(time.monotonic())
 
@@ -671,7 +679,7 @@ async def _ask_once(
         return None
     for stray in answer.strays:
         strays.add(stray.chunk, protocol, at=stray.arrived)
-    outcome = _outcome(protocol, item, answer)
+    outcome = _outcome(config, item, answer)
     if answer.broken is not None:
         gate.stop_transport(f"main pass ({item.name})", answer.broken)
     elif outcome == "silent":

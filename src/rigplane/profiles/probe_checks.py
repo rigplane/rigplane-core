@@ -672,7 +672,11 @@ def parse_probe_checks(
     if raw is None:
         return ()
     loader = _Loader(filename, facts)
-    section = loader.map("[probe]", raw, {"checks"})
+    section = loader.map("[probe]", raw, {"checks", "declared_only"})
+    if section.get("declared_only") and (
+        section.get("checks") or facts.protocol != "civ"
+    ):
+        raise loader.fail("[probe]: declared_only requires CI-V without write checks")
     if section.get("checks", []) == []:
         return ()
     if facts.protocol not in TABLE:
