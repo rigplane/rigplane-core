@@ -25,7 +25,11 @@ from rigplane.core.exceptions import CommandError
 from rigplane.runtime import managed_tx_authority
 from rigplane.runtime.controller_authority import ControllerError
 from rigplane.runtime.local_tx_work import received_work_is_current
-from rigplane.runtime.managed_tx_authority import ManagedTxAuthority, TxChannel
+from rigplane.runtime.managed_tx_authority import (
+    ATTEMPT_TIMEOUT_S,
+    ManagedTxAuthority,
+    TxChannel,
+)
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane, note_written
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import (
@@ -516,7 +520,10 @@ async def test_a_cat_program_hears_of_a_key_answered_just_after_its_time_limit(
     now, wire = asyncio.get_running_loop().time, _Wire()
     monkeypatch.setattr(desk.authority, "_clock", now)
     monkeypatch.setattr(desk.authority, "_lane", ManagedTxEffectLane(wire, clock=now))
+    # As in the product, an attempt outlives the program's wait for its answer.
+    monkeypatch.setattr(desk.authority, "_attempt_timeout", ATTEMPT_TIMEOUT_S)
     limit = desk.rig.server._config.command_timeout  # noqa: SLF001
+    assert limit < ATTEMPT_TIMEOUT_S
     keyer = desk.cat()
     wire.free.clear()
     wire.answered.clear()
