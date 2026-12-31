@@ -86,6 +86,7 @@ class MediaTimeline:
         self._rendered_to = 0
         self._read_at = 0.0
         self._read_from = 0.0
+        self._stands_still = False
         self._in_gap = False
         self._watch_path_anew(0.0)
 
@@ -184,8 +185,9 @@ class MediaTimeline:
     def _pass_standstill(self, now: float) -> None:
         assert self._cursor is not None
         due = self._read_at + (self._cursor - self._read_from) / self._rate
-        if now - due < _STANDSTILL_S:
+        if now - due < (0.0 if self._stands_still else _STANDSTILL_S):
             return
+        self._stands_still = True
         start = math.floor(self._cursor)
         self._cursor += (now - due) * self._rate
         passed = min(math.floor(self._cursor) - start, self._size)
@@ -248,6 +250,7 @@ class MediaTimeline:
             for start, pcm in waiting.items():
                 self._store(start, pcm)
         self._pass_standstill(now)
+        self._stands_still = False
         cursor = self._cursor
         assert cursor is not None
         self._read_at, self._read_from = now, cursor
