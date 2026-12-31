@@ -82,7 +82,7 @@ This triggers the radio to send a **status packet** (0x50 bytes) containing:
 - **CI-V port** number (usually 50002)
 - **Audio port** number (usually 50003)
 
-For fast non-audio operations, the library proceeds as soon as CI-V is resolved. Audio port resolution is finalized lazily on first audio use.
+Once control and CI-V are up, the library also opens the audio port in the background and serves it for the whole session (handshake, keep-alive, retransmits), even when nobody is listening — incoming audio is discarded until a listener starts. A radio that never answers on audio still keeps CAT.
 
 !!! important "GUID is Required"
     If the client doesn't echo the radio's GUID, the status packet will report CI-V port = 0, and commands won't work.
@@ -97,7 +97,7 @@ CI-V calls are then serialized through an internal commander queue (wfview-style
 
 ## Keep-Alive
 
-Both ports maintain keep-alive with **ping packets** every 500ms. If the radio doesn't receive pings, it drops the connection after a timeout.
+Control, CI-V and audio each maintain keep-alive with **ping packets** every 500ms. If the radio doesn't receive pings, it drops the connection after a timeout.
 
 The library also handles:
 

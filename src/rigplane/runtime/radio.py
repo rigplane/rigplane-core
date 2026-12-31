@@ -567,6 +567,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # Single-flight lock for ``_ensure_audio_transport`` (MOR-3400): the
         # whole rebuild runs under it; no teardown ever takes it.
         self._audio_ensure_lock = asyncio.Lock()
+        # Background LAN audio serve (MOR-6892): the task opening the
+        # audio transport after connect. Every session end cancels it.
+        self._audio_serve_task: asyncio.Task[None] | None = None
         self._raw_ptt_release_epoch = 0
         self._audio_stream: AudioStream | None = None
         self._pcm_transcoder: PcmOpusTranscoder | None = None
@@ -1854,6 +1857,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         self._cancel_identity_read()
         self._cancel_connect_tail()
+        # A background audio serve (MOR-6892) still discovering must not
+        # outlive the soft teardown or publish to the slot it clears.
+        await self._cancel_audio_serve()
         if self._conn_state != RadioConnectionState.CONNECTED:
             self._connection_identity = None
             self._civ_runtime._notify_change("connection_facts_changed", {})

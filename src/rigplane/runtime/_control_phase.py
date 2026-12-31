@@ -580,6 +580,15 @@ class ControlPhaseRuntime:
                 h._host,
             )
 
+        # Serve the LAN audio channel for the whole session (MOR-6892):
+        # control and CI-V are up, so open the single audio transport on
+        # the advertised local socket in the background — handshake,
+        # ping/idle/retransmit loops and the audio open request, but no
+        # audio device, decoder, RX reader or TX. Fail-soft: a radio that
+        # never answers on audio still keeps CAT.
+        launch_audio_serve = getattr(h, "_launch_audio_serve", None)
+        if launch_audio_serve is not None:
+            launch_audio_serve()
         h._has_connected_once = True
         logger.info(
             "Connected to %s (control=%d, civ=%d)",
@@ -639,6 +648,12 @@ class ControlPhaseRuntime:
     async def disconnect(self) -> None:
         """Cleanly disconnect from the radio."""
         h = self._host
+        # A background audio serve (MOR-6892) still discovering must not
+        # outlive the session; cancelled before the CONNECTED check so an
+        # in-flight connect's serve is stopped too.
+        cancel_audio_serve = getattr(h, "_cancel_audio_serve", None)
+        if cancel_audio_serve is not None:
+            await cancel_audio_serve()
         self._renewal_waiter = None
         if h._conn_state != RadioConnectionState.CONNECTED:
             return
@@ -800,6 +815,11 @@ class ControlPhaseRuntime:
         """
         h = self._host
         self._renewal_waiter = None
+        # Stop a background audio serve (MOR-6892) before tearing down:
+        # a serve still discovering must not publish to the slot below.
+        cancel_audio_serve = getattr(h, "_cancel_audio_serve", None)
+        if cancel_audio_serve is not None:
+            await cancel_audio_serve()
         h._civ_resume_seq = None
         h._audio_resume_seq = None
         # Best-effort teardown of any data/audio transports first (mirrors

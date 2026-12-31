@@ -43,6 +43,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
     # -- type stubs for attributes defined in CoreRadio.__init__ ---------
     _audio_transport: IcomTransport | None
     _audio_ensure_lock: asyncio.Lock
+    _audio_serve_task: asyncio.Task[None] | None
     _audio_stream: AudioStream | None
     _pcm_transcoder: PcmOpusTranscoder | None
     _pcm_transcoder_fmt: tuple[int, int, int] | None
@@ -790,6 +791,10 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         step is best-effort so a partially-dead transport still ends up fully
         cleared.
         """
+        # A background serve (MOR-6892) still discovering must not outlive
+        # the teardown or publish to the slot this clears; a serve that is
+        # already done is a no-op here.
+        await self._cancel_audio_serve()
         audio_stream = self._audio_stream
         if audio_stream is not None:
             try:
@@ -946,6 +951,12 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 transport.send_seq = resume_seq
 
             self._audio_transport = transport
+            # Idle until a listener arrives (MOR-6892): with no RX reader
+            # the queue would grow and overflow-warn, so incoming audio
+            # DATA is discarded while pings and retransmits are still
+            # answered. start_rx clears this; stop_rx sets it again; a
+            # TX-only start leaves it set.
+            transport._discard_data_packets = True
             transport.start_ping_loop()
             transport.start_retransmit_loop()
             transport.start_idle_loop()
@@ -969,3 +980,60 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         session = getattr(self, "_audio_session", None)
         if reestablish and session is not None and session.rx_demand > 0:
             await session.reestablish()
+
+    # ------------------------------------------------------------------
+    # Serve the audio channel for the whole LAN session (MOR-6892)
+    # ------------------------------------------------------------------
+
+    def _launch_audio_serve(self) -> None:
+        """Serve the LAN audio channel in the background for this session.
+
+        Called once control and CI-V are up. The serve opens the single
+        audio transport through :meth:`_ensure_audio_transport` — the
+        same function ``start_rx`` / ``start_tx`` use, so there is no
+        second transport, socket or mechanism — and then only serves it:
+        no audio device, decoder, RX reader or TX is started. A serve
+        that is already opening or serving returns at once, so concurrent
+        launches never double-open; a failed serve only warns (the
+        session's CAT is unaffected) and a later ``start_rx`` /
+        ``start_tx`` retries as before.
+        """
+        task = getattr(self, "_audio_serve_task", None)
+        if task is not None and not task.done():
+            return
+        self._audio_serve_task = asyncio.create_task(
+            self._serve_audio_channel(), name="lan-audio-serve"
+        )
+
+    async def _serve_audio_channel(self) -> None:
+        """Background body behind :meth:`_launch_audio_serve`."""
+        try:
+            await self._ensure_audio_transport(reestablish=False)
+        except Exception as exc:
+            logger.warning(
+                "LAN audio channel unavailable at %s:%d (%s); "
+                "CAT continues without audio",
+                getattr(self, "_host", "?"),
+                getattr(self, "_audio_port", 0),
+                exc,
+            )
+        finally:
+            if self._audio_serve_task is asyncio.current_task():
+                self._audio_serve_task = None
+
+    async def _cancel_audio_serve(self) -> None:
+        """Cancel a pending audio serve; idempotent and exception-safe.
+
+        Every session end (disconnect, release, soft disconnect, audio
+        teardown) runs this so a serve still discovering never outlives
+        the session or publishes its transport to a torn-down radio.
+        Never cancels the calling task itself.
+        """
+        task = getattr(self, "_audio_serve_task", None)
+        if task is None or task is asyncio.current_task():
+            return
+        self._audio_serve_task = None
+        if not task.done():
+            task.cancel()
+            with _suppress(asyncio.CancelledError):
+                await task
