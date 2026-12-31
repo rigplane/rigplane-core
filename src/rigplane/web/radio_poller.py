@@ -3894,7 +3894,7 @@ class RadioPoller:
             )
         self._vfo_command_generation += 1
         relative_changed = False
-        if self._vfo_readback() == "selected_unselected":
+        if self._vfo_letter_unclaimed():
             relative_changed = bool(
                 self._state_store.reset_relative_vfo_retention(
                     generation=self._provider_generation()

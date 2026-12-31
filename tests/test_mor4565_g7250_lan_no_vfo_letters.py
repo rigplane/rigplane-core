@@ -404,6 +404,88 @@ async def test_lan_select_vfo_event_names_no_letter(
         assert all("vfo" not in data for data in vfo_events)
 
 
+@pytest.mark.asyncio
+async def test_lan_select_discards_old_selected_readings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4565 fix: after a select the old VFO values are never served.
+
+    Read 7.138, select the other VFO (14.2), then ask for ``f`` at once:
+    the answer is freshly read from the radio, never the old VFO. The
+    store holds neither the old frequency nor the old mode until the
+    03/04 refresh lands, and the unselected VFO is never published on
+    this link. On the present code the cached 7.138 is served.
+    """
+    fake = _G7250OperatorFake()
+    fake._slot_hz = (7_138_000, 14_200_000)
+    fake._selected = 0
+    fake._selectors_follow_selection = False
+    fake.frequency_hz = 7_138_000
+    async with _station(monkeypatch, lan=True, fake=fake) as (
+        web,
+        radio,
+        _fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        assert await radio.get_freq(bypass_cache=True) == 7_138_000
+        await radio.get_mode()
+        served = await _wait_served(host, port, ("main", "freqHz"), 7_138_000)
+        assert served["fieldStatus"]["main.freqHz"]["observed"] is True
+        await radio.set_vfo_slot("B")
+        assert (None, b"\x01") in _frames(fake, 0x07)
+        snapshot = poller._state_store.snapshot()  # noqa: SLF001
+        for name in ("freq_hz", "mode"):
+            with pytest.raises(KeyError):
+                snapshot.field(FieldPath.active("0", "freq_mode", name))
+        reads_25 = len(_frames(fake, 0x25))
+        assert await radio.get_freq() == 14_200_000
+        assert len(_frames(fake, 0x25)) == reads_25
+        _assert_no_vfo_identity(await _http_state(host, port))
+
+
+@pytest.mark.asyncio
+async def test_lan_reconnect_forgets_old_selected_readings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-4565 fix: a reconnect serves no pre-drop VFO values.
+
+    After the CI-V generation turns over, the selected frequency and
+    mode are unknown until the 03/04 refresh reads them again. On the
+    present code the old values stay cached and served.
+    """
+    fake = _G7250OperatorFake()
+    fake._slot_hz = (7_138_000, 14_200_000)
+    fake._selected = 0
+    fake._selectors_follow_selection = False
+    fake.frequency_hz = 7_138_000
+    async with _station(monkeypatch, lan=True, fake=fake) as (
+        web,
+        radio,
+        _fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        assert await radio.get_freq(bypass_cache=True) == 7_138_000
+        await radio.set_vfo_slot("B")
+        assert await radio.get_freq() == 14_200_000
+        await radio.get_mode()
+        await _wait_served(host, port, ("main", "freqHz"), 14_200_000)
+        reads_03 = len(_frames(fake, 0x03))
+        radio._forget_selection()  # noqa: SLF001
+        poller.reset_vfo_session()
+        snapshot = poller._state_store.snapshot()  # noqa: SLF001
+        for name in ("freq_hz", "mode"):
+            with pytest.raises(KeyError):
+                snapshot.field(FieldPath.active("0", "freq_mode", name))
+        assert await radio.get_freq() == 14_200_000
+        assert len(_frames(fake, 0x03)) > reads_03
+
+
 # ── The G7250 over USB serial: unchanged ──────────────────────────────
 
 

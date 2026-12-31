@@ -394,9 +394,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._last_vfo = None
         self._selection_known_since = None
         self._absolute_vfo_slot = None
-        if self._profile.vfo_readback_for_transport(control_transport_of(self)) == (
-            "selected_unselected"
-        ):
+        if self._profile.vfo_letter_unclaimed(control_transport_of(self)):
             self._clear_relative_vfo_cache()
 
     def _clear_relative_vfo_cache(self) -> None:
