@@ -34,6 +34,7 @@ from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.scope import ScopeFrame
 from rigplane.types import AudioCodec
+from support.key_registry import KeyRegistry
 from rigplane.web import server as server_module
 from rigplane.web.handlers import (
     AudioBroadcaster,
@@ -3870,6 +3871,7 @@ def _degraded_server() -> SimpleNamespace:
         *,
         ready: asyncio.Future[None],
         expires_at_monotonic: float,
+        key: object,
     ) -> asyncio.Task[object]:
         async def complete() -> object:
             await ready
@@ -3879,6 +3881,9 @@ def _degraded_server() -> SimpleNamespace:
         return asyncio.create_task(complete())
 
     authority.start_ptt_submission = start_ptt_submission
+    keys = KeyRegistry()
+    authority.receive_key = keys.receive_key
+    authority.key_is_registered = keys.key_is_registered
     queue = _QueueRecorder()
 
     async def enqueue_managed_positive_tx(

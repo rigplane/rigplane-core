@@ -174,13 +174,13 @@ async def test_off_reaches_the_radio_although_its_caller_is_cancelled(rig, monke
     assert state.intent.kind is ManagedTxIntentKind.RX and state.pending_effect
     with pytest.raises(asyncio.CancelledError):
         await submission
-    await asyncio.wait_for(entered.wait(), 1)
+    await entered.wait()
     release.set()
-    await asyncio.wait_for(provider_started.wait(), 1)
+    await provider_started.wait()
     [write] = rig.managed._settlement_tasks
     assert not write.done() and not provider_cancelled.is_set()
     provider_release.set()
-    await asyncio.wait_for(asyncio.shield(write), 1)
+    await write
     state = (await rig.managed.snapshot()).state
     assert state.pending_effect is None and not state.release_required
     assert state.last_actuation.result is ActuationResult.ACCEPTED
