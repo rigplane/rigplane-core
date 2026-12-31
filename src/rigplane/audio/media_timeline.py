@@ -33,6 +33,9 @@ _RING_S = 2
 _LATE_WINDOW_S = 10.0
 _LATE_SHARE = 0.9
 _LEAST_LATE_S = 2.0
+#: A device that asked for nothing this long stood still (sleep, a stalled driver).
+#: The sound went on meanwhile, so the cursor moves on by the same time.
+_STANDSTILL_S = 0.5
 #: Clock correction: the best lead of each window against the one before.
 _DRIFT_WINDOW_S = 5.0
 _DRIFT_WINDOW_MIN_AUDIO_S = 3.0
@@ -61,21 +64,28 @@ class MediaTimeline:
         #: Output without audio at its position, after playback had started.
         self.silent_samples = 0
         self.gaps = 0
-        self.clear()
-
-    def clear(self) -> None:
-        """Forget the audio and the cursor; the next write starts anew."""
         self._generation: int | None = None
         self._start_over()
+
+    def clear(self) -> int:
+        """Forget the audio and the cursor; the next write starts anew.
+
+        Returns how many samples were waiting to be played.
+        """
+        waiting = int(self._filled.sum()) + sum(map(len, self._waiting.values()))
+        self._generation = None
+        self._start_over()
+        return waiting
 
     def _start_over(self) -> None:
         self._filled[:] = False
         self._cursor: float | None = None
         self._first_at = 0.0
-        self._waiting: list[tuple[int, Any]] = []
+        self._waiting: dict[int, Any] = {}
         self._newest = 0
         self._rendered_to = 0
         self._read_at = 0.0
+        self._read_from = 0.0
         self._in_gap = False
         self._watch_path_anew(0.0)
 
@@ -116,11 +126,14 @@ class MediaTimeline:
             return
         if self._cursor is None:
             self._newest = max(self._newest, span.start + len(pcm))
-            self._waiting.append((span.start, pcm))
+            self._waiting[span.start] = pcm
             # The cursor will start a target behind the newest: no use for the rest.
             oldest = self._newest - self._target
-            self._waiting = [w for w in self._waiting if w[0] + len(w[1]) > oldest]
+            self._waiting = {
+                at: x for at, x in self._waiting.items() if at + len(x) > oldest
+            }
             return
+        self._pass_standstill(now)
         end = span.start + len(pcm)
         lead = end - self._cursor
         if lead > self._ahead:
@@ -129,20 +142,23 @@ class MediaTimeline:
                 return
             self._newest = end
             self._anchor(now)
-        elif lead <= 0:
+        elif lead < len(pcm):  # some of it is late already
             self._note_arrival(now, len(pcm), late=True)
             self._late_leads.append((now, lead))
             while now - self._late_leads[0][0] > _LEAST_LATE_S:
                 self._late_leads.popleft()
             if not self._path_is_slower(now):
-                self.late_samples += len(pcm)
+                self._store(span.start, pcm)
                 return
             self._newest = round(self._cursor + max(x for _, x in self._late_leads))
             self._anchor(now)
         else:
             self._note_arrival(now, len(pcm), late=False)
             # The cursor moves in blocks; between them the clock moves on.
-            self._watch_clock(now, lead / self._rate - (now - self._read_at), len(pcm))
+            played_s = now - self._read_at
+            self._watch_clock(
+                now, (end - self._read_from) / self._rate - played_s, len(pcm)
+            )
         self._store(span.start, pcm)
 
     def _store(self, start: int, pcm: Any) -> None:
@@ -161,8 +177,20 @@ class MediaTimeline:
         self._cursor = float(max(self._newest - self._target, self._rendered_to))
         self._filled[:] = False
         self._read_at = now
+        self._read_from = self._cursor
         self.anchors += 1
         self._watch_path_anew(now)
+
+    def _pass_standstill(self, now: float) -> None:
+        assert self._cursor is not None
+        due = self._read_at + (self._cursor - self._read_from) / self._rate
+        if now - due < _STANDSTILL_S:
+            return
+        start = math.floor(self._cursor)
+        self._cursor += (now - due) * self._rate
+        passed = min(math.floor(self._cursor) - start, self._size)
+        self._filled[self._np.arange(start, start + passed) % self._size] = False
+        self._read_at, self._read_from = now, self._cursor
 
     def _note_arrival(self, now: float, samples: int, *, late: bool) -> None:
         self._arrivals.append((now, samples, late))
@@ -170,11 +198,13 @@ class MediaTimeline:
             self._arrivals.popleft()
 
     def _path_is_slower(self, now: float) -> bool:
-        if now - self._anchored_at < _LATE_WINDOW_S:
+        # Also when little arrives: it has to be spread over the whole window, so a
+        # burst left behind by an outage does not count.
+        if now - max(self._anchored_at, self._arrivals[0][0]) < 0.95 * _LATE_WINDOW_S:
             return False
         heard = sum(samples for _, samples, _ in self._arrivals)
         late = sum(samples for _, samples, is_late in self._arrivals if is_late)
-        return heard >= _LATE_WINDOW_S / 2 * self._rate and late >= _LATE_SHARE * heard
+        return late >= _LATE_SHARE * heard
 
     def _watch_clock(self, now: float, lead_s: float, samples: int) -> None:
         if self._window_at is None:
@@ -214,12 +244,13 @@ class MediaTimeline:
             ):
                 return None
             self._anchor(now)
-            waiting, self._waiting = self._waiting, []
-            for start, pcm in waiting:
+            waiting, self._waiting = self._waiting, {}
+            for start, pcm in waiting.items():
                 self._store(start, pcm)
+        self._pass_standstill(now)
         cursor = self._cursor
         assert cursor is not None
-        self._read_at = now
+        self._read_at, self._read_from = now, cursor
         positions = cursor + np.arange(frames) * self.ratio
         base = np.floor(positions).astype(np.int64)
         fraction = (positions - base).reshape(-1, 1)

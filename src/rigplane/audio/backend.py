@@ -382,6 +382,19 @@ class TxStream(Protocol):
 
 
 @runtime_checkable
+class TimelineTxStream(TxStream, Protocol):
+    """What ``open_tx(playout="timeline")`` returns (MOR-6858).
+
+    A backend that cannot play by position returns a plain :class:`TxStream`, so
+    a consumer checks for this type before it asks a station for positions.
+    """
+
+    async def write_media(self, frame: bytes, span: MediaSpan) -> None:
+        """Queue PCM s16le audio for playback at its position."""
+        ...
+
+
+@runtime_checkable
 class DuplexStream(Protocol):
     """Bidirectional audio stream — RX capture and TX playback on ONE device.
 
@@ -1589,6 +1602,7 @@ class _PortAudioTxStream:
             write_failures=self._write_failures,
             enqueued_audio_ms=round(self._queued_audio_ms, 3),
             buffered_audio_ms=ms(timeline.buffered),
+            callback_consumed_audio_ms=round(self._consumed_audio_ms, 3),
             callback_output_audio_ms=round(self._written_audio_ms, 3),
             dropped_audio_ms=ms(timeline.late_samples + timeline.early_samples),
             callback_underrun_audio_ms=ms(timeline.silent_samples),
@@ -1597,6 +1611,7 @@ class _PortAudioTxStream:
             callback_status_flags=dict(self._callback_status_flags),
             last_error=self._last_error,
             discard_events=self._discard_events,
+            discarded_audio_ms=round(self._discarded_audio_ms, 3),
             refill_events=max(0, timeline.anchors - 1),
             playback_read_ratio=round(timeline.ratio, 6),
             fill_target_ms=1000.0 * TARGET_S,
@@ -1841,9 +1856,13 @@ class _PortAudioTxStream:
             return 0
         with self._lock:
             if self._timeline is not None:
-                self._timeline.clear()
+                dropped = self._timeline.clear()
+                if not dropped:
+                    return 0
                 self._discard_events += 1
-                return 0
+                self._discarded_audio_ms += 1000.0 * dropped / self._sample_rate
+                # Positions overlap and have holes: count in frames of 20 ms.
+                return math.ceil(dropped / (self._sample_rate // 50))
             dropped_writes = len(self._frame_lengths)
             dropped_bytes = self._buffered_bytes
             if not dropped_writes and not dropped_bytes:
@@ -1873,9 +1892,12 @@ class _PortAudioTxStream:
                 )
             with self._lock:
                 if self._timeline is not None:
+                    silent = self._timeline.silent_samples
                     block = self._timeline.read(time.monotonic(), frames)
+                    silent = self._timeline.silent_samples - silent
                     dest[:] = b"\x00" * byte_count if block is None else block.tobytes()
-                    consumed_bytes = 0 if block is None else byte_count
+                    heard = 0 if block is None else frames - silent
+                    consumed_bytes = heard * self._bytes_per_audio_frame
                 elif self._playout == "adaptive":
                     fill_before = self._buffered_bytes
                     consumed_bytes = self._playback_block_locked(dest, frames)
@@ -2832,6 +2854,8 @@ class FakeTxStream:
         self.started_count = 0
         self.stopped_count = 0
         self.written_frames: list[bytes] = []
+        #: Positions of ``written_frames`` on a timeline stream (MOR-6858).
+        self.spans: list[MediaSpan] = []
         self.pending_frames: list[bytes] = []
         self.played_frames: list[bytes] = []
         self.discard_events = 0
@@ -2881,6 +2905,12 @@ class FakeTxStream:
         # pending playback ring; written_frames/played_frames/discard_events
         # are cumulative records and stay untouched.
         self.pending_frames.clear()
+
+    async def write_media(self, frame: bytes, span: MediaSpan) -> None:
+        if self.playout != "timeline":
+            raise RuntimeError("Only a timeline stream plays by position")
+        await self.write(frame)
+        self.spans.append(span)
 
     async def write(self, frame: bytes) -> None:
         if not self._running:
@@ -3252,6 +3282,7 @@ __all__ = [
     "RxStream",
     "OutputPlayoutPolicy",
     "TxPlayoutPolicy",
+    "TimelineTxStream",
     "TxStream",
     "TxOutputHealth",
     "TxStreamHealth",
