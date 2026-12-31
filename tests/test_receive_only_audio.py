@@ -22,7 +22,10 @@ from unittest.mock import MagicMock
 import pytest
 from _audio_stream_fake import FakeAudioStream
 from test_icom7610_serial_radio import _FakeSerialCivLink, _FakeUsbAudioDriver
-from test_receive_only_profile import _load_receive_only_profile
+from test_receive_only_profile import (
+    _declared_read_bodies,
+    _load_receive_only_profile,
+)
 
 from rigplane.audio.lan_stream import AudioPacket
 from rigplane.audio.session import AudioSessionState
@@ -42,7 +45,9 @@ def _network_radio(
 ) -> tuple[IcomRadio, FakeAudioStream]:
     """A connected ``IcomRadio`` with a ``FakeAudioStream`` installed."""
     if receive_only:
-        profile = _load_receive_only_profile(tmp_path, _MODEL)
+        profile = _load_receive_only_profile(
+            tmp_path, _MODEL, allowed=_declared_read_bodies(_MODEL)
+        )
         radio = IcomRadio("192.168.1.100", profile=profile)
     else:
         radio = IcomRadio("192.168.1.100", model=_MODEL)
@@ -61,7 +66,9 @@ async def _serial_radio(tmp_path: Path, *, receive_only: bool) -> Ic7300SerialRa
         "audio_driver": _FakeUsbAudioDriver(),
     }
     if receive_only:
-        kwargs["profile"] = _load_receive_only_profile(tmp_path, _MODEL)
+        kwargs["profile"] = _load_receive_only_profile(
+            tmp_path, _MODEL, allowed=_declared_read_bodies(_MODEL)
+        )
     radio = Ic7300SerialRadio(**kwargs)  # type: ignore[arg-type]
     await radio.connect()
     return radio
