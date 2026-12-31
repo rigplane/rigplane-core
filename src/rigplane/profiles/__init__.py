@@ -1509,14 +1509,15 @@ def profile_by_xiegu_model_id(model_id: bytes) -> RadioProfile | None:
     ``model_id`` is the payload of a CI-V ``0x1D 0x19`` reply (e.g.
     ``b"\x72\x50"``). Returns ``None`` when no loaded profile declares a
     matching value — an unlisted Xiegu stays unnamed rather than falling
-    back to a known profile. Data-driven (MOR-4352): adding a Xiegu radio
+    back to a known profile. An experimental profile never matches: only its
+    name selects it (MOR-7003). Data-driven (MOR-4352): adding a Xiegu radio
     means adding ``xiegu_model_id`` to its TOML, nothing here.
     """
     if not model_id:
         return None
     value = int.from_bytes(model_id, "big")
     for profile in _ensure_loaded().values():
-        if profile.xiegu_model_id == value:
+        if profile.xiegu_model_id == value and not profile.experimental:
             return profile
     return None
 

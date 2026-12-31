@@ -115,9 +115,13 @@ class RadioSelection:
 def _config_for_result(
     rigs: Mapping[str, RigConfig], result: RadioDiscoveryResult
 ) -> RigConfig | None:
-    """The shipped profile for a discovered radio, or None without one."""
+    """The shipped profile for a discovered radio, or None without one.
+
+    Never an experimental one: only its name selects it (MOR-7003).
+    """
     for key in (result.model, result.profile_id):
-        if key and (matched := match_rig(rigs, key)) is not None:
+        matched = match_rig(rigs, key) if key else None
+        if matched is not None and not matched.experimental:
             return matched
     return None
 
