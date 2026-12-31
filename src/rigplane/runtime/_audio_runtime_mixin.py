@@ -112,14 +112,15 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def stop_rx(self) -> None:
         """Stop receiving audio from the radio (codec-neutral)."""
         self._opus_rx_user_callback = None
-        if self._audio_stream is not None:
-            await self._audio_stream.stop_rx()
-        # The RX loop was the only reader of this queue. Incoming data
-        # packets are RX audio; discard them so an idle stream cannot fill
-        # the queue. Pings and retransmits are still handled.
+        # Close the queue before awaiting the RX reader: the stream turns
+        # IDLE first, so a concurrent start_rx in the await window would
+        # otherwise inherit the discard flag set by this stale stop.
         audio_transport = getattr(self, "_audio_transport", None)
         if audio_transport is not None:
             audio_transport._discard_data_packets = True
+            audio_transport.discard_pending_audio()
+        if self._audio_stream is not None:
+            await self._audio_stream.stop_rx()
 
     async def start_tx(self) -> None:
         """Open the TX path, resolving format from the negotiated contract.
