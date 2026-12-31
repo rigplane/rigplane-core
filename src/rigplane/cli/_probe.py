@@ -349,7 +349,8 @@ async def _declared_reply(
                 raw: bytes = await reader.readuntil(b"\xfd")
                 recovered = codec.feed(raw)
                 if recovered:
-                    raw = recovered[-1]
+                    # A cut frame may leave one FE before the next preamble.
+                    raw = b"\xfe\xfe" + recovered[-1].lstrip(b"\xfe")
                 elif b"\xfc" in raw:
                     continue  # a transmission aborted by a collision
                 else:
