@@ -914,6 +914,14 @@ def _serialize_cw_text(profile: "RadioProfile", radio: object) -> dict[str, obje
     }
 
 
+def _serialize_vfo_readback(profile: "RadioProfile", radio: object) -> str:
+    effective: str = profile.vfo_readback_for_transport(control_transport_of(radio))
+    # Keep the existing presentation for absolute frequency-only links.
+    if effective == "absolute" and profile.vfo_readback == "none":
+        return "none"
+    return effective
+
+
 def _serialize_filter_config(profile: "RadioProfile") -> dict[str, dict[str, object]]:
     config = profile.filter_config or {}
     result: dict[str, dict[str, object]] = {}
@@ -3388,29 +3396,38 @@ class WebServer:
                     default=getattr(default_receiver, attr),
                     legacy_key=f"{receiver_key}.{attr}",
                 )
-            for slot_name, slot, default_slot in (
-                ("A", receiver.vfo_a, default_receiver.vfo_a),
-                ("B", receiver.vfo_b, default_receiver.vfo_b),
-            ):
-                slot_key = f"{receiver_key}.vfo_{slot_name.lower()}"
+            if receiver.active_slot is None:
                 for attr, name in _LEGACY_VFO_SLOT_FIELDS:
                     append_if_changed(
-                        path=FieldPath.vfo_slot(
-                            receiver_id,
-                            slot_name,
-                            "freq_mode",
-                            name,
-                        ),
-                        value=getattr(slot, attr),
-                        default=getattr(default_slot, attr),
-                        legacy_key=f"{slot_key}.{attr}",
+                        path=FieldPath.unselected(receiver_id, "freq_mode", name),
+                        value=getattr(receiver.unselected_vfo, attr),
+                        default=getattr(default_receiver.unselected_vfo, attr),
+                        legacy_key=f"{receiver_key}.unselected_vfo.{attr}",
                     )
-            append_if_changed(
-                path=FieldPath.active_slot(receiver_id),
-                value=receiver.active_slot,
-                default=default_receiver.active_slot,
-                legacy_key=f"{receiver_key}.active_slot",
-            )
+            else:
+                for slot_name, slot, default_slot in (
+                    ("A", receiver.vfo_a, default_receiver.vfo_a),
+                    ("B", receiver.vfo_b, default_receiver.vfo_b),
+                ):
+                    slot_key = f"{receiver_key}.vfo_{slot_name.lower()}"
+                    for attr, name in _LEGACY_VFO_SLOT_FIELDS:
+                        append_if_changed(
+                            path=FieldPath.vfo_slot(
+                                receiver_id,
+                                slot_name,
+                                "freq_mode",
+                                name,
+                            ),
+                            value=getattr(slot, attr),
+                            default=getattr(default_slot, attr),
+                            legacy_key=f"{slot_key}.{attr}",
+                        )
+                append_if_changed(
+                    path=FieldPath.active_slot(receiver_id),
+                    value=receiver.active_slot,
+                    default=default_receiver.active_slot,
+                    legacy_key=f"{receiver_key}.active_slot",
+                )
             for attr, name, max_age in _LEGACY_RECEIVER_METER_FIELDS:
                 append_if_changed(
                     path=FieldPath.receiver(receiver_id, "meters", name),
@@ -3932,6 +3949,10 @@ class WebServer:
             and isinstance(self._radio_poller, RadioPoller)
         ):
             self._radio_poller.reset_vfo_session()
+        elif name == "state_store_changed" and isinstance(
+            self._radio_poller, RadioPoller
+        ):
+            self._radio_poller.refresh_relative_tx_target(data.get("paths", []))
         self.broadcast_event(name, data)
         self._broadcast_state_update()
         if name == "connection_state":
@@ -5111,12 +5132,7 @@ class WebServer:
                     "filterWidthMax": profile.filter_width_max,
                     "filterConfig": _serialize_filter_config(profile),
                     "vfoScheme": profile.vfo_scheme,
-                    # MOR-5463: the published readback stays the profile-level
-                    # value; per-transport 0x25 semantics are resolved
-                    # server-side against the live backend, and the slot /
-                    # unselected leaves in the state payload carry the
-                    # transport's own meaning.
-                    "vfoReadback": profile.vfo_readback,
+                    "vfoReadback": _serialize_vfo_readback(profile, self._radio),
                     "hasLan": profile.has_lan,
                     "attValues": (
                         list(profile.att_values) if profile.att_values else None
@@ -6069,8 +6085,7 @@ class WebServer:
                     "cwText": _serialize_cw_text(profile, self._radio),
                     **_serialize_memory(profile),
                     "vfoScheme": profile.vfo_scheme,
-                    # MOR-5463: profile-level value, as above.
-                    "vfoReadback": profile.vfo_readback,
+                    "vfoReadback": _serialize_vfo_readback(profile, self._radio),
                     "freqRanges": freq_ranges,
                     **(
                         {"ctcssTones": list(profile.ctcss_tones_centihz)}

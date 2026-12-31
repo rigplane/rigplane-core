@@ -275,6 +275,31 @@ describe('fixed-slot frequency entry overlay', () => {
     });
   }
 
+  it('writes the unselected role without selecting a letter', () => {
+    const base = directState(true);
+    h.state = {
+      ...base,
+      main: { ...base.main!, activeSlot: null, unselectedVfo: slot(7_074_000) },
+      fieldStatus: {
+        ...base.fieldStatus,
+        'main.unselectedVfo.freqHz': base.fieldStatus!['main.vfoB.freqHz'],
+      },
+    } as ServerState;
+    h.caps = { ...directCaps(true), vfoReadback: 'selected_unselected' };
+    render({ vfoAppearance: 'standard' });
+    const trigger = q<HTMLElement>('[data-vfo-slot="unselected"] [data-vfo-freq]')!;
+    expect(trigger.getAttribute('aria-label')).toBe('Set frequency — Unselected VFO');
+    trigger.querySelector<HTMLElement>('.freq')!.click();
+    flushSync();
+    expect(q<HTMLElement>('[role="dialog"]')?.textContent).toContain('MAIN unselected VFO');
+    typeFrequency('7.075');
+    btn('entry-set')!.click();
+    expect(setDirectFreqCalls()).toEqual([['set_vfo_freq', {
+      freq: 7_075_000, receiver: 0, slot: 'unselected', expected_active_slot: 'selected', provider_generation: 1,
+    }]]);
+    expect(vi.mocked(sendCommand).mock.calls.some(([name]) => name === 'set_vfo')).toBe(false);
+  });
+
   it('opens from inactive B separator and dispatches B without selecting it', () => {
     h.state = directState(true); h.caps = directCaps(true);
     render({ vfoAppearance: 'standard' });

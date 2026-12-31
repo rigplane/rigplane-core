@@ -1486,6 +1486,7 @@ def command_intent_from_request(
     power_max_watts: int | float | None = None,
     power_min_watts: int | float | None = None,
     power_write_quantum: PowerWriteQuantum | None = None,
+    publish_vfo_slot: bool = True,
 ) -> CommandIntent:
     """Normalize a production command request into a backend-neutral intent."""
 
@@ -1577,7 +1578,10 @@ def command_intent_from_request(
         raw_vfo = normalized.get("vfo", "A")
         receiver_count = _receiver_count_value(normalized)
         active_slot = _active_slot_value(raw_vfo, receiver_count=receiver_count)
-        if active_slot is not None:
+        # A selection command is not a slot observation on a relative link.
+        if not publish_vfo_slot:
+            normalized.pop("active_slot", None)
+        elif active_slot is not None:
             normalized["active_slot"] = active_slot
         active = _active_receiver_value(raw_vfo, receiver_count=receiver_count)
         if active is not None:
@@ -1672,10 +1676,10 @@ _SET_FUNC_TOGGLE_FIELDS = {"TONE": "repeater_tone", "TSQL": "repeater_tsql"}
 def _command_target(name: str, params: Mapping[str, Any]) -> FieldPath | None:
     receiver = str(_int_param(params.get("receiver", 0), "receiver"))
     if name == "set_vfo_freq":
-        if params.get("slot") not in ("A", "B") or params.get(
-            "expected_active_slot"
-        ) not in ("A", "B"):
-            raise ValueError("direct VFO frequency requires explicit A/B identity")
+        expected = params.get("expected_active_slot")
+        slots = ("selected", "unselected") if expected == "selected" else ("A", "B")
+        if params.get("slot") not in slots or expected not in ("A", "B", "selected"):
+            raise ValueError("direct VFO frequency requires a matching slot or role")
         factory = (
             FieldPath.active
             if params["slot"] == params["expected_active_slot"]

@@ -37,6 +37,7 @@ from rigplane.commands import (
 )
 from rigplane.commands._frame import decode_wire_tuple
 from rigplane.core.radio_protocol import RelativeVfoState
+from rigplane.core.radio_state import VfoSlotState
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.commands import (
@@ -393,6 +394,20 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._last_vfo = None
         self._selection_known_since = None
         self._absolute_vfo_slot = None
+        if self._profile.vfo_readback_for_transport(control_transport_of(self)) == (
+            "selected_unselected"
+        ):
+            self._clear_relative_vfo_cache()
+
+    def _clear_relative_vfo_cache(self) -> None:
+        """Neither role can replay a reading from before a selection or reconnect."""
+        self._state_cache.invalidate_freq()
+        self._state_cache.invalidate_mode()
+        self._state_cache.invalidate_data_mode()
+        main = self._radio_state.main
+        main.active_slot = None
+        main.selected_vfo = VfoSlotState()
+        main.unselected_vfo = VfoSlotState()
 
     def _sub_direct_route(self, receiver: int, *command_names: str) -> bool:
         """Whether profile data address SUB directly via the 0x25/0x26 selector.
@@ -1395,22 +1410,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 f"for receiver_count={count}"
             )
 
-    async def get_vfo_slot(self, receiver: int = 0) -> str:
-        """Return the active VFO slot (``"A"`` or ``"B"``) for ``receiver``.
-
-        Reads cached :attr:`ReceiverState.active_slot` (poller-populated).
-        Single-RX rigs only accept ``receiver == 0``; out-of-range indices
-        raise :class:`ValueError`.
-        """
+    async def get_vfo_slot(self, receiver: int = 0) -> str | None:
+        """Relative readback identifies the selected VFO only by its role."""
         self._check_vfo_slot_receiver(receiver, operation="get_vfo_slot")
-        if self.receiver_count > 1:
-            rx_state = (
-                self._radio_state.sub if receiver == 1 else self._radio_state.main
-            )
-        else:
-            rx_state = self._radio_state.main
-        slot = getattr(rx_state, "active_slot", "A")
-        return "B" if str(slot).upper() == "B" else "A"
+        return self._radio_state.receiver(_receiver_name(receiver)).active_slot
 
     async def set_vfo_slot(self, slot: str, receiver: int = 0) -> None:
         """Make ``slot`` (``"A"`` or ``"B"``) the active VFO on ``receiver``.
@@ -1466,14 +1469,21 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     raise CommandError(f"Radio rejected VFO slot {norm_slot}")
             else:
                 await self._send_civ_raw(civ, wait_response=False)
-            rx_state = (
-                self._radio_state.sub
-                if (receiver == 1 and self.receiver_count > 1)
-                else self._radio_state.main
-            )
-            rx_state.active_slot = norm_slot
-            if civ_epoch == self._civ_epoch:
-                self._note_vfo_slot_selected(response)
+            if civ_epoch != self._civ_epoch:
+                return
+            if self._profile.vfo_readback_for_transport(control_transport_of(self)) == (
+                "selected_unselected"
+            ):
+                self._clear_relative_vfo_cache()
+                self._civ_runtime._notify_state_store_changed(
+                    self._state_store.reset_relative_vfo_retention(
+                        generation=self._state_store.provider_generation
+                    )
+                )
+            else:
+                rx_state = self._radio_state.receiver(_receiver_name(receiver))
+                rx_state.active_slot = norm_slot
+            self._note_vfo_slot_selected(response)
             if absolute:
                 self._remember_absolute_slot(
                     norm_slot,
