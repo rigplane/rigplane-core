@@ -319,7 +319,9 @@ async def test_force_receive_does_not_repeat_for_drained_provider(
 @pytest.mark.parametrize(
     "mode", ["success", "failure", "already_isolated", "deadline", "cancel"]
 )
-async def test_force_receive_awaits_isolation_and_maps_failure(mode: str) -> None:
+async def test_force_receive_awaits_isolation_and_maps_failure(
+    virtual_clock: VirtualClock, mode: str
+) -> None:
     actuator = FakeActuator()
     on_started, on_release = asyncio.Event(), asyncio.Event()
     isolation_started, isolated = asyncio.Event(), asyncio.Event()
@@ -341,32 +343,41 @@ async def test_force_receive_awaits_isolation_and_maps_failure(mode: str) -> Non
         on_started, on_release, resist_cancellation=True
     )
     actuator.actions[ActuationOperation.FORCE_RECEIVE] = force_receive
-    lane = ManagedTxEffectLane(actuator, poison_generation=isolate)
-    on = asyncio.create_task(settle(lane, effect(attempt="on"), 0.01))
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock, poison_generation=isolate)
+    # Virtual deadlines (MOR-6973): on the real clock a loop late by more than
+    # the key's 10 ms expired it before dispatch, so it never started.
+    on = asyncio.create_task(
+        lane.settle(effect(attempt="on"), deadline_monotonic=virtual_clock() + 0.01)
+    )
     force = None
     try:
-        await asyncio.wait_for(on_started.wait(), 0.2)
+        await virtual_clock.elapse(0)
+        assert on_started.is_set()
+        await virtual_clock.elapse(0.01)
         assert (await on).result is ActuationResult.UNCERTAIN
-        await asyncio.wait_for(isolation_started.wait(), 0.2)
+        assert isolation_started.is_set()
         if mode == "already_isolated":
             on_release.set()
             isolated.set()
             assert lane._isolation is not None
-            await asyncio.wait_for(asyncio.shield(lane._isolation[1]), 0.2)
+            await virtual_clock.elapse(0)
+            assert lane._isolation[1].done()
+        budget = 0.01 if mode == "deadline" else 1
         force = asyncio.create_task(
-            settle(
-                lane,
+            lane.settle(
                 effect(ActuationOperation.FORCE_RECEIVE, attempt="off"),
-                0.01 if mode == "deadline" else 1,
+                deadline_monotonic=virtual_clock() + budget,
             )
         )
-        await asyncio.wait_for(isolation_started.wait(), 0.2)
+        await virtual_clock.elapse(0)
         if mode == "success":
-            await asyncio.wait_for(off_started.wait(), 0.2)
+            assert off_started.is_set()
             assert not force.done()
             on_release.set()
             isolated.set()
-        forced = await asyncio.wait_for(force, 0.2)
+        await virtual_clock.elapse(budget if mode == "deadline" else 0)
+        assert force.done()
+        forced = force.result()
         assert forced.result is (
             ActuationResult.ACCEPTED
             if mode in ("success", "already_isolated")
@@ -383,13 +394,12 @@ async def test_force_receive_awaits_isolation_and_maps_failure(mode: str) -> Non
         isolated.set()
         if mode in ("success", "already_isolated"):
             retry = effect(ActuationOperation.FORCE_RECEIVE, epoch=4, attempt="retry")
-            assert (await settle(lane, retry)).result is ActuationResult.ACCEPTED
+            settled = await lane.settle(retry, deadline_monotonic=virtual_clock() + 1)
+            assert settled.result is ActuationResult.ACCEPTED
     finally:
         isolated.set()
         on_release.set()
-        await asyncio.wait_for(
-            asyncio.gather(on, *(() if force is None else (force,))), 1
-        )
+        await asyncio.gather(on, *(() if force is None else (force,)))
 
 
 @pytest.mark.asyncio
