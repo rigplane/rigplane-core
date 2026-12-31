@@ -111,8 +111,8 @@ the cumulative dry and trim counts.
 Every TX-to-radio stream (usb_driver, duplex TX leg) passes
 `playout="immediate"` / `tx_playout="immediate"` explicitly and keeps the
 free-running 1 s ring with next-callback promptness; on those streams
-`fill_target_ms` reads `0.0`, `playback_read_ratio` stays `1.0` and
-`refill_events` stays `0`.
+`fill_target_ms` reads `0.0`, `playback_read_ratio` stays `1.0`,
+`refill_events` stays `0` and `callback_silence_audio_ms` reads `null`.
 
 | Field | Unit | Meaning | Not the same as |
 |------|------|---------|-----------------|
@@ -130,6 +130,7 @@ free-running 1 s ring with next-callback promptness; on those streams
 | `callback_output_audio_ms` | milliseconds | Total output duration the callback filled, including silence on underrun | Audio duration consumed from the queue |
 | `callback_underrun_events` | events | Dry-ring stalls: each time a primed fill-target playback ring runs dry the stream counts one underrun and goes silent until the fill target is refilled; a free-running TX stream counts one per starved callback block (MOR-4013) | Bridge queue overflow |
 | `callback_underrun_audio_ms` | milliseconds | Total input shortfall covered by silence at those dry points | Queue drops on producer overflow |
+| `callback_silence_audio_ms` | milliseconds or `null` | Total zero-filled output the adaptive playback callback played after playback had started (the starved block and each refill block; initial priming excluded) — `null` on `immediate` streams, which do not measure it | Input shortfall at the dry point (`callback_underrun_audio_ms`) |
 | `refill_events` | events | Times fill-target playback entered refill after a dry stall (0 on free-running TX streams, MOR-4013) | Per-callback silence padding |
 | `playback_read_ratio` | ratio | Current drift-compensated read rate of a fill-target stream (1.0 = exact copy, clamped to ±200 ppm) | Producer write rate |
 | `fill_target_ms` | milliseconds | Buffered audio required to start or resume playback (300.0 on default adaptive streams, 0.0 on `immediate` TX streams) | Hard enqueue cap |
