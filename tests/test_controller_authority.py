@@ -100,6 +100,66 @@ async def test_only_primary_renews_and_duplicate_primary_is_refused() -> None:
 
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize("mode", ["local", "remote"])
+async def test_a_vanished_client_is_ended_at_its_deadline(
+    virtual_clock: VirtualClock, mode: str
+) -> None:
+    # The key it held stays on the air until then (MOR-6997). Nobody asks the
+    # authority anything meanwhile: only its own watchdog can end the client.
+    released: list[float] = []
+
+    async def release(*_: object) -> None:
+        released.append(virtual_clock.now)
+
+    authority = ControllerAuthority(
+        ready=lambda: True,
+        cleanup=release,
+        clock=virtual_clock,
+        release_session=release,
+    )
+    await authority.set_mode(mode)
+    start = virtual_clock.now
+    key = authority.acquire("pro")["controller_key"]
+    primary = authority.attach(key, "primary", "native")
+    await virtual_clock.elapse(0.1)
+    authority.heartbeat(primary)
+    await virtual_clock.elapse(3)
+    authority.heartbeat(primary)  # moves the deadline to 9.1 s
+    await virtual_clock.elapse(5.9)
+    assert released == []
+    await virtual_clock.elapse(0.2)
+    assert [round(at - start, 3) for at in released] == [9.1]
+
+
+@pytest.mark.timeout(5)
+async def test_each_vanished_session_is_ended_at_its_own_deadline(
+    virtual_clock: VirtualClock,
+) -> None:
+    released: list[float] = []
+
+    async def release(*_: object) -> None:
+        released.append(virtual_clock.now)
+
+    authority = ControllerAuthority(
+        ready=lambda: True,
+        cleanup=release,
+        clock=virtual_clock,
+        release_session=release,
+    )
+    start = virtual_clock.now
+    tickets = [
+        authority.attach(authority.acquire("pro")["controller_key"], "primary", name)
+        for name in ("a", "b")
+    ]
+    await virtual_clock.elapse(0.1)
+    authority.heartbeat(tickets[0])
+    await virtual_clock.elapse(0.8)
+    authority.heartbeat(tickets[1])
+    await virtual_clock.elapse(8)
+    assert [round(at - start, 3) for at in released] == [6.1, 6.9]
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("mode", ["local", "remote"])
 async def test_heartbeat_trace_records_only_handled_beats_and_survives_expiry(
     virtual_clock: VirtualClock, mode: str
 ) -> None:
