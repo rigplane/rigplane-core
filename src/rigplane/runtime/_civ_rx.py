@@ -2769,6 +2769,17 @@ class CivRuntime:
             and frame.sub == 0x00
             and frame.data not in (b"\x00", b"\x01")
         )
+        if (
+            write_echo
+            and frame.command == 0x1C
+            and frame.sub == 0x00
+            and frame.data == b"\x00"
+        ):
+            # MOR-7035: the echo of a PTT-off says that the OFF arrived, not
+            # that the radio obeyed. TX stands until the radio's own answer,
+            # as on a radio that confirms with FB. The echo of an ON stays:
+            # it may set TX at once.
+            observations = ()
         qualifies_liveness = (
             not malformed_ptt
             and decoded
