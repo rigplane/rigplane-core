@@ -21,16 +21,18 @@ Rows:
    ends in receive, and a new press works afterwards;
 2. the same cut, and the first OFF after the return is lost too: OFF is
    sent again until the radio reads receive;
-3. the same cut with ``ptt_on_session_loss="release"``: nothing keys
-   after the return;
+3. the same cut with ``ptt_on_session_loss="release"``, held until the
+   simulator drops the session and releases its own key with no OFF on
+   the wire: nothing keys after the return;
 4. only the audio port cut while keyed, control and CI-V alive: the
-   user's OFF still reaches the radio within 1 s, and after the audio
-   link returns no PTT ON is written;
+   user's OFF goes out only once the outage is observable and still
+   reaches the radio within 1 s, and the return is proven by an audio
+   frame produced after the silence ended, so no PTT ON is written;
 5. the echo of our own OFF arrives but the radio stays keyed (MOR-7035,
    pin: ``test_civ_write_echo_lan.py`` echo-stays-keyed): 5a pins the echo
    moment itself (strict xfail); 5 the rest once a real read arrived (no
    clean receive while keyed); 5b the next OFF lands; 5c the TOT sends OFF
-   (5b and 5c strict xfail, MOR-7023 parked).
+   at the original deadline (5b and 5c strict xfail, MOR-7023 parked).
 6. USB serial: the device stops answering and then disappears while
    keyed, then returns — same assertions as row 1.
 
@@ -107,6 +109,7 @@ from test_tx_under_fault_matrix import (  # noqa: E402
     _tear_down_stack,
     _wait_ptt,
     _wait_ptt_observed,
+    _wait_recovered,
     _wait_released,
     _WsKeyClient,
 )
@@ -126,15 +129,45 @@ _AUDIO_CUT_S = 3.0
 # well inside its first half.
 _KEPT_KEY_TOT_S = 8.0
 
+# How long the held session survives the cut in row 3: seconds, not the
+# recorded ~85 s hold, so the row waits out the simulator's own session
+# drop instead of restoring the link early.
+_ROW3_SESSION_HOLD_S = 5.0
+
+# Quiet window proving the row-4 outage is really observable: about 25
+# missed bursts at the recorded 20 ms RX cadence.
+_AUDIO_OUTAGE_QUIET_S = 0.5
+
+# How late the row-5c automatic OFF may land past the key-plus-TOT
+# deadline on a loaded CI host (loop-timer slop plus one slow poll
+# round, the file's usual +2.0 margin style); past it the row fails.
+_KEPT_KEY_DEADLINE_TOL_S = 2.0
+
+
+class _PinnedDefect(AssertionError):
+    """The one intended failure of each strict-xfail row (5a, 5b, 5c).
+
+    Raised only at the single assertion that pins the defect; every
+    other assert in those rows stays a plain ``AssertionError`` (direct
+    or via the matrix ``_wait_*`` helpers), so a broken set-up fails
+    the run as a real failure instead of counting as the expected one.
+    """
+
 
 async def _stand_up_g7250_lan_stack(
-    tmp_path: Path, *, loss: str, tot_seconds: float = _LINK_FAULT_TOT_S
+    tmp_path: Path,
+    *,
+    loss: str,
+    tot_seconds: float = _LINK_FAULT_TOT_S,
+    keepalive_hold_s: float = DEFAULT_KEEPALIVE_HOLD_S,
 ) -> _Stack:
     """The production LAN stack over the G7250 wfview-mode simulator.
 
     Same shape as the matrix ``_stand_up_stack`` but for the G7250: the
     client is built for model G7250 and the simulator carries the
     recorded wfview knobs, each commented with the fact it stands for.
+    ``keepalive_hold_s`` shortens the recorded dead-session hold for a
+    row that waits out the expiry (row 3); every other row keeps it.
     """
     config_path = tmp_path / "managed-tx.json"
     ManagedTxTotConfigStore(config_path).set_timeout_seconds(tot_seconds)
@@ -164,8 +197,9 @@ async def _stand_up_g7250_lan_stack(
         # The wfview audio port exists so row 4 can cut it.
         enable_audio=True,
         # The recorded dead-session hold (~85 s, MOR-5288), not the
-        # 2.0 s test instrument: no row tests the hold itself.
-        keepalive_hold_s=DEFAULT_KEEPALIVE_HOLD_S,
+        # 2.0 s test instrument; row 3 shortens it to wait out the
+        # expiry without testing the hold itself.
+        keepalive_hold_s=keepalive_hold_s,
     )
     # Recorded 19 00 answer (MOR-4436), as in the G7250 LAN journey.
     sim.model_id = b"\xa0"
@@ -518,17 +552,22 @@ async def test_lan_cut_with_release_keys_nothing_after_return(
 ) -> None:
     """Row 3: the same cut with ``ptt_on_session_loss="release"``.
 
-    Nothing keys after the return: the simulator ends in receive and no
-    PTT ON is written once the link is back.
+    The cut stays up until the simulator drops the held session itself
+    and releases its own key with no OFF on the wire; after the return
+    nothing keys again: no PTT ON is written and the simulator stays in
+    receive.
     """
     cell_id = f"g7250-lan-release-{lane}"
-    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="release")
+    stack = await _stand_up_g7250_lan_stack(
+        tmp_path, loss="release", keepalive_hold_s=_ROW3_SESSION_HOLD_S
+    )
     sim = stack.sim
     client = await _connect_lane(stack, lane)
     try:
         await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
         await _key_lane(cell_id, client)
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        old_token = sim.token
         writes = len(sim.ptt_set_writes)
 
         sim.fault_plan = _cut_everything()
@@ -539,14 +578,34 @@ async def test_lan_cut_with_release_keys_nothing_after_return(
         )
         await _refuse_new_key(cell_id, stack, lane)
 
+        # The cut stays up: the simulator drops the held session on its
+        # own and releases its key with no OFF on the wire
+        # (``wire_set=False`` at the session end). A wire OFF here would
+        # mean Core reached a radio it should already have lost.
+        await await_until(
+            lambda: sim.last_release_reason == "keepalive_timeout",
+            timeout=_ROW3_SESSION_HOLD_S + _ONE_RECOVERY_ROUND_S,
+            description="simulator to drop the held session",
+        )
+        assert not sim.ptt_on, f"{cell_id}: the radio still holds TX"
+        assert len(sim.ptt_set_writes) == writes, (
+            f"{cell_id}: a wire OFF reached the radio before the return: "
+            f"{sim.ptt_set_writes[writes:]}"
+        )
+
         sim.fault_plan = None
-        await _wait_ptt(sim, False, _ONE_RECOVERY_ROUND_S + _LEASE_BUDGET_S)
+        await _wait_recovered(
+            sim,
+            stack.radio,
+            old_token,
+            _RECONNECT_MAX_DELAY_S + _ONE_RECOVERY_ROUND_S,
+        )
+        await _wait_released(stack.composition)
         await asyncio.sleep(_SETTLE_S)
         after = [on for _at, on in sim.ptt_set_writes[writes:]]
         assert not any(after), f"{cell_id}: the radio keyed after the return: {after}"
         assert not sim.ptt_on
-        await _wait_released(stack.composition)
-        print(f"[{cell_id}] nothing keyed after the return")
+        print(f"[{cell_id}] session dropped unkeyed, nothing keyed after return")
     finally:
         with contextlib.suppress(Exception):
             await client.close()
@@ -564,12 +623,14 @@ async def test_lan_audio_only_cut_keeps_unkey_fast(lane: str, tmp_path: Path) ->
     """Row 4: only the audio port is cut while keyed.
 
     Control and CI-V stay alive, so the user's OFF still reaches the
-    radio within 1 s. The RX stream proves the audio port was live
-    before the cut and is back afterwards; no PTT ON is written after
-    the return. (The stall of the RX stream itself is the silence
-    seam's own contract, pinned by its simulator tests — this row pins
-    the product behaviour: the PTT path does not depend on the audio
-    port.)
+    radio within 1 s — but it goes out only once the outage is really
+    observable (no RX frame for a quiet window), so the row cannot pass
+    on an OFF that beat the silence. The return is proven by an audio
+    frame produced after the silence ended, not by queued pre-cut
+    audio; no PTT ON is written after the return. (The stall of the RX
+    stream itself is the silence seam's own contract, pinned by its
+    simulator tests — this row pins the product behaviour: the PTT path
+    does not depend on the audio port.)
     """
     cell_id = f"g7250-lan-audio-cut-{lane}"
     stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
@@ -602,16 +663,42 @@ async def test_lan_audio_only_cut_keeps_unkey_fast(lane: str, tmp_path: Path) ->
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
         writes = len(sim.ptt_set_writes)
 
-        sim.audio_port_silence(at=0.05, for_seconds=_AUDIO_CUT_S)
+        sim.audio_port_silence(at=0.0, for_seconds=_AUDIO_CUT_S)
+        # The outage counts only once it is observable: no RX frame for
+        # a full quiet window. An OFF sent before this point could beat
+        # the silence and pass the row without any dead air.
+        quiet = {"frames": _drain(), "since": time.monotonic()}
+
+        def _outage_observable() -> bool:
+            seen = _drain()
+            now = time.monotonic()
+            if seen != quiet["frames"]:
+                quiet["frames"] = seen
+                quiet["since"] = now
+                return False
+            return now - quiet["since"] >= _AUDIO_OUTAGE_QUIET_S
+
+        await await_until(
+            _outage_observable,
+            timeout=2.0,  # the quiet window must fit inside the 3 s silence
+            description="RX audio outage observable at the client",
+        )
         started = time.monotonic()
         await _unkey_lane(cell_id, client)
         await _wait_ptt(sim, False, 1.0)
         off_latency = time.monotonic() - started
+        # The return counts only on a frame produced after the silence
+        # ended: the counter moves only for packets actually sent
+        # (nothing is sent while the port is silent), so anything past
+        # the floor is post-outage, and the drain proves it reached the
+        # client instead of sitting queued from before the cut.
         before = _drain()
+        sent_floor = sim.audio_rx_frames_sent
         await await_until(
-            lambda: _drain() > before,
+            lambda: sim.audio_rx_frames_sent > sent_floor
+            and _drain() > before,
             timeout=10.0,
-            description="RX audio resumes after the audio link returns",
+            description="RX audio produced after the silence ended",
         )
         after = [on for _at, on in sim.ptt_set_writes[writes:]]
         assert after and not any(after), (
@@ -724,7 +811,7 @@ class _EchoMomentWatch:
 
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=_PinnedDefect,
     reason="MOR-7035: the echo of our own OFF is shown as the radio's state",
 )
 @pytest.mark.realtime(reason="real UDP simulator, real poll and retry timing")
@@ -738,7 +825,9 @@ async def test_lan_echoed_off_momentarily_published_as_receive(
     store still comes from ``write_echo``, the page document says receive
     (``_is_clean_receive``). The assertion is the MOR-7035 defect, so it
     fails until the fix; a missing echo is a ``RuntimeError`` instead, so
-    a broken harness can never count as the expected failure.
+    a broken harness can never count as the expected failure. Only that
+    defect raises ``_PinnedDefect`` (the marker's ``raises``); every
+    earlier assert fails the run.
     """
     cell_id = f"g7250-lan-echo-{lane}"
     stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
@@ -786,8 +875,9 @@ async def test_lan_echoed_off_momentarily_published_as_receive(
                 if _is_clean_receive(document)
             ]
             if clean:
-                assert not _is_clean_receive(clean[0]), (
-                    f"{cell_id}: echo of our own OFF published as receive: {clean[0]}"
+                raise _PinnedDefect(
+                    f"{cell_id}: echo of our own OFF published as receive: "
+                    f"{clean[0]}"
                 )
             print(f"[{cell_id}] echo moment no longer published as receive")
         finally:
@@ -907,7 +997,7 @@ _MOR_7023_PARKED = (
 )
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_MOR_7023_PARKED)
+@pytest.mark.xfail(strict=True, raises=_PinnedDefect, reason=_MOR_7023_PARKED)
 @pytest.mark.realtime(reason="real UDP simulator, real poll and verdict timing")
 @pytest.mark.parametrize("lane", ["ws", "rigctld"])
 async def test_lan_second_off_reaches_a_radio_that_stayed_keyed(
@@ -941,8 +1031,13 @@ async def test_lan_second_off_reaches_a_radio_that_stayed_keyed(
             sim.ignored_civ_commands.discard((0x1C, 0x00))
         assert sim.ptt_on
 
-        await _unkey_lane(f"{cell_id}-second", client)
-        await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+        try:
+            await _unkey_lane(f"{cell_id}-second", client)
+            await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+        except AssertionError as exc:
+            raise _PinnedDefect(
+                f"{cell_id}: the second OFF did not unkey the kept radio"
+            ) from exc
     finally:
         with contextlib.suppress(Exception):
             await client.close()
@@ -951,7 +1046,7 @@ async def test_lan_second_off_reaches_a_radio_that_stayed_keyed(
 
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=_PinnedDefect,
     reason=_MOR_7023_PARKED,
 )
 @pytest.mark.realtime(reason="real UDP simulator, real time limit")
@@ -959,7 +1054,9 @@ async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) ->
     """Row 5c: nobody presses anything after an echoed OFF left the radio keyed.
 
     The time limit of that key keeps running until receive is read back and
-    sends OFF at its original deadline (MOR-7023).
+    sends OFF at its original deadline (MOR-7023). The first OFF on the
+    wire must land no later than that deadline plus
+    ``_KEPT_KEY_DEADLINE_TOL_S``.
     """
     cell_id = "g7250-lan-kept-tot"
     stack = await _stand_up_g7250_lan_stack(
@@ -972,6 +1069,7 @@ async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) ->
         await _key_lane(cell_id, client)
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
         keyed_at = time.monotonic()
+        writes = len(sim.ptt_set_writes)
         sim.ignored_civ_commands.add((0x1C, 0x00))
         try:
             await _unkey_lane(cell_id, client)
@@ -986,7 +1084,21 @@ async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) ->
         assert record is not None
         assert record.verdict is ReleaseVerdict.STILL_TRANSMITTING, record
         assert sim.ptt_on, f"{cell_id}: the radio left transmit before the limit"
-        await _wait_ptt(sim, False, _KEPT_KEY_TOT_S / 2 + _LEASE_BUDGET_S)
+        try:
+            await _wait_ptt(sim, False, _KEPT_KEY_TOT_S / 2 + _LEASE_BUDGET_S)
+        except AssertionError as exc:
+            raise _PinnedDefect(
+                f"{cell_id}: the time limit never unkeyed the kept radio"
+            ) from exc
+        offs = [(at, on) for at, on in sim.ptt_set_writes[writes:] if not on]
+        assert offs, f"{cell_id}: no OFF reached the wire after the return"
+        deadline = keyed_at + _KEPT_KEY_TOT_S
+        assert offs[0][0] <= deadline + _KEPT_KEY_DEADLINE_TOL_S, (
+            f"{cell_id}: the automatic OFF missed its deadline "
+            f"(off at +{offs[0][0] - keyed_at:.2f}s, "
+            f"deadline +{_KEPT_KEY_TOT_S:.1f}s "
+            f"+{_KEPT_KEY_DEADLINE_TOL_S:.1f}s)"
+        )
     finally:
         with contextlib.suppress(Exception):
             await client.close()
