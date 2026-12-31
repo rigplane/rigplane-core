@@ -195,26 +195,64 @@ def test_a_slower_path_that_also_loses_most_frames_is_followed() -> None:
     assert played.silence_ms(35) < 0.7 * 25_000
 
 
-def test_a_device_that_stood_still_goes_on_with_the_present_sound() -> None:
+def test_old_sound_after_an_outage_does_not_count_as_a_slower_path() -> None:
+    # The last frame on time is just inside the ten seconds, all others are late.
+    timeline = MediaTimeline(np, RATE, 1)
+    pcm = np.ones((FRAME, 1), np.int16)
+    queue = [item for item in _on_time(1250) if item[0] <= 10.05 or item[0] > 20.03]
+    burst = [(20.04 + n * 0.001, 970 + n) for n in range(9)]
+    queue = sorted(queue + burst)
+    for block in range(1250):
+        now = block * 0.02
+        while queue and queue[0][0] <= now:
+            at, index = queue.pop(0)
+            timeline.write(at, MediaSpan(1, index * FRAME, FRAME), pcm)
+        timeline.read(now, FRAME)
+    assert timeline.late_samples > 0
+    assert timeline.anchors == 1
+
+
+def _device(asks_at: Iterable[float]) -> list[tuple[float, int]]:
+    """``(time, delay in ms)`` of every block with sound; -1 for a silent one."""
     timeline = MediaTimeline(np, RATE, 1)
     queue = _on_time(1000)
     heard: list[tuple[float, int]] = []
-    for block in range(1000):
-        now = block * 0.02
+    for now in asks_at:
         while queue and queue[0][0] <= now:
             at, index = queue.pop(0)
             pcm = _sound(index * FRAME, FRAME).reshape(-1, 1)
             timeline.write(at, MediaSpan(1, index * FRAME, FRAME), pcm)
-        if 8 <= now < 13:
-            continue
         out = timeline.read(now, FRAME)
-        if out is not None and out[0, 0]:
-            heard.append((now, round(now * 1000) - int(out[0, 0]) + 1))
-    before = [delay for at, delay in heard if at < 8]
-    after = [delay for at, delay in heard if at >= 13]
-    assert len(after) > 330
-    assert max(after) <= max(before) + 1
+        if out is not None:
+            mark = int(out[0, 0])
+            heard.append((now, round(now * 1000) - mark + 1 if mark else -1))
     assert timeline.anchors == 1
+    return heard
+
+
+@pytest.mark.parametrize("pause", [0.1, 0.26, 0.4, 0.52, 5.0])
+def test_a_device_that_stood_still_goes_on_with_the_present_sound(pause: float) -> None:
+    asks = [block * 0.02 for block in range(400)]
+    asks += [asks[-1] + 0.02 + pause + block * 0.02 for block in range(300)]
+    heard = _device(asks)
+    before = {delay for at, delay in heard if at < 7.9}
+    # A short pause is told from late requests within two windows.
+    after = [delay for at, delay in heard if at > 8 + pause + 2.1]
+    assert max(before) - min(before) <= 1
+    assert len(after) > 180
+    assert max(after) <= max(before) + 21
+    assert min(after) >= min(before) - 21
+    # No sound that was on time is missing after the pause.
+    assert all(delay > 0 for at, delay in heard if at > 8 + pause + 0.02)
+
+
+def test_a_device_that_asks_in_bunches_does_not_move_the_sound() -> None:
+    # Five blocks at once every 100 ms; the bunch of 8.0 s comes 150 ms late.
+    bunches = [max(0.1 * n, 8.15 * (n >= 80)) for n in range(180)]
+    heard = _device(at + n * 1e-4 for at in bunches for n in range(5))
+    delays = [delay for at, delay in heard[::5] if at < 7.95 or at > 8.18]
+    assert len(delays) > 160
+    assert max(delays) - min(delays) <= 1
 
 
 def test_a_change_of_the_block_size_does_not_steer_the_clock() -> None:
