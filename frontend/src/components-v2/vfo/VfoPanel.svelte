@@ -305,9 +305,8 @@
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <span class="vfo-freq" data-vfo-freq data-freq-tunable={!frequencyDisabled}
           data-display-state={frequencyState} class:display-unknown={displayHz === null}
-          title={linkReason}
+          title={linkReason ?? (frequencyEntryButton ? t('core.vfo.freq.entryHint') : undefined)}
           role={frequencyEntryButton ? 'button' : undefined}
-          title={frequencyEntryButton ? t('core.vfo.freq.entryHint') : undefined}
           aria-label={frequencyEntryButton ? `Set frequency — ${frequencyLabel ?? receiverLabel}` : undefined}
           tabindex={frequencyEntryButton ? 0 : undefined}
           onclickcapture={handleFrequencyClick}
