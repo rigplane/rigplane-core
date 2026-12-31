@@ -18,7 +18,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from _perf_helpers import fast_connect
+from test_managed_tx_authority import authority as managed_tx_authority
 from test_web_server import (
     _close_ws,
     _http_get,
@@ -58,11 +59,11 @@ from rigplane.runtime.managed_tx_composition import (
     install_managed_tx_composition,
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfigStore
+from rigplane.runtime.managed_tx_submission import ManagedPttReady
 from rigplane.runtime.managed_tx_state import (
+    ActuationOperation,
     ManagedTxIntentKind,
     ManagedTxOutcome,
-    ManagedTxState,
-    ManagedTxTransition,
 )
 from rigplane.testing.timing import (
     VirtualClock,
@@ -3098,11 +3099,11 @@ class _CatLimitPath:
     cat: _BufferedCatChannel
     control: _FakeChannel
     attach: str
-    tx: Any
+    tx: ManagedTxAuthority
+    lane: Any
     owner: str
     server: RigctldServer
     commands: asyncio.Event
-    admit_unkey: asyncio.Event
     reply: str = "14074000\n"
 
     async def key_cat(self) -> None:
@@ -3129,6 +3130,14 @@ class _CatLimitPath:
         assert self.control.readyState == "open"
         assert {"type": "pong"} in [json.loads(frame) for frame in self.control.sent]
 
+    @property
+    def releases(self) -> int:
+        """PTT-off commands written to the radio."""
+        return sum(
+            effect.operation is ActuationOperation.FORCE_RECEIVE
+            for effect in self.lane.effects
+        )
+
     async def assert_cat_retired(self) -> None:
         await self.clock.elapse(0)
         assert self.cat.readyState == "closed"
@@ -3136,7 +3145,7 @@ class _CatLimitPath:
 
     async def assert_cat_handed_back(self) -> None:
         await self.assert_cat_retired()
-        self.tx.owner_disconnect.assert_awaited_once_with(self.owner)
+        assert self.releases == 1
         assert self.tx.tx_holder_nowait() is None
         await self.assert_control_works()
 
@@ -3152,82 +3161,35 @@ async def cat_limit_path(
         connected=True, radio_ready=True, _controller_authority=controller
     )
     monkeypatch.setattr(web, "_radio", radio)
-    tx = Mock(spec=ManagedTxAuthority)
-    tx.tx_holder_nowait.return_value = None
-    active_key: object | None = None
+    tx, *_, lane = managed_tx_authority()
     monkeypatch.setattr(web, "_managed_tx_authority", lambda: tx)
     monkeypatch.setattr(
         web, "current_managed_tx_document", AsyncMock(return_value=None)
     )
 
-    async def disconnect(owner: str) -> ManagedTxOutcome:
-        nonlocal active_key
-        if tx.tx_holder_nowait() == owner:
-            tx.tx_holder_nowait.return_value = None
-            active_key = None
-        return ManagedTxOutcome.ACCEPTED
-
-    tx.owner_disconnect.side_effect = disconnect
-
-    async def disconnect_channel(
-        owner: str, *, if_held: Callable[[], bool]
-    ) -> ManagedTxOutcome:
-        if if_held():
-            return await tx.owner_disconnect(owner)
-        return ManagedTxOutcome.REJECTED
-
-    tx._disconnect_owner.side_effect = disconnect_channel  # noqa: SLF001
-
-    admit_unkey = asyncio.Event()
-    admit_unkey.set()
-
-    async def submit(
-        on: bool, owner: str, key: object, if_held: Callable[[], bool] | None
-    ) -> ManagedTxSubmission:
-        nonlocal active_key
-        if not on:
-            await admit_unkey.wait()
-        if not on and (
-            tx.tx_holder_nowait() != owner or (if_held is not None and not if_held())
-        ):
-            outcome = ManagedTxOutcome.REJECTED
-        else:
-            if not on or tx.tx_holder_nowait() != owner:
-                active_key = key if on else None
-            tx.tx_holder_nowait.return_value = owner if on else None
-            outcome = ManagedTxOutcome.ACCEPTED
-        transition = ManagedTxTransition(ManagedTxState(), outcome)
-
-        async def settle() -> tuple[ManagedTxTransition, None]:
-            return transition, None
-
-        return ManagedTxSubmission(transition, asyncio.create_task(settle()))
-
-    def start_submission(
-        on: bool, owner: str, **kwargs: Any
-    ) -> asyncio.Task[ManagedTxSubmission]:
-        key = object()
-        task = asyncio.create_task(submit(on, owner, key, kwargs.get("_if_held")))
-        if track := kwargs.get("_track_hold"):
-            track(lambda pending: active_key is key or (pending and not task.done()))
-        return task
-
     async def enqueue_control_key(
-        *, submission: asyncio.Task[ManagedTxSubmission], **_kwargs: Any
+        *,
+        ready: asyncio.Future[None],
+        submission: asyncio.Task[ManagedTxSubmission],
+        **_kwargs: Any,
     ) -> ManagedTxSubmission:
+        ready.set_result(None)
         return await submission
 
-    tx.start_ptt_submission.side_effect = start_submission
     monkeypatch.setattr(web, "enqueue_managed_positive_tx", enqueue_control_key)
 
     async def execute(
         cmd: RigctldCommand,
         *,
         ptt_submission: asyncio.Task[ManagedTxSubmission] | None = None,
+        ptt_ready: ManagedPttReady | None = None,
         **_kwargs: Any,
     ) -> RigctldResponse:
         if cmd.long_cmd == "set_ptt":
             assert ptt_submission is not None
+            if ptt_ready is not None:
+                ptt_ready.set_result(None)
+                ptt_ready.release_queue()
             receipt = await ptt_submission
             if receipt.outcome is ManagedTxOutcome.REJECTED:
                 return RigctldResponse(error=HamlibError.ERJCTED)
@@ -3282,10 +3244,10 @@ async def cat_limit_path(
         control,
         attach,
         tx,
+        lane,
         owner,
         server,
         asyncio.Event(),
-        admit_unkey,
     )
     path.commands.set()
 
@@ -3299,10 +3261,11 @@ async def cat_limit_path(
         cat.close()
         control.close()
         path.commands.set()
-        path.admit_unkey.set()
         await manager.close_all()
         controller.revoke()
         await controller.settle()
+        await tx.force_off()
+        await tx.close()
         monkeypatch.setattr(server, "_server", None)
         assert not server._client_tasks  # noqa: SLF001
 
@@ -3318,33 +3281,27 @@ async def test_rigctl_redundant_unkey_preserves_later_control_key(
     assert path.tx.tx_holder_nowait() is None
     path.cat.deliver("T 0\n")
     await path.clock.elapse(0)
-    assert path.cat.sent[-1] == "RPRT -9\n"
+    assert path.cat.sent[-1] == "RPRT 0\n"
+    assert path.releases == 1
 
     await path.key_control()
     path.cat.close()
     await path.assert_cat_retired()
-    path.tx.owner_disconnect.assert_not_awaited()
+    assert path.releases == 1
     assert path.tx.tx_holder_nowait() == path.owner
     await path.assert_control_works()
 
 
-async def test_rigctl_quit_waits_for_unkey_admission(
+async def test_rigctl_quit_answers_the_unkey_before_it(
     cat_limit_path: _CatLimitPath,
 ) -> None:
     path = cat_limit_path
     await path.key_cat()
-    path.admit_unkey.clear()
     path.cat.deliver("T 0\nq\n")
-    await path.clock.elapse(0)
-    assert path.cat.readyState == "open"
-    assert path.cat.sent[1:] == ["RPRT 0\n"]
-    assert path.tx.tx_holder_nowait() == path.owner
-
-    path.admit_unkey.set()
     await path.assert_cat_retired()
     assert path.cat.sent[1:] == ["RPRT 0\n", "RPRT 0\n"]
     assert path.tx.tx_holder_nowait() is None
-    path.tx.owner_disconnect.assert_not_awaited()
+    assert path.releases == 1
     await path.assert_control_works()
 
 
@@ -3380,7 +3337,7 @@ async def test_rigctl_rejects_cat_before_attach_result(
     assert [decode_rigctl_attach_result(frame) for frame in path.cat.sent] == (
         [RigctlAttachErrorV1("invalid_attach")] if queued else []
     )
-    path.tx.owner_disconnect.assert_not_awaited()
+    assert path.releases == 0
     assert path.tx.tx_holder_nowait() == path.owner
     await path.assert_control_works()
 

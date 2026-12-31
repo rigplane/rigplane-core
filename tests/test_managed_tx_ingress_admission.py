@@ -123,7 +123,8 @@ async def test_scoped_up_revokes_old_down_before_contended_lock_not_new_down(rig
     try:
         submission = track(rig, asyncio.create_task(submit_up()))
         await asyncio.wait_for(entered.wait(), 1)
-        assert not submission.done()
+        # The release does not wait for the lock.
+        await asyncio.wait_for(asyncio.shield(submission), 1)
         assert old_token not in rig.fence._cancellations
         assert foreign_token in rig.fence._cancellations
     finally:
@@ -144,9 +145,7 @@ async def test_scoped_up_revokes_old_down_before_contended_lock_not_new_down(rig
     assert [op for _, op in rig.actuator.calls] == [ActuationOperation.PTT_ON]
 
 
-async def test_off_cancel_before_execute_entry_drains_despite_repeated_cancel(
-    rig, monkeypatch
-):
+async def test_off_reaches_the_radio_although_its_caller_is_cancelled(rig, monkeypatch):
     assert await rig.managed.ptt_down("A") is ManagedTxOutcome.ACCEPTED
     entered, release, provider_started, provider_release, provider_cancelled = (
         asyncio.Event() for _ in range(5)
@@ -168,22 +167,20 @@ async def test_off_cancel_before_execute_entry_drains_despite_repeated_cancel(
         cancelled=provider_cancelled,
         resist_cancellation=True,
     )
-    worker = await submit(rig, False, "A")
+    submission = rig.managed.start_ptt_submission(False, "A")
+    submission.cancel()
     assert not original_entered.is_set()
     state = (await rig.managed.snapshot()).state
     assert state.intent.kind is ManagedTxIntentKind.RX and state.pending_effect
-    worker.cancel()
-    await asyncio.wait_for(entered.wait(), 1)
-    release.set()
-    await asyncio.wait_for(provider_started.wait(), 1)
-    worker.cancel()
-    await checkpoint()
-    worker.cancel()
-    await checkpoint()
-    assert not worker.done() and not provider_cancelled.is_set()
-    provider_release.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(asyncio.shield(worker), 1)
+        await submission
+    await entered.wait()
+    release.set()
+    await provider_started.wait()
+    [write] = rig.managed._settlement_tasks
+    assert not write.done() and not provider_cancelled.is_set()
+    provider_release.set()
+    await write
     state = (await rig.managed.snapshot()).state
     assert state.pending_effect is None and not state.release_required
     assert state.last_actuation.result is ActuationResult.ACCEPTED
@@ -289,12 +286,12 @@ async def test_scoped_up_membership_blocks_on_when_cancel_handle_does_nothing(
     rig, monkeypatch
 ):
     callback_called = asyncio.Event()
-    original_register = rig.fence.register
+    original_attach = rig.fence.attach
 
-    def register_without_cancelling(token, cancellation, *, scope=None):
-        original_register(token, callback_called.set, scope=scope)
+    def attach_without_cancelling(token, cancellation):
+        return original_attach(token, callback_called.set)
 
-    monkeypatch.setattr(rig.fence, "register", register_without_cancelling)
+    monkeypatch.setattr(rig.fence, "attach", attach_without_cancelling)
     ready = ready_future(rig)
     worker = await submit(rig, True, "A", ready=ready)
     token = next(iter(rig.fence._cancellations))

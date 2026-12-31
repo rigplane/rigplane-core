@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A PTT press that is still waiting for a slow radio or a lost link is cancelled by a release, Stop, a closed connection or its own time limit, whichever client or CAT program sent it; before, the radio could start transmitting after the release. A release takes effect as soon as it arrives, also from a TCI program that has commands waiting. CW text and tuning received before a Stop are not started. (MOR-6862)
+- RigPlane stops repeating an unconfirmed release only after one that was really sent to the radio. (MOR-6862)
 - While the radio is keyed, the web server's audio bridge writes silence into the virtual cable instead of received audio, so a CAT program's transmission no longer puts the receiver's own audio back on the air; audio already queued for playback is discarded at the keying edge. To keep the receiver's echo off the air, the first 0.3 seconds of your program's audio after keying are not transmitted, whatever TX device is configured. If a program starts its audio right after PTT and loses the beginning (packet radio, for example), add 0.3 seconds to its transmit delay (TXDELAY). (MOR-4935)
 
 ## [3.6.13] - 2026-12-30
