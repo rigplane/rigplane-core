@@ -19,6 +19,7 @@ import {
   CODEC_PCM16,
   SAMPLE_RATE,
   parseRxHeader,
+  type RxTimeline,
 } from './constants';
 import { isWebKitGtkEngine } from './audio-engine';
 
@@ -76,6 +77,26 @@ const STALL_MIN_SEC = 0.25;
 const STALL_MAX_SEC = 2.0;
 const STALL_CEILING_MARGIN_SEC = 0.25;
 
+// Frames with a position (type 0x12, MOR-6858) play at that position; see
+// _scheduleTimed(). Audio that comes late by up to a limit is played when
+// nothing else is left, because a short delay is better than silence: 1 s, more
+// while the page is unfocused (STALL_MAX_SEC) or hidden (BACKGROUND_CEILING_SEC).
+const TIMED_LATE_LIMIT_SEC = 1.0;
+// Audio further ahead than this is not scheduled.
+const TIMED_AHEAD_SEC = 1.5;
+// Lateness counts from the fastest transit in the last one or two of these,
+// measured in received media, so that an outage does not forget it.
+const TIMED_TRANSIT_SEC = 15;
+// Nothing but too late audio for this long: the path itself became slower.
+const TIMED_SLOWER_PATH_SEC = 2.0;
+// Delay that nobody needed for this long is taken back by one skip.
+const TIMED_SPARE_WINDOW_SEC = 3.0;
+const TIMED_SPARE_SEC = 0.1;
+// The burst after a stall says nothing about spare delay.
+const TIMED_BURST_SEC = 0.5;
+// An unfocused page keeps the delay of its last delivery stall for this long.
+const TIMED_STALL_MEMORY_SEC = 30;
+
 // WebKitGTK context renewal (MOR-6243). WebKitGTK 2.54.4+ paces web-audio
 // chunks by the system clock with sound-card clock correction off; a sound
 // card running faster than the system clock eats the ~36 ms playback margin
@@ -96,6 +117,21 @@ type ScheduledSource = {
   src: AudioBufferSourceNode;
   start: number;
   duration: number;
+};
+
+/** Playback by position; times in seconds of the context clock. */
+type TimedPath = {
+  incarnation: number;
+  generation: number;
+  offset: number;  // a position plays at position + offset
+  end: number;  // position after the last scheduled (or skipped) audio
+  leastTransit: number;  // smallest (arrival - position) of the current stretch
+  previousTransit: number;  // and of the stretch before it
+  transitMedia: number;  // media received in the current stretch
+  lateSince: number | null;  // since when everything came too late
+  spareFrom: number;  // start of the current window of the spare delay watch
+  spareLead: number;  // smallest lead in it
+  stallUntil: number;
 };
 
 type DecodedObservation = {
@@ -215,6 +251,13 @@ export class RxPlayer {
   // Scheduled-but-not-yet-ended buffer sources (MOR-3965). Entries remove
   // themselves on 'ended'; stop() clears the list with the context.
   private _scheduledSrcs: ScheduledSource[] = [];
+  // Playback by position (MOR-6858); null while frames carry none.
+  private _timed: TimedPath | null = null;
+  private lastTimed: boolean | null = null;
+  // Positions given to the Opus decoder and not answered yet, oldest first. The
+  // decoder's own timestamps run on over a lost frame, so they cannot be used.
+  private _opusWaiting: { timeline: RxTimeline; rate: number }[] = [];
+  private _opusFed: RxTimeline | null = null;
   private _playback = emptyPlayback();
   private _resumeAttempt = 0;
   // WebKitGTK context renewal (MOR-6243): start() sets _renewalEngine for
@@ -382,6 +425,8 @@ export class RxPlayer {
     }
     this.nextPlayTime = 0;
     this.opusTs = 0;
+    this.lastTimed = null;
+    this._timed = null;
     this._droppedSuspendedFrames = 0;
     this._underruns = 0;
     this._droppedFrames = 0;
@@ -589,11 +634,18 @@ export class RxPlayer {
       this.resetDecoder();
     }
     this.lastCodec = hdr.codec;
+    const timed = hdr.timeline !== null;
+    if (this.lastTimed !== null && timed !== this.lastTimed) {
+      // The station changed between frames with and without a position.
+      this.resetDecoder();
+      this._timed = null;
+    }
+    this.lastTimed = timed;
 
     if (hdr.codec === CODEC_PCM16) {
-      this.playPcm16(hdr.payload, hdr.sampleRate, hdr.channels);
+      this.playPcm16(hdr.payload, hdr.sampleRate, hdr.channels, hdr.timeline);
     } else if (hdr.codec === CODEC_OPUS) {
-      this.decodeOpus(hdr.payload, hdr.sampleRate, hdr.channels);
+      this.decodeOpus(hdr.payload, hdr.sampleRate, hdr.channels, hdr.timeline);
     }
     return true;
   }
@@ -606,6 +658,8 @@ export class RxPlayer {
       this.decoder = null;
     }
     this.opusTs = 0;
+    this._opusWaiting = [];
+    this._opusFed = null;
   }
 
   /** Flush pipeline (e.g. on reconnect): stop every still-tracked pending
@@ -622,6 +676,7 @@ export class RxPlayer {
     // deliver old audio into the freshly flushed timeline; the next Opus
     // frame lazily configures a fresh one.
     this.resetDecoder();
+    this._timed = null;
     this.nextPlayTime = 0;
   }
 
@@ -632,7 +687,7 @@ export class RxPlayer {
 
   // ── PCM16 playback ──
 
-  private playPcm16(payload: Uint8Array, sr: number, ch: number): void {
+  private playPcm16(payload: Uint8Array, sr: number, ch: number, timeline: RxTimeline | null): void {
     if (!this.ctx || !this.preGain) return;
     if (!this._ensureRunning()) return;
     const channels = ch === 2 ? 2 : 1;
@@ -650,19 +705,31 @@ export class RxPlayer {
     if ((ch === 1 || ch === 2) && sr > 0 && payload.byteLength === frameCount * channels * 2) {
       this._recordDecoded(buf);
     }
-    this.schedule(buf);
+    if (timeline) this._scheduleTimed(buf, timeline, sr);
+    else this.schedule(buf);
   }
 
   // ── Opus decode ──
 
-  private decodeOpus(payload: Uint8Array, sr: number, ch: number): void {
+  private decodeOpus(payload: Uint8Array, sr: number, ch: number, timeline: RxTimeline | null): void {
     if (!this.ctx || !this.preGain) return;
     if (!this._ensureRunning()) return;
     if (typeof AudioDecoder === 'undefined') return;
 
+    if (timeline) {
+      const fed = this._opusFed;
+      if (fed && (fed.incarnation !== timeline.incarnation || fed.generation !== timeline.generation)) {
+        this.resetDecoder();
+      } else if (fed && timeline.start <= fed.start) {
+        this._droppedFrames++;  // a decoder takes each frame once, in order
+        return;
+      }
+    }
+
     if (!this.decoder) {
       const ctx = this.ctx;
       this.opusTs = 0;
+      this._opusWaiting = [];
       const decoder: AudioDecoder = new AudioDecoder({
         output: (audioData: AudioData) => {
           // Output of a decoder that was reset or replaced (flush, codec
@@ -676,7 +743,12 @@ export class RxPlayer {
             audioData.copyTo(data, { planeIndex: c, format: 'f32-planar' });
           }
           if (this.ctx === ctx) this._recordDecoded(buf);
-          this.schedule(buf);
+          if (this.lastTimed) {
+            const waiting = this._opusWaiting.shift();
+            if (waiting) this._scheduleTimed(buf, waiting.timeline, waiting.rate);
+          } else {
+            this.schedule(buf);
+          }
           audioData.close();
         },
         error: (err: DOMException) => {
@@ -697,6 +769,10 @@ export class RxPlayer {
       return;
     }
 
+    if (timeline) {
+      this._opusFed = timeline;
+      this._opusWaiting.push({ timeline, rate: sr });
+    }
     const chunk = new EncodedAudioChunk({
       type: 'key',
       timestamp: this.opusTs,
@@ -783,10 +859,6 @@ export class RxPlayer {
 
   private schedule(buf: AudioBuffer): void {
     if (!this.ctx || !this.preGain) return;
-    const src = this.ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(this.preGain);
-
     const now = this.ctx.currentTime;
     this._observeDeliveryGap(now);
     const { floorSec, ceilingSec } = this._jitterBounds();
@@ -803,20 +875,128 @@ export class RxPlayer {
       return;
     }
 
-    src.start(this.nextPlayTime);
-    const entry: ScheduledSource = { src, start: this.nextPlayTime, duration: buf.duration };
+    this._startSource(buf, this.nextPlayTime);
+  }
+
+  private _startSource(buf: AudioBuffer, at: number): void {
+    if (!this.ctx || !this.preGain) return;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(this.preGain);
+    src.start(at);
+    const entry: ScheduledSource = { src, start: at, duration: buf.duration };
     src.addEventListener('ended', () => {
       const idx = this._scheduledSrcs.indexOf(entry);
       if (idx >= 0) this._scheduledSrcs.splice(idx, 1);
     });
     this._scheduledSrcs.push(entry);
+    this.nextPlayTime = at + buf.duration;
     this._playback.scheduledFrames = Math.min(MAX_COUNTER, this._playback.scheduledFrames + 1);
-    this.nextPlayTime += buf.duration;
     if (this._renewalEngine && !this._renewalStarted) {
       // First scheduled chunk: LIVE audio is actually playing (MOR-6243).
       this._renewalStarted = true;
       this._armRenewal(WEBKITGTK_FIRST_RENEWAL_MS);
     }
+  }
+
+  /** Schedule audio at its position (MOR-6858): it plays at position + offset.
+   *  A lost frame leaves exactly its own length of silence, and nothing plays
+   *  twice or backwards. The offset changes only when a new source starts, when
+   *  audio comes late and nothing else is left to play, when the context stood
+   *  still, and when delay is left that nobody needs. Between frames
+   *  `end + offset` is `nextPlayTime`, also after a skip or a trim. */
+  private _scheduleTimed(buf: AudioBuffer, timeline: RxTimeline, rate: number): void {
+    if (!this.ctx || !this.preGain) return;
+    const now = this.ctx.currentTime;
+    const previous = this._lastScheduleAt;
+    this._observeDeliveryGap(now);
+    const stalled = previous !== null && now - previous >= STALL_MIN_SEC;
+    const position = timeline.start / rate;
+    const transit = now - position;
+    const earliest = now + this._jitterBounds().floorSec;
+    const halfSample = 0.5 / rate;
+
+    let path = this._timed;
+    if (!path || path.incarnation !== timeline.incarnation || path.generation !== timeline.generation) {
+      const at = Math.max(earliest, this.nextPlayTime);  // what is scheduled plays on
+      path = {
+        incarnation: timeline.incarnation, generation: timeline.generation,
+        offset: at - position, end: position,
+        leastTransit: transit, previousTransit: transit, transitMedia: 0, lateSince: null,
+        spareFrom: now + TIMED_BURST_SEC, spareLead: Infinity, stallUntil: 0,
+      };
+      this._timed = path;
+    } else if (position < path.end - halfSample) {
+      this._droppedFrames++;
+      return;
+    }
+    if (stalled) path.stallUntil = now + TIMED_STALL_MEMORY_SEC;
+
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    const unfocused = typeof document !== 'undefined' && !document.hasFocus();
+    const lead = position + path.offset - now;
+    if (lead < 0) {
+      const age = transit - Math.min(path.leastTransit, path.previousTransit);
+      const limit = hidden ? BACKGROUND_CEILING_SEC : unfocused ? STALL_MAX_SEC : TIMED_LATE_LIMIT_SEC;
+      if (age > limit) {
+        path.lateSince ??= now;
+        if (now - path.lateSince < TIMED_SLOWER_PATH_SEC) {
+          this._droppedFrames++;
+          return;
+        }
+        path.leastTransit = path.previousTransit = transit;
+      }
+      this._underruns++;
+      this._moveTimed(path, earliest - position, now);
+    } else if (lead > TIMED_AHEAD_SEC + (hidden ? BACKGROUND_CEILING_SEC : 0)) {
+      if (this.nextPlayTime > now) {
+        this._droppedFrames++;
+        return;
+      }
+      // The context stood still while the audio went on.
+      path.leastTransit = path.previousTransit = transit;
+      this._moveTimed(path, earliest - position, now);
+    }
+    path.lateSince = null;
+
+    const when = position + path.offset;
+    const joins = Math.abs(when - this.nextPlayTime) <= halfSample;
+    this._startSource(buf, joins ? this.nextPlayTime : when);
+    path.end = position + buf.duration;
+
+    path.leastTransit = Math.min(path.leastTransit, transit);
+    path.transitMedia += buf.duration;
+    if (path.transitMedia >= TIMED_TRANSIT_SEC) {
+      path.previousTransit = path.leastTransit;
+      path.leastTransit = transit;
+      path.transitMedia = 0;
+    }
+    if (hidden) {
+      path.spareFrom = now;
+      path.spareLead = Infinity;
+      return;
+    }
+    const keep = this._floorSec + (unfocused && now < path.stallUntil ? this._stallSec : 0);
+    this._skipSpareDelay(path, when - now - keep, buf.duration, now);
+  }
+
+  private _moveTimed(path: TimedPath, offset: number, now: number): void {
+    path.offset = offset;
+    path.spareFrom = now + TIMED_BURST_SEC;
+    path.spareLead = Infinity;
+  }
+
+  /** The next whole frames of the spare delay are not played: they lie before
+   *  `end` now, and the frame after them joins what is scheduled. */
+  private _skipSpareDelay(path: TimedPath, spare: number, frame: number, now: number): void {
+    if (now < path.spareFrom) return;
+    path.spareLead = Math.min(path.spareLead, spare);
+    if (now - path.spareFrom < TIMED_SPARE_WINDOW_SEC) return;
+    const skip = path.spareLead > TIMED_SPARE_SEC ? Math.floor(path.spareLead / frame) * frame : 0;
+    path.end += skip;
+    path.offset -= skip;
+    path.spareFrom = now;
+    path.spareLead = Infinity;
   }
 
   /** Stop not-yet-started sources beyond the foreground jitter ceiling and
@@ -835,6 +1015,7 @@ export class RxPlayer {
     if (!this.ctx || this._scheduledSrcs.length === 0) return;
     const now = this.ctx.currentTime;
     const limit = now + limitSec;
+    const untrimmed = this.nextPlayTime;
     let stopped = 0;
     let tailEnd = 0;
     const kept: ScheduledSource[] = [];
@@ -854,6 +1035,7 @@ export class RxPlayer {
     // remains) so the next frame continues the timeline without a
     // spurious underrun and within the foreground ceiling.
     this.nextPlayTime = Math.max(tailEnd, now + this._floorSec);
+    if (this._timed) this._timed.offset -= untrimmed - this.nextPlayTime;
   }
 
   private _applyGraphState(): void {

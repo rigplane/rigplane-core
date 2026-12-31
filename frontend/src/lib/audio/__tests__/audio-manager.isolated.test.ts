@@ -772,6 +772,7 @@ describe('AudioManager websocket subscriptions', () => {
         direction: 'rx',
         preferred_rx_codec: 'pcm16',
         rx_noise_suppression: false,
+        rx_timeline_player: 1,
       }),
     );
   });
@@ -888,8 +889,25 @@ describe('AudioManager websocket subscriptions', () => {
         type: 'audio_start',
         direction: 'rx',
         preferred_rx_codec: 'opus',
+        rx_timeline_player: 1,
       }),
     );
+  });
+
+  it('tells the station the page can play positioned audio, without rx_timeline (MOR-6858)', async () => {
+    const { audioManager } = await import('../audio-manager');
+
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+
+    expect(rxStartMessages(ws)).toHaveLength(1);
+    expect(rxStartMessages(ws)[0]).toEqual(expect.objectContaining({
+      type: 'audio_start',
+      direction: 'rx',
+      rx_timeline_player: 1,
+    }));
+    expect(rxStartMessages(ws)[0]).not.toHaveProperty('rx_timeline');
   });
 
   it('requests pcm16 inside the Tauri shell even when AudioDecoder is available', async () => {
@@ -906,6 +924,7 @@ describe('AudioManager websocket subscriptions', () => {
         type: 'audio_start',
         direction: 'rx',
         preferred_rx_codec: 'pcm16',
+        rx_timeline_player: 1,
       }),
     );
   });
