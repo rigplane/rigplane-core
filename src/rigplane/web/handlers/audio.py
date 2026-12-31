@@ -1642,7 +1642,12 @@ class AudioBroadcaster:
         """
         # Resolve browser transport from the radio-native codec plus profile
         # consumer policy; this must not feed back into the radio conninfo codec.
-        old_format = (self._radio_codec, self._sample_rate, self._channels)
+        old_format = (
+            self._listening_source_codec,
+            self._radio_codec,
+            self._sample_rate,
+            self._channels,
+        )
         _codec = getattr(self._radio, "audio_codec", None)
         if isinstance(_codec, AudioCodec):
             self._radio_codec = _codec
@@ -1685,12 +1690,17 @@ class AudioBroadcaster:
         # stale PCM concatenates across a codec/format switch (MOR-596).
         # Anything else — e.g. one subscriber's listening or focus change
         # that only invalidated the cache — keeps every subscriber's
-        # partial input and encoder; the changed subscriber alone is
-        # reset through its own listening path.
-        if (self._radio_codec, self._sample_rate, self._channels) != old_format:
+        # partial input, encoder and noise reduction; the changed
+        # subscriber alone is reset through its own listening path.
+        if old_format != (
+            self._listening_source_codec,
+            self._radio_codec,
+            self._sample_rate,
+            self._channels,
+        ):
             self._client_opus_pcm_buffers.clear()
-        if not first:
-            self._refresh_listening_clients()
+            if not first:
+                self._refresh_listening_clients()
         # Re-check DSP-on-Opus after the codec may have just flipped.
         # Issue #762.
         self._maybe_warn_dsp_opus_gate()

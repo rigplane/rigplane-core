@@ -730,6 +730,7 @@ class TestListeningContract:
         handler = AudioHandler(ws, radio, broadcaster)
         await handler._start_rx(rx_noise_suppression=True)
         ws.send_text.reset_mock()
+        radio.audio_codec = AudioCodec.PCM_2CH_16BIT
         broadcaster._refresh_codec_state()
         pending = tuple(broadcaster._ack_tasks)
         assert pending
@@ -1363,6 +1364,31 @@ class TestDigitalRxReviewFindings:
         finally:
             await source.unsubscribe(qa)
             await source.unsubscribe(qb)
+
+    async def test_unchanged_format_refresh_keeps_a_listener_with_noise_reduction(
+        self,
+    ) -> None:
+        radio, _ = _make_radio()
+        created: list[_ListeningPipeline] = []
+
+        def factory() -> _ListeningPipeline:
+            created.append(_ListeningPipeline())
+            return created[-1]
+
+        source = AudioBroadcaster(
+            radio, state_store=_voice_store(), listening_pipeline_factory=factory
+        )
+        handler = AudioHandler(_make_ws(), radio, source)
+        await handler._start_rx(rx_noise_suppression=True)
+        client = id(handler._frame_queue)
+        source._client_opus_pcm_buffers[client] = bytearray(PCM_PAYLOAD[:960])
+        try:
+            source.invalidate_codec_state()
+            source._refresh_codec_state()
+            assert source._client_opus_pcm_buffers[client] == PCM_PAYLOAD[:960]
+            assert len(created) == 1 and created[0].closes == 0
+        finally:
+            await handler._stop_rx()
 
     async def test_opus_native_passthrough_header_uses_packet_duration(self) -> None:
         """Finding 3: a radio-native Opus packet passes through unchanged,
