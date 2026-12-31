@@ -41,6 +41,7 @@ class _SnapshotFakeRadio:
         return None
 
     async def confirm_main_selected(self, operation: str) -> None:
+        self.calls.append(("confirm_main_selected", (operation,)))
         self._maybe_fail("confirm_main_selected")
 
     def _maybe_fail(self, name: str) -> None:
@@ -257,6 +258,9 @@ async def test_restore_writes_no_frequency_or_mode_to_an_unconfirmed_receiver() 
     assert not radio.called("set_freq")
     assert not radio.called("set_mode")
     assert radio.called("set_split")
+    # Asked once: a late answer to a first question must not pass for a second.
+    asked = [call for call in radio.calls if call[0] == "confirm_main_selected"]
+    assert len(asked) == 1
     assert radio.called("set_preamp")
 
 
