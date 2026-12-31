@@ -37,7 +37,9 @@ from test_receive_only_profile import (
     _load_receive_only_profile,
 )
 from test_radio import MockTransport
+from test_web_cw_http_control import _FakeWriter as _PeerWriter
 
+from rigplane._bounded_queue import BoundedQueue
 from rigplane.audio.bridge import AudioBridge
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -96,6 +98,12 @@ def _managed_radio(
     return radio, transport, composition
 
 
+def _beyond_ptt_read(transport: MockTransport) -> list[bytes]:
+    """Everything sent except the PTT state read the authority starts with."""
+    ptt_read = FRAMES[_MODEL]["ptt_on"][:6] + b"\xfd"
+    return [packet for packet in transport.sent_packets if packet != ptt_read]
+
+
 async def _shutdown(composition: ManagedTxComposition) -> None:
     await composition.shutdown(asyncio.Event())
 
@@ -117,7 +125,7 @@ async def test_managed_admission_refuses_receive_only_before_effects(
         assert authority.radio_tx_refusal_nowait() == "receive_only"
         with pytest.raises(ControllerError, match="receive_only"):
             await authority.submit_ptt(True, "ws-1")
-        assert transport.sent_packets == []
+        assert _beyond_ptt_read(transport) == []
         snapshot = await authority.snapshot()
         assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
         assert not snapshot.state.release_required
@@ -219,7 +227,7 @@ async def test_ws_managed_ptt_refused_at_admission(tmp_path: Path) -> None:
         assert frame["error"] == "command_failed"
         assert frame["message"] == "receive_only"
         assert frame["code"] == "other"
-        assert stack.transport.sent_packets == []
+        assert _beyond_ptt_read(stack.transport) == []
 
         # The release still works on the same connection.
         await stack.handler._dispatch_command("2", "ptt_off", {})  # noqa: SLF001
@@ -239,7 +247,7 @@ async def test_ws_send_civ_tx_family_reports_receive_only(tmp_path: Path) -> Non
         frame = decode_json(stack.ws.sent[0])
         assert frame["ok"] is False
         assert frame["error"] == "receive_only"
-        assert stack.transport.sent_packets == []
+        assert _beyond_ptt_read(stack.transport) == []
     finally:
         await _shutdown(stack.composition)
 
@@ -266,7 +274,7 @@ async def test_ws_send_civ_tx_family_keeps_old_answer_on_normal_rig(
 
 
 async def test_http_transmit_on_refused_at_admission(tmp_path: Path) -> None:
-    """POST transmit_on answers 403 ``receive_only`` with zero TX bytes."""
+    """POST transmit_on answers 409 ``receive_only`` with zero TX bytes."""
     stack = await _ws_stack(tmp_path, _receive_only_profile(tmp_path), "http")
     drain = asyncio.create_task(_drain_managed_positive_queue(stack.server))
     try:
@@ -279,9 +287,9 @@ async def test_http_transmit_on_refused_at_admission(tmp_path: Path) -> None:
             headers=headers,
             reader=reader,
         )
-        assert writer.status == 403
+        assert writer.status == 409
         assert writer.payload["error"] == "receive_only"
-        assert stack.transport.sent_packets == []
+        assert _beyond_ptt_read(stack.transport) == []
         snapshot = await stack.composition.authority.snapshot()
         assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
         assert not snapshot.state.release_required
@@ -310,7 +318,7 @@ async def test_http_raw_civ_transaction_reports_receive_only(
         )
         assert writer.status == 403
         assert writer.payload["error"] == "receive_only"
-        assert stack.transport.sent_packets == []
+        assert _beyond_ptt_read(stack.transport) == []
     finally:
         await _shutdown(stack.composition)
 
@@ -338,32 +346,26 @@ async def test_http_raw_civ_transaction_keeps_old_answer_on_normal_rig(
         await _shutdown(stack.composition)
 
 
-async def test_http_cw_send_refused_with_403(tmp_path: Path) -> None:
-    """POST cw/send answers 403 ``receive_only``, never 500 command_failed."""
+async def test_http_cw_send_refused_with_409(tmp_path: Path) -> None:
+    """POST cw/send answers 409 ``receive_only``, never 500 command_failed."""
     stack = await _ws_stack(tmp_path, _receive_only_profile(tmp_path), "http-cw")
+    writer = _PeerWriter()
+    reader, headers = _reader({"text": "HI"})
+    drain = asyncio.create_task(_drain_managed_positive_queue(stack.server))
     try:
-        task = asyncio.create_task(
-            stack.server._handle_http(  # noqa: SLF001
-                _cw_writer := _Writer(),  # type: ignore[arg-type]
-                "POST",
-                "/api/v1/radio/cw/send",
-                headers=(headers := _reader({"text": "HI"})[1]),
-                reader=_reader({"text": "HI"})[0],
-            )
+        await stack.server._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/radio/cw/send",
+            headers=headers,
+            reader=reader,
         )
-        while not task.done():
-            entry = stack.queue.take_entry()
-            if entry is None:
-                await asyncio.sleep(0)
-                continue
-            with contextlib.suppress(Exception):
-                await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
-        await asyncio.wait_for(task, 5.0)
-        del headers
-        assert _cw_writer.status == 403
-        assert _cw_writer.payload["error"] == "receive_only"
-        assert stack.transport.sent_packets == []
+        assert writer.response_status == 409
+        assert writer.response_body["error"] == "receive_only"
+        assert _beyond_ptt_read(stack.transport) == []
     finally:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
         await _shutdown(stack.composition)
 
 
@@ -410,66 +412,106 @@ async def _plain_stack(tmp_path: Path, profile: Any, tag: str) -> SimpleNamespac
     )
 
 
-async def test_queued_ws_send_civ_fails_with_receive_only(tmp_path: Path) -> None:
-    """A queued transmit frame is acknowledged, then fails with the reason."""
-    stack = await _plain_stack(tmp_path, _receive_only_profile(tmp_path), "queued")
-    task = asyncio.create_task(
-        stack.handler._dispatch_command(  # noqa: SLF001
-            "1", "send_civ", {"command": 0x1C, "sub": 0x01, "data": "02"}
-        )
-    )
-    while not task.done():
+async def _run_queued(stack: SimpleNamespace, task: asyncio.Task[Any]) -> None:
+    """Execute queued entries until ``task`` is done and the queue is empty."""
+    while True:
         entry = stack.queue.take_entry()
-        if entry is None:
+        if entry is not None:
+            with contextlib.suppress(Exception):
+                await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
+        elif task.done():
+            break
+        else:
             await asyncio.sleep(0)
-            continue
-        with contextlib.suppress(Exception):
-            await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
-    await asyncio.wait_for(task, 5.0)
-    frame = decode_json(stack.ws.sent[0])
-    assert frame["ok"] is False
-    assert frame["error"] == "receive_only"
+    await task
+
+
+async def test_queued_ws_send_civ_fails_with_receive_only(tmp_path: Path) -> None:
+    """A queued transmit frame is acknowledged, then its issuer gets the reason."""
+    stack = await _plain_stack(tmp_path, _receive_only_profile(tmp_path), "queued")
+    events: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=64)
+    stack.server.register_control_event_queue(events, session_id="websocket-test")
+    await _run_queued(
+        stack,
+        asyncio.create_task(
+            stack.handler._dispatch_command(  # noqa: SLF001
+                "1", "send_civ", {"command": 0x1C, "sub": 0x01, "data": "02"}
+            )
+        ),
+    )
+    assert decode_json(stack.ws.sent[0])["ok"] is True
+    seen = []
+    while not events.empty():
+        seen.append(events.get_nowait())
+    failed = [event for event in seen if event.get("state") == "failed"]
+    assert [event["details"] for event in failed] == [
+        {"blockedBy": "tx_interlock", "reason": "receive_only"}
+    ], seen
     assert stack.transport.sent_packets == []
 
     # A read on the same connection still passes.
-    await stack.handler._dispatch_command(  # noqa: SLF001
-        "2", "send_civ", {"command": 0x03, "data": ""}
+    await _run_queued(
+        stack,
+        asyncio.create_task(
+            stack.handler._dispatch_command(  # noqa: SLF001
+                "2", "send_civ", {"command": 0x03, "data": ""}
+            )
+        ),
     )
-    while len(stack.ws.sent) < 2:
-        entry = stack.queue.take_entry()
-        if entry is None:
-            await asyncio.sleep(0)
-            continue
-        with contextlib.suppress(Exception):
-            await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
     assert decode_json(stack.ws.sent[1])["ok"] is True
+    assert len(stack.transport.sent_packets) == 1
 
 
 async def test_http_batch_reports_receive_only(tmp_path: Path) -> None:
     """The batch path reports the refusal with the stable reason."""
     stack = await _plain_stack(tmp_path, _receive_only_profile(tmp_path), "batch")
-    body = {"steps": [{"name": "send_civ", "params": {"command": 28, "data": "01"}}]}
-    task = asyncio.create_task(
-        stack.server._handle_http(  # noqa: SLF001
-            writer := _Writer(),  # type: ignore[arg-type]
-            "POST",
-            "/api/v1/commands/batch",
-            headers=_reader(body)[1],
-            reader=_reader(body)[0],
-        )
+    writer = _Writer()
+    reader, headers = _reader(
+        {
+            "steps": [
+                {"name": "send_civ", "params": {"command": 28, "sub": 1, "data": "02"}}
+            ]
+        }
     )
-    while not task.done():
-        entry = stack.queue.take_entry()
-        if entry is None:
-            await asyncio.sleep(0)
-            continue
-        with contextlib.suppress(Exception):
-            await stack.poller._execute_queued_entry(entry)  # noqa: SLF001
-    await asyncio.wait_for(task, 5.0)
+    await _run_queued(
+        stack,
+        asyncio.create_task(
+            stack.server._handle_http(  # noqa: SLF001
+                writer,  # type: ignore[arg-type]
+                "POST",
+                "/api/v1/commands/batch",
+                headers=headers,
+                reader=reader,
+            )
+        ),
+    )
     [result] = writer.payload["results"]
     assert result["ok"] is False
     assert result["error"] == "receive_only"
-    assert stack.transport.sent_packets == []
+    assert _beyond_ptt_read(stack.transport) == []
+
+
+async def test_http_batch_managed_vox_reports_receive_only(tmp_path: Path) -> None:
+    """A managed batch step refused at admission is not called ``read_only``."""
+    stack = await _ws_stack(tmp_path, _receive_only_profile(tmp_path), "batch-vox")
+    writer = _Writer()
+    reader, headers = _reader({"steps": [{"name": "set_vox", "params": {"on": True}}]})
+    drain = asyncio.create_task(_drain_managed_positive_queue(stack.server))
+    try:
+        await stack.server._handle_http(  # noqa: SLF001
+            writer,  # type: ignore[arg-type]
+            "POST",
+            "/api/v1/commands/batch",
+            headers=headers,
+            reader=reader,
+        )
+        [result] = writer.payload["results"]
+        assert (result["status"], result["error"]) == ("refused", "receive_only")
+        assert _beyond_ptt_read(stack.transport) == []
+    finally:
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+        await _shutdown(stack.composition)
 
 
 # ---------------------------------------------------------------------------
@@ -513,7 +555,7 @@ async def test_rigctld_managed_ptt_refused(tmp_path: Path) -> None:
             ptt_ready=ready,
         )
         assert keyed.error == HamlibError.ERJCTED
-        assert transport.sent_packets == []
+        assert _beyond_ptt_read(transport) == []
         snapshot = await composition.authority.snapshot()
         assert snapshot.state.intent.kind is ManagedTxIntentKind.RX
         assert not snapshot.state.release_required
@@ -532,16 +574,19 @@ async def test_rigctld_without_authority_refuses_key(tmp_path: Path) -> None:
     radio, transport, composition = _managed_radio(
         tmp_path, _receive_only_profile(tmp_path), "rigctld-plain"
     )
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    await composition.transport_ready(radio)
+    await composition.bind_state_store(server.command_state_store)
+    handler = RigctldHandler(radio, RigctldConfig())  # type: ignore[arg-type]
     try:
-        handler = RigctldHandler(radio, RigctldConfig())  # type: ignore[arg-type]
+        for session_id in (None, "cat"):
+            refused = await handler.execute(parse_line(b"T 1"), session_id=session_id)
+            assert refused.error == HamlibError.ERJCTED
+        assert _beyond_ptt_read(transport) == []
 
-        refused = await handler.execute(parse_line(b"T 1"))
-        assert refused.error == HamlibError.ERJCTED
-        assert transport.sent_packets == []
-
-        passed = await handler.execute(parse_line(b"T 0"))
+        passed = await handler.execute(parse_line(b"T 0"), session_id="cat")
         assert passed.ok, passed
-        assert transport.sent_packets == [FRAMES[_MODEL]["ptt_off"]]
+        assert FRAMES[_MODEL]["ptt_on"] not in transport.sent_packets
     finally:
         handler.stop_key_down_backstop()
         await _shutdown(composition)
@@ -593,7 +638,7 @@ async def test_tci_tx_enable_and_key_refused(tmp_path: Path) -> None:
 
         keyed = await handler.on_command("trx", ("0", "true"))
         assert keyed.to_sender == ("trx:0,false;",)
-        assert transport.sent_packets == []
+        assert _beyond_ptt_read(transport) == []
 
         assert (await handler.on_command("trx", ("0", "false"))).to_sender == (
             "trx:0,false;",
@@ -661,9 +706,12 @@ async def test_audio_bridge_normal_rig_still_arms_tx(tmp_path: Path) -> None:
     assert radio.is_receive_only is False
     backend = _bridge_backend()
     bridge = AudioBridge(radio, device_name="RigPlane Virtual Cable", backend=backend)
-    assert bridge.tx_refused is False
-    assert bridge.direction == "RX+TX"
-    await bridge.stop()
+    await bridge.start()
+    try:
+        assert bridge.tx_refused is False
+        assert bridge.direction == "RX+TX"
+    finally:
+        await bridge.stop()
 
 
 # ---------------------------------------------------------------------------

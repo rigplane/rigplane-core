@@ -3836,6 +3836,11 @@ class WebServer:
                     "blockedBy": "tx_interlock",
                     "reason": "radio_transmitting",
                 }
+            elif reason == RECEIVE_ONLY_REASON_CODE:
+                public_details = {
+                    "blockedBy": "tx_interlock",
+                    "reason": RECEIVE_ONLY_REASON_CODE,
+                }
             else:
                 return False
         elif event.state == "failed" and set(details) == {"session_id", "reason"}:
@@ -8084,13 +8089,19 @@ class WebServer:
                 )
                 step = None
             except PermissionError as exc:
+                receive_only = (
+                    isinstance(exc, ControllerError)
+                    and exc.code == RECEIVE_ONLY_REASON_CODE
+                )
                 results.append(
                     {
                         "index": index,
                         "name": name,
                         "ok": False,
-                        "status": "failed_validation",
-                        "error": "read_only",
+                        "status": "refused" if receive_only else "failed_validation",
+                        "error": (
+                            RECEIVE_ONLY_REASON_CODE if receive_only else "read_only"
+                        ),
                         "message": str(exc),
                     }
                 )
