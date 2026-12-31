@@ -102,6 +102,9 @@ class _ReleasedKey:
     since: float | None = None
     #: The radio read transmit after the release, or the release was given up.
     still_ours: bool = False
+    #: The user was told that this release is unconfirmed; a receive reading
+    #: then confirms it after all.
+    noticed: bool = False
 
 
 class RadioTxProbe(Protocol):
@@ -1807,6 +1810,9 @@ class ManagedTxAuthority:
             and self._radio_tx_reading_since(key.since) is RadioTxReading.RECEIVE
         ):
             self._released_key = None
+            if key.noticed and self._state.notice == RELEASE_UNCONFIRMED_NOTICE:
+                self._state = replace(self._state, notice=None)
+                self._notify_changed_locked()
             self._wakeup.wake()
 
     def _track_released_key_locked(
@@ -1875,7 +1881,7 @@ class ManagedTxAuthority:
             or not self._state_is_clean_locked()
         ):
             return
-        key.still_ours = True
+        key.still_ours = key.noticed = True
         self._state = replace(
             self._state, last_error=None, notice=RELEASE_UNCONFIRMED_NOTICE
         )

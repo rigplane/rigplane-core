@@ -91,6 +91,7 @@ async def test_the_next_off_reaches_a_radio_that_still_transmits(asks: str) -> N
         # It obeys now: the key is over, and a further off writes nothing.
         _read(managed, probe, CHECK_AT + 0.3, False)
         await _at(managed, clock, CHECK_AT + RELEASE_CHECK_DELAY_S)
+        assert (await managed.snapshot()).state.notice is None
         assert await managed.ptt_up(asks) is ManagedTxOutcome.ACCEPTED
         assert _offs(lane) == 2
     finally:
@@ -128,9 +129,11 @@ async def test_a_receive_reading_ends_the_key_whatever_is_read_later() -> None:
 
 
 async def test_a_receive_reading_after_the_notice_ends_the_key_too() -> None:
+    """A slow radio: the release is confirmed after all, and the notice goes."""
     managed, clock, lane, probe = await _still_keyed()
     try:
         _read(managed, probe, CHECK_AT + 0.5, False)
+        assert (await managed.snapshot()).state.notice is None
         _read(managed, probe, CHECK_AT + 1.0, True)
         await _at(managed, clock, LIMIT_AT)
         await managed.release_ours()
