@@ -935,7 +935,16 @@ async def test_runner_sends_only_what_readlist_produced() -> None:
         config = load_rig(toml_path)
         if config.protocol_type not in ("civ", "yaesu_cat"):
             continue
-        plan = build_read_plan(config, include_private=True, siblings=siblings)
+        if config.probe_declared_only:
+            # A declared-only probe refuses private reads and sibling
+            # loans, so the same allow-list check runs on its own plan.
+            plan = build_read_plan(config)
+            private: bool = False
+            lenders: list[RigConfig] | None = None
+        else:
+            plan = build_read_plan(config, include_private=True, siblings=siblings)
+            private = True
+            lenders = siblings
         items = list(plan.asked)
         produced = {item.body for item in items}
         identity = {item.body for item in identity_requests(config)}
@@ -947,10 +956,10 @@ async def test_runner_sends_only_what_readlist_produced() -> None:
             port_kind="usb",
             baud=YAESU_BAUD,
             label="",
-            include_private=True,
+            include_private=private,
             gap_s=GAP,
             timeout_s=TIMEOUT,
-            siblings=siblings,
+            siblings=lenders,
         )
         assert report.file.skipped == plan.skipped
         assert seen, toml_path.name
@@ -976,7 +985,7 @@ async def test_runner_sends_only_what_readlist_produced() -> None:
         else:
             allowed = build_allowed_bodies(
                 config.to_profile(),
-                include_private=True,
+                include_private=private,
                 borrowed_bodies=[item.body for item in items],
             )
             for body in seen:

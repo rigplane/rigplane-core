@@ -375,8 +375,12 @@ class TestVfoScopeMapFallbackParityAcrossProfiles:
                 maps[model] = cmd_map
         return maps
 
-    def test_get_dual_watch_declared_by_ic7610_and_ic9700(self) -> None:
-        assert set(self._maps_declaring("get_dual_watch")) == {"IC-7610", "IC-9700"}
+    def test_get_dual_watch_declared_by_ic7110_ic7610_and_ic9700(self) -> None:
+        assert set(self._maps_declaring("get_dual_watch")) == {
+            "IC-7110",
+            "IC-7610",
+            "IC-9700",
+        }
 
     def test_get_dual_watch_on_ic7610(self) -> None:
         cmd_map = self._maps_declaring("get_dual_watch")["IC-7610"]
@@ -394,8 +398,9 @@ class TestVfoScopeMapFallbackParityAcrossProfiles:
         mapped = commands.get_dual_watch(cmd_map=cmd_map)
         assert mapped.endswith(b"\x16\x59\xfd")
 
-    def test_get_main_sub_band_declared_by_ic7610_and_ic9700(self) -> None:
+    def test_get_main_sub_band_declared_by_ic7110_ic7610_and_ic9700(self) -> None:
         assert set(self._maps_declaring("get_main_sub_band")) == {
+            "IC-7110",
             "IC-7610",
             "IC-9700",
         }
