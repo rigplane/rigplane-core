@@ -31,7 +31,15 @@ from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.commands.commander import IcomCommander
 from rigplane.commands.cw import stop_cw
 from rigplane.commands.system import set_tuner_status
+from rigplane.core.acquisition_scheduler import (
+    AcquisitionPriority,
+    AcquisitionQuery,
+    AcquisitionRequest,
+    IcomCivAcquisitionExecutor,
+)
 from rigplane.core.exceptions import CommandError
+from rigplane.core.state_acquisition_policy import AcquisitionPolicy
+from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.tx_interlock_contract import civ_body_starts_or_arms_transmission
 from rigplane.profiles import RadioProfile, ReceiveOnlySpec
 from rigplane.profiles.rig_loader import RigLoadError, discover_rigs, load_rig
@@ -41,6 +49,7 @@ from rigplane.runtime._dual_rx_runtime import (
 )
 from rigplane.runtime.local_tx_work import LocalTxWorkRunner
 from rigplane.runtime.managed_tx_fence import TxAbortFence
+from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
 from rigplane.runtime.radio import CoreRadio
 from rigplane.runtime.tx_interlock import TxInterlockRefusal, check_receive_only_frame
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -603,6 +612,21 @@ class TestReceiveOnlyLoader:
         text = _receive_only_toml("IC-7300", allowed=tuple(listed))
         path = _write_loader_variant(tmp_path, text, "", "rx-unlisted.toml")
         with pytest.raises(RigLoadError, match="does not list.*get_transceiver_id"):
+            load_rig(path)
+
+    def test_read_with_value_variants_is_load_error(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        text = _receive_only_toml("IC-7300", allowed=_declared_read_bodies("IC-7300"))
+        row = "get_transceiver_id = [0x19, 0x00]"
+        assert row in text, "fixture assumption: the identity row"
+        text = text.replace(
+            row,
+            "get_transceiver_id = { bytes = [0x19, 0x00], "
+            'value_variants = { "1" = [0x19, 0x00, 0x01] } }',
+        )
+        path = _write_loader_variant(tmp_path, text, "", "rx-read-variants.toml")
+        with pytest.raises(RigLoadError, match="value_variants.*get_transceiver_id"):
             load_rig(path)
 
     def test_cmd29_routes_are_load_error(self, tmp_path: pathlib.Path) -> None:
@@ -1300,3 +1324,49 @@ class TestReceiveOnlySelectionState:
             assert transport.sent_packets == []
         finally:
             RECEIVER_ADMISSION.set(None)
+
+
+async def test_unlisted_poll_does_not_stop_its_group(tmp_path: pathlib.Path) -> None:
+    """Core adds the MAIN selector to 27 16; only 27 12 of this group is listed."""
+    profile = _load_receive_only_profile(
+        tmp_path, "IC-705", allowed=_declared_read_bodies("IC-705")
+    )
+    edge = FieldPath.scope_control("display", "edge")
+    receiver = FieldPath.scope_control("display", "receiver")
+    sent: list[AcquisitionQuery] = []
+
+    async def send(query: AcquisitionQuery, *_: object) -> None:
+        sent.append(query)
+
+    executor = IcomCivAcquisitionExecutor(
+        send, resolve_query=acquisition_query_resolver_for_profile(profile)
+    )
+    request = AcquisitionRequest(
+        id="r1",
+        paths=(edge, receiver),
+        priority=AcquisitionPriority.BACKGROUND,
+        reason="periodic",
+        reasons=("periodic",),
+        requested_at_monotonic=0.0,
+        deadline_monotonic=1.0,
+        max_age=1.0,
+        timeout=None,
+        provider="icom_civ",
+        acquisition_method="poll",
+        policy=AcquisitionPolicy(),
+        capability_ids=(),
+    )
+    result = await executor.execute(request, already_sent_paths=frozenset())
+    assert sent == [AcquisitionQuery(0x27, sub=0x12)]
+    assert result.sent_paths == (receiver,)
+    assert result.failed_paths == (edge,)
+
+    # Listed with its selector, the same field is polled.
+    listed = dataclasses.replace(
+        profile,
+        receive_only=ReceiveOnlySpec(
+            allowed=profile.receive_only_bodies | {bytes.fromhex("271600")}
+        ),
+    )
+    query = acquisition_query_resolver_for_profile(listed)(edge)
+    assert query == AcquisitionQuery(0x27, sub=0x16, data=b"\x00")

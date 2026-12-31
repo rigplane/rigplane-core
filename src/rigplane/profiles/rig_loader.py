@@ -3893,6 +3893,11 @@ def _parse_receive_only(
                 f"{filename}: [receive_only].allowed does not list the declared "
                 f"command {name}: list its body or remove the command"
             )
+        if spec.value_variants:
+            raise RigLoadError(
+                f"{filename}: [receive_only] does not accept value_variants on the "
+                f"read {name}: a variant is a body the list does not name"
+            )
     return ReceiveOnlySpec(allowed=frozenset(bodies))
 
 
