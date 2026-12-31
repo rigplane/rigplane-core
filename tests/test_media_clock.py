@@ -1,0 +1,281 @@
+"""Positions of received audio, from each source to a bus subscriber (MOR-6858).
+
+LAN playout is checked against the media time of the samples themselves, not
+against its own clock. The fake radio puts the datagram index into the samples.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from test_audio_transport_serial import _make_radio
+from test_lan_rx_playout import LanAudioFake, media_index
+from test_yaesu_audio import _make_traced_radio
+
+from rigplane.audio import AudioPacket, AudioStream
+from rigplane.audio.media_clock import MediaClock, MediaSpan
+from rigplane.audio_bus import AudioBus
+from rigplane.core.types import AudioCodec
+from rigplane.testing.timing import VirtualClock, virtual_clock
+
+#: First sample of each datagram in a 20 ms block of the fake stereo radio.
+_FRAGMENT_START = (0, 341, 682)
+
+
+def _span(packet: AudioPacket) -> MediaSpan:
+    assert packet.span is not None
+    return packet.span
+
+
+def _content_offsets(output: list[tuple[float, AudioPacket]]) -> list[int]:
+    """Position minus media time, in samples, for each received packet."""
+    offsets = []
+    for _, packet in output:
+        if not packet.concealed:
+            block, fragment = divmod(media_index(packet), 3)
+            offsets.append(
+                _span(packet).start - block * 960 - _FRAGMENT_START[fragment]
+            )
+    return offsets
+
+
+def _assert_ordered(output: list[tuple[float, AudioPacket]]) -> None:
+    """Later packets never go back or reuse a position."""
+    for (_, before), (_, after) in zip(output, output[1:]):
+        old, new = _span(before), _span(after)
+        if new.generation == old.generation:
+            assert new.start >= old.start + old.samples
+        else:
+            assert new.generation > old.generation
+        if not after.concealed:
+            assert new.samples == len(after.data) // 4
+
+
+def test_clock_counts_emitted_and_skipped_samples() -> None:
+    clock = MediaClock()
+    first = clock.take(960)
+    clock.skip(480)
+    second = clock.take(100)
+    assert (first.start, second.start) == (0, 1440)
+    assert first.generation == second.generation
+
+    clock.restart()
+    third = clock.take(960)
+    assert third.start == 0
+    assert third.generation > second.generation
+
+
+def test_two_clocks_never_share_a_generation() -> None:
+    """A stream rebuilt after a reconnect has a new clock."""
+    old, new = MediaClock(), MediaClock()
+    assert new.take(1).generation > old.take(1).generation
+
+
+def test_clock_restarts_only_when_the_capture_stream_changes() -> None:
+    clock = MediaClock()
+    spans = []
+    for stream in (4, 4, 5, 5):
+        clock.follow(stream)
+        spans.append(clock.take(10))
+    assert [span.start for span in spans] == [0, 10, 0, 10]
+    assert spans[1].generation < spans[2].generation
+
+
+async def _play(clock: VirtualClock, seconds: int, **feed: Any) -> LanAudioFake:
+    fake = LanAudioFake(clock)
+    await fake.stream.start_rx(fake.record)
+    try:
+        await fake.feed(seconds, **feed)
+    finally:
+        await fake.stream.stop_rx()
+    _assert_ordered(fake.output)
+    return fake
+
+
+@pytest.mark.parametrize(
+    "loss",
+    [
+        frozenset(),
+        frozenset({16, 108, 109, 200}),
+        frozenset(range(300, 315)),  # 100 ms
+        frozenset(range(300, 360)) | frozenset(range(600, 660)),  # 400 ms, twice
+        frozenset(range(300, 435)),  # 900 ms: longer than the silence budget
+    ],
+    ids=["none", "single", "100ms", "400ms-twice", "900ms"],
+)
+@virtual_clock
+async def test_lan_loss_does_not_move_the_audio_after_it(
+    clock: VirtualClock, loss: frozenset[int]
+) -> None:
+    fake = await _play(clock, 8, loss=loss)
+    assert len({_span(packet).generation for _, packet in fake.output}) == 1
+    assert set(_content_offsets(fake.output)) == {0}
+
+
+@virtual_clock
+async def test_lan_delay_that_grows_and_shrinks_leaves_no_offset(
+    clock: VirtualClock,
+) -> None:
+    """Playout drops audio to shorten a grown delay; that is a gap too."""
+    fake = await _play(clock, 100, holds=((2, 0.25), (45, 0.25)))
+    received = [media_index(p) for _, p in fake.output if not p.concealed]
+    assert len(received) < 100 * 150  # it did shorten the delay
+    assert set(_content_offsets(fake.output)) == {0}
+
+
+@virtual_clock
+async def test_lan_late_wakeup_leaves_a_gap(clock: VirtualClock) -> None:
+    fake = LanAudioFake(clock)
+    await fake.stream.start_rx(fake.record)
+    try:
+        for index in range(60):
+            fake.send(index, 1112 if index % 3 == 2 else 1364)
+        clock.advance(0.8)  # the loop is busy past the first deadlines
+        await clock.elapse(1.0)
+    finally:
+        await fake.stream.stop_rx()
+    assert fake.stream.get_audio_stats()["late_playout_packets_dropped"]
+    _assert_ordered(fake.output)
+    offsets = set(_content_offsets(fake.output))
+    assert len(offsets) == 1
+
+
+@virtual_clock
+async def test_lan_pause_of_unknown_length_starts_a_new_generation(
+    clock: VirtualClock,
+) -> None:
+    fake = await _play(clock, 8, loss=frozenset(range(300, 900)))  # 4 s
+    received = [_span(p) for _, p in fake.output if not p.concealed]
+    generations = sorted({span.generation for span in received})
+    assert len(generations) == 2
+    after = [span for span in received if span.generation == generations[1]]
+    assert after[0].start == 0
+    assert len(after) == 300
+
+
+@virtual_clock
+async def test_lan_opus_positions_come_from_the_toc(clock: VirtualClock) -> None:
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.OPUS_1CH)
+    await fake.stream.start_rx(fake.record)
+    try:
+        fake.send_payload(0, b"\xf8\xff\xfe")  # one 20 ms CELT frame
+        await clock.elapse(0.020)
+        fake.send_payload(1, b"\xf9\xff\xfe\xff\xfe")  # two 20 ms frames
+        await clock.elapse(0.080)  # the next 40 ms packet is lost
+        fake.send_payload(3, b"\xf8\xff\xfe")
+        await clock.elapse(0.122)
+    finally:
+        await fake.stream.stop_rx()
+    assert [(_span(p).start, _span(p).samples) for _, p in fake.output] == [
+        (0, 960),
+        (960, 1920),
+        (2880, 1920),  # codec concealment
+        (4800, 960),
+    ]
+
+
+@virtual_clock
+async def test_restarted_lan_stream_is_a_new_generation(clock: VirtualClock) -> None:
+    first = await _play(clock, 1)
+    fake = LanAudioFake(clock)
+    await fake.stream.start_rx(fake.record)
+    try:
+        fake.send(0, 1364)
+        await clock.elapse(0.2)
+    finally:
+        await fake.stream.stop_rx()
+    newer, older = _span(fake.output[0][1]), _span(first.output[-1][1])
+    assert newer.generation > older.generation
+
+
+async def _icom_usb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, Any, Callable[[bytes], None]]:
+    radio, driver = _make_radio()
+    return radio, driver, driver.emit_rx_pcm
+
+
+async def _yaesu_usb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, Any, Callable[[bytes], None]]:
+    radio, driver = _make_traced_radio(monkeypatch)
+    return radio, driver, driver.inject_rx_frame
+
+
+@pytest.mark.parametrize("source", [_icom_usb, _yaesu_usb], ids=["icom", "yaesu"])
+async def test_usb_capture_counts_frames_until_the_stream_is_replaced(
+    source: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    radio, driver, emit = await source(monkeypatch)
+    channels = 2 if radio.audio_codec == AudioCodec.PCM_2CH_16BIT else 1
+    frame = b"\x01\x02" * 960 * channels
+    driver.rx_stream_generation = 1
+    packets: list[AudioPacket] = []
+    await radio.connect()
+    await radio.start_rx(packets.append)
+    try:
+        emit(frame)
+        emit(frame)
+        driver.rx_stream_generation = 2  # e.g. the duplex handoff around TX
+        emit(frame)
+    finally:
+        await radio.stop_rx()
+        await radio.disconnect()
+    spans = [_span(packet) for packet in packets]
+    assert [(span.start, span.samples) for span in spans] == [
+        (0, 960),
+        (960, 960),
+        (0, 960),
+    ]
+    assert spans[0].generation == spans[1].generation < spans[2].generation
+
+
+async def test_frame_the_encoder_refuses_leaves_a_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio, driver = _make_radio()
+    encoded = iter([b"a", None, b"c"])
+
+    class _Encoder:
+        def pcm_to_opus(self, _pcm: bytes) -> bytes:
+            packet = next(encoded)
+            if packet is None:
+                raise RuntimeError("encoder failed")
+            return packet
+
+    monkeypatch.setattr(radio, "_serial_codec_is_opus", lambda: True)
+    monkeypatch.setattr(radio, "_serial_audio_channels_for_codec", lambda: 1)
+    monkeypatch.setattr(radio, "_get_pcm_transcoder", lambda **_: _Encoder())
+    packets: list[AudioPacket] = []
+    await radio.connect()
+    await radio.start_rx(packets.append)
+    try:
+        for _ in range(3):
+            driver.emit_rx_pcm(b"\x01\x02" * 960)
+    finally:
+        await radio.stop_rx()
+        await radio.disconnect()
+    assert [(p.data, _span(p).start) for p in packets] == [(b"a", 0), (b"c", 1920)]
+
+
+async def test_packet_evicted_by_the_bus_leaves_a_gap() -> None:
+    class _Radio:
+        async def start_rx(self, _callback: object) -> None: ...
+
+        async def stop_rx(self) -> None: ...
+
+    bus = AudioBus(_Radio())  # type: ignore[arg-type]
+    clock = MediaClock()
+    async with bus.subscribe(name="slow", queue_size=2) as sub:
+        for seq in range(4):
+            bus._on_opus_packet(
+                AudioPacket(ident=0x80, send_seq=seq, data=b"", span=clock.take(960))
+            )
+        kept = [sub.get_nowait() for _ in range(2)]
+    assert [packet.span.start for packet in kept if packet and packet.span] == [
+        1920,
+        2880,
+    ]

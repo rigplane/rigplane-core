@@ -1988,6 +1988,11 @@ class UsbAudioDriver:
         return self._rx_silent
 
     @property
+    def rx_stream_generation(self) -> int:
+        """Changes when the capture stream behind the RX callback is replaced."""
+        return self._rx_generation
+
+    @property
     def rx_running(self) -> bool:
         if self._duplex_stream is not None:
             return (

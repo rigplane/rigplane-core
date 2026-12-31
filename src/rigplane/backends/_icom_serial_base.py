@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 from .._connection_state import RadioConnectionState
 from ..audio import AudioPacket
 from ..audio.lan_stream import SYNTHETIC_RX_IDENT
+from ..audio.media_clock import MediaClock
 from ..core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from ..core.reconnect_attempts import (
     ReconnectAttempt,
@@ -2044,10 +2045,16 @@ class _IcomSerialRadioBase(CoreRadio):
             if self._serial_codec_is_opus()
             else None
         )
+        positions = MediaClock()
 
         def _deliver_rx_frame(pcm_frame: bytes) -> None:
             if self._serial_rx_delivery is not _deliver_rx_frame:
                 return
+            # Before the encoder: a frame it refuses leaves a gap.
+            positions.follow(
+                getattr(self._serial_audio_driver, "rx_stream_generation", None)
+            )
+            span = positions.take(len(pcm_frame) // (2 * channels))
             payload = pcm_frame
             if transcoder is not None:
                 try:
@@ -2062,6 +2069,7 @@ class _IcomSerialRadioBase(CoreRadio):
                 ident=SYNTHETIC_RX_IDENT,
                 send_seq=self._serial_audio_seq,
                 data=payload,
+                span=span,
             )
             self._serial_audio_seq = (self._serial_audio_seq + 1) & 0xFFFF
             callback(packet)

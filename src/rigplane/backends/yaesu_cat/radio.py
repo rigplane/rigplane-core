@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, cast
 
 from ...audio import AudioPacket
 from ...audio.lan_stream import SYNTHETIC_RX_IDENT
+from ...audio.media_clock import MediaClock
 from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.command_dispatch import CommandUnsupportedError
@@ -1415,12 +1416,15 @@ class YaesuCatRadio:
         self._require_connected()
 
         self._opus_rx_user_callback = callback
+        positions = MediaClock()
 
         def _on_pcm_frame(pcm_frame: bytes) -> None:
+            positions.follow(getattr(self._audio_driver, "rx_stream_generation", None))
             packet = AudioPacket(
                 ident=SYNTHETIC_RX_IDENT,
                 send_seq=self._audio_seq,
                 data=pcm_frame,
+                span=positions.take(len(pcm_frame) // 2),  # mono PCM16
             )
             self._audio_seq = (self._audio_seq + 1) & 0xFFFF
             callback(packet)

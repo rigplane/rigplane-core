@@ -769,6 +769,8 @@ class TestYaesuExclusiveDuplexTx:
             backend.rx_streams[0].inject_frame(b"\x01\x02")
             pkt = await sub.get(timeout=1.0)
             assert pkt is not None and pkt.data == b"\x01\x02"
+            assert pkt.span is not None
+            generations = [pkt.span.generation]
 
             lease = await session.acquire_tx("web-tx")
             try:
@@ -782,6 +784,8 @@ class TestYaesuExclusiveDuplexTx:
                 backend.duplex_streams[0].inject_frame(b"\x03\x04")
                 pkt = await sub.get(timeout=1.0)
                 assert pkt is not None and pkt.data == b"\x03\x04"
+                assert pkt.span is not None
+                generations.append(pkt.span.generation)
                 # TX frames ride the duplex stream's TX queue.
                 await lease.push(b"\x05\x06")
                 assert backend.duplex_streams[0].written_frames == [b"\x05\x06"]
@@ -796,6 +800,10 @@ class TestYaesuExclusiveDuplexTx:
             running_rx[0].inject_frame(b"\x07\x08")
             pkt = await sub.get(timeout=1.0)
             assert pkt is not None and pkt.data == b"\x07\x08"
+            # MOR-6858: the device was closed twice for an unknown time.
+            assert pkt.span is not None
+            generations.append(pkt.span.generation)
+            assert generations == sorted(set(generations))
         finally:
             await sub.release()
 

@@ -15,6 +15,7 @@ from typing import Callable
 
 from rigplane.core.transport import IcomTransport
 from rigplane.core.types import AudioCodec, PacketType
+from .media_clock import MediaClock, MediaSpan
 from .usb_driver import AudioAlreadyStartedError, AudioNotStartedError
 
 __all__ = [
@@ -67,6 +68,8 @@ class AudioPacket:
               PCM16, uLaw, or Opus).  Bytes after Icom LAN header.
         received_at: Monotonic LAN arrival time when tracked by playout.
         concealed: Packet synthesized for a missed deadline.
+        span: Position on the source's timeline; ``None`` when the source has
+            no known format to count samples in.
     """
 
     ident: int
@@ -74,6 +77,7 @@ class AudioPacket:
     data: bytes
     received_at: float | None = field(default=None, compare=False, repr=False)
     concealed: bool = False
+    span: MediaSpan | None = field(default=None, compare=False, repr=False)
 
 
 class AudioState(StrEnum):
@@ -436,6 +440,12 @@ class _RxPlayoutBuffer:
         self.clock = clock
         self._frame_bytes = _PCM_FRAME_BYTES.get(codec, 0)
         self._bytes_per_second = self._frame_bytes * sample_rate
+        self._sample_rate = sample_rate
+        self._positions = MediaClock()
+        # ``_media_at`` up to which positions are assigned. It lags behind while
+        # slots pass without audio, also those dropped to shorten the delay, and
+        # runs ahead while inserted silence is given back.
+        self._covered = 0.0
         self._sample_width = _PCM_SAMPLE_WIDTH.get(codec)
         self._silence_byte = (
             b"\xff"
@@ -571,7 +581,7 @@ class _RxPlayoutBuffer:
         if ms <= 0:
             return
         self.delay -= ms / 1000
-        self._media_at += ms / 1000
+        self._splice(ms / 1000)
         self._lag += ms / 1000
         self._peaks = deque((at, peak - ms) for at, peak in self._peaks)
 
@@ -637,7 +647,7 @@ class _RxPlayoutBuffer:
             self.delay - _RX_MIN_DELAY, max(0.0, self._source_time() - self._media_at)
         )
         self.delay -= reclassified
-        self._media_at += reclassified
+        self._splice(reclassified)
         self._lag += reclassified
         self._peaks.clear()
         self._last_excursion = float("-inf")
@@ -683,7 +693,7 @@ class _RxPlayoutBuffer:
 
         if self._next_seq is None:
             self._next_seq = packet.send_seq
-            self._media_at = now
+            self._media_at = self._covered = now
         delta = ((packet.send_seq - self._next_seq + 0x8000) & 0xFFFF) - 0x8000
         seq = self._next_seq + delta
         # Whether the datagram shows the radio further than ever before.
@@ -737,7 +747,7 @@ class _RxPlayoutBuffer:
             self._buffer.clear()
             self._payload_bytes = 0
             self._next_seq = seq
-            self._media_at = now
+            self._restart_media(now)
             self._silence_elapsed = 0.0
             self._lag = 0.0
             self._cadence_samples.clear()
@@ -798,7 +808,7 @@ class _RxPlayoutBuffer:
                 # Restart at the newest arrival like a new stream: buffer it for
                 # the delay the link needed before the gap. The burst's peaks
                 # were measured on the clock this restart replaces (MOR-6520).
-                self._media_at = arrival
+                self._restart_media(arrival)
                 self._lag = 0.0
                 self._cadence_samples.clear()
                 self._cadence_low = None
@@ -915,7 +925,7 @@ class _RxPlayoutBuffer:
                 self.late_playout_count += 1
             if shrunk or past_cap:
                 return None
-            return datagram.packet
+            return self._stamp(datagram.packet, duration)
 
         self.gap_count += 1
         if datagram is not None:
@@ -940,7 +950,36 @@ class _RxPlayoutBuffer:
             payload = self._silence_byte * (samples * self._frame_bytes)
         if not payload:
             return None
-        return AudioPacket(self._last_ident, seq & 0xFFFF, payload, concealed=True)
+        return self._stamp(
+            AudioPacket(self._last_ident, seq & 0xFFFF, payload, concealed=True),
+            duration,
+        )
+
+    def _stamp(self, packet: AudioPacket, duration: float) -> AudioPacket:
+        """Position the packet emitted for the slot that ``_media_at`` just passed."""
+        starts_at = self._media_at - duration
+        if not self._frame_bytes:
+            duration = _opus_timing(packet.data)[0]  # a PLC packet may differ
+        samples = round(duration * self._sample_rate)
+        passed = round((starts_at - self._covered) * self._sample_rate)
+        if passed > 0:
+            self._positions.skip(passed)
+        elif packet.concealed:
+            # Silence comes in whole units, so the unit before this one can
+            # reach into its slot. Received audio is never shortened.
+            samples = max(0, samples + passed)
+        self._covered = max(self._covered, starts_at) + samples / self._sample_rate
+        return replace(packet, span=self._positions.take(samples))
+
+    def _splice(self, seconds: float) -> None:
+        """Move the clock where no media passes: only its reading changes."""
+        self._media_at += seconds
+        self._covered += seconds
+
+    def _restart_media(self, at: float) -> None:
+        """Re-anchor after a pause of unknown length."""
+        self._media_at = self._covered = at
+        self._positions.restart()
 
     def _shrink(self, now: float, datagram: _RxDatagram, next_seq: int) -> bool:
         """Spend calm-time budget on whole media units while the successor is ready."""
@@ -962,7 +1001,7 @@ class _RxPlayoutBuffer:
         if successor is None or budget + _CLOCK_EPSILON < min(duration, reduction):
             return False
         if reduction < duration:
-            self._media_at -= repayable_lag
+            self._splice(-repayable_lag)
             self._lag -= repayable_lag
             self.delay = needed
             return False
@@ -975,7 +1014,7 @@ class _RxPlayoutBuffer:
                 return False
         self._crossfade_successor(datagram.packet.data, next_seq)
         repaid = min(duration, repayable_lag)
-        self._media_at -= repaid
+        self._splice(-repaid)
         self._lag -= repaid
         self.delay -= duration - repaid
         self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
