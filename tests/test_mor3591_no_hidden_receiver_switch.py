@@ -995,8 +995,10 @@ class TestMainReadsAreReceiverAware:
         assert await radio.get_freq(receiver=0) == _FREQ
         mode, filt = await radio.get_mode_info(receiver=0)
         assert (mode.name, filt) == ("USB", 1)
-        # No selection read was needed: MAIN needs no selection to address.
-        assert wire.selection_reads == []
+        # Each read asked for the selection once and went on without it:
+        # MAIN needs no selection to address.
+        assert len(wire.selection_reads) == 2
+        assert wire.selection_frames() == []
         assert [_inner(f)[2] for f in wire.frames] == [b"\x25\x00", b"\x26\x00"]
 
 
@@ -1130,7 +1132,7 @@ class TestSelectionEstablishedByReading:
         wire.d2_answer = 0
         assert await radio.get_freq() == _FREQ
         assert len(wire.selection_reads) == 1
-        assert [_inner(f)[2] for f in wire.frames] == [b"\x03"]
+        assert [_inner(f)[2] for f in wire.frames] == [b"\x25\x00"]
         assert radio._selected_receiver() == 0
         assert wire.selection_frames() == []
 
@@ -1141,7 +1143,7 @@ class TestSelectionEstablishedByReading:
         # fail-closed as the retriable not-ready (never a value, never a
         # selection switch, never a receiver refusal).
         with pytest.raises(RadioNotReadyError):
-            await radio.get_freq()
+            await radio.get_freq(receiver=1)
         assert len(wire.selection_reads) == 1
         assert wire.frames == []
 

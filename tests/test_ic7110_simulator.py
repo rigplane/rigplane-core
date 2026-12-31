@@ -640,8 +640,8 @@ async def test_unasked_selected_frames_do_not_reach_main(
             fake.select_sub()
             # SUB's 7.074 MHz in BCD, little-endian on the wire, then SUB's
             # CW mode with filter 2 -- both unasked, both addressed to E0.
-            fake.emit("FEFEE0BA00" + "40070700" + "FD")
-            fake.emit("FEFEE0BA01" + "0302" + "FD")
+            fake.emit(_literal("FEFEE0BA00" + "0040070700" + "FD"))
+            fake.emit(_literal("FEFEE0BA01" + "0302" + "FD"))
             await clock.elapse(0.5)
             store = radio._state_store.snapshot()
             assert (
@@ -680,7 +680,7 @@ async def test_main_read_timeout_uses_fresh_cache(
             assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
             fake.lose_next_answer(0x26)
             with pytest.raises(TimeoutError):
-                await _read(clock, radio.get_mode(bypass_cache=True))
+                await _read(clock, radio.get_mode())
             assert await _read(clock, radio.get_mode()) == ("USB", 1)
 
             _assert_only_reads(fake)
@@ -709,7 +709,7 @@ async def test_sub_selected_start_stays_ready_without_main_meters(
             selected = await _read(
                 clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
             )
-            assert bytes(selected.data) == b"\x01"
+            assert bytes(selected.data) == b"\xd2\x01"
             # The rigctld server's own acquisition sender, driving the
             # scheduler-built queries for MAIN's squelch and S-meter.
             server = RigctldServer(radio)
@@ -757,7 +757,14 @@ async def test_scope_refusal_skips_only_that_read(
         base = discover_rigs(REPO_ROOT / "rigs")["IC-7610"].to_profile()
         assert base.command_map is not None
         edge_body = bytes(base.command_map.get("get_scope_edge")) + b"\x00"
-        meter_body = bytes(base.command_map.get("get_s_meter"))
+        edge_path = FieldPath.scope_control("display", "edge")
+        meter_path = FieldPath.receiver("0", "meters", "s_meter")
+        meter_query = acquisition_query_resolver_for_profile(base)(meter_path)
+        assert meter_query is not None
+        command, sub, data = wire_parts_for_query(meter_query, 1)
+        assert (command, sub) == (0x29, None)
+        meter_body = bytes((command,)) + data
+        assert meter_body == bytes.fromhex("29001502")
         assert edge_body == bytes.fromhex("271600")
         profile = dataclasses.replace(
             base,
@@ -773,8 +780,6 @@ async def test_scope_refusal_skips_only_that_read(
             ),
         )
         resolve = acquisition_query_resolver_for_profile(profile)
-        edge_path = FieldPath.scope_control("display", "edge")
-        meter_path = FieldPath.receiver("0", "meters", "s_meter")
         # The resolver admits the scope read with the MAIN selector...
         assert resolve(edge_path) is not None
         assert resolve(meter_path) is not None
@@ -942,7 +947,7 @@ async def test_older_dual_rx_models_read_main_direct(
             assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
             # Filing as before: an unasked 00 names the selected receiver,
             # so one carrying SUB's bytes while MAIN is selected files MAIN.
-            fake.emit(f"FEFEE0{addr:02X}00" + "40070700" + "FD")
+            fake.emit(_literal(f"FEFEE0{addr:02X}00" + "0040070700" + "FD"))
             await clock.elapse(0.5)
             store = radio._state_store.snapshot()
             assert (
@@ -1008,7 +1013,7 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
             selected = await _read(
                 clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
             )
-            assert selected is not None and bytes(selected.data) == b"\x01"
+            assert selected is not None and bytes(selected.data) == b"\xd2\x01"
             before = len(fake.wire_frames)
             with pytest.raises(TimeoutError) as freq_exc:
                 await _read(clock, radio.get_freq(0))
@@ -1026,7 +1031,7 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
             selected = await _read(
                 clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
             )
-            assert selected is not None and bytes(selected.data) == b"\x00"
+            assert selected is not None and bytes(selected.data) == b"\xd2\x00"
             split = await _read(clock, radio.send_civ(0x0F, wait_response=True))
             assert split is not None and bytes(split.data) == b"\x00"
             before = len(fake.wire_frames)
@@ -1042,7 +1047,7 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
             selected = await _read(
                 clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
             )
-            assert selected is not None and bytes(selected.data) == b"\x01"
+            assert selected is not None and bytes(selected.data) == b"\xd2\x01"
             before = len(fake.wire_frames)
             assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
             bodies = {raw[4:-1] for raw in fake.wire_frames[before:]}

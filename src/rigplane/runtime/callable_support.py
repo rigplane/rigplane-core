@@ -92,14 +92,15 @@ def main_has_own_read(
 def is_main_addressed(
     profile: RadioProfile, transport: RadioTransport | None = None
 ) -> bool:
-    """Whether plain 00/01/03/04 frames naming MAIN are filed under MAIN here.
+    """Whether plain 00/01/03/04 frames say nothing about MAIN here.
 
     This is :func:`main_has_own_read` plus a ``selected_unselected``
-    readback on this transport, and it decides ONLY that filing question
-    (``CivRuntime._plain_frame_files_main``). On a MAIN-readable profile
-    without that readback the plain 03/04 (and the unsolicited 00/01)
-    still follow the panel dial, so one resolving to MAIN carries no MAIN
-    fact and is skipped instead. Profile data only; no model names.
+    readback on this transport. It decides ONLY whether
+    ``CivRuntime._plain_frame_files_main`` keeps such a frame out of MAIN:
+    the frame names the panel-selected receiver without saying which. On a
+    profile without that readback (IC-7610, IC-9700) the frames are still
+    filed under the last known selection, because MAIN's display follows
+    the dial through them.
     """
     return main_has_own_read(profile, transport) and (
         _vfo_readback_for_transport(profile, transport) == "selected_unselected"

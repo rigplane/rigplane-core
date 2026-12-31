@@ -45,7 +45,6 @@ from rigplane.commands import (
 from rigplane.commands import (
     parse_selected_mode_response as _parse_selected_mode_response,
 )
-from rigplane.core.acquisition_scheduler import AcquisitionQuery
 from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
@@ -66,7 +65,7 @@ from rigplane.runtime.callable_support import (
     unselected_selector_is_sub,
 )
 from rigplane.runtime.frequency_readback import FrequencyReadback
-from rigplane.runtime.selected_read_fallback import SelectedReadFallback
+from rigplane.runtime.selected_read_fallback import query_wire_text
 from rigplane.runtime.tx_interlock import check_receive_only_frame
 
 # CI-V command byte for VFO select / equal / swap (0x07).
@@ -418,51 +417,43 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             and all(cmd_map.has(name) for name in command_names)
         )
 
-    def _stand_in_plain_query(
+    def _plain_read_stands_in(
         self,
         path: FieldPath,
         selected_command: str,
         *,
-        require_polled_fallback: bool,
-    ) -> AcquisitionQuery | None:
-        """The plain query a direct MAIN read may send now, or ``None``.
+        operation: str,
+        after_timeout: bool,
+    ) -> bool:
+        """Whether MAIN's direct read goes out as the plain read now.
 
-        Read-only composition over the poll's fallback owner: the profile
-        must declare the plain pair for *selected_command*, the
-        selected-VFO read must never have answered in this CI-V
-        generation, and a plain answer must be unambiguously MAIN's
-        (``SelectedReadFallback.plain_read_may_stand_in``). With
-        *require_polled_fallback* the poll must also have already fallen
-        back for *path* (its last read was the answered plain read), so a
-        direct read skips a doomed own-address wait; without it a timed-out
-        own-address read stands in. The poll's record is never touched.
+        ``SelectedReadFallback`` decides whether a plain answer can stand in
+        at all. Before any timeout the poll must also have fallen back for
+        *path* already (its last read was the plain read, and one was
+        answered); after a timed-out own-address read that is not needed.
+        The poll's record is never touched. A plain read answers for the
+        selected receiver, so it is admitted for MAIN here and re-checked at
+        wire dispatch like every other plain read.
         """
         fallback = self._selected_read_fallback
-        if not isinstance(fallback, SelectedReadFallback):
-            return None
         cmd_map = self._profile.command_map
         if cmd_map is None or not cmd_map.has(selected_command):
-            return None
+            return False
         primary = acquisition_query_from_wire_tuple(cmd_map.get(selected_command))
-        if not fallback.plain_read_may_stand_in(primary):
-            return None
         plain = fallback.fallback_for(primary)
-        if plain is None:
-            return None
-        if not require_polled_fallback:
-            return plain
-        for candidate in (path, path.receiver_alias()):
-            if candidate is None:
-                continue
-            last = fallback.refusal_query(candidate)
-            if (
-                last is None
-                or (last.command, last.sub) != (plain.command, plain.sub)
-                or fallback.answered_by(candidate) != f"{plain.command:02X}"
-            ):
-                continue
-            return plain
-        return None
+        if plain is None or not fallback.plain_read_may_stand_in(primary):
+            return False
+        if not after_timeout and not any(
+            candidate is not None
+            and fallback.refusal_query(candidate) == plain
+            and fallback.answered_by(candidate) == query_wire_text(plain)
+            for candidate in (path, path.receiver_alias())
+        ):
+            return False
+        self._require_cmd29_route(
+            plain.command, None, receiver=RECEIVER_MAIN, operation=operation
+        )
+        return True
 
     async def _get_frequency_main(
         self, *, bypass_cache: bool = False, update_cache: bool = True
@@ -473,7 +464,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         out as the own-address 25 00 whatever the panel selection is, and
         the reply's selector must be MAIN's; everywhere else it is the
         plain 03 answered for the selected receiver. The two share the
-        dedupe key, the cache update and the timeout tail below.
+        cache update and the timeout tail below.
 
         An own-address read that times out while the plain read may stand
         in (old firmware that never answers 25 00, MAIN selected, split
@@ -485,8 +476,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         answer is never returned unless it can only be MAIN's.
         """
         own = main_has_own_read(self._profile, control_transport_of(self))
-        if own and self._stand_in_plain_query(
-            _MAIN_FREQ_PATH, "get_selected_freq", require_polled_fallback=True
+        if own and self._plain_read_stands_in(
+            _MAIN_FREQ_PATH,
+            "get_selected_freq",
+            operation="get_freq",
+            after_timeout=False,
         ):
             # The poll already reads this path plain: no doomed 25 00 wait.
             own = False
@@ -500,15 +494,17 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             try:
                 resp = await self._send_civ_expect(
                     civ,
-                    key="get_frequency",
+                    # One key per command: a 25 00 caller must not join a 03.
+                    key=label,
                     dedupe=not bypass_cache,
                     label=label,
                 )
             except TimeoutError:
-                if own and self._stand_in_plain_query(
+                if own and self._plain_read_stands_in(
                     _MAIN_FREQ_PATH,
                     "get_selected_freq",
-                    require_polled_fallback=False,
+                    operation="get_freq",
+                    after_timeout=True,
                 ):
                     own = False
                     continue
@@ -802,8 +798,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         answer is never returned unless it can only be MAIN's.
         """
         own = main_has_own_read(self._profile, control_transport_of(self))
-        if own and self._stand_in_plain_query(
-            _MAIN_MODE_PATH, "get_selected_mode", require_polled_fallback=True
+        if own and self._plain_read_stands_in(
+            _MAIN_MODE_PATH,
+            "get_selected_mode",
+            operation="get_mode_info",
+            after_timeout=False,
         ):
             # The poll already reads this path plain: no doomed 26 00 wait.
             own = False
@@ -817,10 +816,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             try:
                 resp = await self._send_civ_expect(civ, label=label)
             except TimeoutError:
-                if own and self._stand_in_plain_query(
+                if own and self._plain_read_stands_in(
                     _MAIN_MODE_PATH,
                     "get_selected_mode",
-                    require_polled_fallback=False,
+                    operation="get_mode_info",
+                    after_timeout=True,
                 ):
                     own = False
                     continue
