@@ -309,18 +309,23 @@ async def _yaesu_exchange(reader: Any, writer: Any) -> Exchange:
 
 
 def _reply_from_station(reply: bytes, radio_addr: int) -> bool:
-    """Whether *reply* came from the probed radio, whatever it is addressed to.
+    """Whether *reply* came from the probed radio to us or to broadcast.
 
-    Frames from the probed radio to any destination (including the
-    broadcast address ``0x00``) count: the runner keeps the ones that do
-    not answer the read as unsolicited. Unparseable bytes count too, so
-    the runner records them as malformed.
+    Only frames from the probed radio addressed to our controller
+    address or to the broadcast address ``0x00`` count: a reply of this
+    radio to another controller is skipped like a foreign frame. The
+    runner keeps a counted frame that does not answer the read as
+    unsolicited. Unparseable bytes count too, so the runner records
+    them as malformed.
     """
     try:
         frame = parse_civ_frame(reply)
     except ValueError:
         return True
-    return frame.from_addr == radio_addr
+    return frame.from_addr == radio_addr and frame.to_addr in (
+        CONTROLLER_ADDR,
+        0x00,
+    )
 
 
 async def _declared_reply(
@@ -330,10 +335,12 @@ async def _declared_reply(
 
     Every chunk runs through the serial codec, not only chunks holding
     a collision byte, so a truncated frame followed by a valid reply
-    still gives the valid reply. A chunk with no recoverable frame and
-    no collision byte is the reply as it is, for the runner to record
-    as malformed. Our own echo and frames from another station are
-    skipped; the deadline still ends the wait.
+    still gives the valid reply. A chunk the codec rejected is the
+    reply as it is only when it does not parse as a CI-V frame, for
+    the runner to record as malformed; a rejected chunk that parses is
+    an oversized frame, so it is skipped and the wait continues within
+    the same deadline. Our own echo and frames from another station
+    are skipped; the deadline still ends the wait.
     """
     codec = SerialFrameCodec()
     try:
@@ -343,10 +350,12 @@ async def _declared_reply(
                 recovered = codec.feed(raw)
                 if recovered:
                     raw = recovered[-1]
-                elif b"\xfc" not in raw:
-                    return raw
                 else:
-                    continue
+                    try:
+                        parse_civ_frame(raw)
+                    except ValueError:
+                        return raw
+                    continue  # oversized frame the codec dropped; keep waiting
                 if raw == sent:
                     continue  # USB echo of our own frame, not the answer
                 if not _reply_from_station(raw, radio_addr):
@@ -686,6 +695,10 @@ async def execute(
             checks=checks,
         )
     )
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
     if not yes and not _is_yes(ask("Continue? [Y/n] ")):
         return 0
 
@@ -960,7 +973,7 @@ def add_subparser(sub: Any) -> argparse.ArgumentParser:
     p: argparse.ArgumentParser = sub.add_parser(
         "probe",
         help="Record how your radio answers, into one file you can send to us.",
-        description=render.probe_help(),
+        description=render.probe_help(core=True),
     )
     add_probe_arguments(p, core=True)
     return p
