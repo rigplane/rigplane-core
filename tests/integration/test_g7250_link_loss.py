@@ -19,6 +19,10 @@ Rows:
    never claims a clean receive, and a new key is refused; after the
    return the first PTT write is OFF, no ON is written, the simulator
    ends in receive, and a new press works afterwards;
+1b. a long cut with ``ptt_on_session_loss="hold"`` (the recorded
+   real-radio shape): the simulator drops the held session itself
+   while still keyed; after the return the first PTT write is OFF,
+   nothing keys, and a new press works afterwards;
 2. the same cut, and the first OFF after the return is lost too: OFF is
    sent again until the radio reads receive;
 3. the same cut with ``ptt_on_session_loss="release"``, held until the
@@ -53,6 +57,7 @@ import asyncio
 import contextlib
 import sys
 import time
+import warnings
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -479,6 +484,96 @@ async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
         assert sim.login_count == logins, "the held session was logged into again"
         await _wait_released(stack.composition)
         print(f"[{cell_id}] released first on return; session held, no re-key")
+        client = await _reconnect_lane(stack, lane, client)
+        await _key_lane(f"{cell_id}-again", client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        await _unkey_lane(f"{cell_id}-again", client)
+        await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+# ---------------------------------------------------------------------------
+# Row 1b: a long cut while keyed with ptt_on_session_loss="hold"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_lan_long_cut_still_keyed_is_released_after_return(
+    lane: str, tmp_path: Path, record_property: Any
+) -> None:
+    """Row 1b: the cut outlasts the session hold while keyed (hold).
+
+    The simulator drops the held session by itself (``keepalive_timeout``)
+    while still keyed and with no OFF on the wire — the recorded
+    real-radio shape (MOR-6505). After the return the first PTT write is
+    OFF, no ON is ever written, the simulator ends in receive, the
+    release debt is cleared, and a new press afterwards works.
+    """
+    cell_id = f"g7250-lan-long-hold-{lane}"
+    stack = await _stand_up_g7250_lan_stack(
+        tmp_path, loss="hold", keepalive_hold_s=_ROW3_SESSION_HOLD_S
+    )
+    sim = stack.sim
+    client = await _connect_lane(stack, lane)
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _key_lane(cell_id, client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        old_token = sim.token
+        logins, writes = sim.login_count, len(sim.ptt_set_writes)
+
+        sim.fault_plan = _cut_everything()
+        await await_until(
+            stack.radio._session_lifecycle.recovery_in_flight,  # noqa: SLF001
+            timeout=20.0,
+            description="recovery to hold the session",
+        )
+        await _sample_doc_while_keyed(cell_id, stack.web.port, lambda: sim.ptt_on, 2.0)
+        # The cut stays up: the simulator drops the held session on its
+        # own while still keyed. The hold expiry ends the session (and
+        # retires the token) in both loss modes — only "release" unkeys
+        # with it — so the reason reads "keepalive_timeout" here too.
+        await await_until(
+            lambda: sim.last_release_reason == "keepalive_timeout",
+            timeout=_ROW3_SESSION_HOLD_S + _ONE_RECOVERY_ROUND_S,
+            description="simulator to drop the held session",
+        )
+        assert not sim.session_held, f"{cell_id}: the session is still held"
+        assert sim.token != old_token, f"{cell_id}: the token never turned"
+        assert sim.ptt_on, f"{cell_id}: the radio left TX while cut"
+        assert len(sim.ptt_set_writes) == writes, (
+            f"{cell_id}: a wire OFF reached the radio before the return: "
+            f"{sim.ptt_set_writes[writes:]}"
+        )
+        await _sample_doc_while_keyed(cell_id, stack.web.port, lambda: sim.ptt_on, 1.0)
+        await _refuse_new_key(cell_id, stack, lane)
+
+        sim.fault_plan = None
+        returned_at = time.monotonic()
+        await _wait_ptt(sim, False, _ROW3_RECOVERY_BUDGET_S + _LEASE_BUDGET_S)
+        received_at = time.monotonic()
+        offs = [(at, on) for at, on in sim.ptt_set_writes[writes:] if not on]
+        assert offs, f"{cell_id}: no OFF reached the wire after the return"
+        await asyncio.sleep(_SETTLE_S)
+        after = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert after and not any(after), (
+            f"{cell_id}: PTT writes after the return: {after}"
+        )
+        assert not sim.ptt_on
+        await _wait_released(stack.composition)
+        line = (
+            f"G7250 long cut [{lane}]: link back -> first OFF written "
+            f"{offs[0][0] - returned_at:.1f} s, "
+            f"-> receive {received_at - returned_at:.1f} s, "
+            f"logins {logins} -> {sim.login_count}"
+        )
+        print(line)
+        record_property("g7250_long_cut", line)
+        warnings.warn(line, UserWarning)
         client = await _reconnect_lane(stack, lane, client)
         await _key_lane(f"{cell_id}-again", client)
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
