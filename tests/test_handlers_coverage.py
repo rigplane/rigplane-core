@@ -2325,19 +2325,14 @@ async def test_subscribe_unsubscribe_and_subscribed_streams_property() -> None:
     await handler._handle_subscribe({"streams": "not-a-list"})
     await handler._handle_unsubscribe({"streams": "not-a-list"})
 
-
-@virtual_clock
-async def test_subscribing_to_events_alone_sends_no_second_full_state(
-    clock: VirtualClock,
-) -> None:
-    handler = _control_handler()
-    handler._send_state_snapshot = AsyncMock()  # type: ignore[method-assign]
+    # MOR-6805: the client has the full state since it connected; an events-only
+    # subscription does not send it again.
+    sent = ws.send_text.await_count
     await handler._handle_subscribe({"streams": ["events"]})
-    assert handler.subscribed_streams == frozenset({"events"})
-    handler._send_state_snapshot.assert_not_awaited()
-
+    assert "events" in handler.subscribed_streams
+    assert ws.send_text.await_count == sent
     await handler._handle_subscribe({"streams": ["state", "events"]})
-    handler._send_state_snapshot.assert_awaited_once()
+    assert ws.send_text.await_count == sent + 1
 
 
 async def test_send_state_snapshot_uses_canonical_envelope() -> None:
