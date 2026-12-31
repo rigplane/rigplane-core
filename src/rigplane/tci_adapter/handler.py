@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -37,7 +38,14 @@ from ..core.radio_protocol import (
 )
 from ..core.state_store import StateStore
 from ..runtime.controller_authority import ControllerError
-from ..runtime.managed_tx_authority import ATTEMPT_TIMEOUT_S, RETRY_DELAY_S
+from ..runtime.managed_tx_authority import (
+    ATTEMPT_TIMEOUT_S,
+    RETRY_DELAY_S,
+    ManagedTxSubmission,
+    TxChannel,
+    TxKey,
+)
+from ..runtime.managed_tx_state import ManagedTxOutcome
 from ..runtime.managed_tx_submission import (
     ManagedPttTracker,
     execute_managed_ptt,
@@ -222,6 +230,14 @@ class TciAdapterHandler:
         self._controller_authority = controller_authority
         self._state_model_service = state_model_service
         self._tracker = ManagedPttTracker()
+        self._tx_channel = TxChannel(owner)
+        # What :meth:`on_received` did for each ``trx`` set still waiting for
+        # its turn, oldest first: a registered key, a release already in
+        # effect, or ``None`` when the key could not be registered.
+        self._received: deque[TxKey | asyncio.Task[ManagedTxSubmission] | None] = (
+            deque()
+        )
+        self._closing: asyncio.Task[ManagedTxOutcome] | None = None
         # Last adapter-programmed TX tuple (TCI name, numeric DATA, MOD
         # input): the key-down check (spec 5.7) requires the readback to
         # match it. Set on every modulation write and split enable.
@@ -259,6 +275,53 @@ class TciAdapterHandler:
     async def on_binary(self, payload: bytes) -> None:
         """Binary frames are phase audio: ignored until it ships (spec 6.2)."""
 
+    def on_received(self, name: str, args: tuple[str, ...]) -> None:
+        """Release at once, or register the key, before any queued command."""
+        want = self._trx_request(name, args)
+        if want is not None:
+            self._received.append(self._receive_trx(want))
+
+    @classmethod
+    def _trx_request(cls, name: str, args: tuple[str, ...]) -> bool | None:
+        """Whether a command keys or releases; ``None`` when it does neither."""
+        if name != "trx" or len(args) < 2 or not cls._trx_ok(args):
+            return None
+        return parse_bool(args[1])
+
+    def _receive_trx(
+        self, want: bool
+    ) -> TxKey | asyncio.Task[ManagedTxSubmission] | None:
+        if self._authority is None or self._queue is None:
+            return None
+        if not want:
+            # Only a key-down captures the connection generation: an unkey
+            # never touches the queue's ordering gate, so teardown keeps
+            # working after the consumer unbinds (MOR-3821).
+            submission, _ready = self._tracker.begin_key(
+                self._authority,
+                owner=self._owner,
+                on=False,
+                expires_at_monotonic=0.0,
+                connection_generation=None,
+            )
+            return submission
+        try:
+            generation = self._queue.capture_connection_generation()
+        except RuntimeError:  # no radio connection: refused in its turn
+            return None
+        return self._authority.receive_key(
+            self._tx_channel,
+            expires_at_monotonic=(
+                asyncio.get_running_loop().time() + self._config.command_timeout
+            ),
+            connection_generation=generation,
+        )
+
+    def on_closing(self) -> None:
+        """End what this session keyed before its tasks are joined."""
+        if self._authority is not None:
+            self._closing = self._authority.start_owner_disconnect(self._owner)
+
     async def on_disconnect(self) -> None:
         """Unregister the session, then release its managed TX lease (7.4).
 
@@ -279,7 +342,9 @@ class TciAdapterHandler:
     async def release_session_tx(self, session_id: str) -> None:
         """Hand back any managed TX lease ``session_id`` still holds."""
         try:
-            if self._authority is not None:
+            if self._closing is not None:
+                await asyncio.shield(self._closing)
+            elif self._authority is not None:
                 await self._authority.owner_disconnect(session_id)
         except Exception:
             logger.warning(
@@ -574,11 +639,20 @@ class TciAdapterHandler:
         if want is None:
             # Unparsable set degrades to a read (spec 6.1 rule 2).
             return await self._sender_current(self._read_trx())
+        received = (
+            self._received.popleft() if self._received else self._receive_trx(want)
+        )
         if not want:
-            return await self._unkey()
-        return await self._key(args[2] if len(args) >= 3 else None)
+            assert not isinstance(received, TxKey)
+            return await self._unkey(received)
+        assert not isinstance(received, asyncio.Task)
+        try:
+            return await self._key(args[2] if len(args) >= 3 else None, received)
+        finally:
+            if received is not None and self._authority is not None:
+                self._authority.drop_key(received)
 
-    async def _key(self, source: str | None) -> CommandOutcome:
+    async def _key(self, source: str | None, key: TxKey | None) -> CommandOutcome:
         """Key the current input via the managed authority (spec 7.3)."""
         if source is not None:
             # Audio phase absent: any explicit source (incl. ``tci``) is
@@ -607,7 +681,8 @@ class TciAdapterHandler:
                 "tci %s: TX admission probe failed", self._owner, exc_info=True
             )
             return self._refuse_key()
-        loop = asyncio.get_running_loop()
+        if key is None or key.expires_at_monotonic is None:
+            return self._refuse_key()
         try:
             # The tuple check runs INSIDE the managed admission (as
             # ``before_on``): after the intent commits to PTT(owner) and
@@ -618,9 +693,10 @@ class TciAdapterHandler:
                 self._authority,
                 owner=self._owner,
                 on=True,
-                expires_at_monotonic=loop.time() + self._config.command_timeout,
-                connection_generation=self._queue.capture_connection_generation(),
+                expires_at_monotonic=key.expires_at_monotonic,
+                connection_generation=key.connection_generation,
                 before_on=self._check_tx_tuple,
+                key=key,
             )
             await execute_managed_ptt(
                 authority=self._authority,
@@ -642,29 +718,20 @@ class TciAdapterHandler:
             return self._refuse_key()
         return self._reply("trx:0,true;")
 
-    async def _unkey(self) -> CommandOutcome:
+    async def _unkey(
+        self, submission: asyncio.Task[ManagedTxSubmission] | None
+    ) -> CommandOutcome:
         """Release our lease, if any; always answered (spec 7.3)."""
-        if self._authority is None or self._queue is None:
+        if self._authority is None or self._queue is None or submission is None:
             return await self._sender_current(self._read_trx())
-        loop = asyncio.get_running_loop()
         try:
-            # Only a key-down captures the connection generation: an
-            # unkey never touches the queue's ordering gate, so teardown
-            # keeps working after the consumer unbinds (MOR-3821).
-            submission, ready = self._tracker.begin_key(
-                self._authority,
-                owner=self._owner,
-                on=False,
-                expires_at_monotonic=loop.time() + self._config.command_timeout,
-                connection_generation=None,
-            )
             await execute_managed_ptt(
                 authority=self._authority,
                 queue=self._queue,
                 owner=self._owner,
                 on=False,
                 submission=submission,
-                ready=ready,
+                ready=None,
                 source="tci",
                 provider_generation=self._store.provider_generation,
             )

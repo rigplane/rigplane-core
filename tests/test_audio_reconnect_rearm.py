@@ -38,11 +38,7 @@ Regressions, each RED before the fix that pins it:
 (f) ``test_soft_reconnect_civ_epoch_change_during_backoff_stops_audio_rebuild_retry``
     — a new CI-V epoch landing inside the retry backoff likewise stops
     the retrying after exactly one rebuild.
-(g) ``test_soft_reconnect_failed_rebuild_with_no_audio_demand_stays_quiet`` /
-    ``test_soft_reconnect_failed_rebuild_with_auto_recover_off_stays_quiet``
-    — with nothing owed to recovery (no snapshot demand, or
-    auto-recovery disabled) a failed rebuild is one WARNING attempt: no
-    FAILED report, no retry.
+(g) Without demand or with auto-recovery disabled, standby suffices.
 (h) ``test_soft_reconnect_owner_stop_during_successful_rebuild_skips_recovery``
     — an owner stop recorded while a rebuild attempt runs skips the
     post-success ``recover``.
@@ -54,6 +50,7 @@ import asyncio
 import logging
 import socket
 import struct
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -413,6 +410,31 @@ class _TestControlPhaseRuntime(ControlPhaseRuntime):
 
 
 @pytest.mark.asyncio
+async def test_soft_reconnect_offers_command_path_after_audio_owner_stop(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("rigplane.transport.IcomCivTransport", _FakeCivTransport)
+    host = _SoftReconnectHost()
+    runtime = _TestControlPhaseRuntime(host)  # type: ignore[arg-type]
+
+    def stop_owner() -> None:
+        host._owner_stop_epoch += 1
+
+    monkeypatch.setattr(host, "_start_civ_rx_pump", stop_owner)
+    tx = Mock(command_path_open=AsyncMock())
+    monkeypatch.setattr(host, "_managed_tx_composition", tx, raising=False)
+    standby = Mock()
+    monkeypatch.setattr(runtime, "_establish_audio_standby", standby)
+
+    await runtime.soft_reconnect()
+
+    assert host._conn_state == RadioConnectionState.CONNECTED
+    tx.command_path_open.assert_awaited_once_with(host._civ_transport)
+    standby.assert_not_called()
+    assert host._ensure_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_soft_reconnect_recovers_audio(monkeypatch) -> None:
     """soft_reconnect must tear down + re-arm audio and drive RX recovery."""
     # soft_reconnect does ``from rigplane.transport import IcomTransport`` for
@@ -551,54 +573,23 @@ async def test_soft_reconnect_civ_epoch_change_during_backoff_stops_audio_rebuil
     assert host.recovery_states == []
 
 
-@pytest.mark.asyncio
-async def test_soft_reconnect_failed_rebuild_with_no_audio_demand_stays_quiet(
-    monkeypatch,
+@pytest.mark.parametrize("no_snapshot", [True, False])
+async def test_soft_reconnect_without_recovery_owed_skips_foreground_rebuild(
+    monkeypatch, no_snapshot: bool
 ) -> None:
-    """With no snapshot demand a failed rebuild is not reported or retried.
-
-    Nothing is owed to ``on_audio_recovery`` when the reconnect snapshot
-    holds no audio demand, so the failure stays a single WARNING attempt:
-    no FAILED report, no retry — the silence the hard path and the audio
-    watchdog keep in the same situation.
-    """
     import rigplane.transport as _transport_mod
 
     monkeypatch.setattr(_transport_mod, "IcomCivTransport", _FakeCivTransport)
-
     host = _SoftReconnectHost()
-    host.ensure_failures = 10
-    host._audio_runtime.snapshot = None
+    if no_snapshot:
+        host._audio_runtime.snapshot = None
+    else:
+        host._auto_recover_audio = False
     runtime = _TestControlPhaseRuntime(host)  # type: ignore[arg-type]
 
     await runtime.soft_reconnect()
 
-    assert host._ensure_calls == 1
-    assert host.recovery_states == []
-
-
-@pytest.mark.asyncio
-async def test_soft_reconnect_failed_rebuild_with_auto_recover_off_stays_quiet(
-    monkeypatch,
-) -> None:
-    """With audio auto-recovery off a failed rebuild stays a WARNING too.
-
-    ``_auto_recover_audio`` gates recovery on the hard path and the audio
-    watchdog (radio_reconnect); the tail applies the same gate to its
-    retrying and FAILED report: one attempt, silence afterwards.
-    """
-    import rigplane.transport as _transport_mod
-
-    monkeypatch.setattr(_transport_mod, "IcomCivTransport", _FakeCivTransport)
-
-    host = _SoftReconnectHost()
-    host.ensure_failures = 10
-    host._auto_recover_audio = False
-    runtime = _TestControlPhaseRuntime(host)  # type: ignore[arg-type]
-
-    await runtime.soft_reconnect()
-
-    assert host._ensure_calls == 1
+    assert host._ensure_calls == 0
     assert host.recovery_states == []
 
 
@@ -629,6 +620,45 @@ async def test_soft_reconnect_owner_stop_during_successful_rebuild_skips_recover
     # ...but no recovery was driven on top of it.
     assert host._audio_runtime.recovered is False
     assert host.rx_live is False
+    assert host.recovery_states == []
+
+
+@pytest.mark.asyncio
+async def test_soft_reconnect_skips_audio_tail_when_disconnect_lands_during_fetch(
+    monkeypatch,
+) -> None:
+    """A soft_disconnect completing during the tail fetch opens no audio.
+
+    The audio tail is bound to the epochs this reconnect's own
+    generation advance left behind: a disconnect that advances them
+    while ``_fetch_initial_state`` runs means the session no longer
+    owns the radio, so no rebuild attempt may open audio over the
+    retained control session.
+    """
+    import rigplane.transport as _transport_mod
+
+    monkeypatch.setattr(_transport_mod, "IcomCivTransport", _FakeCivTransport)
+
+    host = _SoftReconnectHost()
+
+    async def fetch_then_disconnect() -> None:
+        # A soft_disconnect() completing while the tail fetches: a new
+        # CI-V generation and an owner stop.
+        host._civ_epoch += 1
+        host._owner_stop_epoch += 1
+
+    host._fetch_initial_state = fetch_then_disconnect  # type: ignore[method-assign]
+    runtime = _TestControlPhaseRuntime(host)  # type: ignore[arg-type]
+
+    await runtime.soft_reconnect()
+
+    # The CI-V reconnect itself still succeeded...
+    assert host._civ_transport is not None
+    assert host._conn_state == RadioConnectionState.CONNECTED
+    # ...but the audio tail never ran: no rebuild, no recovery report.
+    assert host._teardown_calls == 1
+    assert host._ensure_calls == 0
+    assert host._audio_runtime.recovered is False
     assert host.recovery_states == []
 
 

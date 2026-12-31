@@ -64,6 +64,7 @@ from rigplane.runtime.callable_support import (
     unselected_selector_is_sub,
 )
 from rigplane.runtime.frequency_readback import FrequencyReadback
+from rigplane.runtime.tx_interlock import check_receive_only_frame
 
 # CI-V command byte for VFO select / equal / swap (0x07).
 _CMD_VFO = 0x07
@@ -1199,6 +1200,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         civ = build_civ_frame(
             self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
         )
+        # A refused swap changes no state: admit before the selection epoch
+        # is touched.
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ
+        )
         with self._vfo_selection_change():
             await self._send_civ_raw(civ, wait_response=False)
 
@@ -1218,6 +1224,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             )
         civ = build_civ_frame(
             self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
+        )
+        # A refused equalize changes no state: admit before the selection
+        # epoch is touched.
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ
         )
         with self._vfo_selection_change():
             await self._send_civ_raw(civ, wait_response=False)
@@ -1245,13 +1256,18 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 "profile declares no swap_ab_code. "
                 "For MAIN↔SUB exchange use swap_main_sub()."
             )
+        civ = build_civ_frame(
+            self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
+        )
+        # A refused swap changes no state: admit before the receiver
+        # admission or the selection epoch is touched.
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ
+        )
         # The A/B opcode acts on the selected receiver: admitted only for it,
         # never by selecting ``receiver`` first (MOR-3591).
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation="swap_vfo_ab"
-        )
-        civ = build_civ_frame(
-            self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
         )
         with self._vfo_selection_change():
             await self._send_civ_raw(civ, wait_response=False)
@@ -1273,13 +1289,18 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 "profile declares no equal_ab_code. "
                 "For MAIN→SUB copy use equalize_main_sub()."
             )
+        civ = build_civ_frame(
+            self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
+        )
+        # A refused equalize changes no state: admit before the receiver
+        # admission or the selection epoch is touched.
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ
+        )
         # The A/B opcode acts on the selected receiver: admitted only for it,
         # never by selecting ``receiver`` first (MOR-3591).
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation="equalize_vfo_ab"
-        )
-        civ = build_civ_frame(
-            self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
         )
         with self._vfo_selection_change():
             await self._send_civ_raw(civ, wait_response=False)
@@ -1428,14 +1449,19 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._check_vfo_slot_receiver(receiver, operation=operation)
         norm_slot = self._normalize_vfo_slot(slot)
         slot_code = 0x00 if norm_slot == "A" else 0x01
+        civ = build_civ_frame(
+            self._radio_addr,
+            CONTROLLER_ADDR,
+            _CMD_VFO,
+            data=bytes([slot_code]),
+        )
+        # A refused slot select changes no state: admit before the receiver
+        # admission, the selection epoch, or the absolute slot is touched.
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ
+        )
 
         async def emit() -> None:
-            civ = build_civ_frame(
-                self._radio_addr,
-                CONTROLLER_ADDR,
-                _CMD_VFO,
-                data=bytes([slot_code]),
-            )
             response: CivFrame | None = None
             if confirmed:
                 response = await self._send_civ_expect(civ, label=operation)

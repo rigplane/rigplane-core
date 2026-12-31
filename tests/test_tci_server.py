@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 
 import pytest
 
-from rigplane.tci.handler import CommandOutcome
+from rigplane.tci.handler import CommandOutcome, TciHandler
 from rigplane.tci.server import (
     COALESCE_WINDOW_S,
     DEADLINE_S,
@@ -133,7 +133,7 @@ async def wait_for_frames(
     return parse_server_frames(writer.buffer)
 
 
-class FakeHandler:
+class FakeHandler(TciHandler):
     """Scriptable TciHandler; records everything."""
 
     def __init__(

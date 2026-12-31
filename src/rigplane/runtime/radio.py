@@ -86,6 +86,10 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxRefusalReason,
 )
+from rigplane.runtime.tx_interlock import (
+    check_receive_only_frame,
+    receive_only_refusal,
+)
 
 # Import split modules
 from rigplane.runtime._connection_state import RadioConnectionState
@@ -564,6 +568,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._ctrl_transport = IcomTransport()
         self._civ_transport: IcomTransport | None = None
         self._audio_transport: IcomTransport | None = None
+        # Session-owned until the first successful RX/TX adoption.
+        self._audio_standby: IcomTransport | None = None
         # Single-flight lock for ``_ensure_audio_transport`` (MOR-3400): the
         # whole rebuild runs under it; no teardown ever takes it.
         self._audio_ensure_lock = asyncio.Lock()
@@ -1898,6 +1904,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 if self._audio_transport is audio_t:
                     self._audio_transport = None
 
+            standby_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                self._control_phase._close_audio_standby()
+            )
             # Stop CI-V
             pump_cancelled = False
             if self._civ_transport:
@@ -1928,7 +1937,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._host,
                 self._port,
             )
-            if pump_cancelled:
+            if pump_cancelled or standby_cancelled:
                 raise asyncio.CancelledError
 
     async def _force_cleanup_civ(self) -> None:
@@ -2293,8 +2302,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         receiver (MOR-3591).
         """
         admission = RECEIVER_ADMISSION.get()
+        # Consume the admission even when the frame refuses: a refused
+        # selection leaves no stale admission for a later send.
+        RECEIVER_ADMISSION.set(None)
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ_frame
+        )
         if admission is not None:
-            RECEIVER_ADMISSION.set(None)
             frame = parse_civ_frame(civ_frame)
             if frame.receiver is not None or not admission.matches(
                 frame.command, frame.sub
@@ -4324,6 +4338,23 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         resp = await self._send_civ_expect(civ, label="get_alc_meter")
         return parse_meter_response(resp)
 
+    def refuse_tx_if_receive_only(self, operation: str) -> None:
+        """Refuse transmit audio on a receive-only profile (MOR-7010).
+
+        ``ReceiveOnlyCapable`` surface: the one helper that reads the fact
+        (``receive_only_bodies is not None``) from the radio's profile. Every
+        transmit-audio start seat calls it before any stream, device or
+        transcoder is touched. No second flag, no copy of the rule per
+        backend. Stopping, releasing a lease and disconnecting never call it.
+        """
+        if self._profile.receive_only_bodies is not None:
+            logger.warning(
+                "event=receive_only_tx_refused operation=%s "
+                "the radio profile is receive-only: no transmit audio",
+                operation,
+            )
+            raise receive_only_refusal(operation)
+
     async def set_ptt(self, on: bool) -> None:
         """Toggle PTT (Push-To-Talk).
 
@@ -4334,6 +4365,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             on: True for TX, False for RX.
         """
         self._check_connected()
+        if on and self._profile.receive_only_bodies is not None:
+            # Refused here, so the answer is the same for a profile that
+            # declares no ptt_on command.
+            raise receive_only_refusal("PTT on")
         civ = (
             self._commands.ptt_on(to_addr=self._radio_addr)
             if on
@@ -4449,6 +4484,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
             return ActuationResult.ACCEPTED
         started = time.monotonic()
+        unsent: StaleBeforeWireError | None = None
         try:
             reply = await self._send_civ_raw(
                 civ,
@@ -4456,8 +4492,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 wait_response=True,
                 is_current=is_current,
             )
-        except (TimeoutError, StaleBeforeWireError):
+        except TimeoutError:
             reply = None
+        except StaleBeforeWireError as exc:
+            reply, unsent = None, exc
         acknowledged = None if reply is None else parse_ack_nak(reply)
         unclaimed = self._civ_request_tracker.ack_unclaimed_at
         if acknowledged is None or (
@@ -4476,6 +4514,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         return ActuationResult.ACCEPTED
                 except Exception as exc:
                     logger.debug("PTT release readback failed: %s", type(exc).__name__)
+            if unsent is not None:
+                raise unsent
             return ActuationResult.UNCERTAIN
         return ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
 
@@ -4709,6 +4749,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         Fire-and-forget SET command.
         """
         self._check_connected()
+        if value != 0 and self._profile.receive_only_bodies is not None:
+            # Refused here, before the local transmit runner is entered: a
+            # refused tune must leave no transmission of ours behind.
+            raise receive_only_refusal("Tuner")
         civ = self._commands.set_tuner_status(value, to_addr=self._radio_addr)
         if value == 0 or self._local_tx_work is None:
             await self._send_civ_raw(civ, wait_response=False)
@@ -4815,6 +4859,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 f"profile {self._profile.model} declares no VFO select code for {name}"
             )
         civ = self._commands.set_vfo(code, to_addr=self._radio_addr)
+        # A refused selection changes no state: admit before the in-flight
+        # count, the cached selection, or the selection epoch is touched.
+        check_receive_only_frame(
+            self._profile.receive_only_bodies, self._radio_addr, civ
+        )
         # Fail closed (MOR-3591): while the select is in flight, and after
         # it fails, times out or is cancelled (it may still have switched),
         # the selection is unknown and receiver-scoped plain commands are
@@ -6132,6 +6181,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             CwTextSendCancelledError: A transmit abort ended the send
                 part-way; no later frame is sent (MOR-3700).
         """
+        if self._profile.receive_only_bodies is not None:
+            # Refused here, before the local transmit runner is entered: a
+            # refused text must leave no transmission of ours behind.
+            raise receive_only_refusal("CW text")
         admit_cw_text(self.profile, text)
         self._check_connected()
         frames = self._commands.send_cw(text, to_addr=self._radio_addr)

@@ -577,6 +577,7 @@ async def test_shared_queue_finishes_descriptor_wire_before_positive_tx() -> Non
 
     class Receipt:
         outcome = SimpleNamespace(value="accepted")
+        transition = SimpleNamespace(effects=())
 
         async def wait_settlement(self):
             log.append("positive-wire-settled")
@@ -630,6 +631,7 @@ async def test_reverse_positive_then_descriptor_is_refused_before_wire() -> None
 
     class Receipt:
         outcome = SimpleNamespace(value="accepted")
+        transition = SimpleNamespace(effects=())
 
         async def wait_settlement(self):
             nonlocal managed

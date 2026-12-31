@@ -13,6 +13,7 @@ import time
 
 import pytest
 
+from rigplane.tci.handler import TciHandler
 from rigplane.tci.server import TciServer
 from rigplane.testing.timing import await_until
 from rigplane.ws import (
@@ -41,7 +42,7 @@ def tcp_available() -> None:
         probe.close()
 
 
-class FakeHandler:
+class FakeHandler(TciHandler):
     def __init__(self) -> None:
         self.burst = list(BURST)
         self.commands: list[tuple[str, tuple[str, ...]]] = []

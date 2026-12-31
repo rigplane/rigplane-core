@@ -19,8 +19,9 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Protocol
 
 from rigplane import __version__ as _rigplane_version
-from rigplane.commands import parse_civ_frame
+from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
 from rigplane.commands.command_spec import CatCommandSpec
+from rigplane.core.types import bcd_decode
 from rigplane.profiles.rig_loader import RigConfig
 
 from rigplane.probe.classify import (
@@ -294,8 +295,14 @@ def _is_garbled(protocol: str, chunk: bytes) -> bool:
     return _garbled_civ(chunk)
 
 
-def _matcher(protocol: str, item: ReadRequest) -> Callable[[bytes], bool]:
+def _matcher(
+    protocol: str, item: ReadRequest, *, directed_only: bool = False
+) -> Callable[[bytes], bool]:
+    """Whether a chunk answers *item*; ``directed_only`` drops broadcasts."""
+
     def attribute(chunk: bytes) -> bool:
+        if directed_only and chunk[2:3] != bytes((CONTROLLER_ADDR,)):
+            return False
         return _attribute(protocol, item, chunk)
 
     return attribute
@@ -408,7 +415,9 @@ async def _read_identity(
             exchange,
             item.body,
             window,
-            attribute=_matcher(protocol, item),
+            attribute=_matcher(
+                protocol, item, directed_only=config.probe_declared_only
+            ),
             garbled=garbled,
         )
         if answer is None:
@@ -469,7 +478,9 @@ async def _read_snapshot(
             exchange,
             item.body,
             window,
-            attribute=_matcher(protocol, item),
+            attribute=_matcher(
+                protocol, item, directed_only=config.probe_declared_only
+            ),
             garbled=garbled,
         )
         if answer is None:
@@ -501,7 +512,38 @@ def _snapshot_value(protocol: str, reply: bytes | None) -> str | None:
     return reply.hex()
 
 
-def _outcome(protocol: str, item: ReadRequest, answer: _Answer) -> str:
+def _declared_value_ok(body: bytes, reply: bytes) -> bool:
+    """Whether a declared-only reply carries a usable value for *body*.
+
+    A 03 reply is five valid BCD bytes, a 04 reply is two bytes, and a
+    19 00 reply is non-empty. Anything the shared classifier would not
+    call ``data`` anyway (a refusal, an ACK, another command's reply,
+    unparseable bytes) is left to it, so this only narrows ``data``.
+    No allow-list of modes or filters: the raw bytes stay in the report
+    and a person compares them.
+    """
+    try:
+        data = parse_civ_frame(reply).data
+    except ValueError:
+        return True
+    if body == b"\x03":
+        if len(data) != 5:
+            return False
+        try:
+            bcd_decode(data)
+        except ValueError:
+            return False
+        return True
+    if body == b"\x04":
+        return len(data) == 2
+    if body == b"\x19\x00":
+        return len(data) > 0
+    return True
+
+
+def _outcome(
+    protocol: str, item: ReadRequest, answer: _Answer, *, strict_values: bool = False
+) -> str:
     if answer.broken is not None:
         return "transport_error"
     if answer.garbled:
@@ -516,7 +558,14 @@ def _outcome(protocol: str, item: ReadRequest, answer: _Answer) -> str:
             return "malformed"
         return classify_cat(line, text)
     kind = "unknown" if item.kind == "unknown" else "get"
-    return classify_civ(item.body, answer.reply, kind=kind)
+    outcome = classify_civ(item.body, answer.reply, kind=kind)
+    if (
+        strict_values
+        and outcome == "data"
+        and not _declared_value_ok(item.body, answer.reply)
+    ):
+        return "malformed"
+    return outcome
 
 
 async def run_probe(
@@ -553,9 +602,14 @@ async def run_probe(
     window = timeout_s if timeout_s is not None else _default_timeout(protocol)
     plan = build_read_plan(config, include_private=include_private, siblings=siblings)
     full = list(plan.asked)
-    allowed = {item.body for item in full} | {
-        item.body for item in identity_requests(config)
-    }
+    allowed = {item.body for item in full}
+    if config.probe_declared_only:
+        if checks is not None or include_private:
+            raise ValueError(
+                "Declared-only probes do not allow checks or private reads"
+            )
+    else:
+        allowed.update(item.body for item in identity_requests(config))
     watch = list(full) if items is None else list(items)
     strays = _Strays(time.monotonic())
 
@@ -664,14 +718,14 @@ async def _ask_once(
         exchange,
         item.body,
         window,
-        attribute=_matcher(protocol, item),
+        attribute=_matcher(protocol, item, directed_only=config.probe_declared_only),
         garbled=garbled,
     )
     if answer is None:
         return None
     for stray in answer.strays:
         strays.add(stray.chunk, protocol, at=stray.arrived)
-    outcome = _outcome(protocol, item, answer)
+    outcome = _outcome(protocol, item, answer, strict_values=config.probe_declared_only)
     if answer.broken is not None:
         gate.stop_transport(f"main pass ({item.name})", answer.broken)
     elif outcome == "silent":

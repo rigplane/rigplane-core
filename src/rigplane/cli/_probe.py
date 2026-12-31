@@ -28,10 +28,16 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import platformdirs
 
 from rigplane.backends.discovery import RadioDiscoveryResult, discover_serial_radios
+from rigplane.backends.icom7610.drivers.serial_civ_link import SerialFrameCodec
 from rigplane.cli._models import match_rig
-from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, command_carries_sub
+from rigplane.commands import (
+    CONTROLLER_ADDR,
+    build_civ_frame,
+    command_carries_sub,
+    parse_civ_frame,
+)
 from rigplane.core.serial_open import open_serial_port
-from rigplane.profiles.rig_loader import RigConfig
+from rigplane.profiles.rig_loader import RigConfig, discover_rigs
 from rigplane.probe import render
 from rigplane.probe.checks import ASK_TIMEOUT_S, ChecksRequest
 from rigplane.probe.journal import (
@@ -302,7 +308,69 @@ async def _yaesu_exchange(reader: Any, writer: Any) -> Exchange:
     return _OwnedExchange(exchange, writer)
 
 
-async def _civ_exchange(reader: Any, writer: Any, radio_addr: int) -> Exchange:
+def _reply_from_station(reply: bytes, radio_addr: int) -> bool:
+    """Whether *reply* came from the probed radio to us or to broadcast.
+
+    Only frames from the probed radio addressed to our controller
+    address or to the broadcast address ``0x00`` count: a reply of this
+    radio to another controller is skipped like a foreign frame. The
+    runner keeps a counted frame that does not answer the read as
+    unsolicited. Unparseable bytes count too, so the runner records
+    them as malformed.
+    """
+    try:
+        frame = parse_civ_frame(reply)
+    except ValueError:
+        return True
+    return frame.from_addr == radio_addr and frame.to_addr in (
+        CONTROLLER_ADDR,
+        0x00,
+    )
+
+
+async def _declared_reply(
+    reader: Any, sent: bytes | None, radio_addr: int, timeout: float
+) -> bytes | None:
+    """One reply for a declared-only profile, within a single deadline.
+
+    Every chunk runs through the serial codec, not only chunks holding
+    a collision byte, so a truncated frame followed by a valid reply
+    still gives the valid reply. A chunk the codec rejected is the
+    reply as it is only when it holds no collision byte and does not
+    parse as a CI-V frame, for the runner to record as malformed; a
+    fragment cut by a collision and an oversized frame are skipped and
+    the wait continues within the same deadline. Our own echo and frames from another station
+    are skipped; the deadline still ends the wait.
+    """
+    codec = SerialFrameCodec()
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                raw: bytes = await reader.readuntil(b"\xfd")
+                recovered = codec.feed(raw)
+                if recovered:
+                    # A cut frame may leave one FE before the next preamble.
+                    raw = b"\xfe\xfe" + recovered[-1].lstrip(b"\xfe")
+                elif b"\xfc" in raw:
+                    continue  # a transmission aborted by a collision
+                else:
+                    try:
+                        parse_civ_frame(raw)
+                    except ValueError:
+                        return raw
+                    continue  # oversized frame the codec dropped; keep waiting
+                if raw == sent:
+                    continue  # USB echo of our own frame, not the answer
+                if not _reply_from_station(raw, radio_addr):
+                    continue  # another station on the shared CI-V bus
+                return raw
+    except asyncio.TimeoutError:
+        return None
+
+
+async def _civ_exchange(
+    reader: Any, writer: Any, radio_addr: int, *, declared_only: bool = False
+) -> Exchange:
     last_sent: bytes | None = None
 
     async def exchange(request: bytes | None, timeout: float) -> bytes | None:
@@ -318,6 +386,11 @@ async def _civ_exchange(reader: Any, writer: Any, radio_addr: int) -> Exchange:
             )
             writer.write(last_sent)
             await writer.drain()
+        if declared_only:
+            # IncompleteReadError (a disconnected stream, with .partial
+            # bytes kept) propagates: the runner records it as a transport
+            # failure.
+            return await _declared_reply(reader, last_sent, radio_addr, timeout)
         try:
             while True:
                 raw: bytes = await asyncio.wait_for(reader.readuntil(b"\xfd"), timeout)
@@ -621,9 +694,11 @@ async def execute(
             profile_name=config.model,
             port_label=f"{device_label} @ {baud}",
             n_questions=len(items),
+            declared_only=config.probe_declared_only,
             checks=checks,
         )
     )
+    sys.stdout.flush()  # the warning must be out before the port opens
     if not yes and not _is_yes(ask("Continue? [Y/n] ")):
         return 0
 
@@ -771,7 +846,7 @@ async def _execute_after_open(
     except OSError as exc:
         emit(f"Cannot save {saved_abs}: {exc.strerror or exc}")
         return report.exit_code or 1
-    emit(render.closing_line(str(actual)))
+    emit(render.closing_line(str(actual), declared_only=config.probe_declared_only))
     if is_tty and not yes and _stdout_is_terminal():
         opener = open_folder if open_folder is not None else open_result_folder
         emit(render.opening_folder_line(str(actual.parent)))
@@ -849,13 +924,15 @@ def _positive_baud(value: str) -> int:
     return number
 
 
-def add_probe_arguments(p: argparse.ArgumentParser) -> None:
+def add_probe_arguments(p: argparse.ArgumentParser, *, core: bool = False) -> None:
     """Add the probe options to a parser (one definition, both entry points)."""
+    p.set_defaults(core_probe=core)
     p.add_argument(
         "profile",
         nargs="?",
         default=None,
-        help="Radio model from `rigplane models` (omit to scan USB for it)",
+        help="Radio model from `rigplane models` (omit to scan USB for it)"
+        + (" or experimental IC-7110 (read-only, requires --port)" if core else ""),
     )
     p.add_argument(
         "--port",
@@ -896,9 +973,9 @@ def add_subparser(sub: Any) -> argparse.ArgumentParser:
     p: argparse.ArgumentParser = sub.add_parser(
         "probe",
         help="Record how your radio answers, into one file you can send to us.",
-        description=render.probe_help(),
+        description=render.probe_help(core=True),
     )
-    add_probe_arguments(p)
+    add_probe_arguments(p, core=True)
     return p
 
 
@@ -953,6 +1030,42 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
     if port is not None and profile is None:
         print(render.port_without_profile_message(prog))
         return 2
+    rigs_dir = _rigs_dir()
+    if (
+        getattr(args, "core_probe", False)
+        and profile is not None
+        and match_rig(rigs, profile) is None
+    ):
+        # Only an explicit name can select a probe-only profile. Never offer
+        # it to auto-discovery or as a source of commands for other radios.
+        try:
+            candidates = discover_rigs(rigs_dir / "probe")
+        except RigLoadError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        candidate = match_rig(candidates, profile)
+        if candidate is not None:
+            addr = args.address if args.address is not None else candidate.civ_addr
+            if (
+                not port
+                or not port.strip()
+                or "://" in port
+                or not 0x01 <= addr <= 0xDF
+                or not candidate.probe_declared_only
+                or getattr(args, "checks", False)
+                or args.include_private
+                or candidate.protocol_type != "civ"
+            ):
+                print(
+                    f"{candidate.model}: use --port with a local USB serial device "
+                    "at CI-V 0x01-0xDF. No --checks or --include-private."
+                )
+                return 2
+            print(
+                f"{candidate.model}: experimental read-only USB probe. Hardware unverified."
+            )
+            rigs_dir = rigs_dir / "probe"
+            rigs = candidates
     if profile is not None and port is not None:
         try:
             config = resolve_config(profile, rigs)
@@ -964,7 +1077,6 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
             return 2
         baud = args.baud if args.baud is not None else config.default_baud
         device = port
-        rigs_dir = _rigs_dir()
         toml_bytes = profile_source_bytes(rigs_dir, config)
 
         async def factory() -> Exchange:
@@ -973,7 +1085,9 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
                 return await _yaesu_exchange(reader, writer)
             addr = args.address if args.address is not None else config.civ_addr
             reader, writer = await open_serial_port(device, baudrate=baud)
-            return await _civ_exchange(reader, writer, addr)
+            return await _civ_exchange(
+                reader, writer, addr, declared_only=config.probe_declared_only
+            )
 
         return asyncio.run(
             execute(
@@ -1034,7 +1148,9 @@ async def _run_with_selection(
         reader, writer = await open_serial_port(
             selection.device, baudrate=selection.baud
         )
-        return await _civ_exchange(reader, writer, addr)
+        return await _civ_exchange(
+            reader, writer, addr, declared_only=config.probe_declared_only
+        )
 
     return await execute(
         config,
