@@ -27,6 +27,7 @@ from ..core.command_service import (
     CommandExecutionInvalidatedError,
     CommandExecutionResult,
     command_intent_from_request,
+    power_scale_for_radio,
     resolve_power_level_target,
 )
 from ..core.exceptions import CommandError, CommandRejectedError
@@ -1040,12 +1041,16 @@ class TciAdapterHandler:
             return await self._sender_current(self._read_drive("drive"))
         try:
             radio_profile = getattr(self._radio, "profile", None)
+            # MOR-6506: the wire byte and the admitted readback resolve on
+            # the connection's real transport map.
+            power_scale = power_scale_for_radio(self._radio)
             native, _normalized = resolve_power_level_target(
                 pct / 100.0,
                 power_native_unit=getattr(self._radio, "native_power_unit", "raw_255"),
                 power_max_watts=getattr(radio_profile, "max_watts", None),
                 power_min_watts=getattr(radio_profile, "min_watts", None),
                 power_write_quantum=getattr(radio_profile, "power_write_quantum", None),
+                power_scale=power_scale,
             )
             intent = self._intent(
                 "set_rf_power",
@@ -1054,6 +1059,7 @@ class TciAdapterHandler:
                 power_max_watts=getattr(radio_profile, "max_watts", None),
                 power_min_watts=getattr(radio_profile, "min_watts", None),
                 power_write_quantum=getattr(radio_profile, "power_write_quantum", None),
+                power_scale=power_scale,
             )
             await self._execute_write(intent)
         except Exception:

@@ -25,6 +25,7 @@ from rigplane.core.command_dispatch import (
     command_descriptor,
 )
 from rigplane.core.exceptions import TimeoutError as RigplaneTimeoutError
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import (
     ChangeSet,
     CommandIntent,
@@ -35,6 +36,7 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     ObservationSource,
     PowerWriteQuantum,
+    RfPowerScale,
     SourceMetadata,
 )
 from rigplane.core.state_store import StateStore
@@ -67,6 +69,7 @@ __all__ = [
     "command_response_observation",
     "expected_observations_for_command",
     "observable_field_path",
+    "power_scale_for_radio",
     "resolve_power_level_target",
 ]
 
@@ -1072,6 +1075,7 @@ def resolve_power_level_target(
     power_max_watts: int | float | None = None,
     power_min_watts: int | float | None = None,
     power_write_quantum: PowerWriteQuantum | None = None,
+    power_scale: RfPowerScale | None = None,
 ) -> tuple[int, float]:
     """Resolve the native power integer and its exact normalized readback.
 
@@ -1086,6 +1090,14 @@ def resolve_power_level_target(
     request is resolved through the radio's measured storage model — see
     :func:`_resolve_quantized_power_target`. A radio without the field,
     an invalid one, or a watts-native radio keeps today's behaviour.
+
+    On such a radio, ``power_scale`` carries the connection's real
+    transport storage map (MOR-6506,
+    ``[controls.rf_power].scale_by_transport`` resolved through
+    ``control_transport_of``): the smallest raw storing the wanted watt on
+    that link, with the admitted level in the shared watts currency every
+    link publishes in. ``None`` — every radio without the table — keeps
+    the USB storage map on every transport.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"level {value!r} must be an int or a normalized float")
@@ -1115,7 +1127,10 @@ def resolve_power_level_target(
     if quantum is not None:
         assert power_max_watts is not None  # valid_max held for the branch
         return _resolve_quantized_power_target(
-            value, quantum, max_watts=power_max_watts
+            value,
+            quantum,
+            max_watts=power_max_watts,
+            power_scale=_valid_power_scale(power_scale),
         )
 
     if isinstance(value, float):
@@ -1157,11 +1172,55 @@ def _valid_write_quantum(
     return quantum
 
 
+def power_scale_for_radio(radio: Any) -> RfPowerScale | None:
+    """The connection's RF power storage map, if the profile declares one.
+
+    The one shared resolution every power seat uses (MOR-6506): the
+    profile's ``[controls.rf_power].scale_by_transport`` entry for the
+    connection's real transport (``control_transport_of``). ``None`` —
+    no profile, no table entry, a hand-rolled double, or a backend that
+    declares no transport — keeps the profile-level (USB) storage map, so
+    every radio without the table behaves exactly as before.
+    """
+    profile = getattr(radio, "profile", None)
+    resolve = getattr(profile, "power_scale_for_transport", None)
+    if not callable(resolve):
+        return None
+    scale = resolve(control_transport_of(radio))
+    return scale if isinstance(scale, RfPowerScale) else None
+
+
+def _valid_power_scale(scale: RfPowerScale | None) -> RfPowerScale | None:
+    """The connection's transport storage map when it applies, else ``None``.
+
+    A hand-built fact with non-numeric ends, a non-positive span, or no
+    finite bound is ignored (today's behaviour), mirroring how the
+    resolver treats an invalid ``power_write_quantum``; the loader
+    guarantees shipped profiles declare ``0 <= min_watts < max_watts``
+    against ``[power].max_watts``.
+    """
+    if scale is None:
+        return None
+    low, high = scale.min_watts, scale.max_watts
+    if (
+        isinstance(low, bool)
+        or not isinstance(low, (int, float))
+        or not math.isfinite(low)
+        or isinstance(high, bool)
+        or not isinstance(high, (int, float))
+        or not math.isfinite(high)
+        or not 0 <= low < high
+    ):
+        return None
+    return scale
+
+
 def _resolve_quantized_power_target(
     value: int | float,
     quantum: PowerWriteQuantum,
     *,
     max_watts: int | float,
+    power_scale: RfPowerScale | None = None,
 ) -> tuple[int, float]:
     """Resolve a power target through a radio's whole-watt storage model.
 
@@ -1179,6 +1238,13 @@ def _resolve_quantized_power_target(
     only its admitted readback follows the storage model. Computed in
     exact :class:`~fractions.Fraction` arithmetic — no float drift
     between the write byte and the readback expectation.
+
+    With ``power_scale`` (MOR-6506) the raw<->watts map is the
+    connection's real link map instead of the USB one: the wanted watt is
+    written as that link's smallest storing raw, and the admitted level is
+    what a read of the written raw publishes — the same shared watts
+    currency the read path decodes every reply into, so write and
+    readback of one watt agree exactly.
     """
     max_w = _exact_power_fraction(max_watts)
     step = _exact_power_fraction(quantum.quantum_w)
@@ -1192,11 +1258,22 @@ def _resolve_quantized_power_target(
         target_step = round(Fraction(value) * max_w / step)
         target_step = max(lowest_step, min(highest_step, target_step))
         watts = target_step * step
-        native = math.ceil(watts * 255 / max_w)
+        if power_scale is None:
+            native = math.ceil(watts * 255 / max_w)
+        else:
+            native = power_scale.smallest_raw_for_watts(watts)
     else:
         native = value
-        watts = math.floor(Fraction(value) * max_w / 255)
-    admitted = math.floor(watts * 255 / max_w) / 255
+        if power_scale is None:
+            watts = math.floor(Fraction(value) * max_w / 255)
+        else:
+            watts = power_scale.stored_watts(value)
+    if power_scale is None:
+        admitted = math.floor(watts * 255 / max_w) / 255
+    else:
+        # What a read of the written raw publishes — never a second,
+        # parallel computation of the target watts.
+        admitted = power_scale.readback_level(native)
     return int(native), admitted
 
 
@@ -1441,6 +1518,7 @@ def command_intent_from_request(
     power_max_watts: int | float | None = None,
     power_min_watts: int | float | None = None,
     power_write_quantum: PowerWriteQuantum | None = None,
+    power_scale: RfPowerScale | None = None,
 ) -> CommandIntent:
     """Normalize a production command request into a backend-neutral intent."""
 
@@ -1515,6 +1593,7 @@ def command_intent_from_request(
             power_max_watts=power_max_watts,
             power_min_watts=power_min_watts,
             power_write_quantum=power_write_quantum,
+            power_scale=power_scale,
         )
     elif command_name == "set_split":
         normalized["split"] = bool(normalized.get("on", False))
@@ -1553,6 +1632,7 @@ def command_intent_from_request(
             power_max_watts=power_max_watts,
             power_min_watts=power_min_watts,
             power_write_quantum=power_write_quantum,
+            power_scale=power_scale,
         )
     elif command_name == "set_func":
         func = str(normalized["func"]).lower()
@@ -1905,6 +1985,7 @@ def _normalize_level_value(
     power_max_watts: int | float | None = None,
     power_min_watts: int | float | None = None,
     power_write_quantum: PowerWriteQuantum | None = None,
+    power_scale: RfPowerScale | None = None,
 ) -> None:
     level = str(params["level"]).upper()
     value = float(params["value"])
@@ -1934,6 +2015,7 @@ def _normalize_level_value(
             power_max_watts=power_max_watts,
             power_min_watts=power_min_watts,
             power_write_quantum=power_write_quantum,
+            power_scale=power_scale,
         )
         params["power_level"] = admitted
         params["power_native"] = int(native)

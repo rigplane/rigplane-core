@@ -72,6 +72,7 @@ from rigplane.core.exceptions import (
     StaleBeforeWireError,
     TimeoutError,
 )
+from rigplane.core.command_service import power_scale_for_radio
 from rigplane.core.transport import IcomTransport
 from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.serial_health import SerialLinkHealth, SerialResponse
@@ -3391,7 +3392,10 @@ class CivRuntime:
                     raw_value = self._decode_level(frame.data)
                     value: int | float = raw_value
                     if sub14 in _NORMALIZED_CMD14_OBSERVATION_SUBS:
-                        value = raw_value / 255.0
+                        if sub14 == 0x0A:
+                            value = self._decode_power_level(raw_value)
+                        else:
+                            value = raw_value / 255.0
                     observations.append(
                         self._observation(
                             self._field_path(mapping, receiver_id=receiver_id),
@@ -3997,6 +4001,22 @@ class CivRuntime:
         from rigplane.commands import _level_bcd_decode
 
         return _level_bcd_decode(data)
+
+    def _decode_power_level(self, raw_value: int) -> float:
+        """Normalized power level for a ``14 0A`` raw byte (MOR-6506).
+
+        The reply decodes through the connection's real transport storage
+        map (``power_scale_for_radio``) into the shared watts currency the
+        write encoder admits in — so the published level means the same
+        watts on LAN and on USB, and write and readback of one watt agree
+        exactly. A link without a declared scale keeps ``raw / 255``.
+        Shared by ``_observations_from_frame`` (the StateStore source of
+        truth).
+        """
+        scale = power_scale_for_radio(self._host)
+        if scale is None:
+            return raw_value / 255.0
+        return scale.readback_level(raw_value)
 
     def _decode_filter_width(self, frame: CivFrame) -> int:
         """Decode a 0x1A/0x03 filter-width frame to Hz.

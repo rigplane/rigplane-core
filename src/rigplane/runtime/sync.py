@@ -24,6 +24,7 @@ from rigplane.core.command_service import (
     CommandService,
     command_intent_from_request,
     command_response_observation,
+    power_scale_for_radio,
 )
 from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_protocol import ManagedTxApi
@@ -318,6 +319,9 @@ class IcomRadio:
                     power_max_watts=power_max_watts,
                     power_min_watts=power_min_watts,
                     power_write_quantum=power_write_quantum,
+                    # MOR-6506: the admitted readback is admitted on the
+                    # connection's real transport map.
+                    power_scale=power_scale_for_radio(self._radio),
                 )
             )
         )

@@ -35,6 +35,7 @@ from ..core.command_service import (
     CommandServiceResult,
     PendingOverlay,
     command_intent_from_request,
+    power_scale_for_radio,
     resolve_power_level_target,
 )
 from ..core.exceptions import (
@@ -3334,7 +3335,14 @@ class RigctldHandler:
                 and main_state is not None
                 and not _is_external_rigctld_radio(self._radio)
             ):
-                raw_power = state.power_level / 255.0
+                # MOR-6506: a 14 0A raw byte publishes through the
+                # connection's real transport map — same watts, same
+                # level on LAN and on USB.
+                power_scale = power_scale_for_radio(self._radio)
+                if power_scale is None:
+                    raw_power = state.power_level / 255.0
+                else:
+                    raw_power = power_scale.readback_level(state.power_level)
                 return RigctldResponse(values=[f"{raw_power:.6f}"])
             if (
                 not _is_external_rigctld_radio(self._radio)
@@ -3342,13 +3350,20 @@ class RigctldHandler:
             ):
                 return _err(HamlibError.ENIMPL)
             raw = await self._radio.get_rf_power()
+            # MOR-6506: as above — the live 14 0A GET publishes through
+            # the connection's real transport map.
+            power_scale = power_scale_for_radio(self._radio)
+            if power_scale is None:
+                live_power = raw / 255.0
+            else:
+                live_power = power_scale.readback_level(raw)
             self._record_state_sample(
                 self._level_path(level, receiver=receiver) or "",
-                raw,
+                live_power,
                 source="hamlib_response",
                 max_age=self._config.cache_ttl,
             )
-            return RigctldResponse(values=[f"{raw / 255.0:.6f}"])
+            return RigctldResponse(values=[f"{live_power:.6f}"])
 
         # SWR — meter call. ``get_swr`` already returns a calibrated
         # ratio (>= 1.0) per ``MetersCapable``; pass the float through
@@ -3503,6 +3518,9 @@ class RigctldHandler:
                 "power_max_watts": getattr(profile, "max_watts", None),
                 "power_min_watts": getattr(profile, "min_watts", None),
                 "power_write_quantum": getattr(profile, "power_write_quantum", None),
+                # MOR-6506: the admitted readback is admitted on the
+                # connection's real transport map.
+                "power_scale": power_scale_for_radio(self._radio),
             }
         await self._execute_write(
             command_intent_from_request(
@@ -3560,6 +3578,9 @@ class RigctldHandler:
                     power_max_watts=getattr(profile, "max_watts", None),
                     power_min_watts=getattr(profile, "min_watts", None),
                     power_write_quantum=getattr(profile, "power_write_quantum", None),
+                    # MOR-6506: the wire byte leaves on the connection's
+                    # real transport map.
+                    power_scale=power_scale_for_radio(self._radio),
                 )
             await self._radio.set_rf_power(int(native))
             return HamlibError.OK
