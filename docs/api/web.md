@@ -323,8 +323,8 @@ ever gets text.
 A client that adds `"sent_clock": true` to its `control` attach frame sends,
 before each of its text messages, one binary message of 8 bytes: its
 monotonic milliseconds, unsigned big-endian (see `rigplane.encode_sent_mark`
-— it marks the NEXT text message only). Start with the first text after the
-station's `hello`. The station answers commands the
+— it marks the NEXT text message only). Marks sent
+before the station's `hello` may be ignored. The station answers commands the
 network cut delayed with `controller_not_ready` instead of running them; see
 [stale commands](#stale-commands) below. A station that does not know the
 field ignores it, and a client that does not send it keeps today's behaviour
