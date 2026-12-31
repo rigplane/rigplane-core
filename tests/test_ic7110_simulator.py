@@ -351,8 +351,9 @@ async def test_end_to_end_main_reads_then_panel_select(
                 clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True)
             )
             assert panel is not None and bytes(panel.data) == b"\xd2\x01"
-            assert await _read(clock, radio.get_freq(receiver=0)) == _FREQ_2M
-            assert await _read(clock, radio.get_mode(receiver=0)) == ("USB", 1)
+            # MAIN stays readable while SUB is selected: 25 00 / 26 00 name it.
+            main = await _read(clock, radio.read_relative_vfo(selected=True))
+            assert (main.freq_hz, main.mode, main.filter_num) == (_FREQ_2M, "USB", 1)
             assert await _read(clock, radio.get_freq(receiver=1)) == _FREQ_SUB
             assert await _read(clock, radio.get_mode(receiver=1)) == ("CW", 2)
             assert await _read(clock, radio.get_s_meter()) == 241
