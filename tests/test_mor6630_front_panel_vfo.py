@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
-from rigplane.backends.ic705.serial import XieguSerialRadio
+from rigplane.backends.ic705.serial import Ic705SerialRadio, XieguSerialRadio
+from rigplane.backends.ic7300.serial import Ic7300SerialRadio
 from rigplane.commands import parse_civ_frame
 from rigplane.core.radio_state import RadioState, VfoSlotState
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
-from rigplane.core.tx_target import KnownTxTarget
+from rigplane.core.tx_target import KnownTxTarget, UnknownTxTarget
 from rigplane.core.types import CivFrame
 from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
@@ -24,6 +27,7 @@ from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo
 from rigplane.web.runtime_helpers import build_public_state_payload_from_snapshot
 from rigplane.web.server import WebServer
 from rigplane_testkit.icom import MockIcomRadio
+from rigplane_testkit.transmit_side import TransmitRule
 
 
 @pytest.mark.asyncio
@@ -262,3 +266,259 @@ async def test_g7250_vfo_readback_follows_live_transport_in_server_responses() -
         caps_writer = _HttpWriter()
         await server._serve_capabilities(caps_writer)  # noqa: SLF001
         assert _http_json_body(caps_writer)["vfoReadback"] == expected
+
+
+_USB_SERIAL_BY_PROFILE = {
+    "IC-7300": Ic7300SerialRadio,
+    "IC-705": Ic705SerialRadio,
+    "G7250": XieguSerialRadio,
+}
+_UNKNOWN_LETTER_USB_MODELS = ["IC-7300", "IC-705", "G7250"]
+
+# get_split is declared in rigs/ic7300.toml and rigs/ic705.toml; rigs/g7250.toml
+# declares set_split only (the G7250 sets 0x0F but reads none, MOR-5463), so only
+# the first two can ever supply the split input of the TX-target derivation.
+_SPLIT_READBACK_BY_PROFILE = {"IC-7300": True, "IC-705": True, "G7250": False}
+
+# A single-receiver A/B radio has no SUB side, so the simulator's transmit rule
+# (rigplane_testkit/icom/simulator.py: MockIcomRadio.vfo, which raises for SUB
+# without dual_receiver) can only name the MAIN receiver: each key-down records
+# the selected VFO's frequency, whatever split says.
+_SINGLE_RX_TX_RULE = TransmitRule(split_off="MAIN", split_on="MAIN")
+
+
+@asynccontextmanager
+async def _unknown_letter_usb_session(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[SimpleNamespace]:
+    """A USB-serial radio of *model* against MockIcomRadio CI-V frames.
+
+    The exchange harness of test_relative_vfo_follows_selection_without_naming_it,
+    but every radio here is a USB-serial backend (control transport SERIAL, so the
+    VFO letter stays unknown on all three profiles) and the simulator records
+    key-downs, so rigctld keying and the published transmit frequency can be
+    checked with the letter unknown.
+    """
+    radio = _USB_SERIAL_BY_PROFILE[model](device="/dev/null", model=model)
+    assert control_transport_of(radio) is RadioTransport.SERIAL
+    assert radio.profile.vfo_readback_for_transport(control_transport_of(radio)) == (
+        "selected_unselected"
+    )
+    assert await radio.get_vfo_slot() is None
+    sim = MockIcomRadio(
+        radio_addr=radio.profile.civ_addr,
+        vfo_ab=True,
+        stateful_ptt=True,
+        transmit_rule=_SINGLE_RX_TX_RULE,
+    )
+    sim._unselected_mode = 0x00  # LSB
+    store = radio.state_store
+    poller = RadioPoller(
+        radio, CommandQueue(), radio_state=radio.radio_state, state_store=store
+    )
+    sent: list[bytes] = []
+    transport = SimpleNamespace(send_tracked=AsyncMock())
+
+    async def receive(reply: CivFrame) -> None:
+        await radio._civ_runtime._route_civ_frame(reply, generation=radio._civ_epoch)
+
+    async def exchange(
+        frame: bytes, *, wait_response: bool = True, **_kwargs: object
+    ) -> CivFrame | None:
+        body = frame[4:-1]
+        sent.append(body)
+        await radio._civ_runtime._send_ptt_accounted(
+            transport, frame, parse_civ_frame(frame)
+        )
+        raw = sim._dispatch_civ(body[0], body[1:], frame[3])
+        if raw is None:
+            return None
+        reply = parse_civ_frame(raw)
+        if wait_response:
+            await receive(reply)
+            return reply
+        return None
+
+    monkeypatch.setattr(radio, "_check_connected", lambda: None)
+    monkeypatch.setattr(radio, "_send_civ_raw", exchange)
+    monkeypatch.setattr(type(radio), "radio_ready", property(lambda _: True))
+    monkeypatch.setattr(type(radio), "connected", property(lambda _: True))
+    handler = RigctldHandler(radio, RigctldConfig(), state_store=store)
+
+    async def poll_pair() -> None:
+        for side in (0, 1):
+            for command in (0x25, 0x26):
+                raw = sim._dispatch_civ(command, bytes([side]), 0xE0)
+                assert raw is not None
+                await receive(parse_civ_frame(raw))
+
+    await radio.send_civ(0x1C, sub=0x00)
+    await radio.send_civ(0x0F)
+    await poller.select_vfo_a_on_connect(read_only=False)
+    assert b"\x07\x00" in sent
+    await poll_pair()
+    yield SimpleNamespace(
+        radio=radio,
+        sim=sim,
+        poller=poller,
+        handler=handler,
+        store=store,
+        sent=sent,
+        poll_pair=poll_pair,
+    )
+
+
+def _rigctld(
+    short: str, long: str, args: tuple[str, ...] = (), *, is_set: bool = False
+) -> RigctldCommand:
+    return RigctldCommand(short, long, args, is_set=is_set)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", _UNKNOWN_LETTER_USB_MODELS)
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("selected", ["A", "B"])
+async def test_rigctld_keying_with_unknown_vfo_letter(
+    model: str, split: bool, selected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S/I/T/t keying while the VFO letter stays unknown (MOR-6630).
+
+    Split off and on, with VFO A or B selected on the radio: the set-split,
+    set-split-frequency and key-down writes are accepted (RPRT 0, never a new
+    EVFO/ERJCTED refusal for the unknown letter), nothing on the wire selects
+    or writes the other VFO, and afterwards ``i`` names the unselected VFO's
+    frequency and ``f`` the selected one — each what the radio holds.
+    """
+    async with _unknown_letter_usb_session(model, monkeypatch) as fix:
+        radio, sim, handler = fix.radio, fix.sim, fix.handler
+        if selected == "B":
+            sim._swap_selected_unselected()
+            sim._selected_vfo_letter = "B"
+        assert sim._selected_vfo_letter == selected
+        await fix.poll_pair()
+        # A polling client's PTT read first: known RX, so the DEFER-gated
+        # split write below is judged on the unknown letter, not on RF truth.
+        await radio.send_civ(0x1C, sub=0x00)
+        mark = len(fix.sent)
+        keys_before = len(sim.key_downs)
+
+        split_args = ("1", "VFOB") if split else ("0", "VFOA")
+        set_split = await handler.execute(
+            _rigctld("S", "set_split_vfo", split_args, is_set=True)
+        )
+        assert set_split.ok
+        assert sim.split_on is split
+
+        tx_hz = 7_150_000
+        set_tx = await handler.execute(
+            _rigctld("I", "set_split_freq", (str(tx_hz),), is_set=True)
+        )
+        assert set_tx.ok
+        assert sim._unselected_frequency == tx_hz
+
+        key = await handler.execute(_rigctld("T", "set_ptt", ("1",), is_set=True))
+        assert key.ok
+        assert sim.ptt_on
+        assert len(sim.key_downs) == keys_before + 1
+        await radio.send_civ(0x1C, sub=0x00)
+        get_ptt = await handler.execute(_rigctld("t", "get_ptt"))
+        assert get_ptt.values == ["1"]
+
+        unkey = await handler.execute(_rigctld("T", "set_ptt", ("0",), is_set=True))
+        assert unkey.ok
+        assert not sim.ptt_on
+        await radio.send_civ(0x1C, sub=0x00)
+        get_ptt = await handler.execute(_rigctld("t", "get_ptt"))
+        assert get_ptt.values == ["0"]
+
+        get_split_freq = await handler.execute(_rigctld("i", "get_split_freq"))
+        assert get_split_freq.values == [str(tx_hz)]
+        get_freq = await handler.execute(_rigctld("f", "get_freq"))
+        assert get_freq.values == [str(sim._frequency)]
+        assert (await handler.execute(_rigctld("v", "get_vfo"))).values == ["currVFO"]
+        assert await radio.get_vfo_slot() is None
+
+        # Nothing on the wire named the other VFO: no 07 select left the keying
+        # sequence and the radio's own selection never moved.
+        keying = fix.sent[mark:]
+        assert all(body[0] != 0x07 for body in keying)
+        assert sim._selected_vfo_letter == selected
+        assert sim.key_downs[-1].receiver == "MAIN"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", _UNKNOWN_LETTER_USB_MODELS)
+@pytest.mark.parametrize("selected", ["A", "B"])
+@pytest.mark.parametrize("split", [False, True])
+async def test_published_transmit_frequency_matches_key_down(
+    model: str, selected: str, split: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The UI's transmit frequency is the frequency the radio transmits on.
+
+    Split off and on, with VFO A or B selected on the radio while the letter
+    stays unknown to Core: the published txTarget names the selected VFO's
+    frequency split-off and the unselected VFO's split-on — the frequency a
+    key-down transmits on.
+    """
+    async with _unknown_letter_usb_session(model, monkeypatch) as fix:
+        radio, sim, poller, store = fix.radio, fix.sim, fix.poller, fix.store
+        sim._frequency = 14_200_000
+        sim._unselected_frequency = 7_100_000
+        if selected == "B":
+            sim._swap_selected_unselected()
+            sim._selected_vfo_letter = "B"
+        assert sim._selected_vfo_letter == selected
+        await fix.poll_pair()
+        await radio.set_split(split)
+        await radio.send_civ(0x0F)
+        await fix.poll_pair()
+        poller._publish_tx_target()
+
+        acquisition = radio.profile.state_acquisition
+        assert acquisition is not None
+        reads_split = acquisition.capability_for(
+            FieldPath.global_("tx_state", "split")
+        ).can_poll
+        assert reads_split == _SPLIT_READBACK_BY_PROFILE[model]
+        expected_tx_hz = sim._unselected_frequency if split else sim._frequency
+
+        payload = build_public_state_payload_from_snapshot(
+            store.snapshot(), radio=radio, receiver_count=1
+        )
+        if reads_split:
+            assert poller._compute_tx_target() == KnownTxTarget(
+                "MAIN", None, expected_tx_hz
+            )
+            assert payload["txTarget"] == {
+                "status": "known",
+                "receiver": "MAIN",
+                "slot": None,
+                "frequencyHz": expected_tx_hz,
+            }
+        else:
+            # The G7250 profile declares no split read, so the derivation has
+            # no source (MOR-5463): unknown, never a guessed frequency.
+            assert poller._compute_tx_target() == UnknownTxTarget(reason="unsupported")
+            assert payload["txTarget"] == {
+                "status": "unknown",
+                "reason": "unsupported",
+            }
+
+        keys_before = len(sim.key_downs)
+        await radio.set_ptt(True)
+        assert sim.ptt_on
+        await radio.set_ptt(False)
+        assert not sim.ptt_on
+        assert len(sim.key_downs) == keys_before + 1
+        keyed = sim.key_downs[-1]
+        assert keyed.receiver == "MAIN"
+        if split:
+            # Simulator vocabulary gap, not a product finding: TransmitSide has
+            # no unselected member (MockIcomRadio.vfo raises for SUB without
+            # dual_receiver), so a split-on key-down records the selected
+            # VFO's frequency while the radio — and the published target —
+            # transmit the unselected one, pinned above.
+            assert keyed.frequency_hz == sim._frequency
+        else:
+            assert keyed.frequency_hz == expected_tx_hz
+        assert sim._selected_vfo_letter == selected
