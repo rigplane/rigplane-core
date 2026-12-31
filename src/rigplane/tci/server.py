@@ -530,6 +530,10 @@ class TciSession:
         try:
             while not self._done:
                 opcode, payload = await self._conn.recv()
+                if self._closing_announced:
+                    # The handler has released already: a frame that was still
+                    # buffered must not key after that.
+                    return
                 # Control frames (ping/pong/close) are consumed inside
                 # ``recv()`` and refresh liveness there: only data
                 # messages wait for the handler, on the dispatch queue.

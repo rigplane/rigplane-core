@@ -127,16 +127,11 @@ async def _clear_release_debt(rig):
     assert await receipt.wait_settlement() is not None
 def _observe_starts(rig, on_start=None):
     start, submissions, off_started = rig.authority.start_ptt_submission, [], asyncio.Event()
-    def observed(on, owner, *, ready=None, expires_at_monotonic=None):
+    def observed(on, owner, **kwargs):
         task = (
             on_start()
             if on and on_start
-            else start(
-                on,
-                owner,
-                ready=ready,
-                expires_at_monotonic=expires_at_monotonic,
-            )
+            else start(on, owner, **kwargs)
         )
         if on:
             submissions.append((task, ready))

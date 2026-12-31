@@ -619,6 +619,10 @@ async def test_a_tci_close_ends_the_transmission_before_its_tasks_are_joined(
     await tci.clock.elapse(0)
     assert not tci.gate.is_set()
     assert tci.operations() == [_ON, _OFF]
+    await tci.receive("trx:0,true;")
+    tci.gate.set()
+    await tci.clock.elapse(0)
+    assert tci.operations() == [_ON, _OFF]
 
 
 async def test_tci_release_revokes_the_key_received_before_it(
