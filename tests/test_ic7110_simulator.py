@@ -661,6 +661,15 @@ async def test_unasked_selected_frames_do_not_reach_main(
             await clock.elapse(0.5)
             assert heard is not None
             assert radio.last_valid_frame_monotonic > heard
+            # A damaged one is not; a whole one with an unknown mode is.
+            heard = radio.last_valid_frame_monotonic
+            await clock.elapse(1.0)
+            fake.emit(_literal("FEFEE0BA00" + "AAAAAAAAAA" + "FD"))
+            await clock.elapse(0.5)
+            assert radio.last_valid_frame_monotonic == heard
+            fake.emit(_literal("FEFEE0BA01" + "99" + "FD"))
+            await clock.elapse(0.5)
+            assert radio.last_valid_frame_monotonic > heard
 
             _assert_only_reads(fake)
             await _assert_ptt_refused(radio, fake)
@@ -1110,6 +1119,54 @@ async def test_ic9700_old_firmware_silent_selected_reads_fall_back_to_plain(
             assert bytes.fromhex("04") in {
                 raw[4:-1] for raw in fake.wire_frames[before:]
             }
+
+            _assert_only_profile_reads(radio._profile, fake)
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(120)
+async def test_ic9700_old_firmware_first_read_after_connect(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(g2) An SDK caller with no poll and no earlier split read: the first
+    get_freq(0) / get_mode(0) answer, the second does not wait for 25 00
+    again, and an incomplete confirmation is a no."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = CivSerialFake(
+            model="IC-9700",
+            model_id=bytes((0xA2,)),
+            echo=False,
+            synthesize_main_sub=True,
+        )
+        fake.mute_commands(0x25, 0x26)
+        fake.sub_frequency_hz = _FREQ_SUB
+        fake.hold(b"\x0f", b"\x00")
+        radio = _dual_band_radio_for("IC-9700", 0xA2, Ic9700SerialRadio, fake)
+        try:
+            await _connect_serial(clock, radio, "IC-9700")
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            assert await _read(clock, radio.get_mode(0)) == ("USB", 1)
+            before = len(fake.wire_frames)
+            assert await _read(clock, radio.get_freq(0)) == _FREQ_MAIN
+            assert [raw[4:-1] for raw in fake.wire_frames[before:]] == [
+                bytes.fromhex("03"),
+                bytes.fromhex("07D2"),
+                bytes.fromhex("0F"),
+            ]
+            # Split on: the plain answer is not used.
+            fake.hold(b"\x0f", b"\x01")
+            radio._state_cache.invalidate_freq()
+            with pytest.raises(TimeoutError):
+                await _read(clock, radio.get_freq(0))
+            fake.hold(b"\x0f", b"\x00")
+            # SUB pressed, and the answer that would say so comes cut short:
+            # what Core remembers (MAIN) must not vouch for SUB's value.
+            fake.select_sub()
+            fake.hold(b"\x07\xd2", b"")
+            with pytest.raises(TimeoutError):
+                await _read(clock, radio.get_freq(0))
 
             _assert_only_profile_reads(radio._profile, fake)
         finally:

@@ -3198,10 +3198,15 @@ class CivRuntime:
             )
 
         if self._plain_frame_files_main(frame):
-            # Says nothing about MAIN, but the radio did speak.
-            if frame.command in (0x00, 0x03):
-                return observations, len(frame.data) == _FREQ_BCD_LEN
-            return observations, self._mode_status(frame)[0] != UNKNOWN_STATUS
+            # Says nothing about MAIN, but the radio did speak: the same
+            # decoders tell a whole frame from a damaged one (ValueError).
+            if frame.command in (0x01, 0x04):
+                self._mode_status(frame)
+                return observations, True
+            if len(frame.data) != _FREQ_BCD_LEN:
+                return observations, False
+            parse_frequency_response(frame)
+            return observations, True
 
         from rigplane.commands._frame import decode_wire_tuple
 

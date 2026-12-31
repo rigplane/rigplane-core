@@ -115,6 +115,8 @@ class SelectedReadFallback:
         #: Selected-VFO commands (25, 26) the radio answered with selector 00
         #: in this generation: their paths never fall back again.
         self._selected_answered: set[int] = set()
+        #: Selected-VFO commands a direct read waited for in vain.
+        self._direct_timeouts: set[int] = set()
 
     def reset(self) -> None:
         """A new CI-V generation: forget every attempt and label."""
@@ -123,6 +125,7 @@ class SelectedReadFallback:
         self._used.clear()
         self._answered_by.clear()
         self._selected_answered.clear()
+        self._direct_timeouts.clear()
 
     # -- profile data ---------------------------------------------------------
 
@@ -141,24 +144,32 @@ class SelectedReadFallback:
                 return acquisition_query_from_wire_tuple(cmd_map.get(plain))
         return None
 
-    def plain_read_may_stand_in(self, primary: AcquisitionQuery | None) -> bool:
-        """Whether the plain read may stand in for *primary* in a direct read.
+    # -- direct reads (``get_freq(0)`` / ``get_mode_info(0)``) -----------------
 
-        Read-only: it never touches ``_attempts`` (the poll's record). True
-        only when the profile declares a plain read for *primary*, the
-        selected-VFO command has never been answered in this CI-V
-        generation (``note_reply`` marks that from every reply, awaited
-        reads included), and a plain answer now could only be MAIN's
-        (:meth:`_answer_is_mains`). A direct ``get_freq(0)`` /
-        ``get_mode_info(0)`` consults this after its own-address read
-        times out, and before sending one when the poll already fell back.
+    def plain_read_may_stand_in(self, primary: AcquisitionQuery | None) -> bool:
+        """Whether a direct read of *primary* may be read plain on this firmware.
+
+        True only when the profile declares the plain read and the
+        selected-VFO read has never been answered in this CI-V generation.
+        Whose answer the plain read brought is the caller's to confirm with
+        the radio. The poll's record (``_attempts``) is not involved.
         """
 
-        if primary is None or self.fallback_for(primary) is None:
-            return False
-        if primary.command in self._selected_answered:
-            return False
-        return self._answer_is_mains()
+        return (
+            primary is not None
+            and self.fallback_for(primary) is not None
+            and primary.command not in self._selected_answered
+        )
+
+    def note_direct_timeout(self, primary: AcquisitionQuery) -> None:
+        """A direct selected-VFO read timed out: the next need not wait again."""
+
+        self._direct_timeouts.add(primary.command)
+
+    def direct_read_timed_out(self, primary: AcquisitionQuery) -> bool:
+        """Whether a direct read of *primary* timed out in this generation."""
+
+        return primary.command in self._direct_timeouts
 
     def firmware_note(self, primary: AcquisitionQuery | None) -> str:
         """The profile's firmware hint when *primary* is a declared fallback read."""
