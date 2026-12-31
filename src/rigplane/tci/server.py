@@ -657,8 +657,11 @@ class TciServer:
         coalesce_window: float = COALESCE_WINDOW_S,
         stop_timeout: float = STOP_TIMEOUT_S,
         deadline: float = DEADLINE_S,
+        on_sent: Callable[[Sequence[str]], None] | None = None,
     ) -> None:
         self._handler_factory = handler_factory
+        #: Told the lines of every burst and fan-out, as they are sent.
+        self._on_sent = on_sent
         self._host = host
         self._port = port
         self._allow = allow
@@ -841,6 +844,8 @@ class TciServer:
             session._offer(frame)
 
     def _fanout(self, lines: Sequence[str], exclude: TciSession | None = None) -> None:
+        if self._on_sent is not None:
+            self._on_sent(lines)
         for session in list(self._sessions.values()):
             if session is exclude:
                 continue
@@ -897,6 +902,8 @@ class TciServer:
                 return None
             session = TciSession(session_id, reader, writer, handler, self, self._clock)
             self._sessions[session_id] = session
+            if self._on_sent is not None:
+                self._on_sent(burst)
             for line in burst:
                 session._offer(make_frame(WS_OP_TEXT, line.encode("utf-8")))
             session.launch()

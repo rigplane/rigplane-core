@@ -10,6 +10,7 @@ so a burst never fails before the first acquisition lands.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -655,6 +656,8 @@ def _cache_key(line: str) -> str:
     return head
 
 
+_TRX_KEY = "trx:0"
+
 #: State lines that always travel together (spec 5.5: all three re-sent).
 _DDS_IF_KEYS = ("dds:0", "if:0,0", "if:0,1")
 
@@ -677,8 +680,6 @@ class TciNotifier:
         self._baseline = store.snapshot()
         self._modulation = "USB"
         self._last_sent: dict[str, str] = {}
-        #: Whether the clients know that the radio kept transmitting (MOR-7035).
-        self._told_kept = False
 
     @property
     def managed_present(self) -> bool:
@@ -694,6 +695,16 @@ class TciNotifier:
         """Retain the last announced modulation through the shared path."""
         if modulation:
             self._modulation = modulation
+
+    def note_sent(self, lines: Sequence[str]) -> None:
+        """Record the ``trx`` line the clients were really sent last (MOR-7035).
+
+        The leaf calls this where it sends: a handler's reply tells every
+        client too, and :meth:`refresh` must correct what they were told.
+        """
+        self._last_sent.update(
+            (_TRX_KEY, line) for line in lines if _cache_key(line) == _TRX_KEY
+        )
 
     def identity_lines(self) -> list[str]:
         """Init-burst identity block, without side effects (spec 5.4)."""
@@ -769,11 +780,12 @@ class TciNotifier:
         Lines already sent are suppressed: only changed state reaches the
         broadcast. A store that dropped its history re-emits the full state.
 
-        A release is answered ``trx:0,false;`` before the radio is read. If
-        the radio then still reads transmit, nothing changed in the store, so
-        ``trx:0,true;`` is sent again, once (spec 7.3, MOR-7035). Not before
-        the authority has checked the release, about a second after it: a
-        radio may need a moment to drop.
+        A key or release is answered before the radio is read. Until the
+        radio's own answer changes, a reading that contradicts that answer is
+        old and is not sent. If the radio kept transmitting, nothing changes
+        in the store, so ``trx:0,true;`` is sent (spec 7.3, MOR-7035), but not
+        before the authority has checked the release, about a second after it:
+        a radio may need a moment to drop.
         """
         try:
             delta: SnapshotDelta = self._store.delta_since(self._baseline)
@@ -785,10 +797,8 @@ class TciNotifier:
             radio_kept_transmitting(self._authority)
             and self._authority.snapshot_nowait().last_release is not None
         )
-        self._told_kept = self._told_kept and kept
-        contradicted = kept and not self._told_kept
         if (
-            not contradicted
+            not (kept and self._last_sent.get(_TRX_KEY) != "trx:0,true;")
             and not delta.requires_full_snapshot
             and not any(change.path in watched for change in delta.changes)
         ):
@@ -801,12 +811,16 @@ class TciNotifier:
         if changed & set(_DDS_IF_KEYS):
             # The DDS/IF triple always travels together (spec 5.5).
             changed |= set(_DDS_IF_KEYS)
-        if contradicted and state.ptt:
-            self._told_kept = True
-            changed.add(_cache_key("trx:0,true;"))
-        emitted = [fresh[key] for key in fresh if key in changed]
-        self._last_sent.update(fresh)
-        return emitted
+        if not (
+            kept
+            or state.ptt == authority_keyed(self._authority)
+            or delta.requires_full_snapshot
+            or any(change.path == OBSERVED_PTT_PATH for change in delta.changes)
+        ):
+            changed.discard(_TRX_KEY)
+        emitted = {key: line for key, line in fresh.items() if key in changed}
+        self._last_sent.update(emitted)
+        return list(emitted.values())
 
     def data_mode_count(self) -> int:
         """Profile DATA sub-mode count for the mode/DATA glue (spec 5.7)."""
