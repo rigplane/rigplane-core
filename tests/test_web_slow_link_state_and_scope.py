@@ -318,7 +318,10 @@ async def test_a_second_state_waits_until_the_initial_one_has_left(
         handler._event_queue.put_nowait({"type": "state_update", "data": initial})
         await clock.elapse(1.0)
         assert states() == 1
-        channel.bufferedAmount = 5_000  # what came after it still waits
+        handler._event_queue.put_nowait({"type": "notification", "message": "n" * 6000})
+        await clock.elapse(0.1)
+        assert states() == 1
+        channel.bufferedAmount = 6_000  # only what came after it still waits
         await clock.elapse(1.0)
         assert states() == 2
     finally:
