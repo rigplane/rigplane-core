@@ -101,6 +101,24 @@ def test_audio_and_scope_of_one_peer_share_one_budget() -> None:
     assert audio.admits_media(1928)
 
 
+def test_spectrum_waits_until_the_audio_backlog_is_gone() -> None:
+    media: list[_Channel] = []
+    audio, audio_channel, _ = _connection("audio", media)
+    scope, scope_channel, _ = _connection("scope", media)
+
+    audio_channel.bufferedAmount = 1928  # one PCM16 frame
+    assert scope.admits_media(3000, after_audio=True)
+    audio_channel.bufferedAmount = 2 * 1928
+    assert not scope.admits_media(3000, after_audio=True)
+    # Only spectrum steps back: audio asks for the shared budget as before.
+    assert audio.admits_media(1928)
+
+    # Spectrum's own backlog is not the audio's.
+    audio_channel.bufferedAmount = 0
+    scope_channel.bufferedAmount = 2 * 3000
+    assert scope.admits_media(3000, after_audio=True)
+
+
 def test_reliable_messages_do_not_use_the_budget_and_are_never_refused() -> None:
     conn, _, text = _connection("audio", [])
     text.bufferedAmount = 10 * MEDIA_BACKLOG_BYTES

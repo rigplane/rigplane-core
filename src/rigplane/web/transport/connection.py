@@ -80,6 +80,9 @@ class MediaBudget(Protocol):
     and commands are never refused: send them without asking.
     """
 
-    def admits_media(self, size: int) -> bool:
-        """False when a droppable frame of ``size`` bytes should be skipped now."""
+    def admits_media(self, size: int, *, after_audio: bool = False) -> bool:
+        """False when a droppable frame of ``size`` bytes should be skipped now.
+
+        ``after_audio`` also refuses it while received audio waits (spectrum).
+        """
         ...

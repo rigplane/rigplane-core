@@ -262,7 +262,9 @@ class ScopeHandler:
                 # A data channel takes every frame at once. On a slow link skip
                 # this one: the next frame shows a newer spectrum, and a queued
                 # one delays control on the shared association (MOR-6805).
-                if budget is not None and not budget.admits_media(len(data)):
+                if budget is not None and not budget.admits_media(
+                    len(data), after_audio=True
+                ):
                     skipped += 1
                     if skipped == 1 or skipped % 500 == 0:
                         logger.warning(

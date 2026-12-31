@@ -310,7 +310,7 @@ class WebRtcDataChannelConnection(CloseNotifier):
         """
         return _buffered_amount(self._channel)
 
-    def admits_media(self, size: int) -> bool:
+    def admits_media(self, size: int, *, after_audio: bool = False) -> bool:
         """Whether a droppable frame of ``size`` bytes may be queued now.
 
         One budget for the whole peer (:class:`MediaBudget`). It counts the
@@ -326,7 +326,17 @@ class WebRtcDataChannelConnection(CloseNotifier):
         The peer's channels are known only on a connection built with
         ``media_channels`` (the station's session manager does); any other
         connection answers for its own channel.
+
+        With ``after_audio`` the frame also has to leave the audio channel at
+        most one PCM16 frame of backlog: on a link too narrow for both,
+        spectrum would take the room the audio needs (MOR-6805).
         """
+        if after_audio and any(
+            _buffered_amount(source) > MEDIA_BACKLOG_BYTES // MEDIA_BACKLOG_FRAMES
+            for source in self._media_channels
+            if source.label == "audio"
+        ):
+            return False
         own = self.buffered_bytes()
         if own + size > MEDIA_BACKLOG_FRAMES * size:
             return False

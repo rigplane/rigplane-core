@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Remote access over WebRTC: when the link is slow or loses packets, the station skips received-audio frames once a short backlog is waiting to be sent. Before, it queued every frame, and because the control channel shares that queue, control replies could arrive seconds late. (MOR-6858)
 - Remote access over WebRTC: on such a link the station also skips spectrum frames, and holds state updates back until it can send one current state. Before, both were queued without limit in front of control replies. (MOR-6805)
+- Remote access over WebRTC: when a link cannot carry both, received audio goes before spectrum. (MOR-6805)
 - Remote access: subscribing to `events` alone no longer sends the full state a second time right after the connection opened. On a slow link the received audio of a new session waited behind it. (MOR-6805)
 - Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
 - Listening in the program (LIVE) is remembered for each radio on this computer and comes back on its own after a disconnect and reconnect or after the program is restarted. A radio never listened to here still starts on RADIO, and a radio left on MUTE is not switched back to LIVE. With RADIO selected and the radio's AF at 0, the audio panel says "Turn on LIVE to hear it." (MOR-6872)
