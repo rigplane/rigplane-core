@@ -237,7 +237,8 @@ echo      = false
                                  # is required and its bytes must come from a recording or from
                                  # documentation named in `evidence`, never be invented ("xx"
                                  # is a placeholder, not a value). A radio with no documented id
-                                 # has no simulation profile until one is.
+                                 # may only have a tier C profile, which says
+                                 # identity = "unverified" (MOR-7004).
 
 [initial]                        # starting state, all optional
 frequency_hz = 14263000
@@ -346,10 +347,12 @@ passes; B = manual-transcribed oracles only; C = profile declarations only.
 A tier is per profile and carries its own `gaps`. A simulated run is never
 recorded as a real-radio result; hardware claims stay in the validation matrix.
 No RF behaviour is simulated: TX is accepted as state and captured as frames.
-Identity bytes are never invented, and there is no "unverified identity" value in
-the schema: when neither the capability profile nor a recording or a manual
-documents them, the radio has no simulation profile until its owner supplies a
-documented source (the rule in section 6).
+Identity bytes are never invented. When neither the capability profile nor a
+recording or a manual documents them, tiers A and B are closed to the radio. A
+tier C profile must then say `identity = "unverified"`: the fake answers `19 00`
+with the shared placeholder `00`, which is no model's token, and Core reports the
+identity as unverified (MOR-7004; the LAN personalities of `sim serve` use the
+same placeholder).
 
 ## 9. Air recordings (MOR-3603): real signals as RX audio and scope
 
