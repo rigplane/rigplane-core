@@ -30,12 +30,13 @@ Rows:
    Core must not publish a confirmed receive (the radio-level pin is
    ``test_civ_write_echo_lan.py`` ``echo-stays-keyed``; nothing covers
    it at this page-document level, so the row lives here);
+   5b. after that, the same client's next OFF reaches the radio;
 6. USB serial: the device stops answering and then disappears while
    keyed, then returns — same assertions as row 1.
 
-TX is never actuated on the bench for the G7250 (``rigs/g7250.toml``:
-the audit never keyed the radio), so the session-loss PTT behaviour is
-UNRECORDED and rows 1-3 cover both ``ptt_on_session_loss`` values the
+The G7250 has been keyed on the bench (2026-12-24, MOR-6459), but never
+with its link cut, so the session-loss PTT behaviour is UNRECORDED and
+rows 1-3 cover both ``ptt_on_session_loss`` values the
 way the IC-7610 matrix does.
 
 FAKE RADIOS ONLY — the simulator and the serial fake; nothing here can
@@ -69,6 +70,7 @@ from rigplane.backends.icom7610.drivers.serial_civ_link import (  # noqa: E402
 )
 from rigplane.profiles import get_radio_profile  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
+from rigplane.runtime.managed_tx_authority import ReleaseVerdict  # noqa: E402
 from rigplane.runtime.managed_tx_config import (  # noqa: E402
     ManagedTxTotConfigStore,
 )
@@ -670,6 +672,52 @@ async def test_lan_echoed_off_without_unkey_never_publishes_receive(
         assert status == 202, reply
         await _wait_ptt(sim, False, _LEASE_BUDGET_S)
         assert sim.ptt_set_writes[writes:][0][1] is False
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+# ---------------------------------------------------------------------------
+# Row 5b: the same client's second OFF after a release the radio ignored
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real poll and verdict timing")
+@pytest.mark.parametrize("lane", ["ws", "rigctld"])
+async def test_lan_second_off_reaches_a_radio_that_stayed_keyed(
+    lane: str, tmp_path: Path
+) -> None:
+    """Row 5b: an echoed OFF left the radio keyed; the next OFF is written.
+
+    The release verdict is ``still_transmitting``, so the transmission is
+    still ours and the same client's next OFF must reach the radio
+    (MOR-6459, adviser ruling of 2026-12-31).
+    """
+    cell_id = f"g7250-lan-second-off-{lane}"
+    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
+    sim, authority = stack.sim, stack.composition.authority
+    client = await _connect_lane(stack, lane)
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _key_lane(cell_id, client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+
+        sim.ignored_civ_commands.add((0x1C, 0x00))
+        try:
+            await _unkey_lane(cell_id, client)
+            end = time.monotonic() + 10.0
+            while (record := (await authority.snapshot()).last_release) is None or (
+                record.verdict is not ReleaseVerdict.STILL_TRANSMITTING
+            ):
+                assert time.monotonic() < end, f"{cell_id}: verdict {record}"
+                await asyncio.sleep(0.1)
+        finally:
+            sim.ignored_civ_commands.discard((0x1C, 0x00))
+        assert sim.ptt_on
+
+        await _unkey_lane(f"{cell_id}-second", client)
+        await _wait_ptt(sim, False, _LEASE_BUDGET_S)
     finally:
         with contextlib.suppress(Exception):
             await client.close()
