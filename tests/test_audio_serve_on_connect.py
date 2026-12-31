@@ -16,7 +16,7 @@ import struct
 import pytest
 
 from rigplane.audio import AudioState
-from rigplane.core.exceptions import ConnectionError
+from rigplane.core.exceptions import DiscoveryTimeout
 from rigplane.core.transport import IcomTransport
 from rigplane.radio import IcomRadio
 from rigplane.testing.timing import await_until
@@ -328,7 +328,7 @@ async def test_silent_audio_port_connect_still_cat(
                 "LAN audio channel unavailable" in record.getMessage()
                 for record in caplog.records
             )
-            with pytest.raises(ConnectionError):
+            with pytest.raises(DiscoveryTimeout):
                 await radio.start_rx(lambda _packet: None)
         finally:
             await radio.disconnect()
