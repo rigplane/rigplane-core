@@ -23,6 +23,7 @@ import dataclasses
 import pathlib
 
 import pytest
+from _helpers import wrap_civ_in_udp
 
 from rigplane.backends.ic7300.serial import Ic7300SerialRadio
 from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
@@ -829,7 +830,7 @@ class TestReceiveOnlyAbortRelease:
         radio, transport = _connected_radio(_load_receive_only_profile(tmp_path, model))
         _, addr = MODEL_FILES[model]
         # stop_cw_text waits for the ACK: the pump routes the canned one.
-        ack = bytes.fromhex(f"FEFEE0{addr:02X}FBFD")
+        ack = wrap_civ_in_udp(bytes.fromhex(f"FEFEE0{addr:02X}FBFD"))
         radio._civ_runtime.start_pump()  # noqa: SLF001
         try:
             transport.queue_response_on_send(1, ack)

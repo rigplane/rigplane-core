@@ -86,7 +86,10 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxRefusalReason,
 )
-from rigplane.runtime.tx_interlock import check_receive_only_frame
+from rigplane.runtime.tx_interlock import (
+    check_receive_only_frame,
+    receive_only_refusal,
+)
 
 # Import split modules
 from rigplane.runtime._connection_state import RadioConnectionState
@@ -4342,17 +4345,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         self._check_connected()
         if on and self._profile.receive_only_bodies is not None:
-            # A receive-only profile admits no TX actuation, even one its
-            # command map does not declare: run the one admission check on
-            # the canonical PTT-on bytes so the refusal is the same
-            # receive-only refusal the raw seats raise.
-            check_receive_only_frame(
-                self._profile.receive_only_bodies,
-                self._radio_addr,
-                build_civ_frame(
-                    self._radio_addr, CONTROLLER_ADDR, 0x1C, sub=0x00, data=b"\x01"
-                ),
-            )
+            # Refused here, so the answer is the same for a profile that
+            # declares no ptt_on command.
+            raise receive_only_refusal("PTT on")
         civ = (
             self._commands.ptt_on(to_addr=self._radio_addr)
             if on

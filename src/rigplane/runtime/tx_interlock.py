@@ -75,6 +75,7 @@ __all__ = [
     "classify_tx_interlock",
     "evaluate_tx_interlock",
     "check_receive_only_frame",
+    "receive_only_refusal",
     "get_tx_interlock_command_family_metadata",
     "is_exact_raw_dekey_frame",
     "is_exact_raw_transmission_end_frame",
@@ -638,6 +639,15 @@ def is_exact_raw_dekey_frame(frame: bytes) -> bool:
     return _is_exact_dekey_triple(command, sub, data)
 
 
+def receive_only_refusal(operation: str) -> TxInterlockRefusal:
+    """The one refusal a receive-only profile answers with (MOR-7002)."""
+
+    return TxInterlockRefusal(
+        f"{operation} refused: the radio profile is receive-only",
+        reason_code="receive_only",
+    )
+
+
 def check_receive_only_frame(
     admitted_bodies: frozenset[bytes] | None, radio_addr: int, frame: bytes
 ) -> None:
@@ -672,13 +682,9 @@ def check_receive_only_frame(
 
     if admitted_bodies is None:
         return
-    message = (
-        "CI-V frame refused: receive-only profile admits only declared "
-        "reads, allowed writes, and stops."
-    )
 
     def refuse() -> TxInterlockRefusal:
-        return TxInterlockRefusal(message, reason_code="receive_only")
+        return receive_only_refusal("CI-V frame")
 
     unwrapped = _unwrap_civ_frame(frame)
     if unwrapped is None:
