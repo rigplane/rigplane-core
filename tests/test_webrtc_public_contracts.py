@@ -107,6 +107,7 @@ def test_contract_is_public_and_is_the_producer_object(name: str, module: str) -
         rigplane.ClientChannelParams(
             "key-2", controller_role="auxiliary", state_delta=1
         ),
+        rigplane.ClientChannelParams("key-3", text_deflate=True),
     ],
 )
 def test_attach_frame_round_trips_through_the_answerer_parser(params: Any) -> None:

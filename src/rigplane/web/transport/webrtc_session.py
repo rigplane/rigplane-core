@@ -761,6 +761,8 @@ class WebRtcSessionManager:
                 return
         while True:
             conn.serving = True  # past the attach: the handler reads freely
+            # Control only: its channel carries no binary messages of its own.
+            conn.text_deflate = kind == "control" and params.text_deflate
             attachment_owners: set[str] = set()
             session.controller_owners[conn] = attachment_owners
             on_audio_start = None

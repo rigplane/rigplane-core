@@ -331,12 +331,16 @@ class ClientChannelParams:
     (``"primary"`` default); the shared resolve forces ``"auxiliary"``
     for non-control channels exactly as the WebSocket path always did.
     ``state_delta`` is ``2`` for MOR-4206 leaf deltas, else ``1``.
+    ``text_deflate`` (data-channel lane only, attach field of the same name):
+    the client also takes a text message as a binary one holding its UTF-8
+    bytes zlib-compressed. A WebSocket has permessage-deflate for this.
     """
 
     controller_key: str | None
     controller_role: ControllerRole = "primary"
     state_delta: int = 1
     rigctl_version: int | None = None
+    text_deflate: bool = False
 
     @classmethod
     def from_ws(
@@ -435,6 +439,7 @@ class ClientChannelParams:
             controller_role=cast(ControllerRole, role),
             state_delta=raw_delta,
             rigctl_version=rigctl_version,
+            text_deflate=obj.get("text_deflate") is True,
         )
 
     def to_attach_frame(self) -> str:
@@ -449,6 +454,8 @@ class ClientChannelParams:
             "role": self.controller_role,
             "state_delta": self.state_delta,
         }
+        if self.text_deflate:
+            obj["text_deflate"] = True
         if self.rigctl_version is not None:
             if (
                 type(self.rigctl_version) is not int

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import zlib
 from collections.abc import Sequence
 from contextlib import suppress
 from functools import cache
@@ -80,6 +81,8 @@ _RIGCTL_SEND_TIMEOUT_S: Final = 1.0
 #: together. Every channel of a peer shares one SCTP association, so what waits
 #: here also delays control (MOR-6858).
 MEDIA_BACKLOG_BYTES: Final = 32 * 1024
+#: Shorter texts go out as they are, like HTTP replies (``_send_json``).
+TEXT_DEFLATE_MIN_CHARS: Final = 1024
 #: Frames of the offered size one channel may hold unsent: 320 ms of 20 ms audio.
 #: Bounds small Opus frames in time, which the byte limit alone would not.
 MEDIA_BACKLOG_FRAMES: Final = 16
@@ -142,6 +145,8 @@ class WebRtcDataChannelConnection(CloseNotifier):
             channel.on("bufferedamountlow", self._rigctl_send_ready.set)
         # Until served, unread frames are bounded (MAX_FRAMES_BEFORE_SERVE).
         self.serving = False
+        #: The client asked for it in its attach frame (``text_deflate``).
+        self.text_deflate = False
         for source in self._channels():
             self._listen(source)
 
@@ -245,6 +250,9 @@ class WebRtcDataChannelConnection(CloseNotifier):
                 raise OSError("rigctl send buffer stalled") from exc
             if not self.is_alive():
                 raise EOFError("rigctl data channel closed")
+        if self.text_deflate and len(text) >= TEXT_DEFLATE_MIN_CHARS:
+            self._text_channel.send(zlib.compress(text.encode("utf-8"), 1))
+            return
         self._text_channel.send(text)
         self._rigctl_attach_pending = False
 

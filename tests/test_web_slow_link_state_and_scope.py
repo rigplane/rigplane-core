@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import zlib
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -80,6 +81,22 @@ async def test_scope_skips_frames_on_a_stalled_link_but_never_a_grant() -> None:
     # The new width is announced although its frame was skipped.
     assert len(text.sent) == 1
     assert json.loads(cast(str, text.sent[0]))["width"] == 1500
+
+
+async def test_a_client_that_asked_gets_long_texts_compressed() -> None:
+    channel = _Channel()
+    conn = _connection(channel)
+    long, short = json.dumps({"state": "x" * 5000}), '{"type":"heartbeat"}'
+
+    await conn.send_text(long)
+    conn.text_deflate = True
+    await conn.send_text(long)
+    await conn.send_text(short)
+
+    plain, packed, small = channel.sent
+    assert plain == long and small == short
+    assert isinstance(packed, bytes) and len(packed) < 100
+    assert zlib.decompress(packed).decode() == long
 
 
 def _observe(server: WebServer, hz: int) -> None:
