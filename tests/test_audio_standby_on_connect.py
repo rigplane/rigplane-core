@@ -576,6 +576,31 @@ async def test_silent_audio_port_connect_returns_fast_and_cat_works(
 
 
 @pytest.mark.timeout(60)
+@pytest.mark.realtime(reason="real UDP simulator and audio adoption")
+async def test_stop_rx_drops_packet_queued_during_stop() -> None:
+    """A DATA packet arriving while RX stops must not stay queued (MOR-7001)."""
+    sim = MockIcomRadio(enable_audio=True)
+    async with _session(sim) as radio:
+        standby = await _await_audio_standby(radio)
+        received: list = []
+        await radio.start_rx(received.append)
+        assert radio._audio_transport is standby  # noqa: SLF001
+        stream = radio._audio_stream  # noqa: SLF001
+        assert stream is not None
+        orig_stop_rx = stream.stop_rx
+
+        async def stop_rx_with_late_packet() -> None:
+            await orig_stop_rx()
+            # Exactly the window before stop_rx sets the discard flag:
+            # the stream is stopped, so this DATA datagram is queued.
+            standby._handle_packet(standby._build_control(ptype=0, seq=0))  # noqa: SLF001
+
+        stream.stop_rx = stop_rx_with_late_packet  # type: ignore[method-assign]
+        await radio.stop_rx()
+        assert standby._packet_queue.qsize() == 0  # noqa: SLF001
+
+
+@pytest.mark.timeout(60)
 @pytest.mark.realtime(reason="real UDP endpoint attach without a radio")
 async def test_establish_then_close_leaves_no_socket_or_task() -> None:
     """Closing a fresh standby releases its socket and retires its task."""
