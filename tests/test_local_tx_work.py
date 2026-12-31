@@ -10,7 +10,7 @@ import pytest
 from rigplane.core.exceptions import CommandError
 from rigplane.runtime._poller_types import (
     CommandQueue,
-    PttOff,
+    SetTunerStatus,
     execute_command_queue_entry,
     validate_command_queue_entry_currency,
 )
