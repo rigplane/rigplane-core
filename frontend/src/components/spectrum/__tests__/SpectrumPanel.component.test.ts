@@ -1014,6 +1014,180 @@ afterEach(async () => {
 // Tests
 // ---------------------------------------------------------------------------
 
+describe('Panorama wheel pan (MOR-6998)', () => {
+  function setup(mode = 1) {
+    runtimeHarness.state.currentCaps = validateCapabilities({ ...IC7300_CAPABILITIES, ...spanCapabilities, model: 'IC-7300' });
+    function confirm(frequencyHz: number, nextMode = mode) {
+      authorityHarness.state.current = authority({ frequencyHz, scopeControls: testScopeControls(nextMode) });
+      refreshSpectrumAuthority();
+      flushSync();
+    }
+    confirm(14_050_000);
+    const target = mountPanel();
+    emitFrame({ mode });
+    const panel = target.querySelector('.spectrum-panel')!;
+    const gates = () => JSON.parse(panel.getAttribute('data-passband-gates')!) as ScopePassbandDiagnostics;
+    const subscription = () => panel.getAttribute('data-scope-subscription');
+    const { spectrum, waterfall } = prepareGeometry(target, 500);
+    for (const plot of [spectrum, waterfall]) Object.defineProperty(plot, 'clientWidth', { value: 1_000 });
+    const zoom = (direction = 'in') => {
+      target.querySelector<HTMLButtonElement>(`[data-testid="scope-zoom-${direction}"]`)!.click();
+      flushSync();
+    };
+    function pan(dx: number, plot = spectrum, time = 0) {
+      expect(wheelAt(plot, time, { deltaX: dx, deltaY: 0 })).toBe(true);
+      flushSync();
+    }
+    return { target, spectrum, waterfall, confirm, gates, subscription, zoom, pan };
+  }
+
+  it.each([1, 2, 3])('moves both edges inside live data in mode %i and tunes through the crop', async mode => {
+    const { target, spectrum, waterfall, gates, subscription, zoom, pan } = setup(mode);
+    const before = subscription();
+    pan(50);
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+    zoom(); zoom(); zoom();
+    await flushWaterfallPaint();
+    const sent = (harnessChannels.scope.sendRaw as unknown as Mock).mock.calls.length;
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+    const push = vi.spyOn(WaterfallRenderer.prototype, 'pushRow');
+    const clear = vi.spyOn(WaterfallRenderer.prototype, 'clear');
+    try {
+      pan(50, spectrum, 300);
+      await flushWaterfallPaint();
+      expect(gates()).toMatchObject({ viewStartHz: 14_044_375, viewEndHz: 14_056_875, freqHz: 14_050_000 });
+      const projected = { centerHz: 14_050_625, spanHz: 12_500, sampleSpanHz: 100_000, panoramaShiftHz: 625 };
+      expect(spectrumRendererHarness.lastOptions).toMatchObject(projected);
+      expect(update.mock.calls.at(-1)?.[0]).toMatchObject(projected);
+      expect(push).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      expect(target.querySelector<HTMLElement>('.waterfall-content .tune-line')!.style.left).toBe('45%');
+    } finally {
+      update.mockRestore(); push.mockRestore(); clear.mockRestore();
+    }
+    pan(-100, waterfall, 600);
+    emitFrame({ mode, sequence: 2 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_043_125, viewEndHz: 14_055_625, freqHz: 14_050_000 });
+    expect(subscription()).toBe(before);
+    expect(harnessChannels.scope.sendRaw).toHaveBeenCalledTimes(sent);
+    expect(scopeCommandHarness.dispatch.mock.calls).toEqual([]);
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+    expect(handlerHarness.filter.onFilterWidthCommit).not.toHaveBeenCalled();
+    expect(runtimeHarness.state.tuningStep).toBe(1_000);
+    pointer(spectrum, 'pointerdown', 1, 400);
+    pointer(spectrum, 'pointerup', 1, 400);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_053_000, 0);
+  });
+
+  it('clamps to coverage, reverses without overshoot and keeps fractional Hz', () => {
+    const { spectrum, gates, zoom, pan } = setup(2);
+    emitFrame({ mode: 2, sequence: 2, coverageStartHz: 14_010_000, coverageEndHz: 14_090_000 });
+    zoom(); zoom();
+    pan(9_000);
+    expect(gates()).toMatchObject({ viewStartHz: 14_065_000, viewEndHz: 14_090_000 });
+    for (let i = 1; i <= 4; i++) pan(-0.01, spectrum, i);
+    expect(gates().viewEndHz).toBeCloseTo(14_089_999, 5);
+    expect(wheelAt(spectrum, 300, { shiftKey: true, deltaY: -3, deltaMode: 2 })).toBe(true);
+    flushSync();
+    expect(gates()).toMatchObject({ viewStartHz: 14_010_000, viewEndHz: 14_035_000 });
+    emitFrame({ mode: 2, sequence: 3, startFreq: 14_020_000, endFreq: 14_120_000 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_020_000, viewEndHz: 14_045_000 });
+    expect(wheelAt(spectrum, 310, { deltaX: 100, deltaY: 0 })).toBe(false);
+    flushSync();
+    expect(gates().viewStartHz).toBe(14_020_000);
+    emitFrame({ mode: 2, sequence: 4, startFreq: 14_040_000, endFreq: 14_060_000 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_040_000, viewEndHz: 14_060_000 });
+    emitFrame({ mode: 2, sequence: 5 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+  });
+
+  it('does not adopt an optimistic tuning target as the start of a pan', () => {
+    const { spectrum, gates, zoom, pan } = setup();
+    zoom();
+    setPendingFrequency(0, 14_055_000);
+    flushSync();
+    pan(100);
+    setPendingFrequency(0, null);
+    flushSync();
+    expect(gates().viewStartHz).toBe(14_025_000);
+    pan(100, spectrum, 300);
+    expect(gates().viewStartHz).toBe(14_030_000);
+  });
+
+  it('clears a SCROLL-C pin on SPAN and waits for the new width before panning', () => {
+    const { gates, zoom, pan, spectrum } = setup(2);
+    zoom(); pan(100);
+    expect(gates().viewStartHz).toBe(14_030_000);
+    mockRuntime.scope.spanControl!.step(-1);
+    flushSync();
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+    zoom();
+    pan(100, spectrum, 300);
+    expect(gates().viewStartHz).toBe(14_025_000);
+  });
+
+  it('keeps the VFO off screen until confirmed motion, pages at either edge and centres a jump', () => {
+    const { target, gates, confirm, zoom, pan } = setup();
+    zoom(); zoom();
+    pan(1_000);
+    setPendingFrequency(0, 14_030_000);
+    setTuningBurstFrequency(0, 14_035_000);
+    emitFrame({ mode: 1, sequence: 2 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_062_500, tuneVisible: false, overlay: false });
+    expect(target.querySelector('.waterfall-content .tune-line')).toBeNull();
+    setPendingFrequency(0, null);
+    setTuningBurstFrequency(0, null);
+    confirm(14_049_000);
+    expect(gates()).toMatchObject({ viewStartHz: 14_040_250, viewEndHz: 14_065_250 });
+    confirm(14_065_000);
+    expect(gates().viewStartHz).toBe(14_040_250);
+    confirm(14_075_000);
+    expect(gates()).toMatchObject({ viewStartHz: 14_058_750, viewEndHz: 14_083_750 });
+    confirm(14_020_000);
+    expect(gates()).toMatchObject({ viewStartHz: 14_007_500, viewEndHz: 14_032_500 });
+  });
+
+  it('zooms about the chosen centre and releases the pin at full width or a mode change', () => {
+    const { gates, confirm, zoom, pan } = setup();
+    zoom(); pan(200); zoom();
+    expect(gates()).toMatchObject({ viewStartHz: 14_047_500, viewEndHz: 14_072_500 });
+    zoom('out'); zoom('out'); zoom();
+    expect(gates()).toMatchObject({ viewStartHz: 14_025_000, viewEndHz: 14_075_000 });
+    pan(200);
+    confirm(14_050_000, 3);
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+  });
+
+  it('translates the drag preview from the confirmed VFO on a manual crop', () => {
+    const { spectrum, gates, zoom, pan } = setup();
+    zoom(); pan(200);
+    pointer(spectrum, 'pointerdown', 3, 300);
+    pointer(window, 'pointermove', 3, 250);
+    expect(gates()).toMatchObject({ viewStartHz: 14_040_000, viewEndHz: 14_090_000 });
+    pointer(window, 'pointerup', 3, 250);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenLastCalledWith(14_055_000, 0);
+  });
+
+  it.each(['receiver', 'source'])('does not restore the pin after a %s change', change => {
+    const { gates, zoom, pan, confirm } = setup();
+    zoom(); pan(200);
+    expect(gates().viewStartHz).toBe(14_035_000);
+    const caps = runtimeHarness.state.currentCaps;
+    if (change === 'receiver') {
+      authorityHarness.state.current = authority({ receiver: 1, frequencyHz: 14_050_000, scopeControls: testScopeControls(1) });
+      refreshSpectrumAuthority();
+    } else {
+      runtimeHarness.state.currentCaps = { scopeSource: 'sdr', scopeSources: ['radio', 'iq_fft'], scopeDefaultSourceId: 'iq_fft' };
+    }
+    flushSync();
+    runtimeHarness.state.currentCaps = caps;
+    confirm(14_050_000);
+    emitFrame({ mode: 1, sequence: 2 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+  });
+});
+
 describe('Panorama wheel tuning (MOR-6998)', () => {
   const tune = handlerHarness.vfo.onFreqChange;
   function plots(step = 1_000) {

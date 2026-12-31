@@ -49,7 +49,7 @@
   import { scopeSlotKey } from '../../lib/runtime/adapters/scope-adapter';
   import {
     createScopeView, confirmedFollowLegView, panView, viewCenterHz, zoomView, scopeSubscription, scopeSubscriptionSurface,
-    scopeRequestedMaxFps, scopeSpanLimits, type ScopeSpanLimits,
+    scopeRequestedMaxFps, scopeSpanLimits, viewSpanHz, type ScopeSpanLimits,
     type View, type ScopeGranted,
   } from '../../lib/runtime/scope-view';
   import type { ScopeSourceCap } from '../../lib/types/capabilities';
@@ -770,6 +770,10 @@
   // MOR-2464: in CENTER the anchor stays at 50%, the panorama glides under it.
   let explicitView = $state<View | null>(null);
   let requestedView = $state.raw<View | null>(null);
+  let panAnchorHz = $state<number | null>(null);
+  // parseCurrentScopeFrame requires wire coverage to lie inside the view.
+  let panBounds = $derived(frameGeometry?.hasPixels && frameGeometry.freshness === 'fresh'
+    && !frameGeometry.outOfRange ? frameGeometry.coverage : null);
   let useProducerView = $derived(managed && !audioFft && displayGeometry?.receiver === null
     && displayGeometry.source !== 'radio');
   let proportionalIndicator = $derived(isRadioOwnedWindow || requestedView !== null || useProducerView);
@@ -950,7 +954,8 @@
   let panoramaKeyApplied = $state<string | null>(null);
   let panoramaTargetApplied: number | null = null;
 
-  let panoramaActive = $derived(!audioFft && !isRadioOwnedWindow && !useProducerView && spanHz > 0);
+  let panoramaActive = $derived(!audioFft && !isRadioOwnedWindow && !useProducerView
+    && panAnchorHz === null && spanHz > 0);
   // MOR-2464 follow-up: the panorama target takes the freshest display-only
   // leg available. (1) The local tuning burst — the accumulator's per-gesture
   // target, paced-unsent steps included — shields the glide from the
@@ -997,6 +1002,7 @@
     || (settledFollow[followTargetKey]?.epoch === runtime.scope.connectionEpoch
       && settledFollow[followTargetKey]!.seq >= followRequestSeq)));
   function requestFollowSpan(widthHz: number): void {
+    panAnchorHz = null;
     followRequest = { epoch: runtime.scope.connectionEpoch, seq: runtime.scope.nextRequestSeq() };
     followSpanHz = widthHz;
   }
@@ -1054,6 +1060,39 @@
     }
     return null;
   });
+  function releasePan(): void {
+    if (panAnchorHz === null) return;
+    panAnchorHz = null;
+    requestedView = explicitView;
+  }
+
+  // Recheck the crop against new samples. Only a changed radio observation
+  // can page it to the carrier, which may already be outside after a pan.
+  $effect.pre(() => {
+    const anchor = panAnchorHz;
+    const crop = requestedView;
+    const bounds = panBounds;
+    if (anchor === null || !crop || !bounds) return;
+    const span = viewSpanHz(crop);
+    if (viewSpanHz(bounds) <= span) {
+      releasePan();
+      return;
+    }
+    const hz = spectrumAuthority?.frequencyHz;
+    let delta = 0;
+    if (hz != null && hz !== anchor && !dragging) {
+      if (hz < crop.startHz || hz > crop.endHz) {
+        const fraction = Math.abs(hz - anchor) > span ? 0.5 : hz < crop.startHz ? 0.35 : 0.65;
+        delta = hz - fraction * span - crop.startHz;
+      }
+      panAnchorHz = hz;
+    }
+    if (delta || crop.startHz < bounds.startHz || crop.endHz > bounds.endHz) {
+      const next = panView(crop, delta, bounds);
+      if (next.startHz !== crop.startHz) requestedView = next;
+    }
+  });
+
   $effect(() => {
     const geometry = frameGeometry;
     const frequency = displayFrequencyHz;
@@ -1063,11 +1102,11 @@
     const sessionEpoch = runtime.controlSession.epoch;
     const fixed = isRadioOwnedWindow;
     const producerView = useProducerView;
-    const changingMode = authority !== null && hasPendingScopeModeChange(authority.providerGeneration, sessionEpoch);
+    const manual = panAnchorHz !== null;
     const follow = followSpanHz;
     const settled = followSettled;
     const requested = requestedView;
-    const fixedCrop = fixed && !producerView && requested !== null && (explicitView === null
+    const fixedCrop = fixed && !manual && !producerView && requested !== null && (explicitView === null
       || requested.startHz !== explicitView.startHz || requested.endHz !== explicitView.endHz);
     const active = (panoramaActive && requested === null) || fixedCrop;
     const burst = active && authority !== null ? getTuningBurstFrequencyHz(authority.receiver) : null;
@@ -1094,15 +1133,13 @@
         // managed tuple. CENTER scope only: in FIX the radio itself owns
         // the fixed window.
         const confirmedHz = authority?.frequencyHz ?? frequency;
-        if (!fixed && requested !== null && (explicitView === null
+        if (!manual && !fixed && requested !== null && (explicitView === null
           || requested.startHz !== explicitView.startHz || requested.endHz !== explicitView.endHz)) {
-          // MOR-4392: a non-explicit requested view in CENTER can only be a
-          // FIX zoom crop outliving its excursion — clear it so the follow
-          // view (and the CENTER marker reference) resumes at once.
+          // Retire a leftover FIX zoom crop when returning to CENTER.
           requestedView = null;
           explicitView = null;
         }
-        if (!fixed && requestedView !== null && confirmedHz !== null && confirmedHz !== undefined
+        if (!manual && !fixed && requestedView !== null && confirmedHz !== null && confirmedHz !== undefined
           && (confirmedHz < requestedView.startHz || confirmedHz > requestedView.endHz)) {
           requestedView = null;
           explicitView = null;
@@ -1338,6 +1375,7 @@
     });
   });
   function applyScopePreset(preset: ScopePreset): void {
+    panAnchorHz = null;
     if (preset.kind === 'follow') {
       explicitView = null;
       requestedView = null;
@@ -1399,16 +1437,16 @@
 
   function nudgeScopeZoom(factor: number): void {
     if (effectiveView.endHz <= effectiveView.startHz) return;
-    if (isRadioOwnedWindow) {
-      // FIX scope: the window is wire-owned. Zoom crops inside it and clips
-      // to the fixed edges — a crop that reaches the edges is no crop. The
-      // CENTER requested width (followSpanHz) is not touched here, so it
-      // never leaks into FIX and survives the excursion.
+    if (isRadioOwnedWindow || panAnchorHz !== null) {
+      // A manual crop zooms about its own centre inside the delivered data.
+      // Automatic FIX zoom keeps following the carrier.
       const geometry = frameGeometry;
       if (!geometry || geometry.view.endHz <= geometry.view.startHz) return;
+      const bounds = panAnchorHz === null ? geometry.view : panBounds;
+      if (!bounds) return;
       const zoomed = zoomView(effectiveView, factor);
       const frequency = spectrumAuthority?.frequencyHz ?? displayFrequencyHz ?? viewCenterHz(effectiveView);
-      const clipped = panView(zoomed, frequency - viewCenterHz(zoomed), geometry.view);
+      const clipped = panView(zoomed, panAnchorHz === null ? frequency - viewCenterHz(zoomed) : 0, bounds);
       // MOR-4451: the declared floor binds FIX crops too — a crop narrower
       // than the floor recentres a floor-wide window on the same centre
       // (still clipped to the fixed edges). Reaching the floor is an exact
@@ -1418,9 +1456,14 @@
       const floorHz = spanLimits.floorHz;
       if (floorHz !== null && clipped.endHz - clipped.startHz < floorHz) {
         const centerHz = viewCenterHz(clipped);
-        crop = panView({ startHz: centerHz - floorHz / 2, endHz: centerHz + floorHz / 2 }, 0, geometry.view);
+        crop = panView({ startHz: centerHz - floorHz / 2, endHz: centerHz + floorHz / 2 }, 0, bounds);
       }
-      const coversWindow = crop.startHz <= geometry.view.startHz && crop.endHz >= geometry.view.endHz;
+      const coversWindow = crop.startHz <= bounds.startHz && crop.endHz >= bounds.endHz;
+      if (coversWindow && panAnchorHz !== null) {
+        releasePan();
+        scopeView.set('gesture', null);
+        return;
+      }
       // MOR-4387 (owner build-4): ZOOM− already AT the fixed edges changes
       // nothing — say so instead of reading as "ZOOM stopped working". The
       // hint fires before the exact no-op return below: it is the press's
@@ -1803,7 +1846,7 @@
     vfoHandlers.onFreqChange(frequency, current.receiver);
   }
 
-  // --- Scroll-to-tune (mouse wheel on spectrum/waterfall) ---
+  // --- Wheel tuning and local pan ---
   let wheel = idleWheel;
   let wheelOrigin: HTMLElement | null = null;
   let wheelIdentity = '';
@@ -1817,10 +1860,36 @@
     wheel = { ...idleWheel, phase: 'drop', time };
   }
 
-  $effect(() => {
-    const key = wheelKey(spectrumAuthority);
-    if (wheelOrigin && key !== wheelIdentity) dropWheel();
+  let wheelContext = $derived(wheelKey(spectrumAuthority));
+  let changingMode = $derived(spectrumAuthority !== null
+    && hasPendingScopeModeChange(spectrumAuthority.providerGeneration, runtime.controlSession.epoch));
+  $effect.pre(() => {
+    const key = wheelContext;
+    if ((changingMode && wheel.phase === 'x') || (wheelOrigin && key !== wheelIdentity)) dropWheel();
+    untrack(releasePan);
   });
+
+  let panEdges = $derived(panBounds && `${panBounds.startHz}|${panBounds.endHz}`);
+  $effect(() => {
+    void panEdges;
+    if (wheel.phase === 'x') dropWheel();
+  });
+
+  function panPlot(dx: number, width: number, receiver: 0 | 1, frequencyHz: number): void {
+    const bounds = panBounds;
+    if (!dx || width <= 0 || !bounds || !scopeConnected || !scopeDemandOn || frameGeometry?.receiver !== receiver) return;
+    const view = panAnchorHz !== null && requestedView ? requestedView : effectiveView;
+    const span = viewSpanHz(view);
+    if (span <= 0 || span >= viewSpanHz(bounds)
+      || view.startHz < bounds.startHz || view.endHz > bounds.endHz) return;
+    if (changingMode || (followRequestTracked && !followSettled)
+      || getPendingFrequencyHz(receiver) !== null || getTuningBurstFrequencyHz(receiver) !== null
+      || (panoramaActive && panoramaCenter.settling(performance.now()))) return;
+    const next = panView(view, dx * span / width, bounds);
+    if (next.startHz === view.startHz) return;
+    requestedView = next;
+    panAnchorHz = frequencyHz;
+  }
 
   function wheelPlot(target: EventTarget | null): HTMLElement | null {
     if (!(target instanceof Element) || target.closest('button, select, input, a, [role="dialog"]')) return null;
@@ -1857,10 +1926,10 @@
     }
     if (event.cancelable) event.preventDefault();
     wheel = advanceWheel(wheel, packet);
-    if (!wheel.step || scopeGestureBlocked) return;
+    if ((!wheel.step && wheel.phase !== 'x') || scopeGestureBlocked || current?.frequencyHz == null) return;
     const step = getTuningStep();
-    if (current?.frequencyHz === null || current?.frequencyHz === undefined
-      || !Number.isSafeInteger(step) || step <= 0) return;
+    if (!Number.isSafeInteger(step) || step <= 0) return;
+    if (wheel.phase === 'x') return panPlot(packet.x, wheelOrigin.clientWidth, current.receiver, current.frequencyHz);
     const frequency = snapFrequency(current.frequencyHz + wheel.step * step);
     // MOR-1425 review B1: a fixed one-step relative gesture (like digit-tuning
     // wheel ticks), not an absolute target — keep the accumulate path.
@@ -1962,11 +2031,12 @@
     const changed = dragCandidate !== null || gestureCandidateHz !== null;
     gestureCandidateHz = dragCandidate;
     if (changed && candidate !== null) vfoHandlers.onFreqChange(candidate, capture.authority.receiver, 'drag');
-    if (!useProducerView && (panoramaActive || (isRadioOwnedWindow && requestedView !== null))) {
+    if (!useProducerView && (panoramaActive || panAnchorHz !== null || (isRadioOwnedWindow && requestedView !== null))) {
       const base = capture.view ?? untrack(() => scopeView.confirmed);
+      const origin = isRadioOwnedWindow && panAnchorHz === null ? viewCenterHz(base) : capture.authority.frequencyHz!;
+      const bounds = panAnchorHz !== null ? panBounds ?? undefined : isRadioOwnedWindow ? frameGeometry?.view : undefined;
       scopeView.set('gesture', dragCandidate !== null && base.endHz > base.startHz
-        ? panView(base, dragCandidate - (isRadioOwnedWindow ? viewCenterHz(base) : capture.authority.frequencyHz!),
-          isRadioOwnedWindow ? frameGeometry?.view : undefined) : base);
+        ? panView(base, dragCandidate - origin, bounds) : base);
     }
   }
 
@@ -2362,7 +2432,7 @@
       {#if scopeTraceVisible && scopeContentState !== 'out-of-range' && displayGeometry?.hasPixels !== false}
       {#key sampleIdentity}
       <div class="audio-clip-layer" data-testid="centre-audio-trace-clip" style:clip-path={centreAudioClip(centreSpectrumPolygon, audioSpectrumWidth)}>
-      <SpectrumCanvas data={null} options={spectrumOptions} spanHz={viewportSpanHz} absoluteLabels={explicitView !== null || isRadioOwnedWindow} {enableAvg} {enablePeakHold} trace={traceStatus === 'recording' ? trace : null} surface={spectrumSurface} onRegisterPush={(fn) => {
+      <SpectrumCanvas data={null} options={spectrumOptions} spanHz={viewportSpanHz} absoluteLabels={explicitView !== null || isRadioOwnedWindow || panAnchorHz !== null} {enableAvg} {enablePeakHold} trace={traceStatus === 'recording' ? trace : null} surface={spectrumSurface} onRegisterPush={(fn) => {
         spectrumPush = fn;
         const geometry = displayGeometry;
         const frame = geometry && scopeDemandOn && samplePlaneLive && (scopeWaiting || geometry.freshness === 'fresh')

@@ -374,11 +374,25 @@ test('Horizontal scroll and axis scroll send no set_freq, a vertical notch sends
 interface FixCrop {
   port: number;
   radioState: () => Promise<{ main: { freqHz: number } }>;
-  commands: string[];
+  commands: WsCommand[];
+  frames: ReturnType<typeof watchScopeFrames>;
   check: () => Promise<void>;
 }
 
-// MOR-5264: the four tuning gestures are two rows per model. As one row they
+function watchCropRequests(page: Page) {
+  const commands: WsCommand[] = [];
+  const subscriptions: ScopeSubscription[] = [];
+  page.on('websocket', socket => socket.on('framesent', ({ payload }) => {
+    if (typeof payload !== 'string') return;
+    const message = JSON.parse(payload) as WsCommand | (ScopeSubscription & { type: 'subscribe' });
+    const path = new URL(socket.url()).pathname;
+    if (path === '/api/v1/ws' && message.type === 'cmd') commands.push(message);
+    if (path === '/api/v1/scope' && message.type === 'subscribe') subscriptions.push(message);
+  }));
+  return { commands, subscriptions };
+}
+
+// MOR-5264: keep the tuning gestures in separate rows per model. As one row they
 // took 26-41 s on a healthy runner and passed the 60 s test timeout on a slow
 // one. Each row does the whole setup and ends on the same whole-run assertions.
 async function fixCropRow(
@@ -390,14 +404,7 @@ async function fixCropRow(
   const watch = watchPanoramaErrors(page);
   const frames = watchScopeFrames(page);
   const radioState = async () => (await (await page.request.get(`http://127.0.0.1:${port}/api/v1/state`)).json()) as { main: { freqHz: number } };
-  const commands: string[] = [];
-  const subscriptions: ScopeSubscription[] = [];
-  page.on('websocket', socket => socket.on('framesent', ({ payload }) => {
-    if (typeof payload !== 'string') return;
-    const message = JSON.parse(payload) as WsCommand | (ScopeSubscription & { type: 'subscribe' });
-    if (new URL(socket.url()).pathname === '/api/v1/ws' && message.type === 'cmd') commands.push(message.name);
-    if (socket.url().endsWith('/api/v1/scope') && message.type === 'subscribe') subscriptions.push(message);
-  }));
+  const { commands, subscriptions } = watchCropRequests(page);
   try {
     await installSampler(page);
     await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
@@ -425,7 +432,7 @@ async function fixCropRow(
       expect(end - start).toBeLessThan(20_000);
     };
     await check();
-    await gestures({ port, radioState, commands, check });
+    await gestures({ port, radioState, commands, frames, check });
     await observePanorama(page, 1000);
     const toT = await page.evaluate(() => performance.now());
     const samples = await page.evaluate(() => window.passbandSamples);
@@ -437,7 +444,7 @@ async function fixCropRow(
       expect(sample.gates?.viewStartHz).toBeGreaterThanOrEqual(14_200_000);
       expect(sample.gates?.viewEndHz).toBeLessThanOrEqual(14_300_000);
     }
-    expect(commands.slice(commandsBefore).filter(name => name.startsWith('set_scope_'))).toEqual([]);
+    expect(commands.slice(commandsBefore).filter(cmd => cmd.name.startsWith('set_scope_'))).toEqual([]);
     expect((await scopeWriteReceipts(evidence)).length).toBe(writesBefore);
     expect(subscriptions.slice(subscriptionsBefore)).toEqual([]);
     expectPanoramaSettled(watch);
@@ -445,6 +452,45 @@ async function fixCropRow(
 }
 
 for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
+  test(`${model}: pan on both plots, then tune the visible point (MOR-6998)`, async ({ page }, info) => {
+    await fixCropRow(page, info, model, journeyPort(18946 + index), async ({ radioState, commands, frames, check }) => {
+      const read = () => page.evaluate(() => window.passbandSamples.at(-1)?.gates);
+      await expect.poll(read).toMatchObject({ viewStartHz: 14_243_750, viewEndHz: 14_256_250, freqHz: 14_250_000 });
+      const start = commands.length;
+      const plots = ['.spectrum-area', '.waterfall-content'];
+      let left = 14_243_750;
+      for (const [i, selector] of plots.entries()) {
+        const plot = page.locator(selector);
+        const box = (await plot.boundingBox())!;
+        const width = await plot.evaluate(el => el.clientWidth);
+        const dx = Math.round(width * (i === 0 ? 0.1 : -0.2));
+        await page.mouse.move(box.x + box.width * 0.8, box.y + box.height * 0.6);
+        await page.mouse.wheel(dx, 0);
+        left += dx * 12_500 / width;
+        await expect.poll(async () => (await read())?.viewStartHz).toBeCloseTo(left, 3);
+        const count = frames.length;
+        await observePanorama(page, 300);
+        await expect.poll(() => frames.length).toBeGreaterThan(count);
+        await check();
+        const after = (await read())!;
+        expect(after.viewStartHz).toBeCloseTo(left, 3);
+        expect(after.viewEndHz).toBeCloseTo(left + 12_500, 3);
+        expect(after.freqHz).toBe(14_250_000);
+        expect((await radioState()).main.freqHz).toBe(14_250_000);
+        expect(commands.slice(start)).toEqual([]);
+      }
+      const box = (await page.locator(plots[index]!).boundingBox())!;
+      const freq = 14_252_000;
+      await page.mouse.click(box.x + box.width * (freq - left) / 12_500, box.y + box.height * 0.6);
+      await expect.poll(async () => (await radioState()).main.freqHz).toBe(freq);
+      await expectPanoramaFrequency(page, freq);
+      await expectPassbandProbeReady(page, 1);
+      expect(commands.slice(start)).toEqual([expect.objectContaining({
+        name: 'set_freq', params: expect.objectContaining({ freq }),
+      })]);
+    });
+  });
+
   test(`${model}: FIX crop follows arrows and wheel (MOR-4387)`, async ({ page }, info) => {
     await fixCropRow(page, info, model, journeyPort(18940 + index * 2), async ({ port, radioState, check }) => {
       const beforeArrowsHz = (await radioState()).main.freqHz;
@@ -477,7 +523,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       await expectPassbandProbeReady(page, 1);
       await check();
       box = await awaitRenderPipeline(page);
-      const beforeDrag = commands.filter(name => name === 'set_freq').length;
+      const beforeDrag = commands.filter(cmd => cmd.name === 'set_freq').length;
       await page.mouse.move(box.x + box.width * 0.7, box.y + box.height * 0.7);
       await page.mouse.down();
       try {
@@ -485,7 +531,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       } finally {
         await page.mouse.up();
       }
-      await expect.poll(() => commands.filter(name => name === 'set_freq').length).toBeGreaterThan(beforeDrag);
+      await expect.poll(() => commands.filter(cmd => cmd.name === 'set_freq').length).toBeGreaterThan(beforeDrag);
       await check();
       await expectPassbandProbeReady(page, 1);
     });
@@ -499,15 +545,7 @@ test('IC-7610: preset FIX zoom keeps the negotiated subscription and radio windo
     ['--model', 'IC-7610', '--evidence', evidence], 'tests/e2e/panorama_web_server.py');
   const watch = watchPanoramaErrors(page);
   const frames = watchScopeFrames(page);
-  const subscriptions: ScopeSubscription[] = [];
-  page.on('websocket', socket => {
-    if (!socket.url().endsWith('/api/v1/scope')) return;
-    socket.on('framesent', ({ payload }) => {
-      if (typeof payload !== 'string') return;
-      const request = JSON.parse(payload) as ScopeSubscription & { type: 'subscribe' };
-      if (request.type === 'subscribe') subscriptions.push(request);
-    });
-  });
+  const { commands, subscriptions } = watchCropRequests(page);
   try {
     await installSampler(page);
     await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
@@ -528,8 +566,21 @@ test('IC-7610: preset FIX zoom keeps the negotiated subscription and radio windo
     await expect.poll(() => page.evaluate(() => window.passbandSamples.at(-1)?.gates)).toMatchObject({
       viewStartHz: 14_162_500, viewEndHz: 14_337_500,
     });
+    const plot = page.locator('.spectrum-area');
+    const box = (await plot.boundingBox())!;
+    const width = await plot.evaluate(el => el.clientWidth);
+    const start = commands.length;
+    await page.mouse.move(box.x + box.width * 0.8, box.y + box.height * 0.6);
+    await page.mouse.wheel(-50, 0);
+    await expect.poll(() => page.evaluate(() => window.passbandSamples.at(-1)?.gates?.viewStartHz))
+      .toBeCloseTo(14_162_500 - 50 * 175_000 / width, 3);
     await expectPassbandProbeReady(page, 1);
     await observePanorama(page, 1500);
+    const after = (await page.evaluate(() => window.passbandSamples.at(-1)?.gates))!;
+    expect(after.viewStartHz).toBeCloseTo(14_162_500 - 50 * 175_000 / width, 3);
+    expect(after.viewEndHz - after.viewStartHz).toBeCloseTo(175_000, 3);
+    expect(after.freqHz).toBe(14_250_000);
+    expect(commands.slice(start)).toEqual([]);
     expect(subscriptions.length).toBe(requestsBefore);
     expect((await scopeWriteReceipts(evidence)).length).toBe(writesBefore);
     await expect(page.getByRole('radio', { name: 'FIX', exact: true }).first()).toBeChecked();
