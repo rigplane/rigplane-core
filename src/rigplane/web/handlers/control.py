@@ -1685,7 +1685,7 @@ class ControlHandler:
                 and not runs_late(msg.get("name"), msg.get("params") or {})
             ):
                 logger.warning(
-                    "control: %s refused, %d ms old: it crossed a break of the link",
+                    "control: %s refused, %s ms old: it crossed a break of the link",
                     msg.get("name"),
                     arrival.age_ms,
                 )

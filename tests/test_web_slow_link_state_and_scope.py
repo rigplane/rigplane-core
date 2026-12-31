@@ -277,7 +277,9 @@ async def test_a_full_event_queue_keeps_its_transmit_notice_ahead_of_the_state(
         await sender
 
 
-@pytest.mark.parametrize("notices", [0, 99], ids=["changes", "one-among-notices"])
+@pytest.mark.parametrize(
+    "notices", [0, 1, 99], ids=["changes", "one-notice", "one-among-notices"]
+)
 async def test_a_transmit_notice_does_not_push_a_state_change_out_of_a_full_queue(
     notices: int,
 ) -> None:
@@ -292,6 +294,7 @@ async def test_a_transmit_notice_does_not_push_a_state_change_out_of_a_full_queu
     for _ in range(notices):
         queue.put_nowait({"type": "notification", "message": "n"})
     assert queue.full()
+    room = 100 - 2  # the transmit notice and the full state
 
     server._managed_tx_document_seq += 1
     await server._publish_managed_tx_document(server._managed_tx_document_seq)
@@ -306,6 +309,22 @@ async def test_a_transmit_notice_does_not_push_a_state_change_out_of_a_full_queu
             continue
         state = apply_delta(state, event["data"])
     assert state["main"]["freqHz"] == hz
+    kept = [event for event in events if event["type"] == "notification"]
+    assert len(kept) == min(notices, room)
+
+
+async def test_a_transmit_notice_takes_one_place_among_other_notices() -> None:
+    server = WebServer(None, WebConfig(radio_model="IC-7610"))
+    queue = _control(server, _connection(_Channel()))._event_queue
+    server.register_control_event_queue(queue, leaf_deltas=True)
+    while not queue.full():
+        queue.put_nowait({"type": "notification", "message": "n"})
+    for _ in range(2):  # the second one replaces the first
+        server._managed_tx_document_seq += 1
+        await server._publish_managed_tx_document(server._managed_tx_document_seq)
+    events = [queue.get_nowait() for _ in range(queue.qsize())]
+    assert events[0]["name"] == "managed_transmit_changed"
+    assert [event["type"] for event in events[1:]] == ["notification"] * 99
 
 
 @virtual_clock

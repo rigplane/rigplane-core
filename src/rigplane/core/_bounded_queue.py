@@ -16,7 +16,7 @@ differ across callsites and forcing a single policy would erase that.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Generic, TypeVar
 
 T = TypeVar("T")
@@ -67,12 +67,12 @@ class BoundedQueue(Generic[T]):
         self._queue.put_nowait(item)
 
     def replace_matching_with_front(
-        self, item: T, predicate: Callable[[T], bool]
+        self, item: T, predicate: Callable[[T], bool], *, then: Sequence[T] = ()
     ) -> None:
-        """Replace queued matches with ``item`` at the front.
+        """Replace queued matches with ``item``, and ``then`` behind it, at the front.
 
-        Non-matching entries retain FIFO order.  When a full queue contains no
-        match, only its oldest entry is sacrificed to make room, matching the
+        Non-matching entries retain FIFO order.  When the matches leave too
+        little room, only the oldest other entries are sacrificed, matching the
         existing state-update priority.  Drained entries are accounted for
         before retained entries are re-queued, so ``join()`` still reflects
         exactly the items that can subsequently be consumed.
@@ -87,12 +87,17 @@ class BoundedQueue(Generic[T]):
             if not predicate(queued):
                 retained.append(queued)
 
-        if self._queue.maxsize > 0 and len(retained) >= self._queue.maxsize:
-            retained.pop(0)
+        entries = [item, *then]
+        if self._queue.maxsize > 0:
+            missing = len(entries) + len(retained) - self._queue.maxsize
+            del retained[: max(0, missing)]
 
-        self._queue.put_nowait(item)
-        for queued in retained:
+        for queued in (*entries, *retained):
             self._queue.put_nowait(queued)
+
+    def has(self, predicate: Callable[[T], bool]) -> bool:
+        """Whether a queued entry matches."""
+        return any(map(predicate, self._queue._queue))  # type: ignore[attr-defined]
 
     def full(self) -> bool:
         """Return ``True`` if the queue has reached ``maxsize``."""

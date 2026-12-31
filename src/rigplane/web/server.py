@@ -1519,6 +1519,10 @@ def _log_late_managed_tx_rebind(task: "asyncio.Task[Any]") -> None:
         logger.warning("reconnect: managed TX rebind failed late", exc_info=error)
 
 
+def _is_state_update(event: dict[str, Any]) -> bool:
+    return event.get("type") == "state_update"
+
+
 def _is_managed_tx_invalidation(event: dict[str, Any]) -> bool:
     return (
         event.get("type") == "event" and event.get("name") == "managed_transmit_changed"
@@ -2688,16 +2692,27 @@ class WebServer:
             return
         event = {"type": "event", "name": "managed_transmit_changed", "data": document}
         for q in list(self._control_event_queues):
-            if q.full():
-                # The notice would push out the oldest entry, a state delta
-                # nobody would miss. One full state goes in place of the queued
-                # updates; the two oldest entries make room for both (MOR-6805).
-                for _ in range(2):
-                    q.get_nowait()
-                    q.task_done()
-                with contextlib.suppress(RuntimeError):
-                    self.enqueue_control_state_baseline(q)
-            q.replace_matching_with_front(event, _is_managed_tx_invalidation)
+            if (
+                not q.full()
+                or q.has(_is_managed_tx_invalidation)
+                or not q.has(_is_state_update)
+            ):
+                q.replace_matching_with_front(event, _is_managed_tx_invalidation)
+                continue
+            # The notice would push out the oldest entry, a state delta nobody
+            # would miss. One full state goes in place of the queued updates
+            # (MOR-6805).
+            baseline: list[dict[str, Any]] = []
+            with contextlib.suppress(RuntimeError):
+                full = self._publish_control_state_baseline(
+                    q, peers=self._control_event_queues - {q}
+                )
+                baseline = [{"type": "state_update", "data": full}]
+            q.replace_matching_with_front(
+                event,
+                _is_state_update if baseline else _is_managed_tx_invalidation,
+                then=baseline,
+            )
 
     def _broadcast_ws_client_state_update(
         self,
