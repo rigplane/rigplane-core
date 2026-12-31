@@ -16,6 +16,9 @@ defaults; ``enable_audio``, ``capture_civ_frames`` and
 
 from __future__ import annotations
 
+import asyncio
+from typing import Any
+
 import pytest
 
 from rigplane.backends.config import LanBackendConfig
@@ -24,7 +27,7 @@ from rigplane.core.radio_protocol import RadioIdentityStatus
 from rigplane.profiles import get_radio_profile
 from rigplane.radio import IcomRadio
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock, await_until_released
 from rigplane.types import AudioCodec
 
 from rigplane_testkit.icom import MockIcomRadio
@@ -46,20 +49,32 @@ def _bodies(sim: MockIcomRadio) -> list[bytes]:
     return [bytes(frame[4:-1]) for frame in sim.civ_frames_received]
 
 
-async def _collect(sub: object, count: int, description: str) -> list[object]:
-    """Drain *count* live RX packets; gaps and concealments do not count."""
-    got: list[object] = []
+def _drain(sub: Any) -> list[Any]:
+    """The live packets queued now; gaps and concealments do not count."""
+    got = []
+    while True:
+        try:
+            packet = sub.get_nowait()
+        except asyncio.QueueEmpty:
+            return got
+        if packet is not None and packet.data and not packet.concealed:
+            got.append(packet)
 
-    def _drain() -> list[object] | None:
-        while True:
-            packet = sub.get_nowait()  # type: ignore[attr-defined]
-            if packet is None:
-                break
-            if not packet.concealed and packet.data:
-                got.append(packet)
-        return got if len(got) >= count else None
 
-    return await await_until(_drain, timeout=10.0, description=description)
+async def _collect(
+    clock: VirtualClock, sub: Any, count: int, description: str
+) -> list[Any]:
+    """The next *count* live packets; the simulator sends them on *clock*."""
+    got: list[Any] = []
+
+    def enough() -> bool:
+        got.extend(_drain(sub))
+        return len(got) >= count
+
+    await await_until_released(
+        enough, clock, timeout=10.0, step=0.02, description=description
+    )
+    return got
 
 
 @pytest.mark.timeout(240)
@@ -132,12 +147,8 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
             30.0,
         )
         try:
-            await clock.elapse(2.0)
-            first = await _collect(sub, 9, "RX audio at the client callback")
-            lens = [len(packet.data) for packet in first]  # type: ignore[attr-defined]
-            assert lens
-            assert set(lens) <= set(_RX_PACKET_LENS)
-            assert set(_RX_PACKET_LENS) <= set(lens)
+            first = await _collect(clock, sub, 9, "RX audio at the client")
+            assert {len(packet.data) for packet in first} == set(_RX_PACKET_LENS)
 
             # (3) the link drops while sound runs, then returns.
             sim.reboot(at=0.0, down_for=2.0, busy_for=0.5)
@@ -150,13 +161,16 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
                             return
                     except Exception:  # noqa: BLE001 — reads fail while down
                         pass
-                    await clock.elapse(0.5)
+                    await asyncio.sleep(0.5)
 
             await _bounded(clock, "relogin after the drop", _wait_later(), 90.0)
-            while sub.get_nowait() is not None:  # drop stale queue contents
-                pass
-            again = await _collect(sub, 3, "RX audio after the return")
-            assert all(len(packet.data) > 0 for packet in again)  # type: ignore[attr-defined]
+            _drain(sub)  # what the first stream had delivered
+            await _collect(clock, sub, 3, "RX audio after the return")
+            # How old the sound is when it leaves the receive buffer.
+            stats = radio.get_audio_stats()
+            assert stats["state"] == "receiving"
+            assert 0 < stats["estimated_latency_ms"] < 1000
+            assert stats["tx_packets_sent"] == 0
 
             # (4) receive only: every transmit entry refuses by reason.
             refusals = [
@@ -167,7 +181,7 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
             ]
             for refuse in refusals:
                 with pytest.raises(TxInterlockRefusal) as excinfo:
-                    await refuse()  # type: ignore[no-untyped-call]
+                    await refuse()
                 assert excinfo.value.reason_code == "receive_only"
         finally:
             await _bounded(clock, "sub.release", sub.release(), 10.0)
@@ -175,13 +189,14 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
         await _bounded(clock, "disconnect", radio.disconnect(), 10.0)
         assert not radio.connected
 
-        # Nothing outside [receive_only].allowed ever left, over connect,
-        # reconnect and disconnect; no transmit audio packet was recorded.
+        # Over connect, reconnect and disconnect only the allowed bodies left,
+        # and the transmit release (1C 00 00), which is never refused.
         allowed = get_radio_profile("IC-7110").receive_only_bodies
         assert allowed is not None
         seen = _bodies(sim)
         assert seen, "the radio was never asked anything"
-        assert set(seen) <= allowed, [body.hex() for body in set(seen) - allowed]
+        other = set(seen) - allowed - {b"\x1c\x00\x00"}
+        assert not other, [body.hex() for body in other]
         assert sim.audio_tx_frames == []
         assert sim.audio_tx_pcm() == b""
     finally:
