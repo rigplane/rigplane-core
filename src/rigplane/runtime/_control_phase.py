@@ -601,7 +601,8 @@ class ControlPhaseRuntime:
             if sock is None:
                 # The retained control session still targets the original port.
                 sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-                sock.bind((h._local_bind_host or "0.0.0.0", local_port))
+                local_host = h._local_bind_host or self._resolve_local_bind_host()
+                sock.bind((local_host, local_port))
             standby = IcomTransport()
             standby.attach_standby(h._host, h._audio_port, sock=sock)
             h._audio_standby = standby
@@ -1153,9 +1154,8 @@ class ControlPhaseRuntime:
         else:
             await h._stop_civ_rx_pump()
             h._start_civ_rx_pump()
-        if self._audio_owner() != owner:
-            return
-        self._establish_audio_standby()
+        if self._audio_owner() == owner:
+            self._establish_audio_standby()
         h._conn_state = RadioConnectionState.CONNECTED
         setattr(h._civ_transport, "_udp_error_count", 0)
         self._start_token_renewal()

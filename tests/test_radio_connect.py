@@ -3167,6 +3167,22 @@ class _FakeSocket:
 
 
 class TestWifiBindBehavior:
+    def test_audio_standby_resolves_missing_bind_host(self) -> None:
+        radio = IcomRadio("192.168.2.1", model="IC-7610")
+        radio._audio_port = 50003
+        radio._audio_local_port = 40003
+        local = ("192.168.2.194", 40003)
+        sock = _FakeSocket(local)
+        with (
+            patch("rigplane._control_phase._socket.socket", return_value=sock),
+            patch.object(
+                radio._control_phase, "_resolve_local_bind_host", return_value=local[0]
+            ),
+            patch("rigplane._control_phase.IcomTransport"),
+        ):
+            radio._control_phase._establish_audio_standby()
+        assert sock.bound == local
+
     @pytest.mark.asyncio
     async def test_connect_uses_routed_local_bind_host_for_control_and_civ(
         self,

@@ -50,6 +50,7 @@ import asyncio
 import logging
 import socket
 import struct
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -406,6 +407,31 @@ class _TestControlPhaseRuntime(ControlPhaseRuntime):
 
     def _start_token_renewal(self) -> None:
         pass
+
+
+@pytest.mark.asyncio
+async def test_soft_reconnect_offers_command_path_after_audio_owner_stop(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("rigplane.transport.IcomCivTransport", _FakeCivTransport)
+    host = _SoftReconnectHost()
+    runtime = _TestControlPhaseRuntime(host)  # type: ignore[arg-type]
+
+    def stop_owner() -> None:
+        host._owner_stop_epoch += 1
+
+    monkeypatch.setattr(host, "_start_civ_rx_pump", stop_owner)
+    tx = Mock(command_path_open=AsyncMock())
+    monkeypatch.setattr(host, "_managed_tx_composition", tx, raising=False)
+    standby = Mock()
+    monkeypatch.setattr(runtime, "_establish_audio_standby", standby)
+
+    await runtime.soft_reconnect()
+
+    assert host._conn_state == RadioConnectionState.CONNECTED
+    tx.command_path_open.assert_awaited_once_with(host._civ_transport)
+    standby.assert_not_called()
+    assert host._ensure_calls == 0
 
 
 @pytest.mark.asyncio

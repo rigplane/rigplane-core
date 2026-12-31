@@ -458,14 +458,15 @@ class IcomTransport:
                 lport = info[1] if isinstance(info, tuple) else 0
                 self.my_id = (lport & 0xFFFF) | 0x10000
         logger.info("UDP open to %s:%d, my_id=0x%08X", host, port, self.my_id)
+        await self._handshake()
 
-        # Phase 1: Are You There → I Am Here
+    async def _handshake(self) -> None:
         await self._discover()
-
-        # Phase 2: Are You Ready
         await self._ready_handshake()
-
         logger.info("Discovery complete, remote_id=0x%08X", self.remote_id)
+        if self._standby_task is not None and self._udp_transport is not None:
+            self.state = ConnectionState.CONNECTED
+            self.start_ping_loop()
 
     def attach_standby(self, host: str, port: int, *, sock: socket.socket) -> None:
         """Claim a reserved audio socket on a fresh transport before yielding."""
@@ -481,10 +482,6 @@ class IcomTransport:
     async def _run_standby(self, host: str, port: int, sock: socket.socket) -> None:
         try:
             await self._open_channel(host, port, None, 0, sock)
-            # A ready reply may win a race with cancellation in wait_for.
-            if self._udp_transport is not None:
-                self.state = ConnectionState.CONNECTED
-                self.start_ping_loop()
         except Exception as exc:
             # Keep the advertised endpoint serving late PINGs until retirement.
             self.state = ConnectionState.DISCONNECTED
@@ -495,6 +492,23 @@ class IcomTransport:
                 exc,
             )
             raise
+
+    def rediscover_standby(self) -> asyncio.Task[None]:
+        """Start one fresh handshake owned by the channel, even if demand cancels."""
+        task = self._standby_task
+        assert task is not None
+        # Before endpoint registration finishes, discovery has yet to start.
+        if self._udp_transport is None or not self.my_id:
+            return task
+        task.cancel()
+        self._standby_task = asyncio.create_task(self._restart_discovery(task))
+        return self._standby_task
+
+    async def _restart_discovery(self, previous: asyncio.Task[None]) -> None:
+        await asyncio.gather(previous, return_exceptions=True)
+        self.remote_id = 0
+        self.discard_pending_audio()
+        await self._handshake()
 
     async def reconnect(
         self,
@@ -1093,6 +1107,8 @@ class IcomTransport:
 
         reply_flag = data[0x10]
         if reply_flag == 0x00:
+            if self._standby_task is not None and not self.remote_id:
+                self.remote_id = sender_id
             # Ping request from radio — send reply
             reply = bytearray(PING_SIZE)
             struct.pack_into("<I", reply, 0, PING_SIZE)
@@ -1110,8 +1126,7 @@ class IcomTransport:
             # remote_id through the data path, so the guard must not
             # require remote_id == 0 — only that a discovery is active
             # (the event exists solely inside _discover()) and no sender
-            # was recorded yet. The reply above is unchanged; only the
-            # first sender is kept.
+            # was recorded yet.
             if self._discovery_ping_sender is None:
                 ping_event = self._discover_ping_event
                 if ping_event is not None:

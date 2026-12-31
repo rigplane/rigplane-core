@@ -1,12 +1,7 @@
 """MOR-6892: the LAN audio channel is kept alive on standby for every session.
 
-Once control and CI-V are up, the radio attaches the advertised local audio
-socket inline and runs the existing discovery/ready handshake as a
-transport-owned background task — answering the radio's PINGs and discarding
-incoming audio DATA. No audio open request, no idle loop and no AudioStream
-are started for the standby. The first ``start_rx`` / ``start_tx`` adopts the
-standby transport (same socket, one transport, never two loops of the same
-kind), and every session end closes it.
+The standby answers PINGs and discards DATA without opening a stream.
+First RX or TX demand repeats discovery on the advertised socket.
 """
 
 from __future__ import annotations
@@ -15,6 +10,8 @@ import asyncio
 import socket
 import struct
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 import pytest
@@ -25,7 +22,6 @@ from rigplane.core.transport import ConnectionState, IcomTransport
 from rigplane.core import transport as transport_module
 from rigplane.radio import IcomRadio
 from rigplane.testing.timing import await_until
-from rigplane.transport import PING_SIZE
 from rigplane.types import PacketType
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -49,6 +45,19 @@ async def _connect(sim: MockIcomRadio) -> IcomRadio:
     return radio
 
 
+@asynccontextmanager
+async def _session(sim: MockIcomRadio) -> AsyncIterator[IcomRadio]:
+    await sim.start()
+    try:
+        radio = await _connect(sim)
+        try:
+            yield radio
+        finally:
+            await radio.disconnect()
+    finally:
+        await sim.stop()
+
+
 async def _await_audio_standby(
     radio: IcomRadio, *, timeout: float = 10.0
 ) -> IcomTransport:
@@ -63,15 +72,17 @@ async def _await_audio_standby(
     return standby
 
 
-def _replayed_radio_ping(transport: IcomTransport) -> tuple[bytes, int, bytes]:
+def _replayed_radio_ping(transport: IcomTransport) -> bytes:
     """Build a radio-originated audio PING with the production builder."""
     asker = IcomTransport()
     asker.my_id = 0xDEADBEEF
     asker.remote_id = transport.my_id
-    ping = asker._build_ping()  # noqa: SLF001
-    seq = struct.unpack_from("<H", ping, 6)[0]
-    when = ping[0x11:0x15]
-    return ping, seq, bytes(when)
+    return asker._build_ping()
+
+
+def _pong(transport: IcomTransport, ping: bytes) -> bytes:
+    ids = struct.pack("<II", transport.my_id, transport.remote_id)
+    return ping[:8] + ids + b"\x01" + ping[17:]
 
 
 def _tap_raw_send(transport: IcomTransport) -> list[bytes]:
@@ -87,27 +98,12 @@ def _tap_raw_send(transport: IcomTransport) -> list[bytes]:
     return tapped
 
 
-def _find_pong(tapped: list[bytes], *, seq: int, when: bytes) -> bytes | None:
-    for pkt in tapped:
-        if (
-            len(pkt) == PING_SIZE
-            and struct.unpack_from("<H", pkt, 4)[0] == PacketType.PING
-            and pkt[0x10] == 0x01
-            and struct.unpack_from("<H", pkt, 6)[0] == seq
-            and pkt[0x11:0x15] == when
-        ):
-            return pkt
-    return None
-
-
 @pytest.mark.timeout(60)
 @pytest.mark.realtime(reason="real UDP simulator and radio handshake")
 async def test_cat_only_connect_keeps_standby_and_answers_radio_ping() -> None:
     """CAT-only connect keeps the standby; a replayed audio PING gets a PONG."""
     sim = MockIcomRadio(enable_audio=True)
-    await sim.start()
-    radio = await _connect(sim)
-    try:
+    async with _session(sim) as radio:
         standby = await _await_audio_standby(radio)
         # No audio was opened: no transport, no stream, only the standby.
         assert radio._audio_transport is None  # noqa: SLF001
@@ -121,25 +117,11 @@ async def test_cat_only_connect_keeps_standby_and_answers_radio_ping() -> None:
         assert standby.remote_id != 0
 
         tapped = _tap_raw_send(standby)
-        ping, seq, when = _replayed_radio_ping(standby)
-        # A radio-originated audio PING, replayed through the real ingress
-        # handler the way the socket would deliver it (the connected audio
-        # socket only accepts the radio's own port, so a raw socket cannot
-        # inject it).
-        standby._handle_packet(ping)  # noqa: SLF001
-
-        reply = await await_until(
-            lambda: _find_pong(tapped, seq=seq, when=when),
-            timeout=5.0,
-            description="audio PONG to replayed radio PING",
-        )
-        assert reply is not None
-        assert reply[0x10] == 0x01
+        ping = _replayed_radio_ping(standby)
+        standby._handle_packet(ping)
+        assert tapped == [_pong(standby, ping)]
         # Incoming audio is discarded, never queued.
         assert standby._packet_queue.qsize() == 0  # noqa: SLF001
-    finally:
-        await radio.disconnect()
-        await sim.stop()
 
 
 @pytest.mark.timeout(90)
@@ -151,9 +133,7 @@ async def test_idle_standby_discards_then_live_on_start_rx(
     # The radio that streams as soon as the channel is discovered, before
     # any audio open request (recorded G7250 behaviour, MOR-4436).
     sim = MockIcomRadio(enable_audio=True, substream_discovery="ping")
-    await sim.start()
-    radio = await _connect(sim)
-    try:
+    async with _session(sim) as radio:
         standby = await _await_audio_standby(radio)
 
         await await_until(
@@ -192,18 +172,13 @@ async def test_idle_standby_discards_then_live_on_start_rx(
             description="RX audio still arriving while idle",
         )
         assert standby._packet_queue.qsize() == 0  # noqa: SLF001
-    finally:
-        await radio.disconnect()
-        await sim.stop()
 
 
 @pytest.mark.timeout(60)
 @pytest.mark.realtime(reason="real UDP simulator and audio adoption")
 async def test_standby_gaps_are_not_retransmitted_on_adoption() -> None:
     sim = MockIcomRadio(enable_audio=True)
-    await sim.start()
-    radio = await _connect(sim)
-    try:
+    async with _session(sim) as radio:
         standby = await _await_audio_standby(radio)
         control = IcomTransport()
         control._discard_data_packets = True
@@ -219,9 +194,6 @@ async def test_standby_gaps_are_not_retransmitted_on_adoption() -> None:
         standby._handle_packet(standby._build_control(ptype=0, seq=5))
         assert standby.rx_last_seq == 5
         assert standby._build_retransmit_requests() == []
-    finally:
-        await radio.disconnect()
-        await sim.stop()
 
 
 @pytest.mark.timeout(60)
@@ -229,9 +201,7 @@ async def test_standby_gaps_are_not_retransmitted_on_adoption() -> None:
 async def test_start_tx_adopts_standby_same_socket() -> None:
     """A TX-only start adopts the standby instead of opening a second leg."""
     sim = MockIcomRadio(enable_audio=True)
-    await sim.start()
-    radio = await _connect(sim)
-    try:
+    async with _session(sim) as radio:
         standby = await _await_audio_standby(radio)
         udp = standby._udp_transport
         ping_task = standby._ping_task
@@ -270,9 +240,6 @@ async def test_start_tx_adopts_standby_same_socket() -> None:
             description="RX audio after TX-only",
         )
         await radio.stop_rx()
-    finally:
-        await radio.disconnect()
-        await sim.stop()
 
 
 @pytest.mark.timeout(60)
@@ -429,9 +396,7 @@ async def test_cat_only_soft_reconnect_returns_during_audio_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sim = MockIcomRadio(enable_audio=True)
-    await sim.start()
-    radio = await _connect(sim)
-    try:
+    async with _session(sim) as radio:
         first = await _await_audio_standby(radio)
         await radio.soft_disconnect()
         gate = _hold_audio_discovery(monkeypatch, sim)
@@ -451,38 +416,50 @@ async def test_cat_only_soft_reconnect_returns_during_audio_discovery(
                 if not reconnect.done():
                     await reconnect
         assert await _await_audio_standby(radio) is standby
-    finally:
-        await radio.disconnect()
-        await sim.stop()
 
 
 @pytest.mark.timeout(60)
-@pytest.mark.realtime(reason="real UDP simulator and radio handshake")
-async def test_standby_serves_g7250_ping_discovery_mode() -> None:
-    """A ping-discovered (G7250-style) audio port is served the same way."""
+@pytest.mark.realtime(reason="real UDP simulator with audio discovery paused")
+async def test_first_standby_ping_learns_sender_before_reply(monkeypatch) -> None:
     sim = MockIcomRadio(enable_audio=True, substream_discovery="ping")
-    await sim.start()
-    radio = await _connect(sim)
-    try:
-        standby = await _await_audio_standby(radio, timeout=20.0)
-        assert radio._audio_transport is None  # noqa: SLF001
-        assert radio._audio_stream is None  # noqa: SLF001
+    gate = _hold_audio_discovery(monkeypatch, sim)
+    async with _session(sim) as radio:
+        standby = radio._audio_standby
+        assert standby is not None
+        await await_until(lambda: standby.my_id, description="audio endpoint attached")
+        ping = _replayed_radio_ping(standby)
+        for transport, expected in ((standby, 0xDEADBEEF), (IcomTransport(), 0)):
+            assert transport.remote_id == 0
+            tapped = _tap_raw_send(transport)
+            transport._handle_packet(ping)
+            assert transport.remote_id == expected
+            assert tapped == [_pong(transport, ping)]
+        gate.set()
+        assert await _await_audio_standby(radio, timeout=20.0) is standby
+        assert radio._audio_transport is radio._audio_stream is None
+        assert standby._packet_queue.empty()
         assert standby.remote_id != 0
 
-        tapped = _tap_raw_send(standby)
-        ping, seq, when = _replayed_radio_ping(standby)
-        standby._handle_packet(ping)  # noqa: SLF001
 
-        reply = await await_until(
-            lambda: _find_pong(tapped, seq=seq, when=when),
-            timeout=5.0,
-            description="audio PONG to replayed radio PING",
+@pytest.mark.timeout(60)
+@pytest.mark.realtime(reason="real UDP simulator goes silent after discovery")
+async def test_start_rx_rediscovers_silent_port_on_standby_socket(monkeypatch) -> None:
+    sim = MockIcomRadio(enable_audio=True)
+    async with _session(sim) as radio:
+        standby = await _await_audio_standby(radio)
+        udp = standby._udp_transport
+        sim._begin_audio_silence(60)
+        standby._packet_queue.put_nowait(
+            standby._build_control(ptype=PacketType.I_AM_HERE, seq=0)
         )
-        assert reply is not None
-        assert standby._packet_queue.qsize() == 0  # noqa: SLF001
-    finally:
-        await radio.disconnect()
-        await sim.stop()
+        monkeypatch.setattr(transport_module, "DISCOVERY_RETRIES", 1)
+        tapped = _tap_raw_send(standby)
+        with pytest.raises(DiscoveryTimeout):
+            await radio.start_rx(lambda _packet: None)
+        types = [struct.unpack_from("<H", pkt, 4)[0] for pkt in tapped]
+        assert types.count(PacketType.ARE_YOU_THERE) == 1
+        assert udp is not None and udp.is_closing()
+        assert radio._audio_transport is radio._audio_stream is None
 
 
 @pytest.mark.timeout(120)
@@ -490,9 +467,7 @@ async def test_standby_serves_g7250_ping_discovery_mode() -> None:
 async def test_reconnect_and_disconnect_close_and_recreate_standby() -> None:
     """Soft/hard reconnects close and re-create the standby; numbering holds."""
     sim = MockIcomRadio(enable_audio=True)
-    await sim.start()
-    radio = await _connect(sim)
-    try:
+    async with _session(sim) as radio:
         first = await _await_audio_standby(radio)
 
         # Adopt the standby so the session carries numbering.
@@ -546,9 +521,6 @@ async def test_reconnect_and_disconnect_close_and_recreate_standby() -> None:
         assert third is not second
         assert radio._audio_transport is None  # noqa: SLF001
         assert radio._audio_stream is None  # noqa: SLF001
-    finally:
-        await radio.disconnect()
-        await sim.stop()
 
 
 @pytest.mark.timeout(120)
@@ -580,13 +552,13 @@ async def test_silent_audio_port_connect_returns_fast_and_cat_works(
         assert caplog.text.count("LAN audio channel unavailable") == 1
 
         tapped = _tap_raw_send(standby)
-        ping, seq, when = _replayed_radio_ping(standby)
+        ping = _replayed_radio_ping(standby)
         assert sim._audio_proto is not None
         addr = (_HOST, radio._audio_local_port)
         sim._audio_proto.send(standby._build_control(ptype=0, seq=1), addr)
         sim._audio_proto.send(ping, addr)
         await await_until(
-            lambda: _find_pong(tapped, seq=seq, when=when),
+            lambda: _pong(standby, ping) in tapped,
             description="late PING answered on the advertised audio port",
         )
         assert standby._packet_queue.empty()

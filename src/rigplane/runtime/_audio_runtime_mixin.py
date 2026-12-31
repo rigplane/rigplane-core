@@ -818,36 +818,14 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def _ensure_audio_transport(self, *, reestablish: bool = True) -> None:
         """Connect the audio transport if not already connected.
 
-        Single flight (MOR-3400): the whole rebuild runs under
-        ``_audio_ensure_lock``, so concurrent callers (``start_rx`` /
-        ``start_tx``, the soft-reconnect audio tail, the audio-error
-        watchdog) serialize instead of tearing down each other's
-        half-built transport. The CI-V / owner-stop epochs are captured
-        at entry — BEFORE waiting on the lock — and re-checked right
-        after the lock is acquired and again after ``connect()``: a
-        caller that waited on the lock while the owner stopped fails
-        before building anything, and a rebuild superseded during
-        ``connect()`` is closed without recording its seq. The transport
-        is built in a local variable and published to
-        ``_audio_transport`` only after its ``connect`` succeeded and the
-        epochs still name this session — the slot never holds a
-        half-built transport, so no teardown can disconnect a rebuild
-        mid-handshake or record its reset ``send_seq`` over the session's
-        carried ``_audio_resume_seq``.
+        Serialize rebuilds under ``_audio_ensure_lock`` (MOR-3400). Capture the
+        CI-V and owner-stop epochs before waiting. Only publish a transport
+        after discovery succeeds for the same session. A superseded rebuild
+        must not overwrite ``_audio_resume_seq`` with its unused numbering.
 
-        If a previous audio transport is still attached and either the stream
-        was already torn down while the transport lingered, or the transport is
-        a real :class:`IcomTransport` whose underlying UDP datagram transport
-        is gone/closed (``_udp_transport is None``), tear it down first so the
-        stale socket FD is released before a fresh ``connect`` reserves a new
-        one.  Without this guard a half-dead transport would leak its FD and
-        the rebuild would raise
-        ``RuntimeError: File descriptor ... is used by transport``.
-
-        Transport objects that do not expose ``_udp_transport`` at all (e.g.
-        test mocks/stubs) are intentionally *not* treated as stale — they fall
-        through to the ``if self._audio_stream is not None: return``
-        short-circuit below.
+        Retire a stale transport before rebinding the advertised port. If
+        standby already owns the port, repeat discovery on that endpoint.
+        Cancelling the caller leaves the handshake with the standby.
 
         A rebuilt transport with held RX demand completes through
         ``AudioSession.reestablish`` after releasing the ensure lock.
@@ -890,17 +868,10 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             if self._audio_port == 0:
                 raise ConnectionError("Audio port not available")
 
-            # The session owns discovery until adoption succeeds. A cancelled
-            # start leaves it running, and teardown can still find the socket.
             standby = getattr(self, "_audio_standby", None)
             if standby is not None:
-                task = standby._standby_task
-                assert task is not None
-                if not task.done():
-                    await asyncio.wait((task,))
-                elif task.exception() is not None:
-                    await self._control_phase._close_audio_standby()
-                    standby = None
+                task = standby.rediscover_standby()
+                await asyncio.wait((task,))
                 if (
                     self._audio_standby is not standby
                     or getattr(self, "_civ_epoch", None) != civ_epoch
@@ -915,7 +886,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             audio_sock = getattr(self, "_audio_sock_pending", None)
             try:
                 if standby is not None:
-                    task.result()  # Waiting for discovery used this call's attempt.
+                    task.result()
                 else:
                     await transport.connect(
                         self._host,
@@ -950,11 +921,6 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 getattr(self, "_civ_epoch", None) != civ_epoch
                 or getattr(self, "_owner_stop_epoch", None) != owner_stop_epoch
             ):
-                # An owner stop or a new CI-V generation landed while
-                # ``connect`` ran: this session no longer owns the radio, so
-                # the rebuild is superseded. The local transport never
-                # carried this session's numbering, so close it without
-                # recording its reset ``send_seq``.
                 with _suppress(Exception):
                     await transport.disconnect()
                 raise ConnectionError(
