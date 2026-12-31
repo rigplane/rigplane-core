@@ -376,6 +376,9 @@ async def test_an_api_command_is_judged_by_its_stamp(
 
 @_webrtc
 @pytest.mark.timeout(120)
+@pytest.mark.realtime(
+    reason="a real aiortc link, whose clock the station compares the stamps with"
+)
 async def test_a_station_judges_control_and_cat_by_the_link_of_their_peer(
     tmp_path: Any,
 ) -> None:
