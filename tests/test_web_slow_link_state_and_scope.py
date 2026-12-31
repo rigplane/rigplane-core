@@ -223,3 +223,38 @@ async def test_a_state_larger_than_the_limit_is_sent_once_the_channel_drained() 
     finally:
         sender.cancel()
         await sender
+
+
+@virtual_clock
+async def test_a_full_event_queue_keeps_its_transmit_notice_ahead_of_the_state(
+    clock: VirtualClock,
+) -> None:
+    server = WebServer(None, WebConfig(radio_model="IC-7610"))
+    channel = _Channel()
+    handler = _control(server, _connection(channel))
+    server.register_control_event_queue(handler._event_queue, leaf_deltas=True)
+    channel.bufferedAmount = _STATE_BACKLOG_BYTES
+    sender = asyncio.create_task(handler._event_sender_loop())
+    try:
+        _observe(server, 14_070_000)
+        await clock.elapse(0.01)
+        assert channel.sent == []
+
+        # The channel drains while the sender sleeps and the queue is full.
+        handler._event_queue.put_nowait(
+            {"type": "event", "name": "managed_transmit_changed", "data": {}}
+        )
+        while not handler._event_queue.full():
+            handler._event_queue.put_nowait({"type": "notification", "message": "n"})
+        channel.bufferedAmount = 0
+        await clock.elapse(1.0)
+        channel.bufferedAmount = 0
+        await clock.elapse(1.0)
+
+        sent = [json.loads(cast(str, m)) for m in channel.sent]
+        assert sent[0]["name"] == "managed_transmit_changed"
+        assert [m["type"] for m in sent[1:-1]] == ["notification"] * 99
+        assert sent[-1]["data"]["type"] == "full"
+    finally:
+        sender.cancel()
+        await sender

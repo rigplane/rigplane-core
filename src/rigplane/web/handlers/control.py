@@ -1382,24 +1382,23 @@ class ControlHandler:
         try:
             while True:
                 if source is not None and baseline_owed:
+                    # Events already queued go first: a full state must neither
+                    # delay a transmit notice nor push it out of a full queue.
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        event = self._event_queue.get_nowait()
+                        if event.get("type") != "state_update":
+                            await self._forward_event(event)
+                        continue
                     if source.buffered_bytes() <= _STATE_DRAINED_BYTES:
-                        # Goes to the front of the queue and replaces the state
-                        # updates still in it, so it is the next event read. It
-                        # raises while the radio connection is being replaced.
+                        # Raises while the radio connection is being replaced.
                         with contextlib.suppress(RuntimeError):
                             self._server.enqueue_control_state_baseline(
                                 self._event_queue
                             )
                             baseline_owed = False
-                    if baseline_owed:
-                        try:
-                            async with asyncio.timeout(_STATE_DRAIN_POLL_S):
-                                event = await self._event_queue.get()
-                        except TimeoutError:
                             continue
-                        if event.get("type") != "state_update":
-                            await self._forward_event(event)
-                        continue
+                    await asyncio.sleep(_STATE_DRAIN_POLL_S)
+                    continue
                 event = await self._event_queue.get()
                 if source is not None and event.get("type") == "state_update":
                     text = encode_json(event)
