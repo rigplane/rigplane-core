@@ -139,8 +139,8 @@ def test_a_break_is_seen_wherever_the_samples_fall(
 
 
 def test_a_stamp_without_an_earlier_one_is_not_judged() -> None:
-    link = PeerLink(clock=lambda: now)
     now = 1000.0
+    link = PeerLink(clock=lambda: now)
     link.sample(1)
     for _ in range(30):
         now += 0.1
