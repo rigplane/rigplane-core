@@ -17,6 +17,7 @@ import pytest
 
 from rigplane.runtime.managed_tx_authority import (
     RELEASE_CHECK_DELAY_S,
+    TOT_EXPIRED_LAST_ERROR,
     ManagedTxAuthority,
 )
 from rigplane.runtime.managed_tx_effect_lane import (
@@ -210,7 +211,6 @@ async def test_receive_in_between_ends_the_key(read_by: str) -> None:
 
 async def _new_key(managed: ManagedTxAuthority) -> None:
     assert await managed.ptt_down("next") is ManagedTxOutcome.ACCEPTED
-    assert await managed.ptt_up("next") is ManagedTxOutcome.ACCEPTED
     managed.note_local_tx_start()  # that over is not the subject here
 
 
@@ -235,6 +235,79 @@ async def test_what_began_later_is_not_the_kept_key(
         await _at(managed, clock, CHECK_AT)
         await _assert_nothing_kept(managed, radio)
     finally:
+        await managed.force_off()
+        await managed.close()
+
+
+@pytest.mark.parametrize("starts", [_new_key, _local_tx, _new_connection])
+async def test_the_notice_goes_with_the_kept_key(
+    starts: Callable[[ManagedTxAuthority], Awaitable[None]],
+) -> None:
+    managed, _, radio, probe = await _still_keyed()
+    try:
+        if starts is _new_key:
+            _read(managed, probe, CHECK_AT + 0.1, False)  # else it is refused
+        await starts(managed)
+        await _assert_nothing_kept(managed, radio)
+    finally:
+        await managed.force_off()
+        await managed.close()
+
+
+async def test_a_radio_that_answers_only_after_the_check() -> None:
+    probe = FakeProbe()
+    managed, clock, radio = await _released(probe)
+    try:
+        await _at(managed, clock, CHECK_AT)
+        assert await _notice(managed) is None  # it has said nothing yet
+        _read(managed, probe, CHECK_AT + 0.2, True)
+        assert await _notice(managed) == RELEASE_UNCONFIRMED_NOTICE
+        await managed.ptt_up("a-new-client")
+        assert radio.offs == 2
+    finally:
+        await managed.close()
+
+
+async def test_cw_started_during_the_over_may_go_on_after_it() -> None:
+    """Only that over: the next one is watched again."""
+    probe = FakeProbe()
+    managed, clock, radio = _station(probe)
+    try:
+        await managed.ptt_down("owner")
+        managed.note_local_tx_start()
+        clock.now = RELEASED_AT
+        await managed.ptt_up("owner")
+        _read(managed, probe, RELEASED_AT + 0.5, True)
+        await _at(managed, clock, CHECK_AT)
+        await _assert_nothing_kept(managed, radio)
+
+        _read(managed, probe, CHECK_AT + 1, False)
+        clock.now = CHECK_AT + 2
+        await managed.ptt_down("owner")
+        await managed.ptt_up("owner")
+        _read(managed, probe, CHECK_AT + 2.5, True)
+        await _at(managed, clock, CHECK_AT + 2 + RELEASE_CHECK_DELAY_S)
+        assert await _notice(managed) == RELEASE_UNCONFIRMED_NOTICE
+    finally:
+        await managed.close()
+
+
+async def test_the_time_limit_stays_the_reason() -> None:
+    probe = FakeProbe()
+    managed, clock, radio = _station(probe)
+    try:
+        await managed.ptt_down("owner")
+        await _at(managed, clock, LIMIT_AT)
+        assert radio.offs == 1
+        _read(managed, probe, LIMIT_AT + 0.5, True)
+        await _at(managed, clock, LIMIT_AT + RELEASE_CHECK_DELAY_S)
+        state = (await managed.snapshot()).state
+        assert state.notice == RELEASE_UNCONFIRMED_NOTICE
+        assert state.last_error == TOT_EXPIRED_LAST_ERROR
+        _read(managed, probe, LIMIT_AT + 2, False)
+        state = (await managed.snapshot()).state
+        assert (state.notice, state.last_error) == (None, TOT_EXPIRED_LAST_ERROR)
+    finally:
         await managed.close()
 
 
@@ -254,6 +327,7 @@ async def test_an_off_that_still_waits_is_dropped(instead: str) -> None:
     try:
         await managed.ptt_up("owner")
         assert radio.offs == 1
+        assert await _notice(managed) is None
         assert not (await managed.snapshot()).state.release_required
     finally:
         await managed.close()

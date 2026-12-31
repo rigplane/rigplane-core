@@ -364,6 +364,7 @@ class ManagedTxAuthority:
         self._release_check: tuple[ActuationDiagnostic, float, int | None] | None = None
         self._last_release: ReleaseRecord | None = None
         self._kept_key: _KeptKey | None = None
+        self._local_tx_in_over = False
         self._repeated_offs: dict[EffectToken, _KeptKey] = {}
         self._release_readback_is_current = release_readback_is_current
         self._release_drained = asyncio.Event()
@@ -1416,7 +1417,7 @@ class ManagedTxAuthority:
             self._reduce_locked(ForceOff(None, self._attempt_id_locked()))
         else:
             self._notify_changed_locked()
-        self._kept_key = None
+        self._end_kept_key()
         self._wakeup.wake()
         self._start_abort_cleanup()
 
@@ -1803,14 +1804,18 @@ class ManagedTxAuthority:
         """The radio just reported its PTT; receive ends the kept key.
 
         It has to be noted at once: the probe only ever shows the latest
-        reading, and the next one may be the operator's microphone.
+        reading, and the next one may be the operator's microphone. A radio
+        that said nothing until the release check may still report transmit
+        after it.
         """
         kept = self._kept_key
-        if (
-            kept is not None
-            and self._radio_tx_reading_since(kept.released_at) is RadioTxReading.RECEIVE
-        ):
+        if kept is None:
+            return
+        reading = self._radio_tx_reading_since(kept.released_at)
+        if reading is RadioTxReading.RECEIVE:
             self._end_kept_key()
+        elif reading is RadioTxReading.TRANSMIT and self._release_check is None:
+            self._note_still_transmitting_locked()
 
     def _end_kept_key(self) -> None:
         kept, self._kept_key = self._kept_key, None
@@ -1832,11 +1837,12 @@ class ManagedTxAuthority:
             and event.result is ActuationResult.REJECTED
         )
         if was_tx and not is_tx:
-            self._kept_key = (
-                _KeptKey(self._clock()) if was_sent and not refused else None
-            )
+            # CW or a tune started during the over may go on after it.
+            ours_alone = was_sent and not refused and not self._local_tx_in_over
+            self._kept_key = _KeptKey(self._clock()) if ours_alone else None
         elif (is_tx and not was_tx) or isinstance(event, ReleaseGivenUp):
             self._kept_key = None
+            self._local_tx_in_over = False
 
     def _note_still_transmitting_locked(self) -> None:
         """The radio accepted our release and still reads transmit."""
@@ -1844,9 +1850,7 @@ class ManagedTxAuthority:
         if kept is None or kept.on_air or not self._state_is_clean_locked():
             return
         kept.on_air = True
-        self._state = replace(
-            self._state, last_error=None, notice=RELEASE_UNCONFIRMED_NOTICE
-        )
+        self._state = replace(self._state, notice=RELEASE_UNCONFIRMED_NOTICE)
         self._notify_changed_locked()
 
     def _note_tot_cut_locked(self) -> None:
@@ -1927,7 +1931,8 @@ class ManagedTxAuthority:
     def note_local_tx_start(self) -> None:
         """Close the pending readback window synchronously as local keying starts."""
         self._note_release(None)
-        self._kept_key = None
+        self._end_kept_key()
+        self._local_tx_in_over = True
 
     def _note_release(self, reading: RadioTxReading | None) -> None:
         """Record how the pending release ended; report only, never act."""
