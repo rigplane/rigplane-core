@@ -803,9 +803,8 @@ async def test_a_spent_sessions_unkey_cannot_de_key_the_newer_owner(
         assert await exchange(0, "T 0") == "RPRT -9\n"
         # Neither its earlier off nor its earlier key answers for the radio.
         assert await exchange(0, "t") == "1\n"
-        if not same_session:  # there the sibling's running key is assumed
-            radio_reports(False)
-            assert await exchange(0, "t") == "0\n"
+        radio_reports(False)
+        assert await exchange(0, "t") == "0\n"
         await close(0)
         await await_until(
             lambda: rig.server._client_count == clients - 1,  # noqa: SLF001
