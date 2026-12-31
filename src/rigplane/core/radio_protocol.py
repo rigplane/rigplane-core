@@ -1913,17 +1913,12 @@ class VfoSlotCapable(Protocol):
     etc.).  Operations take an explicit ``receiver`` index matching the
     existing ``receiver: int = 0`` convention.
 
-    The slot parameter is always a single-character string (``"A"`` or
-    ``"B"``), case-insensitive on input and upper-case on output.
+    Selection accepts either letter case. Readback returns the upper-case
+    letter only when the provider can identify it, otherwise ``None``.
     """
 
     async def get_vfo_slot(self, receiver: int = 0) -> str | None:
-        """Return the active VFO slot for ``receiver``.
-
-        ``"A"`` or ``"B"`` when the attribution is proven, ``None`` while
-        it is unproven (selected/unselected readback with a dropped A/B
-        binding).
-        """
+        """Return A or B, or None for selected/unselected readback."""
         ...
 
     async def set_vfo_slot(self, slot: str, receiver: int = 0) -> None:

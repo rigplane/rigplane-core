@@ -305,7 +305,6 @@ async def test_unreadable_mod_input_warns_with_reason(
         *({"mode": mode} for mode in ("CW", "CW-R", "RTTY", "WFM", "DV")),
         {"data_mode": 1},
         {"mode": None},
-        {"active_slot": None},
         {"split": None},
         {"stale": True},
         {"split": True, "unselected_mode": "CW"},
@@ -331,7 +330,9 @@ async def test_ab_split_checks_unselected_voice(usb_getter: AsyncMock) -> None:
     ingress = _Ingress(
         "IC-705",
         getter=usb_getter,
-        store=_seeded_store(mode="CW", split=True, unselected_mode="USB"),
+        store=_seeded_store(
+            mode="CW", split=True, unselected_mode="USB", active_slot=None
+        ),
     )
     await _ptt_on(ingress)
     assert ingress.toasts.codes() == [MOD_INPUT_NOT_USB_CODE]

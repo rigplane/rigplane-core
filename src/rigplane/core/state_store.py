@@ -259,21 +259,6 @@ class _FieldEntry:
     projected: FieldSnapshot | None = None
 
 
-_VFO_PAIR_LEAVES = ("freq_hz", "mode", "filter_num", "data_mode")
-_VFO_PTT = FieldPath.global_("tx_state", "ptt")
-_VFO_SPLIT = FieldPath.global_("tx_state", "split")
-_VFO_TX_TARGET = FieldPath.global_("tx_state", "tx_target")
-
-
-def _relative_vfo_pair(
-    values: dict[FieldPath, object],
-) -> tuple[tuple[object, ...], ...]:
-    return tuple(
-        tuple(values[builder("0", "freq_mode", name)] for name in _VFO_PAIR_LEAVES)
-        for builder in (FieldPath.active, FieldPath.unselected)
-    )
-
-
 @dataclass(slots=True)
 class _RelativeVfoRetention:
     generation: int
@@ -282,26 +267,7 @@ class _RelativeVfoRetention:
     max_age: float
     coherence_window: float
     pending: dict[FieldPath, Observation]
-    front_panel_exchange: bool | None = None
-    identity_stale: bool = True
     expires_at: float | None = None
-    poll: dict[FieldPath, Observation] = dataclass_field(default_factory=dict)
-    pair: tuple[tuple[object, ...], ...] | None = None
-    candidate: tuple[tuple[object, ...], ...] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _SwapCheckResult:
-    """Outcome of one closed relative-VFO comparison sample.
-
-    ``confirmed_sample`` carries the swapped pair to rebind when two polls
-    in a row prove a front-panel exchange; ``binding_lost`` says the old
-    A/B attribution stopped being provable, so the caller must drop the
-    binding and keep publishing selected/unselected readings.
-    """
-
-    confirmed_sample: tuple[Observation, ...] = ()
-    binding_lost: bool = False
 
 
 class FreshnessClock:
@@ -416,7 +382,6 @@ class StateStore:
         if retention is not None:
             retention.pending.clear()
             retention.expires_at = None
-            self.reset_relative_vfo_poll()
         removed = tuple(
             FieldChange(path=path, previous=_copy_value(entry.value), current=None)
             for path, entry in sorted(
@@ -540,11 +505,6 @@ class StateStore:
             return self._empty_changeset(timestamp=observation.timestamp_monotonic)
 
         self._observation_seq += 1
-        if observation.path in (_VFO_PTT, _VFO_SPLIT) and (
-            observation.value is not False
-            or getattr(previous_entry, "value", None) is True
-        ):
-            self.reset_relative_vfo_poll(identity_stale=True)
         previous_freshness = (
             FreshnessState.UNKNOWN
             if previous_entry is None
@@ -623,13 +583,20 @@ class StateStore:
                 logger.warning("observation subscriber failed", exc_info=True)
         return changeset
 
+    @staticmethod
+    def _relative_vfo_paths() -> frozenset[FieldPath]:
+        return frozenset(
+            builder("0", "freq_mode", name)
+            for builder in (FieldPath.active, FieldPath.unselected)
+            for name in ("freq_hz", "mode", "filter_num", "data_mode")
+        )
+
     def configure_relative_vfo_retention(
         self,
         *,
         generation: int,
         max_age: float,
         coherence_window: float,
-        front_panel_exchange: bool | None = None,
     ) -> None:
         """Enable generation-scoped retention for Selected/Unselected tuples.
 
@@ -642,11 +609,7 @@ class StateStore:
 
         if generation < 0 or max_age <= 0 or coherence_window <= 0:
             raise ValueError("relative VFO retention values must be positive")
-        paths = frozenset(
-            builder("0", "freq_mode", name)
-            for builder in (FieldPath.active, FieldPath.unselected)
-            for name in _VFO_PAIR_LEAVES
-        )
+        paths = self._relative_vfo_paths()
         now = self._freshness_clock.now()
         existing = tuple(
             Observation(
@@ -677,121 +640,24 @@ class StateStore:
             max_age=float(max_age),
             coherence_window=float(coherence_window),
             pending={},
-            front_panel_exchange=front_panel_exchange,
         )
         self.apply_relative_vfo_observations(existing, generation=generation)
 
     def reset_relative_vfo_retention(self, *, generation: int) -> ChangeSet:
-        """Clear all relative VFO proof and start one empty provider generation."""
-
+        """Forget both roles and their derived target, including SDK-only sessions."""
         retention = self._relative_vfo_retention
         if retention is None:
-            return self._empty_changeset()
-        retention.generation = generation
-        retention.pending.clear()
-        retention.expires_at = None
-        self.reset_relative_vfo_poll()
-        return self.discard(self._relative_vfo_session_paths(retention))
-
-    def reset_relative_vfo_poll(self, *, identity_stale: bool | None = None) -> None:
-        """Start a fresh comparison after a VFO command or TX/split activity."""
-        retention = self._relative_vfo_retention
-        if retention is not None:
-            if identity_stale is not None:
-                retention.identity_stale = identity_stale
-            retention.poll.clear()
-            retention.pair = None
-            retention.candidate = None
-
-    def seed_relative_vfo_poll(self) -> None:
-        """Use the complete readback of an acknowledged A/B select as reference."""
-        retention = self._relative_vfo_retention
-        if retention is None:
-            return
-        values = {
-            path: entry.value
-            for path in retention.paths
-            if (entry := self._entries.get(path)) is not None
-            and entry.value is not None
-        }
-        if values.keys() == retention.paths:
-            retention.pair = _relative_vfo_pair(values)
-
-    def _relative_vfo_swap_confirmed(
-        self, retention: _RelativeVfoRetention, observations: tuple[Observation, ...]
-    ) -> _SwapCheckResult:
-        # The qualified RX proof is the observed-PTT contract, not the raw
-        # CI-V byte: a 0x00 reply with a trailing byte reads False here but
-        # UNKNOWN there, and must never confirm a letter change.
-        from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt
-
-        # Repeated selected answers replace older ones without ending the sample.
-        retention.poll.update((item.path, item) for item in observations)
-        newest = max(item.timestamp_monotonic for item in observations)
-        poll = {
-            path: item
-            for path, item in retention.poll.items()
-            if newest - item.timestamp_monotonic <= retention.coherence_window
-        }
-        retention.poll = poll
-        # The unselected mode batch follows its frequency and closes the slow read.
-        if poll.keys() != retention.paths or not any(
-            item.path.slot is VfoSlot.UNSELECTED and item.path.name == "mode"
-            for item in observations
-        ):
-            return _SwapCheckResult()
-        pair = _relative_vfo_pair({path: item.value for path, item in poll.items()})
-        if pair[0] == pair[1]:
-            retention.identity_stale = True
-        retention.poll = {}
-        previous = retention.pair
-        observed_ptt = self._entries.get(OBSERVED_PTT_PATH)
-        split = self._entries.get(_VFO_SPLIT)
-        if (
-            observed_ptt is None
-            or observed_ptt.value is not ObservedPtt.OFF
-            or observed_ptt.freshness is not FreshnessState.FRESH
-            or (split is not None and split.value is not False)
-        ):
-            # The comparison cannot run on unproven RX: forget the pending
-            # sample, and when the radio moved on both sides of the last
-            # baseline, drop the A/B binding with it — the old letter is no
-            # longer provable. A one-sided drift (a dial turn) or an
-            # unchanged pair keeps the binding; the next stable poll
-            # re-baselines without a letter change.
-            moved = (
-                previous is not None
-                and pair[0] != previous[0]
-                and pair[1] != previous[1]
-            )
-            self.reset_relative_vfo_poll(identity_stale=True)
-            return _SwapCheckResult(binding_lost=moved)
-        if pair == previous:
-            retention.candidate = None
-        elif pair != retention.candidate:
-            retention.candidate = pair
-        elif previous is not None and pair == previous[::-1] and pair != previous:
-            self.reset_relative_vfo_poll()
-            retention.pair = pair
-            return _SwapCheckResult(confirmed_sample=tuple(poll.values()))
+            paths = self._relative_vfo_paths()
         else:
-            # A stable pair that is neither the baseline nor its exact swap
-            # becomes the new baseline. When it moved on both sides (an
-            # exchange plus a retune) the old A/B letter is unprovable, so
-            # drop the binding and keep selected/unselected; a one-sided
-            # drift (dial turn, equalize) keeps it.
-            if (
-                previous is not None
-                and pair[0] != previous[0]
-                and pair[1] != previous[1]
-            ):
-                retention.identity_stale = True
-                retention.pair = pair
-                retention.candidate = None
-                return _SwapCheckResult(binding_lost=True)
-            retention.pair = pair
-            retention.candidate = None
-        return _SwapCheckResult()
+            retention.generation = generation
+            retention.pending.clear()
+            retention.expires_at = None
+            paths = self._relative_vfo_session_paths(retention)
+        target = FieldPath.global_("tx_state", "tx_target")
+        entry = self._entries.get(target)
+        if entry is not None and entry.source.native_id == "tx_target_derivation":
+            paths = paths | {target}
+        return self.discard(paths)
 
     def discard_unselected_vfo(self, receiver_id: str) -> ChangeSet:
         """Forget the unselected VFO's readings and their bound A/B alias."""
@@ -812,7 +678,6 @@ class StateStore:
         observations: Iterable[Observation],
         *,
         generation: int,
-        normal_poll: bool = False,
     ) -> ChangeSet:
         """Stage/bootstrap or immediately patch one relative VFO provider batch."""
 
@@ -861,49 +726,6 @@ class StateStore:
         ):
             changesets.append(self.reset_relative_vfo_retention(generation=generation))
             return self._merge_changesets(changesets)
-
-        if normal_poll:
-            check = self._relative_vfo_swap_confirmed(retention, relative)
-            if check.confirmed_sample or check.binding_lost:
-                slot_path = FieldPath.active_slot("0")
-                binding = self._entries.get(slot_path)
-                aliases = self._relative_vfo_session_paths(retention) - retention.paths
-                if check.confirmed_sample and (
-                    retention.front_panel_exchange is False
-                    and not retention.identity_stale
-                    and binding is not None
-                    and binding.freshness is FreshnessState.FRESH
-                    and binding.value in ("A", "B")
-                ):
-                    changesets.append(self.discard(aliases - {slot_path}))
-                    changesets.append(
-                        self._apply_one(
-                            replace(
-                                relative[-1],
-                                path=slot_path,
-                                value="B" if binding.value == "A" else "A",
-                                source=replace(
-                                    relative[-1].source,
-                                    native_id="front_panel_vfo_selection",
-                                    capability_id=str(slot_path),
-                                ),
-                                max_age=binding.max_age,
-                            )
-                        )
-                    )
-                    # Rebind the whole confirmed pair, including leaves read before
-                    # the last reply closed the sample.
-                    relative = check.confirmed_sample
-                else:
-                    changesets.append(self.discard(aliases))
-                target = self._entries.get(_VFO_TX_TARGET)
-                if (
-                    binding is not None
-                    and target is not None
-                    and target.source.native_id == "tx_target_derivation"
-                    and getattr(target.value, "slot", None) in ("A", "B")
-                ):
-                    changesets.append(self.discard((_VFO_TX_TARGET,)))
 
         for observation in relative:
             previous = retention.pending.get(observation.path)
@@ -1051,7 +873,6 @@ class StateStore:
             return ()
         retention.expires_at = None
         retention.pending.clear()
-        self.reset_relative_vfo_poll()
         aliases = {
             alias
             for path in retention.paths

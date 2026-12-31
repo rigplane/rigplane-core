@@ -164,9 +164,18 @@ export const FILTER_WIDTH_COMMAND_DESCRIPTOR: StateBackedCommandDescriptor<numbe
 
 type DirectVfoFrequencyCommand = Readonly<{
   receiver: 0 | 1;
-  slot: 'A' | 'B';
+  slot: 'A' | 'B' | 'selected' | 'unselected';
   target: number;
 }>;
+export function isDirectVfoSlot(
+  slot: unknown, expected: unknown, receiver: unknown,
+): slot is DirectVfoFrequencyCommand['slot'] {
+  if (expected === 'selected') {
+    return receiver === 0 && (slot === 'selected' || slot === 'unselected');
+  }
+  return (expected === 'A' || expected === 'B') && (slot === 'A' || slot === 'B');
+}
+
 function directVfoFrequencyCommand(
   command: Pick<CommandLifecycle, 'params'>,
 ): DirectVfoFrequencyCommand | null {
@@ -178,7 +187,7 @@ function directVfoFrequencyCommand(
   const expected = params.expected_active_slot;
   const generation = providerGeneration(params.provider_generation);
   return target !== null && target > 0 && (receiver === 0 || receiver === 1)
-    && (slot === 'A' || slot === 'B') && (expected === 'A' || expected === 'B')
+    && isDirectVfoSlot(slot, expected, receiver)
     && generation !== null
     ? Object.freeze({ receiver, slot, target }) : null;
 }
@@ -191,10 +200,14 @@ export const DIRECT_VFO_FREQUENCY_COMMAND_DESCRIPTOR: StateBackedCommandDescript
       control: 'vfo-frequency', receiver: parsed.receiver, slot: parsed.slot,
     });
   },
-  fieldPath: (scope) => `${scope.receiver === 1 ? 'sub' : 'main'}.vfo${scope.slot}.freqHz`,
+  fieldPath: (scope) => scope.slot === 'selected' ? 'main.freqHz'
+    : scope.slot === 'unselected' ? 'main.unselectedVfo.freqHz'
+      : `${scope.receiver === 1 ? 'sub' : 'main'}.vfo${scope.slot}.freqHz`,
   target: (command) => directVfoFrequencyCommand(command)?.target ?? null,
   confirmed: (state, scope) => safeInteger(
-    (scope.receiver === 1 ? state.sub : state.main)?.[scope.slot === 'B' ? 'vfoB' : 'vfoA']?.freqHz,
+    scope.slot === 'selected' ? state.main?.freqHz
+      : scope.slot === 'unselected' ? state.main?.unselectedVfo?.freqHz
+        : (scope.receiver === 1 ? state.sub : state.main)?.[scope.slot === 'B' ? 'vfoB' : 'vfoA']?.freqHz,
   ),
   matches: (confirmed, target) => confirmed === target,
 } satisfies StateBackedCommandDescriptor<number>);

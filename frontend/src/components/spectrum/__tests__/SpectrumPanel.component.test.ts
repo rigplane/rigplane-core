@@ -4490,14 +4490,12 @@ describe('managed scope projection (MOR-2367)', () => {
       const state = structuredClone(IC7300_STATE);
       state.scopeControls!.mode = fixedScopeMode;
       const main = state.main;
-      const selectedVfo = { freqHz: dialHz, mode, filterNum: 1, dataMode: 0 };
       Object.assign(main, {
-        freqHz: dialHz, mode, filter: 1, dataMode: 0, activeSlot: 'A', filterWidth,
-        pbtInner: 159, pbtOuter: 107, vfoA: selectedVfo,
+        freqHz: dialHz, mode, filter: 1, dataMode: 0, activeSlot: null, filterWidth,
+        pbtInner: 159, pbtOuter: 107,
       });
       const paths = ['main', 'main.freqHz', 'main.mode', 'main.filter', 'main.dataMode',
-        'main.activeSlot', 'main.filterWidth', 'main.pbtInner', 'main.pbtOuter',
-        ...Object.keys(selectedVfo).map(leaf => `main.vfoA.${leaf}`)];
+        'main.filterWidth', 'main.pbtInner', 'main.pbtOuter'];
       for (const path of paths) {
         state.fieldStatus![path] = { storePath: path, observed: true, freshness: 'fresh',
           availability: 'available', lastObservedMonotonic: 10 };
@@ -4509,7 +4507,7 @@ describe('managed scope projection (MOR-2367)', () => {
       const { props } = managed(null, { mode: fixedScopeMode, startFreq: startHz, endFreq: endHz });
       const stream = scopeControllerHarness.stream('hardware');
       const { display } = projectScopePassbandDisplay(EMPTY_SCOPE_PASSBAND_DISPLAY, {
-        state, caps, selection: { receiver: 'MAIN', slot: 'A' }, session: runtimeHarness.state.currentSession,
+        state, caps, selection: { receiver: 'MAIN', slot: 'single' }, session: runtimeHarness.state.currentSession,
         frame: { source: 'radio', receiver: 0, providerGeneration: state.providerGeneration!,
           transportEpoch: stream.sessionEpoch, demanded: true, transport: 'connected',
           geometry: get(stream.geometry), lastFrameHasPixels: stream.lastFrameHasPixels,
@@ -4532,6 +4530,8 @@ describe('managed scope projection (MOR-2367)', () => {
       const panoramaEdges = [panorama.lowHz, panorama.highHz];
 
       const plot = lcdTarget.querySelector('[data-testid="lcd-rf-panadapter"]');
+      expect(lcdTarget.querySelector('[data-display-slot="selected"][data-column-activity="active"]')).not.toBeNull();
+      expect(lcdTarget.querySelectorAll('.filter-envelope')).toHaveLength(2);
       const rectangle = plot?.querySelector('.rf-passband');
       if (!plot || !rectangle) throw new Error('Segmentline did not draw a passband');
       const [plotLeft, , plotWidth] = plot.getAttribute('viewBox')!.split(/\s+/).map(Number);
@@ -5176,7 +5176,9 @@ describe('managed scope projection (MOR-2367)', () => {
     // MOR-4213: the test edits `draft`; every present() delivers it as a NEW
     // snapshot (a JSON round trip, as a `full` envelope arrives), so no snapshot
     // the projector or the view model already saw is ever edited in place.
-    const draft = structuredClone(IC7300_STATE); const caps = structuredClone(IC7300_STEPPED_CAPABILITIES);
+    // The two independent frequency observations require absolute slot readback.
+    const draft = structuredClone(IC7300_STATE);
+    const caps: Capabilities = { ...IC7300_STEPPED_CAPABILITIES, vfoReadback: 'absolute' };
     const rx = draft.main!;
     Object.assign(rx, { freqHz: 14_074_000, mode: 'USB', filter: 1, activeSlot: 'A',
       filterWidth: 2400, pbtInner: 128, pbtOuter: 128, dataMode: 0,
@@ -5269,7 +5271,9 @@ describe('managed scope projection (MOR-2367)', () => {
     // MOR-4213: the test edits `draft`; every present() delivers it as a NEW
     // snapshot (a JSON round trip, as a `full` envelope arrives), so no snapshot
     // the projector or the view model already saw is ever edited in place.
-    const draft = structuredClone(IC7300_STATE); const caps = structuredClone(IC7300_STEPPED_CAPABILITIES);
+    // Only an absolute provider can bind the receiver aliases to A and then B.
+    const draft = structuredClone(IC7300_STATE);
+    const caps: Capabilities = { ...IC7300_STEPPED_CAPABILITIES, vfoReadback: 'absolute' };
     const rx = draft.main!;
     Object.assign(rx, { freqHz: 14_074_000, mode: 'USB', filter: 1, activeSlot: 'A',
       filterWidth: 2400, pbtInner: 128, pbtOuter: 128, dataMode: 0,
@@ -7042,13 +7046,9 @@ describe('golden wire through actual WebSocket transport (MOR-4270)', () => {
     try {
       const goldenState = structuredClone(IC7300_STATE);
       goldenState.main!.filterWidth = 2400;
-      goldenState.main!.activeSlot = 'A';
-      goldenState.main!.vfoA = { freqHz: 14_050_000, mode: 'USB', filterNum: 1, dataMode: 0 };
-      const statuses = goldenState.fieldStatus;
-      if (!statuses) throw new Error('Captured state omits fieldStatus');
-      for (const path of ['main.activeSlot', ...Object.keys(goldenState.main!.vfoA).map((leaf) => `main.vfoA.${leaf}`)]) {
-        statuses[path] = { ...statuses['main.freqHz'], storePath: path, observed: true, freshness: 'fresh', availability: 'available' };
-      }
+      goldenState.main!.freqHz = 14_050_000;
+      goldenState.main!.activeSlot = null;
+      expect(goldenState.fieldStatus?.['main.activeSlot'].observed).toBe(false);
       runtimeHarness.state.currentState = goldenState;
       runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
       const hardwareStream = scopeControllerHarness.stream('hardware');
@@ -7083,6 +7083,8 @@ describe('golden wire through actual WebSocket transport (MOR-4270)', () => {
       expect([...panelPixels]).toEqual([0, 64, 128, 255]);
       expect(target.querySelector('.passband-overlay')).not.toBeNull();
       expect(lcdTarget.querySelector('[data-testid="panadapter-display"]')).not.toBeNull();
+      expect(lcdTarget.querySelector('[data-display-slot="selected"]')?.getAttribute('data-column-activity')).toBe('active');
+      expect(lcdTarget.querySelector('[data-display-slot="unselected"]')?.getAttribute('data-column-activity')).toBe('inactive');
       expect(lcdTarget.querySelector('[data-rf-mode="live"]')).not.toBeNull();
       expect([...lcdTarget.querySelectorAll('[data-rf-sample]')].map((node) => Number(node.getAttribute('data-rf-sample')))).toEqual([0, 64, 128, 255]);
       expect(lcdTarget.querySelectorAll('[data-axis-frequency]')).toHaveLength(5);

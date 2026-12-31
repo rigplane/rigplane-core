@@ -94,9 +94,7 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     ObservationSource,
     SourceMetadata,
-    VfoSlot,
 )
-from rigplane.core.radio_state import VfoSlotState
 from rigplane.core.state_diagnostics import StateDiagnosticsRecorder, UNKNOWN_STATUS
 from rigplane.core.state_store import FreshnessState
 from rigplane.profiles.control_domain import decode_legacy_control
@@ -738,61 +736,6 @@ class _PttNotQuiescent(CommandError):
     pass
 
 
-_VFO_ATTRIBUTION_LEAVES = ("freq_hz", "mode", "filter_num", "data_mode")
-
-
-@dataclass(frozen=True, slots=True)
-class _FrontPanelVfoAttribution:
-    """Typed StateStore → RadioState attribution from one relative-VFO batch.
-
-    ``slot`` is ``"A"``/``"B"`` with the bound leaves when the store proved
-    the letter, ``None`` when the store dropped the binding (the web then
-    shows unknown). Both outcomes travel explicitly, so RadioState can
-    never keep a stale letter the web no longer shows.
-    """
-
-    slot: str | None
-    vfo_a: VfoSlotState | None
-    vfo_b: VfoSlotState | None
-
-    @classmethod
-    def from_changeset(cls, changeset: ChangeSet) -> _FrontPanelVfoAttribution | None:
-        """Read the attribution outcome out of one applied changeset."""
-        slot_path = FieldPath.active_slot("0")
-        letter: str | None = None
-        dropped = False
-        for change in changeset.changes:
-            if change.path == slot_path:
-                if change.current in ("A", "B"):
-                    letter = change.current
-                elif change.current is None:
-                    dropped = True
-        if letter is not None:
-            return cls(
-                slot=letter,
-                vfo_a=cls._slot_state(changeset, VfoSlot.A),
-                vfo_b=cls._slot_state(changeset, VfoSlot.B),
-            )
-        if dropped:
-            return cls(slot=None, vfo_a=None, vfo_b=None)
-        return None
-
-    @staticmethod
-    def _slot_state(changeset: ChangeSet, slot: VfoSlot) -> VfoSlotState | None:
-        """Build one slot state when the batch rewrote all its leaves."""
-        values = {
-            change.path.name: change.current
-            for change in changeset.changes
-            if change.path.slot is slot and change.path.name in _VFO_ATTRIBUTION_LEAVES
-        }
-        if set(values) != set(_VFO_ATTRIBUTION_LEAVES):
-            # A partial batch (an unchanged leaf emits no change) leaves
-            # the slot alone instead of default-filling it; the per-frame
-            # 25/26 handlers converge the leaves anyway.
-            return None
-        return VfoSlotState(**values)
-
-
 @dataclass(slots=True)
 class _PttReadContext:
     is_current: Callable[[], bool] | None
@@ -892,14 +835,6 @@ class CivRuntime:
         write_guard: Callable[[], bool] | None = None,
     ) -> None:
         entry = self._note_ptt_dispatch(frame, is_current)
-        if frame.to_addr == self._host._radio_addr and (
-            frame.command in (0x05, 0x06, 0x07, 0x08, 0x0A)
-            or (frame.command == 0x1A and frame.sub == 0x00)
-            or (frame.command in (0x25, 0x26) and len(frame.data) > 1)
-            or (frame.command == 0x1C and frame.sub == 0x00 and frame.data)
-            or (frame.command == 0x0F and frame.data)
-        ):
-            self._host._state_store.reset_relative_vfo_poll()
         watch = self._commanded_memory()
         if watch is not None:
             watch.note_sent(frame)
@@ -2853,15 +2788,7 @@ class CivRuntime:
             changeset = self._host._state_store.apply_relative_vfo_observations(
                 observations,
                 generation=store_provider_generation,
-                normal_poll=(
-                    frame.command in (0x25, 0x26)
-                    and frame.to_addr == CONTROLLER_ADDR
-                    and getattr(self._host, "external_cat_session_active", False)
-                    is not True
-                    and (watch is None or not watch.active)
-                ),
             )
-            self._mirror_front_panel_vfo_selection(changeset)
             self._record_scheduler_results_for_changeset(changeset)
             notified = self._notify_state_store_changed(changeset)
             if qualifies_liveness and not notified:
@@ -3178,22 +3105,6 @@ class CivRuntime:
                 paths=sorted(str(path) for path in paths),
             )
 
-    def _mirror_front_panel_vfo_selection(self, changeset: ChangeSet) -> None:
-        rs = getattr(self._host, "_radio_state", None)
-        if rs is None:
-            return
-        outcome = _FrontPanelVfoAttribution.from_changeset(changeset)
-        if outcome is None:
-            return
-        if outcome.slot in ("A", "B"):
-            if outcome.vfo_a is not None:
-                rs.main.vfo_a = outcome.vfo_a
-            if outcome.vfo_b is not None:
-                rs.main.vfo_b = outcome.vfo_b
-            rs.main.active_slot = outcome.slot
-        elif outcome.slot is None:
-            rs.main.active_slot = None
-
     def _record_scheduler_results_for_changeset(self, changeset: ChangeSet) -> None:
         scheduler = getattr(self._host, "_acquisition_scheduler", None)
         if not isinstance(scheduler, AcquisitionScheduler):
@@ -3277,10 +3188,7 @@ class CivRuntime:
             and getattr(self._host, "_relative_vfo_observations_suspended", False)
             is True
         ):
-            # An explicit slot-select owns this short causal window. Its
-            # transaction-bound readback is published by RadioPoller; dropping
-            # ambient responses here prevents pre-ACK tuples being bound to the
-            # newly selected absolute slot.
+            # The poller publishes the transaction's post-ACK readback.
             return ()
 
         if (
@@ -3358,12 +3266,7 @@ class CivRuntime:
                         frame=frame,
                     ),
                 )
-            relative = getattr(
-                self._host._profile, "split_tx_target", "none"
-            ) == "main_unselected" or (
-                self._vfo_readback() == "selected_unselected"
-                and self._host._profile.receiver_count == 1
-            )
+            relative = self._relative_on_main()
             path = (
                 FieldPath.unselected("0", "freq_mode", "freq_hz")
                 if relative and frame.data[0] == 0x01
@@ -3379,12 +3282,7 @@ class CivRuntime:
                 )
             )
         elif frame.command == 0x26 and len(frame.data) >= 2 and frame.data[0] in (0, 1):
-            relative = getattr(
-                self._host._profile, "split_tx_target", "none"
-            ) == "main_unselected" or (
-                self._vfo_readback() == "selected_unselected"
-                and self._host._profile.receiver_count == 1
-            )
+            relative = self._relative_on_main()
 
             def path_for(name: str) -> FieldPath:
                 if relative and frame.data[0] == 0x01:
@@ -3968,6 +3866,13 @@ class CivRuntime:
         if profile is None:
             return "none"
         return _vfo_readback_for_transport(profile, control_transport_of(self._host))
+
+    def _relative_on_main(self) -> bool:
+        profile = self._host._profile
+        return getattr(profile, "split_tx_target", "none") == "main_unselected" or (
+            self._vfo_readback() == "selected_unselected"
+            and profile.receiver_count == 1
+        )
 
     def _absolute_vfo_readback(self) -> bool:
         """Whether 0x25 answers are absolute A/B slots on this connection."""
@@ -4577,27 +4482,33 @@ class CivRuntime:
 
             if self._absolute_vfo_readback():
                 return
-            rcvr_byte = frame.data[0]
-            if self._mirror_relative_vfos_on_main():
-                main = rs.receiver("MAIN")
-                slot = main.active_slot
-                if slot not in ("A", "B"):
-                    # The A/B attribution was dropped: skip unattributable
-                    # leaves instead of filing them under a stale letter.
-                    return
-                if rcvr_byte == 0x01:
-                    slot = "B" if slot == "A" else "A"
-                attr = "vfo_b" if slot == "B" else "vfo_a"
-                setattr(
-                    main,
-                    attr,
-                    _replace_dataclass(
-                        getattr(main, attr), freq_hz=bcd_decode(frame.data[1:6])
-                    ),
-                )
-                return
-            which = "MAIN" if rcvr_byte == 0x00 else "SUB"
-            rs.receiver(which).freq = bcd_decode(frame.data[1:6])
+            self._update_selector(
+                rs, frame.data[0], freq_hz=bcd_decode(frame.data[1:6])
+            )
+
+    def _update_selector(self, rs: "RadioState", selector: int, **fields: Any) -> None:
+        if selector == 0 or not self._relative_on_main():
+            rx = rs.receiver("SUB" if selector else "MAIN")
+            rx.update_selected(**fields)
+            if selector == 0 and rx.active_slot is None:
+                cache = self._host._state_cache
+                if "freq_hz" in fields:
+                    cache.update_freq(rx.freq)
+                if "data_mode" in fields:
+                    cache.update_data_mode(bool(rx.data_mode))
+                if "mode" in fields:
+                    if rx.mode == UNKNOWN_STATUS:
+                        cache.invalidate_mode()
+                    else:
+                        cache.update_mode(rx.mode, rx.filter)
+        elif rs.main.active_slot is None:
+            rs.main.unselected_vfo = _replace_dataclass(
+                rs.main.unselected_vfo, **fields
+            )
+        elif rs.main.active_slot == "B":
+            rs.main.vfo_a = _replace_dataclass(rs.main.vfo_a, **fields)
+        else:
+            rs.main.vfo_b = _replace_dataclass(rs.main.vfo_b, **fields)
 
     def _handle_26(
         self,
@@ -4608,38 +4519,12 @@ class CivRuntime:
         # cmd 0x26: dual-RX mode by receiver ID + optional data_mode + filter
         # (selector 00/01 only).
         if len(frame.data) >= 2 and frame.data[0] in (0, 1):
-            rcvr_byte = frame.data[0]
-            if self._mirror_relative_vfos_on_main():
-                main = rs.receiver("MAIN")
-                slot = main.active_slot
-                if slot not in ("A", "B"):
-                    # The A/B attribution was dropped: skip unattributable
-                    # leaves instead of filing them under a stale letter.
-                    return
-                if rcvr_byte == 0x01:
-                    slot = "B" if slot == "A" else "A"
-                attr = "vfo_b" if slot == "B" else "vfo_a"
-                fields: dict[str, Any] = {"mode": self._observed_mode(frame.data[1])}
-                if len(frame.data) >= 3:
-                    fields["data_mode"] = frame.data[2]
-                if len(frame.data) >= 4:
-                    fields["filter_num"] = frame.data[3]
-                setattr(main, attr, _replace_dataclass(getattr(main, attr), **fields))
-                return
-            which = "MAIN" if rcvr_byte == 0x00 else "SUB"
-            tgt = rs.receiver(which)
-            tgt.mode = self._observed_mode(frame.data[1])
+            fields: dict[str, Any] = {"mode": self._observed_mode(frame.data[1])}
             if len(frame.data) >= 3:
-                tgt.data_mode = frame.data[2]
+                fields["data_mode"] = frame.data[2]
             if len(frame.data) >= 4:
-                tgt.filter = frame.data[3]
-
-    def _mirror_relative_vfos_on_main(self) -> bool:
-        profile = self._host._profile
-        return getattr(profile, "split_tx_target", "none") == "main_unselected" or (
-            getattr(profile, "vfo_front_panel_exchange", None) is False
-            and self._vfo_readback() == "selected_unselected"
-        )
+                fields["filter_num"] = frame.data[3]
+            self._update_selector(rs, frame.data[0], **fields)
 
     def _handle_27(
         self,

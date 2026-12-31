@@ -726,6 +726,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             model=model,
             radio_addr=radio_addr,
         )
+        if self._profile.vfo_readback_for_transport(control_transport_of(self)) == (
+            "selected_unselected"
+        ):
+            self._radio_state.main.active_slot = None
         # Bound once, at construction (MOR-2003 Step 3,
         # docs/plans/2026-08-29-profile-driven-command-bytes.md §3.1/§4). A
         # hand-built profile with no ``command_map`` (e.g. a test fixture
@@ -2513,7 +2517,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._external_cat_session_owner = "external"
                 return
             raise RuntimeError(f"CI-V stream is already owned by {current}")
-        self._state_store.reset_relative_vfo_poll(identity_stale=True)
         self._external_cat_session = True
         self._external_cat_session_owner = "external"
 
@@ -2540,7 +2543,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if self._external_cat_session:
             current = self._external_cat_session_owner or "external"
             raise RuntimeError(f"CI-V stream is already owned by {current}")
-        self._state_store.reset_relative_vfo_poll(identity_stale=True)
         self._external_cat_session = True
         self._external_cat_session_owner = owner
 
@@ -6277,7 +6279,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         """
         self._last_memory_recall = None
         if ack is None:
-            self._state_store.reset_relative_vfo_poll(identity_stale=True)
             self._forget_commanded_tuning_state()
         elif self.supports_command("select_tuning_source"):
             self._publish_commanded_tuning_state(TuningSourceState.VFO.value, ack)
@@ -6328,7 +6329,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         (``tests/test_memory_recall.py::test_commanded_tuning_state_reaches_listeners_as_one_change``).
         """
         if source == TuningSourceState.MEMORY.value:
-            self._state_store.reset_relative_vfo_poll(identity_stale=True)
             self._commanded_memory.start()
             memory = self._profile.memory
             if memory is not None and not memory.other_vfo_readable:

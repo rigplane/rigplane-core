@@ -888,7 +888,7 @@ def connect_vfo_poller(
 
 
 @pytest.mark.parametrize("selected", ("A", "B"))
-async def test_application_connect_selects_a_once_and_binds_real_wire(
+async def test_application_connect_selects_a_once_and_reads_both_roles(
     selected: str,
 ) -> None:
     poller, radio, store, _freshness = connect_vfo_poller(selected=selected)
@@ -908,13 +908,13 @@ async def test_application_connect_selects_a_once_and_binds_real_wire(
     ]
     assert radio.selected == "A"
     snapshot = store.snapshot()
-    assert snapshot.field(FieldPath.active_slot("0")).value == "A"
+    assert str(FieldPath.active_slot("0")) not in snapshot.as_dict()
     assert (
-        snapshot.field(FieldPath.vfo_slot("0", "A", "freq_mode", "freq_hz")).value
+        snapshot.field(FieldPath.active("0", "freq_mode", "freq_hz")).value
         == 14_200_000
     )
     assert (
-        snapshot.field(FieldPath.vfo_slot("0", "B", "freq_mode", "freq_hz")).value
+        snapshot.field(FieldPath.unselected("0", "freq_mode", "freq_hz")).value
         == 7_100_000
     )
 
@@ -979,7 +979,9 @@ async def test_application_connect_ack_is_honest_and_inflight_calls_do_not_resen
     await task
     await poller.select_vfo_a_on_connect(read_only=False)
     assert sum(frame[4] == 0x07 for frame in radio.wire.sent_frames) == 1
-    assert (str(FieldPath.active_slot("0")) in store.snapshot().as_dict()) is not reject
+    fields = store.snapshot().as_dict()
+    assert str(FieldPath.active_slot("0")) not in fields
+    assert ("receiver.0.active.freq_mode.freq_hz" in fields) is not reject
 
 
 async def test_connection_reset_requires_new_rx_and_allows_one_new_select() -> None:
@@ -1005,7 +1007,9 @@ async def test_connection_reset_requires_new_rx_and_allows_one_new_select() -> N
     poller.reset_vfo_session(connection_recovery=True)
     await poller.select_vfo_a_on_connect(read_only=False)
     assert len(radio.wire.sent_frames) == 10
-    assert store.snapshot().field(FieldPath.active_slot("0")).value == "A"
+    fields = store.snapshot().as_dict()
+    assert str(FieldPath.active_slot("0")) not in fields
+    assert "receiver.0.active.freq_mode.freq_hz" in fields
 
 
 async def observe_connect_ptt_read(radio: ConnectVfoRadio, value: bool | None) -> None:
@@ -1045,9 +1049,9 @@ async def test_connect_rechecks_genuine_ptt_after_one_bounded_read(
     radio.send_civ.assert_awaited_once()
     assert radio.wire.sent_frames[0] == bytes.fromhex("fefe94e01c00fd")
     assert len(radio.wire.sent_frames) == (6 if value is False else 1)
-    assert (str(FieldPath.active_slot("0")) in store.snapshot().as_dict()) is (
-        value is False
-    )
+    fields = store.snapshot().as_dict()
+    assert str(FieldPath.active_slot("0")) not in fields
+    assert ("receiver.0.active.freq_mode.freq_hz" in fields) is (value is False)
 
 
 @pytest.mark.parametrize("outcome", ("timeout", "new_generation"))
