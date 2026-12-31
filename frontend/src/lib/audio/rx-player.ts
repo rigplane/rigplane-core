@@ -88,8 +88,10 @@ const TIMED_AHEAD_MARGIN_SEC = 0.5;
 // Lateness counts from the fastest transit in the last one or two of these,
 // measured in received media, so that an outage does not forget it.
 const TIMED_TRANSIT_SEC = 15;
-// Nothing but too late audio for this long: the path itself became slower.
+// Nothing but too late audio for this long: the path itself became slower. A pause
+// of TIMED_OUTAGE_SEC in between starts the count again.
 const TIMED_SLOWER_PATH_SEC = 2.0;
+const TIMED_OUTAGE_SEC = 1.0;
 // Delay that nobody needed for this long is taken back by one skip.
 const TIMED_SPARE_WINDOW_SEC = 3.0;
 const TIMED_SPARE_SEC = 0.1;
@@ -125,7 +127,8 @@ type TimedPath = {
   incarnation: number;
   generation: number;
   offset: number;  // a position plays at position + offset
-  end: number;  // position after the last scheduled (or skipped) audio
+  end: number;  // audio before this position is not played: scheduled, or skipped
+  received: number;  // position after the last received audio
   leastTransit: number;  // smallest (arrival - position) of the current stretch
   previousTransit: number;  // and of the stretch before it
   transitMedia: number;  // media received in the current stretch
@@ -593,6 +596,8 @@ export class RxPlayer {
       return true;
     }
     const state = this.ctx.state;
+    // The clock stands still while the audio goes on: its positions start anew.
+    this._timed = null;
     if (state === 'suspended') this._resume();
     this._droppedSuspendedFrames++;
     this._droppedFrames++;
@@ -719,9 +724,8 @@ export class RxPlayer {
 
     if (timeline) {
       const fed = this._opusFed;
-      if (fed && (fed.incarnation !== timeline.incarnation || fed.generation !== timeline.generation)) {
-        this.resetDecoder();
-      } else if (fed && timeline.start <= fed.start) {
+      if (fed && fed.incarnation === timeline.incarnation && fed.generation === timeline.generation
+        && timeline.start <= fed.start) {
         this._droppedFrames++;  // a decoder takes each frame once, in order
         return;
       }
@@ -911,7 +915,7 @@ export class RxPlayer {
     const now = this.ctx.currentTime;
     const previous = this._lastScheduleAt;
     this._observeDeliveryGap(now);
-    const stalled = previous !== null && now - previous >= STALL_MIN_SEC;
+    const pause = previous === null ? 0 : now - previous;
     const position = timeline.start / rate;
     const transit = now - position;
     const earliest = now + this._jitterBounds().floorSec;
@@ -922,16 +926,18 @@ export class RxPlayer {
       const at = Math.max(earliest, this.nextPlayTime);  // what is scheduled plays on
       path = {
         incarnation: timeline.incarnation, generation: timeline.generation,
-        offset: at - position, end: position,
+        offset: at - position, end: position, received: position,
         leastTransit: transit, previousTransit: transit, transitMedia: 0, lateSince: null,
         spareFrom: now + TIMED_BURST_SEC, spareLead: Infinity, stallUntil: 0,
       };
       this._timed = path;
-    } else if (position < path.end - halfSample) {
+    }
+    path.received = Math.max(path.received, position + buf.duration);
+    if (position < path.end - halfSample) {
       this._droppedFrames++;
       return;
     }
-    if (stalled) path.stallUntil = now + TIMED_STALL_MEMORY_SEC;
+    if (pause >= STALL_MIN_SEC) path.stallUntil = now + TIMED_STALL_MEMORY_SEC;
 
     const hidden = typeof document !== 'undefined' && document.hidden;
     const unfocused = typeof document !== 'undefined' && !document.hasFocus();
@@ -940,7 +946,7 @@ export class RxPlayer {
     if (lead < 0) {
       const age = transit - Math.min(path.leastTransit, path.previousTransit);
       if (age > limit) {
-        path.lateSince ??= now;
+        if (path.lateSince === null || pause >= TIMED_OUTAGE_SEC) path.lateSince = now;
         if (now - path.lateSince < TIMED_SLOWER_PATH_SEC) {
           this._droppedFrames++;
           return;
@@ -1016,7 +1022,6 @@ export class RxPlayer {
     if (!this.ctx || this._scheduledSrcs.length === 0) return;
     const now = this.ctx.currentTime;
     const limit = now + limitSec;
-    const untrimmed = this.nextPlayTime;
     let stopped = 0;
     let tailEnd = 0;
     const kept: ScheduledSource[] = [];
@@ -1036,7 +1041,11 @@ export class RxPlayer {
     // remains) so the next frame continues the timeline without a
     // spurious underrun and within the foreground ceiling.
     this.nextPlayTime = Math.max(tailEnd, now + this._floorSec);
-    if (this._timed) this._timed.offset -= untrimmed - this.nextPlayTime;
+    if (this._timed) {
+      // The next audio joins here, also when a skip was still going on.
+      this._timed.end = this._timed.received;
+      this._timed.offset = this.nextPlayTime - this._timed.received;
+    }
   }
 
   private _applyGraphState(): void {

@@ -383,6 +383,60 @@ describe('RxPlayer timed frames (MOR-6858)', () => {
     expect(resumedAt[0]).toBeCloseTo(0.05, 5);
   });
 
+  it('starts anew after a short suspension of the context', () => {
+    const player = new RxPlayer();
+    player.start();
+    let index = 0;
+    const play = (count: number) => {
+      for (let k = 0; k < count; k++, index++) {
+        ctx.currentTime += FRAME_S;
+        player.feed(timedFrame(index));
+      }
+    };
+    play(100);
+    // 0.8 s of audio passes while the clock stands still.
+    ctx.state = 'suspended';
+    for (let k = 0; k < 40; k++, index++) player.feed(timedFrame(index));
+    ctx.state = 'running';
+    const before = scheduled.length;
+    play(50);
+    expect(scheduled).toHaveLength(before + 50);
+    for (const s of scheduled.slice(before, before + 1)) expect(s.at - ctx.currentTime).toBeLessThan(0.1);
+    expect(player.stats().bufferDepthMs).toBeLessThanOrEqual(100);
+    player.stop();
+  });
+
+  it('joins the next frame when the queue is trimmed during a skip', () => {
+    const player = new RxPlayer();
+    player.start();
+    const arrivals = steadyTimed(700);
+    for (let index = 250; index < 280; index++) arrivals[index].at = 5.03 + 0.6;
+    let trimmedAt = 0;
+    for (const a of [...arrivals].sort((x, y) => x.at - y.at)) {
+      ctx.currentTime = a.at;
+      const dropped = player.stats().droppedFrames;
+      player.feed(timedFrame(a.index, a));
+      if (trimmedAt === 0 && player.stats().droppedFrames > dropped + 0) {
+        // The first skipped frame: what is queued is cut down now.
+        (player as unknown as { _trimToBounds(limit: number): void })._trimToBounds(0.05);
+        trimmedAt = a.at;
+      }
+    }
+    expect(trimmedAt).toBeGreaterThan(0);
+    const after = scheduled.filter((s) => s.at > trimmedAt && s.media > trimmedAt - 0.05);
+    // The very next frame is played, at once.
+    expect(after[0].at - trimmedAt).toBeLessThan(0.1);
+    expect(spread(after.slice(1).map((s) => Math.round((s.at - s.media) * 1000)))).toBe(0);
+    player.stop();
+  });
+
+  it('does not take a pause between two late frames for a slower path', () => {
+    const arrivals = steadyTimed(250);
+    arrivals.push({ at: 8, index: 300 }, { at: 11, index: 301 });
+    replayTimed(arrivals);
+    expect(scheduled).toHaveLength(250);
+  });
+
   it('forgets the timed path on 0x10 and anchors again after', () => {
     const player = new RxPlayer();
     player.start();
@@ -488,11 +542,12 @@ describe('RxPlayer timed Opus (MOR-6858)', () => {
     player.start();
     player.feed(timedOpusFrame(0));
     answerTimedDecodes();
-    // Three frames in one go, before the new decoder has answered.
-    for (let k = 0; k < 3; k++) player.feed(timedOpusFrame(1 + k, { generation: 1, start: k * FRAME }));
-    expect(FakeTimedDecoder.instances).toHaveLength(2);
+    // The last frame of the old one and three of the new one, before the decoder answers.
+    player.feed(timedOpusFrame(1));
+    for (let k = 0; k < 3; k++) player.feed(timedOpusFrame(2 + k, { generation: 1, start: k * FRAME }));
     answerTimedDecodes();
-    expect(scheduled.map((s) => mediaIndex(s.media))).toEqual([0, 1, 2, 3]);
+    expect(scheduled.map((s) => mediaIndex(s.media))).toEqual([0, 1, 2, 3, 4]);
+    expect(player.stats().droppedFrames).toBe(0);
     player.stop();
   });
 });
