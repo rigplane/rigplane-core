@@ -98,6 +98,7 @@ from rigplane.profiles import (
     PowerOnByCommandByTransport,
     PowerWriteQuantum,
     RadioProfile,
+    ReceiveOnlySpec,
     RuleSpec,
     SelectedVfoReadFallback,
     SpanPresetSemantics,
@@ -1063,6 +1064,9 @@ class RigConfig:
     transport_capability_gaps: TransportCapabilityGaps = field(
         default_factory=TransportCapabilityGaps, kw_only=True
     )
+    # MOR-7002: the optional top-level ``[receive_only]`` table (``None``
+    # when absent). Keyword-only so no positional argument shifts.
+    receive_only: ReceiveOnlySpec | None = field(default=None, kw_only=True)
     radio_owned_modes: tuple[RadioOwnedModeDefinition, ...] = field(
         default=(), kw_only=True
     )
@@ -1328,6 +1332,7 @@ class RigConfig:
             xiegu_model_id=self.xiegu_model_id,
             iq_lan=self.iq_lan,
             transport_capability_gaps=self.transport_capability_gaps,
+            receive_only=self.receive_only,
         )
 
     def to_command_map(self) -> CommandMap:
@@ -3755,6 +3760,66 @@ def _tx_readback_declared(
     return False
 
 
+def _parse_receive_only(
+    filename: str,
+    raw: Any | None,
+    *,
+    protocol_type: str,
+    features: list[str],
+) -> ReceiveOnlySpec | None:
+    """Parse the optional top-level ``[receive_only]`` table (MOR-7002).
+
+    Its presence makes the profile receive only: Core admits only an
+    exact, closed set of CI-V frames for it (declared ``get_*`` reads,
+    ``allowed_writes`` bodies, the four stops). Validation mirrors the
+    neighbouring table loaders: unknown keys, a missing or mistyped
+    ``allowed_writes``, empty bodies, bytes outside 0x00-0xFF, and
+    frame markers (FE/FD/FC) inside a body are load errors. A profile
+    with this table that also lists the ``tx`` capability is a load
+    error, as is the table on a non-CI-V protocol.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{filename}: [receive_only] must be a table")
+    unknown = sorted(set(raw) - {"allowed_writes"})
+    if unknown:
+        raise RigLoadError(f"{filename}: [receive_only] unknown key(s): {unknown!r}")
+    if "allowed_writes" not in raw:
+        raise RigLoadError(f"{filename}: [receive_only].allowed_writes is required")
+    if protocol_type != "civ":
+        raise RigLoadError(
+            f"{filename}: [receive_only] is CI-V protocol only, "
+            f"got protocol {protocol_type!r}"
+        )
+    if "tx" in features:
+        raise RigLoadError(
+            f"{filename}: [receive_only] conflicts with the tx capability: "
+            "a receive-only profile must not list tx in [capabilities].features"
+        )
+    entries = raw["allowed_writes"]
+    if not isinstance(entries, list):
+        raise RigLoadError(
+            f"{filename}: [receive_only].allowed_writes must be a list "
+            "of exact command bodies"
+        )
+    bodies: list[bytes] = []
+    for index, entry in enumerate(entries):
+        where = f"{filename}: [receive_only].allowed_writes[{index}]"
+        if not isinstance(entry, list) or not entry:
+            raise RigLoadError(f"{where} must be a non-empty byte array")
+        if any(isinstance(byte, bool) or not isinstance(byte, int) for byte in entry):
+            raise RigLoadError(f"{where} must contain only integers")
+        if any(not 0x00 <= byte <= 0xFF for byte in entry):
+            raise RigLoadError(f"{where} bytes must be 0x00–0xFF, got {entry!r}")
+        if any(byte in (0xFE, 0xFD, 0xFC) for byte in entry):
+            raise RigLoadError(
+                f"{where} must not contain frame markers FE/FD/FC, got {entry!r}"
+            )
+        bodies.append(bytes(entry))
+    return ReceiveOnlySpec(allowed_writes=tuple(bodies))
+
+
 def load_rig(path: Path) -> RigConfig:
     """Load and validate a rig TOML file.
 
@@ -4109,6 +4174,12 @@ def load_rig(path: Path) -> RigConfig:
             commands[key] = _parse_command_value(filename, key, value)
     transport_capability_gaps = _parse_transport_capability_gaps(
         filename, data["capabilities"], features, commands
+    )
+    receive_only = _parse_receive_only(
+        filename,
+        data.get("receive_only"),
+        protocol_type=protocol_type,
+        features=features,
     )
     # The FT answer/write map and its commands come as a pair, either way:
     # a command without the map has no declared meaning, and a map with no
@@ -5175,6 +5246,7 @@ def load_rig(path: Path) -> RigConfig:
             ),
         ),
         transport_capability_gaps=transport_capability_gaps,
+        receive_only=receive_only,
     )
 
 

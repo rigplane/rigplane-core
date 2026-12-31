@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
+from typing import TYPE_CHECKING
 
 from rigplane.commands._frame import build_civ_frame
 from rigplane.core.exceptions import CommandError
@@ -58,6 +59,9 @@ from rigplane.runtime._poller_types import (
     VfoSwap,
 )
 
+if TYPE_CHECKING:
+    from rigplane.profiles import RadioProfile
+
 __all__ = [
     "DeferredTxCommandLane",
     "RfState",
@@ -72,6 +76,7 @@ __all__ = [
     "classify_raw_civ_frame_tx_family",
     "classify_tx_interlock",
     "evaluate_tx_interlock",
+    "check_receive_only_frame",
     "get_tx_interlock_command_family_metadata",
     "is_exact_raw_dekey_frame",
     "is_exact_raw_transmission_end_frame",
@@ -633,6 +638,71 @@ def is_exact_raw_dekey_frame(frame: bytes) -> bool:
     if command == _CIV_RECEIVER_PREFIX_COMMAND:
         return len(data) == 4 and _is_exact_dekey_triple(data[1], data[2], data[3:])
     return _is_exact_dekey_triple(command, sub, data)
+
+
+#: Bare CI-V bodies a receive-only profile may still send (MOR-7002): the
+#: PTT-off actuation (``1C 00 00``), the tuner-off actuation (``1C 01 00``),
+#: the voice TX memory stop (``28 00 00``), and the CW stop (``17 FF``).
+_RECEIVE_ONLY_STOP_BODIES = frozenset(
+    {b"\x1c\x00\x00", b"\x1c\x01\x00", b"\x28\x00\x00", b"\x17\xff"}
+)
+
+
+def check_receive_only_frame(
+    profile: RadioProfile, radio_addr: int, frame: bytes
+) -> None:
+    """Admit one raw CI-V frame for a receive-only profile, else refuse.
+
+    Pure admission beside the TX-interlock policy: on a profile whose
+    ``receive_only`` value is set (the ``[receive_only]`` TOML table), the
+    frame is admitted only if it is one well-formed envelope addressed to
+    this radio and its body equals, byte for byte, one of: the declared
+    body of a ``get_*`` command of the profile, an ``allowed_writes``
+    entry, or a stop (PTT off, tuner off, voice memory stop, CW stop —
+    bare or, for parity with :func:`is_exact_raw_dekey_frame`, a ``0x29``
+    receiver wrapper around exactly that actuation). Everything else is
+    refused with the existing :class:`TxInterlockRefusal`
+    (``reason_code="receive_only"``): extra bytes after a read, a ``0x29``
+    wrapper, two frames in one buffer, an embedded ``FE``/``FD``/``FC``,
+    another destination, an unparseable frame — and the serial power-on
+    wake preamble (repeated ``FE``), which fails the single-envelope
+    check and is refused for a receive-only profile.
+
+    A profile without the table behaves exactly as today: one ``None``
+    test, no parsing.
+    """
+
+    if profile.receive_only is None:
+        return
+    message = (
+        "CI-V frame refused: receive-only profile admits only declared "
+        "reads, allowed writes, and stops."
+    )
+
+    def refuse() -> TxInterlockRefusal:
+        return TxInterlockRefusal(message, reason_code="receive_only")
+
+    if frame[2:3] == bytes((radio_addr,)) and is_exact_raw_dekey_frame(frame):
+        return
+    if _unwrap_civ_frame(frame) is None or frame[2] != radio_addr:
+        raise refuse()
+    body = bytes(frame[4:-1])
+    if body in _RECEIVE_ONLY_STOP_BODIES:
+        return
+    if (
+        len(body) == 4
+        and body[0] == _CIV_RECEIVER_PREFIX_COMMAND
+        and body[2:] == b"\x17\xff"
+    ):
+        return
+    allowed = {bytes(entry) for entry in profile.receive_only.allowed_writes}
+    command_map = profile.command_map
+    if command_map is not None:
+        for name in command_map:
+            if name.startswith("get_"):
+                allowed.add(bytes(command_map.get(name)))
+    if body not in allowed:
+        raise refuse()
 
 
 def send_civ_frame(command: int, sub: int | None, data: bytes) -> bytes | None:

@@ -506,6 +506,37 @@ disables = ["preamp"]
 reason = "DIGI-SEL overrides preamp"
 ```
 
+## `[receive_only]` — Receive-Only Profiles (MOR-7002)
+
+Optional top-level table. Its presence makes the profile receive only:
+Core sends only an exact, closed set of CI-V frames for it, whoever
+asks — the declared body of every `get_*` command of the profile, every
+`allowed_writes` entry, and the four stops (PTT off `1C 00 00`, tuner
+off `1C 01 00`, voice memory stop `28 00 00`, CW stop `17 FF`).
+Everything else is refused with `TxInterlockRefusal` (`reason_code`
+`"receive_only"`) before a byte reaches the transport. Matching is
+byte-for-byte on the frame body: an extra byte after a read, a `0x29`
+wrapper, two frames in one buffer, an embedded `FE`/`FD`/`FC`, another
+destination, or an unparseable frame is refused — including a serial
+power-on wake preamble (repeated `FE`), which is refused for a
+receive-only profile. A profile without this table behaves exactly as
+today.
+
+| Field           | Type     | Required | Description                                  |
+|-----------------|----------|----------|----------------------------------------------|
+| `allowed_writes`| int[][]  | yes      | Exact command bodies still admitted, e.g. `[[0x27, 0x10, 0x01]]` |
+
+Validation (load errors): unknown keys, a missing or non-list
+`allowed_writes`, an empty or non-integer body, a byte outside
+`0x00`–`0xFF`, or `FE`/`FD`/`FC` inside a body. A profile with this
+table that also lists the `tx` capability is a load error, as is the
+table on a non-CI-V protocol.
+
+```toml
+[receive_only]
+allowed_writes = [[0x27, 0x10, 0x01]]
+```
+
 ## `[spectrum]` — Scope Parameters
 
 Optional section for radios that support the spectrum scope.
