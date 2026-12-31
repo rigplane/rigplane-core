@@ -653,7 +653,12 @@ async def run_probe(
             gate,
             strays,
         )
-        changed = sorted(name for name in before if before[name] != after.get(name))
+        # A value missing from either snapshot was not compared: not a change.
+        changed = sorted(
+            name
+            for name, value in before.items()
+            if value is not None and after[name] not in (None, value)
+        )
     aborted = gate.stop_detail or None
     if gate.stopped:
         unattempted = [

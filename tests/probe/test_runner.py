@@ -1160,6 +1160,10 @@ async def test_after_snapshot_transport_failure_names_the_phase() -> None:
     assert report.file.termination.status == "transport_error"
     assert "snapshot" in report.file.termination.detail
     assert seen.count(b"FA;") == 3
+    # What the broken link kept back was not compared: no false change.
+    assert report.file.snapshot.before["get_freq"] is not None
+    assert report.file.snapshot.after["get_freq"] is None
+    assert report.file.snapshot.changed == []
 
 
 async def test_eof_partial_bytes_land_in_unsolicited() -> None:
