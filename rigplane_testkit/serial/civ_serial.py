@@ -799,6 +799,12 @@ class CivSerialFake(UsbPresenceListeners):
         width stores it and ACKs. Held keys answer before native handlers."""
         self._held[bytes(key)] = bytes(value)
 
+    def emit(self, data: bytes) -> None:
+        """Put raw bytes on the wire to every open session, unasked: a frame of
+        another station on the bus, or a damaged one."""
+        for connection in self._connections:
+            connection.deliver(bytes(data))
+
     def silence(self, for_seconds: float) -> None:
         """MOR-2861: the link stays open and nothing answers for the window.
 

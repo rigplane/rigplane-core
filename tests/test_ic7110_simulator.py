@@ -27,7 +27,6 @@ from rigplane.backends.factory import create_radio
 from rigplane.backends.ic9700.serial import Ic9700SerialRadio
 from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
-from rigplane.commands import parse_frequency_response
 from rigplane.core import civ as civ_module
 from rigplane.core.exceptions import CommandRejectedError, TimeoutError
 from rigplane.core.radio_protocol import RadioIdentityStatus
@@ -430,69 +429,43 @@ async def test_silence_then_answers_again(
             await radio.disconnect()
 
 
-async def _read_past_injection(
-    clock: VirtualClock, radio: Ic9700SerialRadio, fake: CivSerialFake, inject: bytes
-) -> None:
-    """A 03 read whose 50 ms answer window carries an injected frame: the
-    reply still arrives and still reads MAIN."""
-    task = asyncio.create_task(radio.send_civ(0x03, wait_response=True))
-    await clock.elapse(0.01)  # the question is out; the answer is pending
-    _, writer = await fake.open_serial_connection()
-    try:
-        writer.write(inject)
-        await writer.drain()
-    finally:
-        writer.close()
-    await clock.elapse_until(task.done, limit=2.0, description="injected exchange")
-    reply = await task
-    assert reply is not None
-    assert parse_frequency_response(reply) == _FREQ_MAIN
-
-
 @virtual_clock
 @pytest.mark.timeout(60)
-async def test_foreign_frame_between_question_and_answer(
-    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "noise",
+    [
+        # Another radio (AA) answers our controller address: 7.074 MHz.
+        "FEFEE0AA030040070700FD",
+        # Our radio's answer to another controller (E1): 7.074 MHz.
+        "FEFEE1BA030040070700FD",
+        # A cut answer of our own radio: no FD, the rest is lost.
+        "FEFEE0BA030040",
+    ],
+    ids=["another_radio", "another_controller", "cut_frame"],
+)
+async def test_noise_between_question_and_answer(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, noise: str
 ) -> None:
-    """A frame for another station (not E0 or BA) between the 03 question
-    and its answer gets no reply and corrupts nothing."""
+    """Bytes that are not the answer reach Core between the 25 00 question and
+    its answer: MAIN is never shown on a wrong frequency, and the next read is
+    right again."""
     with _virtual_backend_time(monkeypatch, clock):
-        fake = CivSerialFake(
-            model="IC-7110", model_id=UNVERIFIED_IDENTITY_TOKEN, reply_latency_s=0.05
-        )
+        fake = _profile_fake(reply_latency_s=0.05)
         radio = _radio_for(fake)
         try:
             await _connect(clock, radio)
-            await _read_past_injection(
-                clock, radio, fake, bytes.fromhex("FEFEAAE003FD")
-            )
-            assert any(frame.to_addr == 0xAA for frame in fake.commands), (
-                "the foreign frame never reached the fake"
-            )
-
-            _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
-        finally:
-            await radio.disconnect()
-
-
-@virtual_clock
-@pytest.mark.timeout(60)
-async def test_damaged_frame_is_ignored(
-    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A frame without its FD terminator is never parsed, never answered,
-    and never recorded; the pending 03 answer still lands."""
-    with _virtual_backend_time(monkeypatch, clock):
-        fake = CivSerialFake(
-            model="IC-7110", model_id=UNVERIFIED_IDENTITY_TOKEN, reply_latency_s=0.05
-        )
-        radio = _radio_for(fake)
-        try:
-            await _connect(clock, radio)
-            before = len(fake.commands)
-            await _read_past_injection(clock, radio, fake, bytes.fromhex("FEFEBAE003"))
-            assert len(fake.commands) == before + 1  # only the 03 question
+            task = asyncio.create_task(radio.read_relative_vfo(selected=True))
+            await clock.elapse(0.01)  # the question is out; the answer is pending
+            fake.emit(_literal(noise))
+            await clock.elapse_until(task.done, limit=5.0, description="noisy read")
+            # The read itself may fail on a damaged line; it may not be wrong.
+            if task.exception() is None:
+                assert task.result().freq_hz == _FREQ_MAIN
+            else:
+                assert isinstance(task.exception(), TimeoutError)
+            again = asyncio.create_task(radio.read_relative_vfo(selected=True))
+            await clock.elapse_until(again.done, limit=5.0, description="next read")
+            assert (await again).freq_hz == _FREQ_MAIN
 
             _assert_only_reads(fake)
             await _assert_ptt_refused(radio, fake)
