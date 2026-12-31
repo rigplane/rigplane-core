@@ -429,6 +429,9 @@ def _level_for_power(value: Any, radio: Any) -> int:
     produced (any value ``> 1`` passed through raw) but by accident of
     bucketing on magnitude rather than by declared type.
     """
+    # The resolved byte keeps the profile-level (USB) meaning on every
+    # transport (MOR-6506): a per-transport wire byte is converted at the
+    # CI-V edge, in IcomRadio.set_rf_power.
     native, _ = resolve_power_level_target(
         value,
         power_native_unit=getattr(radio, "native_power_unit", "raw_255"),

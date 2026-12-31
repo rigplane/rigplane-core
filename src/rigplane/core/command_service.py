@@ -25,6 +25,7 @@ from rigplane.core.command_dispatch import (
     command_descriptor,
 )
 from rigplane.core.exceptions import TimeoutError as RigplaneTimeoutError
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import (
     ChangeSet,
     CommandIntent,
@@ -35,6 +36,7 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     ObservationSource,
     PowerWriteQuantum,
+    RfPowerScale,
     SourceMetadata,
 )
 from rigplane.core.state_store import StateStore
@@ -67,6 +69,7 @@ __all__ = [
     "command_response_observation",
     "expected_observations_for_command",
     "observable_field_path",
+    "power_scale_for_radio",
     "resolve_power_level_target",
 ]
 
@@ -1086,6 +1089,10 @@ def resolve_power_level_target(
     request is resolved through the radio's measured storage model — see
     :func:`_resolve_quantized_power_target`. A radio without the field,
     an invalid one, or a watts-native radio keeps today's behaviour.
+
+    The value keeps the profile-level (USB) meaning on every transport: a
+    per-transport wire byte is converted at the CI-V edge, never here, so
+    this resolver takes no transport.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"level {value!r} must be an int or a normalized float")
@@ -1115,7 +1122,9 @@ def resolve_power_level_target(
     if quantum is not None:
         assert power_max_watts is not None  # valid_max held for the branch
         return _resolve_quantized_power_target(
-            value, quantum, max_watts=power_max_watts
+            value,
+            quantum,
+            max_watts=power_max_watts,
         )
 
     if isinstance(value, float):
@@ -1157,6 +1166,38 @@ def _valid_write_quantum(
     return quantum
 
 
+def power_scale_for_radio(radio: Any) -> RfPowerScale | None:
+    """The connection's RF power storage map, if the profile declares one.
+
+    The profile's ``[controls.rf_power].scale_by_transport`` entry for the
+    connection's real transport (``control_transport_of``), which the CI-V
+    edge converts through (MOR-6506). ``None`` — no profile, no table
+    entry, a hand-rolled double, a degenerate hand-built fact the loader
+    would refuse, or a backend that declares no transport — keeps the
+    profile-level (USB) map, so every radio without the table behaves
+    exactly as before on every transport.
+    """
+    profile = getattr(radio, "profile", None)
+    resolve = getattr(profile, "power_scale_for_transport", None)
+    if not callable(resolve):
+        return None
+    scale = resolve(control_transport_of(radio))
+    if not isinstance(scale, RfPowerScale):
+        return None
+    low, high = scale.min_watts, scale.max_watts
+    if (
+        isinstance(low, bool)
+        or not isinstance(low, (int, float))
+        or not math.isfinite(low)
+        or isinstance(high, bool)
+        or not isinstance(high, (int, float))
+        or not math.isfinite(high)
+        or not 0 <= low < high
+    ):
+        return None
+    return scale
+
+
 def _resolve_quantized_power_target(
     value: int | float,
     quantum: PowerWriteQuantum,
@@ -1179,6 +1220,10 @@ def _resolve_quantized_power_target(
     only its admitted readback follows the storage model. Computed in
     exact :class:`~fractions.Fraction` arithmetic — no float drift
     between the write byte and the readback expectation.
+
+    A per-transport wire byte is converted at the CI-V edge
+    (``IcomRadio.set_rf_power``), never here: the value resolved here
+    keeps the profile-level meaning on every transport.
     """
     max_w = _exact_power_fraction(max_watts)
     step = _exact_power_fraction(quantum.quantum_w)
@@ -1923,11 +1968,12 @@ def _normalize_level_value(
         "ATT": "att",
     }
     if level == "RFPOWER":
-        # The one shared power encoder resolves the wire byte and the
+        # The one shared power encoder resolves the public byte and the
         # admitted readback together (MOR-4352): the pending expectation
         # records what the radio's own answer will be (a whole-watt radio
         # admits floor(W * 255 / max_w) / 255), never a second, unquantized
-        # rounding of the request.
+        # rounding of the request. The per-transport wire byte is converted
+        # at the CI-V edge, never here.
         native, admitted = resolve_power_level_target(
             value,
             power_native_unit=power_native_unit,

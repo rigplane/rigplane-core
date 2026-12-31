@@ -37,7 +37,11 @@ from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.radio_owned_modes import RadioOwnedModeDefinition
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
-from rigplane.core.state_pipeline_contracts import PowerWriteQuantum
+from rigplane.core.state_pipeline_contracts import (
+    PowerScaleByTransport,
+    PowerWriteQuantum,
+    RfPowerScale,
+)
 from rigplane.core.types import (
     MeterCalibrationPoint,
     ScopeFixedEdgeRange,
@@ -77,7 +81,9 @@ __all__ = [
     "IqLanSpec",
     "MeterCalibrationPoint",
     "ModeEntry",
+    "PowerScaleByTransport",
     "PowerWriteQuantum",
+    "RfPowerScale",
     "RadioProfile",
     "RuleSpec",
     "TransportCapabilityGaps",
@@ -759,6 +765,12 @@ class RadioProfile:
     # like every field appended after the positional-contract freeze
     # (tests/test_discovery_probe_baud_order.py).
     power_write_quantum: PowerWriteQuantum | None = field(default=None, kw_only=True)
+    # MOR-6506: ``[controls.rf_power].scale_by_transport`` — per-transport
+    # raw-byte <-> watts storage maps; all-``None`` (every profile without
+    # the table) keeps the profile-level (USB) map on every transport.
+    power_scale_by_transport: PowerScaleByTransport = field(
+        default_factory=PowerScaleByTransport, kw_only=True
+    )
     # MOR-5021: ``[power].power_on_by_command`` per transport.
     # Published as ``powerOnByCommand`` in ``GET /api/v1/capabilities``.
     power_on_by_command: PowerOnByCommandByTransport = field(
@@ -1290,6 +1302,18 @@ class RadioProfile:
         """
         override = self.vfo_readback_by_transport.for_transport(transport)
         return override if override is not None else self.vfo_readback
+
+    def power_scale_for_transport(
+        self, transport: RadioTransport
+    ) -> RfPowerScale | None:
+        """Effective ``[controls.rf_power]`` storage map for the link in use.
+
+        A transport entry in ``[controls.rf_power].scale_by_transport``
+        wins; everything else — no entry, ``remote``/``unknown`` transports
+        — returns ``None``, which keeps the profile-level (USB) storage map,
+        so every profile without the table behaves exactly as before.
+        """
+        return self.power_scale_by_transport.for_transport(transport)
 
     def encode_filter_width(
         self, width_hz: int, mode: str | None, *, data_mode: int = 0

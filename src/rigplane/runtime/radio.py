@@ -109,6 +109,7 @@ from rigplane.runtime.session_lifecycle import (
 )
 from rigplane.audio import AudioPacket, AudioState, AudioStream
 from rigplane.core.civ import CivRequestTracker
+from rigplane.core.command_service import power_scale_for_radio
 from rigplane.commands.commander import IcomCommander, Priority
 from rigplane.commands import (
     _SUB_REPEATER_TONE,
@@ -3124,6 +3125,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     async def get_rf_power(self) -> int:
         """Get the RF power level (0-255).
 
+        The public profile-level value on every transport (MOR-6506): the
+        reply's wire byte is decoded through the connection's transport
+        map, so the same watts read the same number over LAN and USB.
         On timeout falls back to the state cache if populated.
         """
         self._check_connected()
@@ -3132,7 +3136,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             resp = await self._send_civ_expect(
                 civ, key="get_rf_power", dedupe=True, label="get_rf_power"
             )
-            level = _level_bcd_decode(resp.data)
+            wire = _level_bcd_decode(resp.data)
+            scale = power_scale_for_radio(self)
+            level = scale.public_raw_for_wire(wire) if scale is not None else wire
             self._state_cache.update_rf_power(level / 255.0)
             return level
         except TimeoutError:
@@ -3148,6 +3154,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     async def set_rf_power(self, level: int) -> None:
         """Set the RF power level (0-255).
 
+        The public profile-level value on every transport (MOR-6506): a
+        transport whose wire map differs converts the byte at this CI-V
+        edge, so an int 13 (5 W) goes out as raw 0 over G7250 LAN and as
+        13 over USB. The raw CI-V transaction endpoint stays raw.
+
         Args:
             level: Power level 0-255.
         """
@@ -3155,7 +3166,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             raise ValueError(f"RF power must be 0-255, got {level}")
         self._check_connected()
         self._require_capability("power_control", operation="set_rf_power")
-        civ = self._commands.set_rf_power(level, to_addr=self._radio_addr)
+        scale = power_scale_for_radio(self)
+        wire = scale.wire_raw_for_public(level) if scale is not None else level
+        civ = self._commands.set_rf_power(wire, to_addr=self._radio_addr)
         await self._send_civ_raw(civ, wait_response=False)
 
     async def get_rf_gain(self, receiver: int = 0) -> int:
