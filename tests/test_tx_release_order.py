@@ -92,16 +92,30 @@ class _Web:
         self.handler._publish_session_liveness(live=True)  # noqa: SLF001
 
     async def receive(self, name: str, **params: Any) -> None:
+        await self._read(name, params)
+        await self._clock.elapse(0)
+
+    async def receive_burst(self, *names: str) -> None:
+        """Frames that already wait in the socket: the reader takes them in a row."""
+        for name in names:
+            await self._read(name, {})
+        await self._clock.elapse(0)
+
+    async def _read(self, name: str, params: dict[str, Any]) -> None:
         frame = {"type": "cmd", "id": name, "name": name, "params": params}
         await self.handler._handle_text(  # noqa: SLF001
             json.dumps(frame),
             commands=self._commands,
             ingress_reply_failed=lambda: None,
         )
-        await self._clock.elapse(0)
 
-    def start_worker(self) -> asyncio.Task[None]:
+    def stop_worker(self) -> None:
         self._commands.put_nowait(None)
+
+    def start_worker(self, *, stop: bool = True) -> asyncio.Task[None]:
+        """Run the worker; ``stop`` ends it after what was received so far."""
+        if stop:
+            self.stop_worker()
         return asyncio.create_task(
             self.handler._run_commands(self._commands)  # noqa: SLF001
         )
@@ -230,6 +244,25 @@ async def test_a_press_expires_from_its_receipt(desk: SimpleNamespace) -> None:
     await desk.clock.elapse(30)
     await web.dispatch()
     assert _ON not in desk.operations()
+
+
+@pytest.mark.parametrize("route", ["web", "cat"])
+async def test_a_press_and_its_release_that_arrive_together_leave_nothing_keyed(
+    desk: SimpleNamespace, route: str
+) -> None:
+    # Both were sent during a network cut and come out of the buffer at once.
+    if route == "cat":
+        await desk.cat().send("T 1\nT 0\n")
+    else:
+        web = desk.web("web-a")
+        worker = web.start_worker(stop=False)
+        await desk.clock.elapse(0)
+        await web.receive_burst("ptt_on", "ptt_off")
+        web.stop_worker()
+        await worker
+    await desk.clock.elapse(10)
+    assert desk.holder() is None
+    assert desk.operations() in ([], [_ON, _OFF])
 
 
 async def test_forced_release_revokes_received_cw_text(desk: SimpleNamespace) -> None:
