@@ -130,6 +130,12 @@ _PTT_OFF_END = bytes.fromhex("1c0000fd")
 # unkey with margin, then lapses on its own so the return is observed.
 _AUDIO_CUT_S = 3.0
 
+# Row 4 needs more post-silence frames than every downstream buffer can
+# hold combined: the 64-packet subscriber queue (audio/bus.py
+# _DEFAULT_QUEUE_SIZE) plus the jitter buffer hard cap of depth * 4 = 20
+# (audio/lan_stream.py JitterBuffer, default depth 5).
+_POST_SILENCE_FRAMES = 85
+
 
 # The time limit of row 5c: long enough for the 1 s release verdict to fall
 # well inside its first half.
@@ -485,6 +491,11 @@ async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
         await _wait_released(stack.composition)
         print(f"[{cell_id}] released first on return; session held, no re-key")
         client = await _reconnect_lane(stack, lane, client)
+        recheck = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert recheck and not any(recheck), (
+            f"{cell_id}: PTT writes before the new press: {recheck}"
+        )
+        assert not sim.ptt_on, f"{cell_id}: still keyed before the new press"
         await _key_lane(f"{cell_id}-again", client)
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
         await _unkey_lane(f"{cell_id}-again", client)
@@ -575,6 +586,11 @@ async def test_lan_long_cut_still_keyed_is_released_after_return(
         record_property("g7250_long_cut", line)
         warnings.warn(line, UserWarning)
         client = await _reconnect_lane(stack, lane, client)
+        recheck = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert recheck and not any(recheck), (
+            f"{cell_id}: PTT writes before the new press: {recheck}"
+        )
+        assert not sim.ptt_on, f"{cell_id}: still keyed before the new press"
         await _key_lane(f"{cell_id}-again", client)
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
         await _unkey_lane(f"{cell_id}-again", client)
@@ -636,6 +652,11 @@ async def test_lan_cut_first_off_lost_is_resent_until_receive(
         await _wait_released(stack.composition)
         print(f"[{cell_id}] lost OFF resent ({plan.offs_seen} seen), no re-key")
         client = await _reconnect_lane(stack, lane, client)
+        recheck = [on for _at, on in sim.ptt_set_writes[writes:]]
+        assert recheck and not any(recheck), (
+            f"{cell_id}: PTT writes before the new press: {recheck}"
+        )
+        assert not sim.ptt_on, f"{cell_id}: still keyed before the new press"
         await _key_lane(f"{cell_id}-again", client)
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
         await _unkey_lane(f"{cell_id}-again", client)
@@ -769,6 +790,7 @@ async def test_lan_audio_only_cut_keeps_unkey_fast(lane: str, tmp_path: Path) ->
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
         writes = len(sim.ptt_set_writes)
 
+        silence_started = time.monotonic()
         sim.audio_port_silence(at=0.0, for_seconds=_AUDIO_CUT_S)
         # The outage counts only once it is observable: no RX frame for
         # a full quiet window. An OFF sent before this point could beat
@@ -793,15 +815,30 @@ async def test_lan_audio_only_cut_keeps_unkey_fast(lane: str, tmp_path: Path) ->
         await _unkey_lane(cell_id, client)
         await _wait_ptt(sim, False, 1.0)
         off_latency = time.monotonic() - started
-        # The return counts only on a frame produced after the silence
-        # ended: the counter moves only for packets actually sent
-        # (nothing is sent while the port is silent), so anything past
-        # the floor is post-outage, and the drain proves it reached the
-        # client instead of sitting queued from before the cut.
+        offs = [(at, on) for at, on in sim.ptt_set_writes[writes:] if not on]
+        assert offs, f"{cell_id}: no OFF reached the wire around the audio cut"
+        assert offs[0][0] < silence_started + _AUDIO_CUT_S, (
+            f"{cell_id}: the OFF missed the outage "
+            f"(off at +{offs[0][0] - silence_started:.2f}s, "
+            f"silence ends +{_AUDIO_CUT_S:.1f}s)"
+        )
+        # The return counts only on frames produced after the silence:
+        # the packet's own send_seq cannot prove that (the simulator
+        # exposes only the cumulative audio_rx_frames_sent while its
+        # sequences keep stepping through the silence), so the floor is
+        # taken after the silence is over with the queue drained empty,
+        # and both counters must move past it by more than every
+        # downstream buffer can hold (see _POST_SILENCE_FRAMES).
+        await await_until(
+            lambda: time.monotonic() >= silence_started + _AUDIO_CUT_S,
+            timeout=10.0,
+            description="the audio silence to end",
+        )
         before = _drain()
         sent_floor = sim.audio_rx_frames_sent
         await await_until(
-            lambda: sim.audio_rx_frames_sent > sent_floor and _drain() > before,
+            lambda: sim.audio_rx_frames_sent > sent_floor + _POST_SILENCE_FRAMES
+            and _drain() > before + _POST_SILENCE_FRAMES,
             timeout=10.0,
             description="RX audio produced after the silence ended",
         )
@@ -1160,7 +1197,8 @@ async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) ->
     The time limit of that key keeps running until receive is read back and
     sends OFF at its original deadline (MOR-7023). The first OFF on the
     wire must land no later than that deadline plus
-    ``_KEPT_KEY_DEADLINE_TOL_S``.
+    ``_KEPT_KEY_DEADLINE_TOL_S`` and no earlier than that deadline minus
+    the same tolerance.
     """
     cell_id = "g7250-lan-kept-tot"
     stack = await _stand_up_g7250_lan_stack(
@@ -1202,6 +1240,12 @@ async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) ->
             f"(off at +{offs[0][0] - keyed_at:.2f}s, "
             f"deadline +{_KEPT_KEY_TOT_S:.1f}s "
             f"+{_KEPT_KEY_DEADLINE_TOL_S:.1f}s)"
+        )
+        assert offs[0][0] >= deadline - _KEPT_KEY_DEADLINE_TOL_S, (
+            f"{cell_id}: the OFF predates the kept key's deadline "
+            f"(off at +{offs[0][0] - keyed_at:.2f}s, "
+            f"deadline +{_KEPT_KEY_TOT_S:.1f}s "
+            f"-{_KEPT_KEY_DEADLINE_TOL_S:.1f}s)"
         )
     finally:
         with contextlib.suppress(Exception):
@@ -1268,6 +1312,12 @@ async def test_serial_vanish_while_keyed_releases_first_on_return(
         await _wait_released(stack.composition)
         print(f"[{cell_id}] released first on return; no re-key")
         client = await _reconnect_lane(stack, lane, client)
+        recheck = _serial_ptt_writes(fake, mark)
+        assert recheck, f"{cell_id}: no PTT write before the new press"
+        assert all(write == b"\x00" for write in recheck), (
+            f"{cell_id}: PTT writes before the new press: {recheck}"
+        )
+        assert not fake.ptt, f"{cell_id}: still keyed before the new press"
         await _key_lane(f"{cell_id}-again", client)
         await _wait_serial_ptt(fake, True, _KEY_DEADLINE_S)
         await _unkey_lane(f"{cell_id}-again", client)
