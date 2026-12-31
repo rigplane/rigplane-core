@@ -2054,7 +2054,9 @@ class _IcomSerialRadioBase(CoreRadio):
             positions.follow(
                 getattr(self._serial_audio_driver, "rx_stream_generation", None)
             )
-            span = positions.take(len(pcm_frame) // (2 * channels))
+            # The driver delivers whole frames. Their size follows the device's
+            # channels, which can be fewer than the codec's.
+            span = positions.take(sample_rate * frame_ms // 1000)
             payload = pcm_frame
             if transcoder is not None:
                 try:

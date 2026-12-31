@@ -194,6 +194,59 @@ async def test_lan_opus_positions_come_from_the_toc(clock: VirtualClock) -> None
     assert spans[2].generation < spans[3].generation
 
 
+@pytest.mark.parametrize(
+    ("frames", "lost", "known"),
+    [
+        ((20, 20, 20, 20), 20, True),
+        ((10, 10, 10, 10), 10, True),
+        ((20, 40, 20, 40), 20, False),
+    ],
+)
+@virtual_clock
+async def test_lan_opus_loss_is_known_only_for_a_constant_length(
+    clock: VirtualClock, frames: tuple[int, ...], lost: int, known: bool
+) -> None:
+    packet = {10: b"\xf0\xff\xfe", 20: b"\xf8\xff\xfe", 40: b"\xf9\xff\xfe\xff\xfe"}
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.OPUS_1CH)
+    await fake.stream.start_rx(fake.record)
+    try:
+        for index, ms in enumerate(frames):
+            fake.send_payload(index, packet[ms])
+            await clock.elapse(ms / 1000)
+        await clock.elapse(lost / 1000)
+        fake.send_payload(len(frames) + 1, packet[lost])
+        await clock.elapse(0.3)
+    finally:
+        await fake.stream.stop_rx()
+    first, *_, last = [_span(p) for _, p in fake.output if not p.concealed]
+    assert (last.generation == first.generation) is known
+    assert last.start == ((sum(frames) + lost) * 48 if known else 0)
+
+
+@virtual_clock
+async def test_lan_loss_at_a_layout_change_starts_a_new_generation(
+    clock: VirtualClock,
+) -> None:
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(
+        fake.transport, rx_codec=AudioCodec.PCM_1CH_16BIT, rx_sample_rate=48_000
+    )
+    await fake.stream.start_rx(fake.record)
+    try:
+        for index in range(40):
+            await clock.elapse(index // 2 / 50 - clock.now)
+            sizes = (1364, 556) if index < 20 else (1200, 720)
+            if index != 20:
+                fake.send_unflagged(index, sizes[index % 2])
+        await clock.elapse(0.5)
+    finally:
+        await fake.stream.stop_rx()
+    spans = {media_index(p): _span(p) for _, p in fake.output if not p.concealed}
+    assert spans[19].generation < spans[21].generation == spans[39].generation
+    assert (spans[21].start, spans[22].start, spans[39].start) == (0, 360, 9 * 960)
+
+
 @pytest.mark.parametrize("lost", [{50}, {51}, {50, 51}, {51, 60, 71, 83, 95}])
 @virtual_clock
 async def test_lan_loss_in_unflagged_blocks_keeps_the_positions(
@@ -274,8 +327,8 @@ async def test_usb_capture_counts_frames_until_the_stream_is_replaced(
     source: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     radio, driver, emit = await source(monkeypatch)
-    channels = 2 if radio.audio_codec == AudioCodec.PCM_2CH_16BIT else 1
-    frame = b"\x01\x02" * 960 * channels
+    # 20 ms of mono, also where the codec says stereo: a mono device clamps it.
+    frame = b"\x01\x02" * 960
     driver.rx_stream_generation = 1
     packets: list[AudioPacket] = []
     await radio.connect()

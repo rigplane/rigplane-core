@@ -69,7 +69,7 @@ class AudioPacket:
         received_at: Monotonic LAN arrival time when tracked by playout.
         concealed: Packet synthesized for a missed deadline.
         span: Position on the source's timeline; ``None`` when the source has
-            no known format to count samples in.
+            no known format to count samples in, or no playout to see losses.
     """
 
     ident: int
@@ -688,19 +688,15 @@ class _RxPlayoutBuffer:
 
     def _learn_repetition(self, seq: int, duration: float) -> None:
         """Without a flag: take whole blocks whose sizes came twice in a row."""
-        if self._fragment_pattern and self._guess_duration(seq) != duration:
-            self._fragment_pattern = ()
         if seq != self._run_next:
             self._run.clear()
         self._run.append(duration)
-        self._run_next = seq + 1
         run = list(self._run)
-        for count in range(1, len(run) // 2 + 1):
+        # Opus packets are not fragments: only a constant length is a layout.
+        for count in range(1, (len(run) // 2 if self._frame_bytes else 1) + 1):
             blocks = sum(run[-count:]) / _RX_BLOCK
-            if (
-                run[-count:] == run[-2 * count : -count]
-                and abs(blocks - round(blocks)) < 1e-6
-            ):
+            whole = abs(blocks - round(blocks)) < 1e-6 or not self._frame_bytes
+            if whole and run[-count:] == run[-2 * count : -count]:
                 self._fragment_pattern = tuple(run[-count:])
                 self._fragment_phase = seq + 1
                 return
@@ -937,10 +933,17 @@ class _RxPlayoutBuffer:
             self._last_duration = duration
             self._last_ident = datagram.packet.ident
             self._opus_plc = datagram.opus_plc
+            if self._fragment_pattern and self._guess_duration(seq) != duration:
+                # The layout changed. If datagrams before this one were lost,
+                # the length they were given was the old layout's.
+                self._gap_unknown |= seq != self._run_next
+                if self._block_start is None:
+                    self._fragment_pattern = ()
             if self._frame_bytes:
                 self._learn_fragments(seq, datagram.packet.ident, duration)
             if self._block_start is None:
                 self._learn_repetition(seq, duration)
+            self._run_next = seq + 1
             self._silence_elapsed = 0.0
             if not expired:
                 self._resuming = False

@@ -26,7 +26,7 @@ class MediaSpan:
             generations have no known distance; the larger number is newer.
         start: Index of the first sample per channel, at the stream's rate.
         samples: Samples per channel. A concealed packet may cover fewer than
-            its payload holds; a received one never does.
+            its payload holds.
     """
 
     generation: int

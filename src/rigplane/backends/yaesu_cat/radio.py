@@ -1424,7 +1424,8 @@ class YaesuCatRadio:
                 ident=SYNTHETIC_RX_IDENT,
                 send_seq=self._audio_seq,
                 data=pcm_frame,
-                span=positions.take(len(pcm_frame) // 2),  # mono PCM16
+                # The driver delivers whole 20 ms frames.
+                span=positions.take(self._audio_sample_rate * 20 // 1000),
             )
             self._audio_seq = (self._audio_seq + 1) & 0xFFFF
             callback(packet)
