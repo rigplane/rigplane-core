@@ -1419,13 +1419,14 @@ class YaesuCatRadio:
         positions = MediaClock()
 
         def _on_pcm_frame(pcm_frame: bytes) -> None:
-            positions.follow(getattr(self._audio_driver, "rx_stream_generation", None))
             packet = AudioPacket(
                 ident=SYNTHETIC_RX_IDENT,
                 send_seq=self._audio_seq,
                 data=pcm_frame,
-                # The driver delivers whole 20 ms frames.
-                span=positions.take(self._audio_sample_rate * 20 // 1000),
+                span=positions.take_frame(
+                    getattr(self._audio_driver, "rx_capture", None),
+                    self._audio_sample_rate,
+                ),
             )
             self._audio_seq = (self._audio_seq + 1) & 0xFFFF
             callback(packet)

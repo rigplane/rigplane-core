@@ -2051,12 +2051,9 @@ class _IcomSerialRadioBase(CoreRadio):
             if self._serial_rx_delivery is not _deliver_rx_frame:
                 return
             # Before the encoder: a frame it refuses leaves a gap.
-            positions.follow(
-                getattr(self._serial_audio_driver, "rx_stream_generation", None)
+            span = positions.take_frame(
+                getattr(self._serial_audio_driver, "rx_capture", None), sample_rate
             )
-            # The driver delivers whole frames. Their size follows the device's
-            # channels, which can be fewer than the codec's.
-            span = positions.take(sample_rate * frame_ms // 1000)
             payload = pcm_frame
             if transcoder is not None:
                 try:

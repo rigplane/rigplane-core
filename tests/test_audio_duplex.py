@@ -33,6 +33,7 @@ from rigplane.audio.backend import (
     PortAudioBackend,
     RxStreamHealth,
 )
+from rigplane.audio.media_clock import CaptureStream
 from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError, UsbAudioDriver
 from rigplane.audio_bridge import AudioBridge
 from rigplane.testing.timing import await_until
@@ -936,6 +937,25 @@ class TestUsbDriverExclusiveHandoff:
         # TX frames ride the duplex stream's TX queue.
         await driver._push_tx_pcm(b"\x05\x06")
         assert backend.duplex_streams[0].written_frames == [b"\x05\x06"]
+
+    @pytest.mark.asyncio()
+    async def test_each_frame_comes_with_the_capture_that_delivered_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MOR-6858: the duplex stream takes the TX caller's frame length."""
+        driver, backend = _exclusive_driver(monkeypatch)
+        captures: list[CaptureStream | None] = []
+        await driver.start_rx(lambda _frame: captures.append(driver.rx_capture))
+        backend.rx_streams[0].inject_frame(b"\x01\x02")
+        await driver.start_tx(frame_ms=40)
+        backend.duplex_streams[0].inject_frame(b"\x03\x04")
+        await driver.stop_tx()
+        backend.rx_streams[-1].inject_frame(b"\x05\x06")
+        await driver.stop_rx()
+
+        assert [c.frame_ms for c in captures if c] == [20, 40, 20]
+        generations = [c.generation for c in captures if c]
+        assert generations == sorted(set(generations))
 
     @pytest.mark.asyncio()
     async def test_start_rx_joins_the_running_duplex_stream(

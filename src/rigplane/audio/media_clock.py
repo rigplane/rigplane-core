@@ -10,7 +10,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass
 
-__all__ = ["MediaClock", "MediaSpan"]
+__all__ = ["CaptureStream", "MediaClock", "MediaSpan"]
 
 # One counter for the process: a stream rebuilt after a radio reconnect never
 # reuses a generation, whoever creates its clock.
@@ -34,13 +34,21 @@ class MediaSpan:
     samples: int
 
 
+@dataclass(frozen=True, slots=True)
+class CaptureStream:
+    """The open device stream behind a USB capture, as its driver reports it."""
+
+    generation: int
+    frame_ms: int
+
+
 class MediaClock:
     """Assigns positions to the audio one source emits."""
 
     def __init__(self) -> None:
         self._generation = next(_generations)
         self._next = 0
-        self._stream: object = None
+        self._stream: CaptureStream | None = None
 
     def take(self, samples: int) -> MediaSpan:
         """Position of the next ``samples`` emitted samples."""
@@ -57,11 +65,16 @@ class MediaClock:
         self._generation = next(_generations)
         self._next = 0
 
-    def follow(self, stream: object) -> None:
-        """Restart when the capture stream behind this source was replaced.
+    def take_frame(self, stream: CaptureStream | None, sample_rate: int) -> MediaSpan:
+        """Position of one frame of a USB capture.
 
-        How long the device was closed is not known.
+        The driver delivers whole frames, so the duration counts: the device can
+        have fewer channels, or another rate, than the radio labels the audio
+        with. A replaced stream restarts the clock, since nobody knows how long
+        the device was closed.
         """
         if self._stream is not None and stream != self._stream:
             self.restart()
         self._stream = stream
+        frame_ms = 20 if stream is None else stream.frame_ms
+        return self.take(sample_rate * frame_ms // 1000)

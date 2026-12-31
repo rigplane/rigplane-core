@@ -15,7 +15,7 @@ from test_lan_rx_playout import LanAudioFake, media_index
 from test_yaesu_audio import _make_traced_radio
 
 from rigplane.audio import AudioPacket, AudioStream
-from rigplane.audio.media_clock import MediaClock, MediaSpan
+from rigplane.audio.media_clock import CaptureStream, MediaClock, MediaSpan
 from rigplane.audio_bus import AudioBus
 from rigplane.core.types import AudioCodec
 from rigplane.testing.timing import VirtualClock, virtual_clock
@@ -82,10 +82,15 @@ def test_two_clocks_never_share_a_generation() -> None:
 def test_clock_restarts_only_when_the_capture_stream_changes() -> None:
     clock = MediaClock()
     spans = []
-    for stream in (4, 4, 5, 5):
-        clock.follow(stream)
-        spans.append(clock.take(10))
-    assert [span.start for span in spans] == [0, 10, 0, 10]
+    for generation, frame_ms in ((4, 20), (4, 20), (5, 40), (5, 40)):
+        stream = CaptureStream(generation, frame_ms)
+        spans.append(clock.take_frame(stream, 48_000))
+    assert [(span.start, span.samples) for span in spans] == [
+        (0, 960),
+        (960, 960),
+        (0, 1920),
+        (1920, 1920),
+    ]
     assert spans[1].generation < spans[2].generation
 
 
@@ -329,14 +334,15 @@ async def test_usb_capture_counts_frames_until_the_stream_is_replaced(
     radio, driver, emit = await source(monkeypatch)
     # 20 ms of mono, also where the codec says stereo: a mono device clamps it.
     frame = b"\x01\x02" * 960
-    driver.rx_stream_generation = 1
+    driver.rx_capture = CaptureStream(1, 20)
     packets: list[AudioPacket] = []
     await radio.connect()
     await radio.start_rx(packets.append)
     try:
         emit(frame)
         emit(frame)
-        driver.rx_stream_generation = 2  # e.g. the duplex handoff around TX
+        # E.g. the duplex handoff around TX, which brings its own frame length.
+        driver.rx_capture = CaptureStream(2, 40)
         emit(frame)
     finally:
         await radio.stop_rx()
@@ -345,7 +351,7 @@ async def test_usb_capture_counts_frames_until_the_stream_is_replaced(
     assert [(span.start, span.samples) for span in spans] == [
         (0, 960),
         (960, 960),
-        (0, 960),
+        (0, 1920),
     ]
     assert spans[0].generation == spans[1].generation < spans[2].generation
 

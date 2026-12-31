@@ -52,6 +52,7 @@ from ._usb_raw_linux import RawLinux
 from ._usb_raw_macos import RawMacos
 from ._usb_reader_failure import reader_overrun
 from .loop_handoff import CoalescedLoopHandoff
+from .media_clock import CaptureStream
 from ._usb_raw_windows import RawWindows
 from ._usb_snapshot import Flow, UsbSnapshot
 
@@ -1973,6 +1974,7 @@ class UsbAudioDriver:
         # live here for the handoff to keep frames flowing.
         self._rx_callback: Callable[[bytes], None] | None = None
         self._rx_generation = 0
+        self._rx_capture: CaptureStream | None = None
         # MOR-2792: readable silent-now flag owned by ``_silence_watchdog``.
         self._rx_silent = False
         self._usb_audio_contract = UsbAudioContract()
@@ -1988,9 +1990,9 @@ class UsbAudioDriver:
         return self._rx_silent
 
     @property
-    def rx_stream_generation(self) -> int:
-        """Changes when the capture stream behind the RX callback is replaced."""
-        return self._rx_generation
+    def rx_capture(self) -> CaptureStream | None:
+        """The stream that delivers the RX callback's current frame."""
+        return self._rx_capture
 
     @property
     def rx_running(self) -> bool:
@@ -3027,6 +3029,7 @@ class UsbAudioDriver:
     def _stream_rx_callback(self, frame_ms: int) -> Callable[[bytes], None]:
         self._rx_generation += 1
         generation = self._rx_generation
+        self._rx_capture = CaptureStream(generation, frame_ms)
         loop = asyncio.get_running_loop()
         watchdog = self._silence_watchdog(self._deliver_rx, frame_ms)
 
