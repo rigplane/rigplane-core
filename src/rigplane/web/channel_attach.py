@@ -267,7 +267,7 @@ def decode_sent_mark(payload: bytes) -> int:
         raise ValueError(
             f"invalid send mark: {len(payload)} bytes, want {_SENT_MARK_FORMAT.size}"
         )
-    (sent_ms,) = _SENT_MARK_FORMAT.unpack_from(payload)
+    sent_ms: int = _SENT_MARK_FORMAT.unpack_from(payload)[0]
     return sent_ms
 
 

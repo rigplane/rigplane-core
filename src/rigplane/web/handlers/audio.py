@@ -4067,7 +4067,8 @@ class AudioHandler:
                     # control channel (MOR-6858). Skip fresh audio instead.
                     if budget is not None and not budget.admits_media(len(frame)):
                         skipped += 1
-                        self._broadcaster.count_send_skip(queue)
+                        if self._broadcaster is not None:
+                            self._broadcaster.count_send_skip(queue)
                         if skipped == 1 or skipped % 500 == 0:
                             logger.warning(
                                 "audio: slow link, skipped frame #%d instead of "

@@ -884,7 +884,7 @@ class _PendingControlCommand:
     refused: bool = False
 
 
-class _StaleCommandRefused(ControllerError):
+class _StaleCommandRefused(ControllerError):  # type: ignore[misc, unused-ignore]
     """The command crossed a break of the link; logged when it arrived."""
 
 
