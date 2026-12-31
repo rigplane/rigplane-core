@@ -175,12 +175,71 @@ def test_a_newer_generation_starts_anew_and_the_older_one_is_over() -> None:
     assert played.timeline.late_samples >= FRAME
 
 
+def test_a_path_later_by_less_than_a_frame_is_followed_too() -> None:
+    # 19 of 20 ms of every frame come too late: 1 ms of sound per frame is no sound.
+    late = 0.3 + 0.02 - 0.001
+    arrivals = [(at + late * (at > 20), index) for at, index in _on_time(3000)]
+    played = _replay(arrivals, 60)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(33) == 0
+
+
+def test_a_slower_path_that_also_loses_most_frames_is_followed() -> None:
+    arrivals = [
+        (at + 0.45 * (at > 20), index)
+        for at, index in _on_time(3000)
+        if at < 20 or index % 3 == 0
+    ]
+    played = _replay(arrivals, 60)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(35) < 0.7 * 25_000
+
+
+def test_a_device_that_stood_still_goes_on_with_the_present_sound() -> None:
+    timeline = MediaTimeline(np, RATE, 1)
+    queue = _on_time(1000)
+    heard: list[tuple[float, int]] = []
+    for block in range(1000):
+        now = block * 0.02
+        while queue and queue[0][0] <= now:
+            at, index = queue.pop(0)
+            pcm = _sound(index * FRAME, FRAME).reshape(-1, 1)
+            timeline.write(at, MediaSpan(1, index * FRAME, FRAME), pcm)
+        if 8 <= now < 13:
+            continue
+        out = timeline.read(now, FRAME)
+        if out is not None and out[0, 0]:
+            heard.append((now, round(now * 1000) - int(out[0, 0]) + 1))
+    before = [delay for at, delay in heard if at < 8]
+    after = [delay for at, delay in heard if at >= 13]
+    assert len(after) > 330
+    assert max(after) <= max(before) + 1
+    assert timeline.anchors == 1
+
+
+def test_a_change_of_the_block_size_does_not_steer_the_clock() -> None:
+    timeline = MediaTimeline(np, RATE, 1)
+    queue = _on_time(2000)
+    now, ratios = 0.0, []
+    while now < 39:
+        while queue and queue[0][0] <= now:
+            at, index = queue.pop(0)
+            pcm = np.ones((FRAME, 1), np.int16)
+            timeline.write(at, MediaSpan(1, index * FRAME, FRAME), pcm)
+        size = FRAME // 4 if now < 20 else FRAME // 2
+        timeline.read(now, size)
+        now += size / RATE
+        ratios.append(abs(timeline.ratio - 1))
+    assert max(ratios) < 20e-6
+
+
 def test_waiting_audio_stays_bounded_while_the_device_does_not_ask() -> None:
     timeline = MediaTimeline(np, RATE, 1)
     for at, index in _on_time(5000):
-        timeline.write(
-            at, MediaSpan(1, index * FRAME, FRAME), np.ones((FRAME, 1), np.int16)
-        )
+        for _repeat in range(2):
+            timeline.write(
+                at, MediaSpan(1, index * FRAME, FRAME), np.ones((FRAME, 1), np.int16)
+            )
     assert len(timeline._waiting) <= 16
 
 
@@ -219,6 +278,7 @@ def test_the_output_stream_plays_stereo_by_position(
     async def run() -> None:
         await stream.start()
         assert not play().any()
+        heard: list[int] = []
         for index in range(100):
             clock[0] += 0.02
             if index != 60:
@@ -231,13 +291,21 @@ def test_the_output_stream_plays_stereo_by_position(
             block = play()
             if index > 20:
                 assert (block[:, 1] == -block[:, 0]).all()
+                heard.append(block[0, 0])
+        # Frame after frame, with one hole at the lost one.
+        assert heard.count(0) == 1
+        place = heard.index(0)
+        assert np.diff(heard[:place]).tolist() == [20] * (place - 1)
+        assert heard[place + 1] == heard[place - 1] + 40
         health = stream.write_health
+        assert health.callback_consumed_audio_ms > 1500
         assert health.callback_silence_audio_ms == 20.0
         assert (health.callback_underrun_events, health.refill_events) == (1, 0)
         assert health.fill_target_ms == 300.0
         with pytest.raises(RuntimeError, match="write_media"):
             await stream.write(b"\x00\x00\x00\x00")
-        await stream.discard_queued()
+        assert await stream.discard_queued() >= 14
+        assert stream.write_health.discarded_audio_ms >= 280
         assert not play().any()
         await stream.stop()
 
