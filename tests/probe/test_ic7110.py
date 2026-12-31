@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -382,7 +383,7 @@ def test_declared_probe_closing_line(
         == report.snapshot.after
         == {"get_freq": replies[3].hex(), "get_mode": replies[4].hex()}
     )
-    assert [item.hex for item in report.file.unsolicited] == [scope.hex()]
+    assert [item.hex for item in report.unsolicited] == [scope.hex()]
 
 
 def test_ordinary_probe_closing_line(
@@ -413,6 +414,8 @@ def test_ordinary_probe_closing_line(
         return stream, Writer(stream)
 
     monkeypatch.setattr(_probe, "open_serial_port", fixed_opener)
+    # The replies are faked, so the pause between reads only costs time here.
+    monkeypatch.setattr(_probe, "execute", partial(_probe.execute, gap_s=0.0))
     monkeypatch.setattr(
         sys,
         "argv",
