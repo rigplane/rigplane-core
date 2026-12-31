@@ -6,7 +6,8 @@ exactly as long as the gap, and a late one is dropped. So a lost, repeated or
 reordered packet never moves the audio after it.
 
 The cursor starts ``TARGET_S`` behind the newest audio and leaves the clock only
-when the audio itself moved for good; see :meth:`MediaTimeline.write`.
+when the audio itself moved for good, or the device stood still; see
+:meth:`MediaTimeline.write`.
 
 Not thread-safe: the owning stream calls it under its own lock, and gives the
 time of each call, so the rules can be tested without waiting.
@@ -25,7 +26,7 @@ __all__ = ["TARGET_S", "MediaTimeline"]
 #: Delay between the arrival of audio and its playback.
 TARGET_S = 0.300
 #: Audio further ahead of the cursor than this is not stored.
-_AHEAD_S = 0.600
+_AHEAD_S = 1.500
 _RING_S = 2
 #: The path counts as slower for good when nine tenths of the audio of this long
 #: came too late. No queue on the way holds as much, so what an outage left behind
@@ -38,15 +39,16 @@ _LEAST_LATE_S = 2.0
 _OUTAGE_S = 1.0
 #: A device that asked for nothing this long stood still (sleep, a stalled driver).
 #: The sound went on meanwhile, so the cursor moves on by the same time.
-_STANDSTILL_S = 0.300
-#: A shorter pause can be a device that asks in bunches. It stood still if even the
-#: earliest request of a whole window comes later than in the window before.
-_PAUSE_WINDOW_S = 1.0
-_PAUSE_MIN_S = 0.040
+_STANDSTILL_S = 0.5
+#: Whatever left more delay than needed (a shorter pause of the device, a path that
+#: became faster): when even the latest packet of a whole window comes this much
+#: earlier than the target asks, the cursor moves up to the target.
+_SPARE_WINDOW_S = 2.0
+_SPARE_S = 0.100
 #: Clock correction: the best lead of each window against the one before.
 _DRIFT_WINDOW_S = 5.0
 _DRIFT_WINDOW_MIN_AUDIO_S = 3.0
-_DRIFT_MAX = 200e-6
+_DRIFT_MAX = 600e-6
 _DRIFT_SLOPE_GAIN = 0.3
 _DRIFT_GAIN_PER_S = 2.5e-3
 #: A larger jump of the lead is a change of the path, not of a clock.
@@ -101,7 +103,7 @@ class MediaTimeline:
         self._anchored_at = now
         self._arrivals: deque[tuple[float, int, bool]] = deque()
         self._late_leads: deque[tuple[float, float]] = deque()
-        self._watch_device_anew()
+        self._watch_spare_anew(now)
         self._window_at: float | None = None
         self._window_lead = 0.0
         self._window_samples = 0
@@ -110,12 +112,9 @@ class MediaTimeline:
         self._bias = 0.0
         self.ratio = 1.0
 
-    def _watch_device_anew(self) -> None:
-        self._device_at: float | None = None
-        self._device_frames = 0
-        self._lag_window_at = 0.0
-        self._lag_s = math.inf
-        self._lag_before_s: float | None = None
+    def _watch_spare_anew(self, now: float) -> None:
+        self._spare_window_at = now
+        self._least_lead_s = math.inf
 
     @property
     def buffered(self) -> int:
@@ -131,7 +130,9 @@ class MediaTimeline:
 
         The cursor is set again in three cases only: a newer generation, a path
         that has become slower for good, and audio too far ahead once there is
-        nothing left to play. It never returns to audio already played.
+        nothing left to play. It moves up after a standstill of the device and
+        when more delay is left than needed. It never returns to audio already
+        played.
         """
         if self._generation is None or span.generation > self._generation:
             self._start_over()
@@ -152,8 +153,7 @@ class MediaTimeline:
         self._pass_standstill(now)
         end = span.start + len(pcm)
         lead = end - self._cursor
-        # A device that is late has not moved the cursor yet: no reason to refuse.
-        if lead - max(0.0, now - self._due()) * self._rate > self._ahead:
+        if lead > self._ahead:
             if self._filled.any():
                 self.early_samples += len(pcm)
                 return
@@ -161,6 +161,7 @@ class MediaTimeline:
             self._anchor(now)
         elif lead < len(pcm):  # some of it is late already
             self._note_arrival(now, len(pcm), late=True)
+            self._watch_spare_anew(now)
             self._late_leads.append((now, lead))
             while now - self._late_leads[0][0] > _LEAST_LATE_S:
                 self._late_leads.popleft()
@@ -173,9 +174,9 @@ class MediaTimeline:
             self._note_arrival(now, len(pcm), late=False)
             # The cursor moves in blocks; between them the clock moves on.
             played_s = now - self._read_at
-            self._watch_clock(
-                now, (end - self._read_from) / self._rate - played_s, len(pcm)
-            )
+            lead_s = (end - self._read_from) / self._rate - played_s
+            self._watch_clock(now, lead_s, len(pcm))
+            self._drop_spare_delay(now, lead_s)
         self._store(span.start, pcm)
 
     def _store(self, start: int, pcm: Any) -> None:
@@ -198,43 +199,32 @@ class MediaTimeline:
         self.anchors += 1
         self._watch_path_anew(now)
 
-    def _due(self) -> float:
-        """When the device should ask for the next block."""
-        assert self._cursor is not None
-        return self._read_at + (self._cursor - self._read_from) / self._rate
-
     def _pass_standstill(self, now: float) -> None:
-        paused = now - self._due()
-        if paused < (0.0 if self._stands_still else _STANDSTILL_S):
+        assert self._cursor is not None
+        due = self._read_at + (self._cursor - self._read_from) / self._rate
+        if now - due < (0.0 if self._stands_still else _STANDSTILL_S):
             return
         self._stands_still = True
-        self._skip(paused * self._rate)
-        assert self._cursor is not None
+        self._skip((now - due) * self._rate)
         self._read_at, self._read_from = now, self._cursor
-        self._watch_device_anew()
+        self._watch_spare_anew(now)
 
     def _skip(self, samples: float) -> None:
         assert self._cursor is not None
         start = math.floor(self._cursor)
         self._cursor += samples
+        self._read_from += samples
         passed = min(math.floor(self._cursor) - start, self._size)
         self._filled[self._np.arange(start, start + passed) % self._size] = False
 
-    def _make_up_for_a_pause(self, now: float, frames: int) -> None:
-        if self._device_at is None:
-            self._device_at = self._lag_window_at = now
-        lag_s = now - self._device_at - self._device_frames / self._rate
-        self._device_frames += frames
-        self._lag_s = min(self._lag_s, lag_s)
-        if now - self._lag_window_at < _PAUSE_WINDOW_S:
+    def _drop_spare_delay(self, now: float, lead_s: float) -> None:
+        self._least_lead_s = min(self._least_lead_s, lead_s)
+        if now - self._spare_window_at < _SPARE_WINDOW_S:
             return
-        before_s, self._lag_before_s = self._lag_before_s, self._lag_s
-        self._lag_window_at, self._lag_s = now, math.inf
-        if before_s is None or self._lag_before_s - before_s < _PAUSE_MIN_S:
-            return
-        # Never closer to the newest audio than a fresh start would be.
-        paused = (self._lag_before_s - before_s) * self._rate
-        self._skip(max(0.0, min(paused, self.buffered - self._target)))
+        spare_s = self._least_lead_s - TARGET_S
+        self._watch_spare_anew(now)
+        if spare_s > _SPARE_S:
+            self._skip(spare_s * self._rate)
 
     def _note_arrival(self, now: float, samples: int, *, late: bool) -> None:
         if self._arrivals and now - self._arrivals[-1][0] > _OUTAGE_S:
@@ -295,7 +285,6 @@ class MediaTimeline:
                 self._store(start, pcm)
         self._pass_standstill(now)
         self._stands_still = False
-        self._make_up_for_a_pause(now, frames)
         cursor = self._cursor
         assert cursor is not None
         self._read_at, self._read_from = now, cursor

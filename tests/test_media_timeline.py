@@ -159,12 +159,12 @@ def test_sound_far_ahead_is_taken_once_nothing_is_left_to_play() -> None:
     assert played.silence_ms(11.5) == 0
 
 
-@pytest.mark.parametrize("ppm", [150.0, -150.0])
+@pytest.mark.parametrize("ppm", [150.0, -150.0, 500.0, -500.0])
 def test_a_device_clock_that_drifts_keeps_the_delay_without_breaks(ppm: float) -> None:
     played = _replay(_on_time(15_000), 299, ppm=ppm)
     assert played.silence_ms() == 0
     low, high = played.delay_ms()
-    assert high - low <= 12
+    assert high - low <= abs(ppm) * 0.08
 
 
 def test_a_newer_generation_starts_anew_and_the_older_one_is_over() -> None:
@@ -212,10 +212,12 @@ def test_old_sound_after_an_outage_does_not_count_as_a_slower_path() -> None:
     assert timeline.anchors == 1
 
 
-def _device(asks_at: Iterable[float]) -> list[tuple[float, int]]:
+def _device(
+    asks_at: Iterable[float], arrivals: list[tuple[float, int]] | None = None
+) -> list[tuple[float, int]]:
     """``(time, delay in ms)`` of every block with sound; -1 for a silent one."""
     timeline = MediaTimeline(np, RATE, 1)
-    queue = _on_time(1000)
+    queue = arrivals or _on_time(1000)
     heard: list[tuple[float, int]] = []
     for now in asks_at:
         while queue and queue[0][0] <= now:
@@ -230,29 +232,43 @@ def _device(asks_at: Iterable[float]) -> list[tuple[float, int]]:
     return heard
 
 
-@pytest.mark.parametrize("pause", [0.1, 0.26, 0.4, 0.52, 5.0])
-def test_a_device_that_stood_still_goes_on_with_the_present_sound(pause: float) -> None:
+def _asks_with_a_pause(pause: float) -> list[float]:
     asks = [block * 0.02 for block in range(400)]
-    asks += [asks[-1] + 0.02 + pause + block * 0.02 for block in range(300)]
-    heard = _device(asks)
-    before = {delay for at, delay in heard if at < 7.9}
-    # A short pause is told from late requests within two windows.
-    after = [delay for at, delay in heard if at > 8 + pause + 2.1]
+    return asks + [asks[-1] + 0.02 + pause + block * 0.02 for block in range(400)]
+
+
+@pytest.mark.parametrize("pause", [0.06, 0.13, 0.26, 0.48, 0.52, 5.0])
+def test_a_device_that_stood_still_goes_on_with_the_present_sound(pause: float) -> None:
+    heard = _device(_asks_with_a_pause(pause))
+    before = [delay for at, delay in heard if at < 7.9]
+    # Two windows after a short pause no more than 100 ms of it are left.
+    after = [delay for at, delay in heard if at > 8 + pause + 4.1]
     assert max(before) - min(before) <= 1
     assert len(after) > 180
-    assert max(after) <= max(before) + 21
+    assert max(after) <= max(before) + 101
     assert min(after) >= min(before) - 21
     # No sound that was on time is missing after the pause.
     assert all(delay > 0 for at, delay in heard if at > 8 + pause + 0.02)
 
 
-def test_a_device_that_asks_in_bunches_does_not_move_the_sound() -> None:
-    # Five blocks at once every 100 ms; the bunch of 8.0 s comes 150 ms late.
-    bunches = [max(0.1 * n, 8.15 * (n >= 80)) for n in range(180)]
-    heard = _device(at + n * 1e-4 for at in bunches for n in range(5))
-    delays = [delay for at, delay in heard[::5] if at < 7.95 or at > 8.18]
-    assert len(delays) > 160
-    assert max(delays) - min(delays) <= 1
+def test_a_pause_in_the_middle_of_an_outage_leaves_no_delay_behind() -> None:
+    arrivals = [item for item in _on_time(1000) if not 7.5 < item[0] < 10.5]
+    heard = _device(_asks_with_a_pause(0.26), arrivals)
+    before = max(delay for at, delay in heard if at < 7.4)
+    after = [delay for at, delay in heard if at > 15]
+    assert 0 < min(after) and max(after) <= before + 21
+
+
+def test_a_device_that_changes_its_rhythm_does_not_move_the_sound() -> None:
+    # Five blocks at once every 100 ms, one bunch 150 ms late, then single blocks.
+    bunches = [max(0.1 * n, 8.15 * (n >= 80)) for n in range(120)]
+    asks = [at + n * 1e-4 for at in bunches for n in range(5)]
+    asks += [12.0 + n * 0.02 for n in range(300)]
+    heard = _device(asks)
+    at_bunches = [d for at, d in heard if at < 12 and abs(at * 10 % 1) < 1e-4]
+    at_bunches += [d for at, d in heard if at >= 12]
+    assert len(at_bunches) > 350
+    assert max(at_bunches) - min(at_bunches) <= 1
 
 
 def test_a_change_of_the_block_size_does_not_steer_the_clock() -> None:
