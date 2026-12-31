@@ -446,6 +446,8 @@ class _RxPlayoutBuffer:
         # slots pass without audio, also those dropped to shorten the delay, and
         # runs ahead while inserted silence is given back.
         self._covered = 0.0
+        # The part of ``_lag`` that is delay moved to the clock, not silence.
+        self._moved = 0.0
         self._sample_width = _PCM_SAMPLE_WIDTH.get(codec)
         self._silence_byte = (
             b"\xff"
@@ -581,8 +583,7 @@ class _RxPlayoutBuffer:
         if ms <= 0:
             return
         self.delay -= ms / 1000
-        self._splice(ms / 1000)
-        self._lag += ms / 1000
+        self._move_to_clock(ms / 1000)
         self._peaks = deque((at, peak - ms) for at, peak in self._peaks)
 
     def _track_cadence(self, now: float, arrival: float) -> None:
@@ -647,8 +648,7 @@ class _RxPlayoutBuffer:
             self.delay - _RX_MIN_DELAY, max(0.0, self._source_time() - self._media_at)
         )
         self.delay -= reclassified
-        self._splice(reclassified)
-        self._lag += reclassified
+        self._move_to_clock(reclassified)
         self._peaks.clear()
         self._last_excursion = float("-inf")
         self._decay_at = now
@@ -749,7 +749,6 @@ class _RxPlayoutBuffer:
             self._next_seq = seq
             self._restart_media(now)
             self._silence_elapsed = 0.0
-            self._lag = 0.0
             self._cadence_samples.clear()
             self._cadence_low = None
             self._waiting = None
@@ -809,7 +808,6 @@ class _RxPlayoutBuffer:
                 # the delay the link needed before the gap. The burst's peaks
                 # were measured on the clock this restart replaces (MOR-6520).
                 self._restart_media(arrival)
-                self._lag = 0.0
                 self._cadence_samples.clear()
                 self._cadence_low = None
                 self._missed.clear()
@@ -971,14 +969,29 @@ class _RxPlayoutBuffer:
         self._covered = max(self._covered, starts_at) + samples / self._sample_rate
         return replace(packet, span=self._positions.take(samples))
 
-    def _splice(self, seconds: float) -> None:
-        """Move the clock where no media passes: only its reading changes."""
-        self._media_at += seconds
-        self._covered += seconds
+    def _move_to_clock(self, delay: float) -> None:
+        """Count part of the delay as lag; no media passes, no deadline moves."""
+        self._media_at += delay
+        self._lag += delay
+        self._covered += delay
+        self._moved += delay
+
+    def _repay(self, lag: float) -> None:
+        """Take lag back from the clock.
+
+        Lag from inserted silence already has positions, so the media dropped or
+        lost next is not a gap. Lag moved from the delay never had any.
+        """
+        moved = max(0.0, lag - max(0.0, self._lag - self._moved))
+        self._media_at -= lag
+        self._lag -= lag
+        self._covered -= moved
+        self._moved -= moved
 
     def _restart_media(self, at: float) -> None:
         """Re-anchor after a pause of unknown length."""
         self._media_at = self._covered = at
+        self._lag = self._moved = 0.0
         self._positions.restart()
 
     def _shrink(self, now: float, datagram: _RxDatagram, next_seq: int) -> bool:
@@ -1001,8 +1014,7 @@ class _RxPlayoutBuffer:
         if successor is None or budget + _CLOCK_EPSILON < min(duration, reduction):
             return False
         if reduction < duration:
-            self._splice(-repayable_lag)
-            self._lag -= repayable_lag
+            self._repay(repayable_lag)
             self.delay = needed
             return False
         if self._frame_bytes:
@@ -1014,8 +1026,7 @@ class _RxPlayoutBuffer:
                 return False
         self._crossfade_successor(datagram.packet.data, next_seq)
         repaid = min(duration, repayable_lag)
-        self._splice(-repaid)
-        self._lag -= repaid
+        self._repay(repaid)
         self.delay -= duration - repaid
         self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
         return True

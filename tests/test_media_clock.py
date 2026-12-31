@@ -41,6 +41,12 @@ def _content_offsets(output: list[tuple[float, AudioPacket]]) -> list[int]:
     return offsets
 
 
+def _lateness(output: list[tuple[float, AudioPacket]]) -> list[float]:
+    """Seconds each packet was emitted after its position, from the first one."""
+    late = [now - _span(packet).start / 48_000 for now, packet in output]
+    return [value - late[0] for value in late]
+
+
 def _assert_ordered(output: list[tuple[float, AudioPacket]]) -> None:
     """Later packets never go back or reuse a position."""
     for (_, before), (_, after) in zip(output, output[1:]):
@@ -112,17 +118,27 @@ async def test_lan_loss_does_not_move_the_audio_after_it(
     fake = await _play(clock, 8, loss=loss)
     assert len({_span(packet).generation for _, packet in fake.output}) == 1
     assert set(_content_offsets(fake.output)) == {0}
+    assert _lateness(fake.output)[-1] == pytest.approx(0, abs=0.001)
 
 
 @virtual_clock
 async def test_lan_delay_that_grows_and_shrinks_leaves_no_offset(
     clock: VirtualClock,
 ) -> None:
-    """Playout drops audio to shorten a grown delay; that is a gap too."""
-    fake = await _play(clock, 100, holds=((2, 0.25), (45, 0.25)))
+    """Playout drops audio to shorten a grown delay; that is a gap too.
+
+    Only silence it inserted while it waited for a late datagram, and repaid by
+    dropping audio later, moves the content, by less than one datagram here.
+    """
+    fake = await _play(clock, 135, holds=((2, 0.25), (45, 0.25), (88, 0.25)))
     received = [media_index(p) for _, p in fake.output if not p.concealed]
-    assert len(received) < 100 * 150  # it did shorten the delay
-    assert set(_content_offsets(fake.output)) == {0}
+    assert len(received) < 135 * 150  # it did shorten the delay
+    late = _lateness(fake.output)
+    assert max(late) > 0.1
+    assert late[-1] == pytest.approx(0, abs=0.001)
+    offsets = _content_offsets(fake.output)
+    assert min(offsets) == 0
+    assert max(offsets) <= 341
 
 
 @virtual_clock
