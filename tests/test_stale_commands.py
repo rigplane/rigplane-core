@@ -291,6 +291,27 @@ async def test_a_mark_judges_the_next_text_and_never_reaches_the_handler() -> No
         await server_pc.close()
 
 
+async def test_a_mark_in_one_burst_with_the_attach_frame_counts() -> None:
+    """The first command of a client can come in before its attach frame is read."""
+    listeners: dict[str, Any] = {}
+    channel = SimpleNamespace(
+        label="control", readyState="open", on=listeners.__setitem__
+    )
+    conn = WebRtcDataChannelConnection(
+        channel,  # type: ignore[arg-type]
+        SimpleNamespace(connectionState="connected"),  # type: ignore[arg-type]
+        peer_link=SimpleNamespace(judge=lambda _sent_ms: _STALE),  # type: ignore[arg-type]
+    )
+    for message in ("attach", encode_sent_mark(7), "one", "two"):
+        listeners["message"](message)
+    got = [(await conn.recv(), conn.arrival) for _ in range(3)]
+    assert got == [
+        ((WS_OP_TEXT, b"attach"), None),
+        ((WS_OP_TEXT, b"one"), _STALE),
+        ((WS_OP_TEXT, b"two"), None),
+    ]
+
+
 # ── control channel ──────────────────────────────────────────────────────
 
 
