@@ -205,7 +205,8 @@ export type { MemoryChannelTag };
 
 type TuningState = Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'>
   & Partial<Pick<ServerState,
-    'active' | 'lastCommandedSource' | 'lastRecalledGroup' | 'lastRecalledChannel'>>;
+    'active' | 'lastCommandedSource' | 'lastRecalledGroup' | 'lastRecalledChannel'
+    | 'providerGeneration'>>;
 
 export interface TuningSourceView {
   source: 'vfo' | 'memory';
@@ -244,7 +245,11 @@ export function tuningSourceView(state: TuningState | null): TuningSourceView | 
     source: state.lastCommandedSource,
     selectedBy: 'rigplane',
     channel,
-    name: knownMemoryName(channelNumber(state.lastRecalledGroup), channel),
+    // Scoped to the publishing radio: a previous radio's cached names never
+    // answer this radio's recall of the same group and channel.
+    name: knownMemoryName(
+      channelNumber(state.lastRecalledGroup), channel, state.providerGeneration ?? null,
+    ),
   };
 }
 

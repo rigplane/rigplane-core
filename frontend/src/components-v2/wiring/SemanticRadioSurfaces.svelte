@@ -887,8 +887,10 @@
     };
   });
   // MOR-5861: the memory tag names a recalled channel from the list it came from.
+  // The generation scopes the names to the publishing radio, so a later radio
+  // recalling the same group and channel never reads this radio's labels.
   $effect(() => {
-    if (!readonlyDisplay) publishMemoryNames(memoryBook.entries);
+    if (!readonlyDisplay) publishMemoryNames(memoryBook.entries, runtime.state?.providerGeneration ?? null);
   });
   /** The radio's observed memory channel; the group is unreported, never guessed. */
   let memoryRx = $derived.by(() => {

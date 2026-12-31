@@ -194,7 +194,35 @@ vi.mock('$lib/runtime/tx-controller/managed-app-host', async (importOriginal) =>
   };
 });
 
+vi.mock('$lib/transport/ws-client', () => ({ sendCommand: vi.fn() }));
+vi.mock('$lib/runtime/commands/radio-intents', async () => {
+  const { sendCommand } = await import('$lib/transport/ws-client');
+  return {
+    dispatchRadioIntent: ({ name, params }: { name: string; params: Record<string, unknown> }) => {
+      sendCommand(name, params);
+      return { id: `test-${name}`, name, params, originalEpoch: h.session.epoch, status: 'pending' };
+    },
+    currentControlSessionEpoch: () => h.session.epoch,
+  };
+});
+vi.mock('$lib/stores/radio.svelte', () => ({
+  getRadioState: () => h.state,
+  getActiveReceiver: () => {
+    const state = h.state;
+    return state?.active === 'SUB' ? (state.sub ?? null) : (state.main ?? null);
+  },
+}));
+vi.mock('$lib/audio/audio-manager', () => ({
+  audioManager: {
+    setAudioConfig: vi.fn(),
+    startRx: vi.fn(),
+    stopRx: vi.fn(),
+    setRxVolume: vi.fn(),
+    rxEnabled: false,
+  },
+}));
 vi.mock('$lib/stores/capabilities.svelte', () => ({
+  capabilitiesMatchGeneration: vi.fn(() => true),
   hasTx: vi.fn(() => true),
   hasDualReceiver: vi.fn(() => true),
   hasAudio: vi.fn(() => false),
@@ -206,7 +234,7 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
   hasCapability: vi.fn(() => false),
   vfoLabel: vi.fn((slot: 'A' | 'B') => (slot === 'A' ? 'MAIN' : 'SUB')),
   receiverLabel: vi.fn((id: 'MAIN' | 'SUB') => id),
-  getCapabilities: vi.fn(() => ({ freqRanges: [], modes: [], filters: [] })),
+  getCapabilities: vi.fn(() => h.caps),
   setCapabilities: vi.fn(),
   getAgcModes: vi.fn(() => [0, 1, 2, 3]),
   getAgcLabels: vi.fn(() => ({ 0: 'OFF', 1: 'FAST', 2: 'MID', 3: 'SLOW' })),
@@ -226,6 +254,7 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
   getControlRange: vi.fn(() => ({ min: 0, max: 255 })),
 }));
 
+import { sendCommand } from '$lib/transport/ws-client';
 import LcdLayout from '../LcdLayout.svelte';
 import SemanticRadioSurfaces from '../../wiring/SemanticRadioSurfaces.svelte';
 import { hasCapability } from '$lib/stores/capabilities.svelte';
@@ -297,6 +326,7 @@ function render(variant: LcdVariant = 'cockpit', context?: Map<unknown, unknown>
 
 beforeEach(() => {
   txHarness = new ManagedAppTxHarness();
+  vi.mocked(sendCommand).mockClear();
   mounted = [];
   h.state = liveState();
   h.caps = capsFor('2/main_sub');
@@ -490,6 +520,8 @@ describe('TX authority: the LCD consumes one App-root managed controller', () =>
     (target.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement).click();
     flushSync();
   };
+  const setFreqCalls = () => vi.mocked(sendCommand).mock.calls.filter(([name]) => name === 'set_freq');
+  const setVfoCalls = () => vi.mocked(sendCommand).mock.calls.filter(([name]) => name === 'set_vfo');
 
   it.each([
     ['cockpit', 'lcd-cockpit'],
@@ -524,6 +556,25 @@ describe('TX authority: the LCD consumes one App-root managed controller', () =>
     expect(entry?.disabled).toBe(false);
     const selectSub = column.querySelector<HTMLButtonElement>('[data-vfo-receiver="SUB"] [data-vfo-select]');
     expect(selectSub?.disabled).toBe(false);
+
+    // MUTATION KILLED: a frequency submit that sends nothing — the enabled
+    // input above would still pass. The typed value tunes the ACTIVE
+    // receiver (MAIN here), through the shipped `set_freq` vocabulary.
+    entry!.value = '14.260';
+    entry!.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    const set = column.querySelector<HTMLButtonElement>('[data-testid="band-entry-set"]')!;
+    expect(set.disabled).toBe(false);
+    set.click();
+    flushSync();
+    expect(setFreqCalls()).toEqual([['set_freq', { freq: 14_260_000, receiver: 0 }]]);
+
+    // MUTATION KILLED: a SUB select that targets MAIN (or sends nothing) —
+    // the enabled button above would still pass. The shipped intent names
+    // the SUB receiver explicitly.
+    selectSub!.click();
+    flushSync();
+    expect(setVfoCalls()).toEqual([['set_vfo', { vfo: 'SUB' }]]);
 
     click('rx-tx-key');
     txHarness.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on' });
