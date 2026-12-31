@@ -212,6 +212,9 @@ def mock_radio() -> MagicMock:
     radio.connected = True
     radio.radio_ready = True
     radio.control_connected = True
+    # On Python 3.11 a bare mock passes for every runtime protocol, and the
+    # WSJT-X prewarm then awaits this answer.
+    radio.confirm_main_selected = AsyncMock(return_value=None)
     return radio
 
 
