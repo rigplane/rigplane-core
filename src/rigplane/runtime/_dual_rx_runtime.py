@@ -487,37 +487,43 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         lost answer, so the own read is skipped only after two.
         """
 
-        async def send(
-            civ: bytes, key: str, *, timeout: float | None = None
-        ) -> CivFrame:
+        async def send(civ: bytes, key: str) -> CivFrame:
             # One key per command: a 25 00 caller must not join a 03.
-            return await self._send_civ_expect(
-                civ, key=key, dedupe=dedupe, label=key, timeout=timeout
-            )
+            return await self._send_civ_expect(civ, key=key, dedupe=dedupe, label=key)
 
         if not main_has_own_read(self._profile, control_transport_of(self)):
             return await send(plain_civ(), operation), False
-        fallback = self._selected_read_fallback
         silent = self._own_read_query(own_command)
-        timeouts = fallback.direct_timeouts(silent) if silent else 0
-        if (
-            silent is None
-            or timeouts < 2
-            or await self._ask_selected_receiver() != RECEIVER_MAIN
-        ):
+        if silent is None:
             try:
-                wait = None if silent is None else _MAYBE_SILENT_READ_TIMEOUT_S
-                return await send(own_civ(), own_command, timeout=wait), True
+                return await send(own_civ(), own_command), True
             except TimeoutError:
                 if self._never_answered_since_connect():
                     raise radio_not_ready(operation, self._profile.model)
-                silent = self._own_read_query(own_command)
-                if silent is None:
-                    raise
-                # Callers that shared one request count it once.
-                fallback.note_direct_timeouts(silent, timeouts + 1)
-                if await self._ask_selected_receiver() != RECEIVER_MAIN:
-                    raise
+                raise
+
+        fallback = self._selected_read_fallback
+        timeouts = fallback.direct_timeouts(silent)
+        if timeouts < 2 or await self._ask_selected_receiver() != RECEIVER_MAIN:
+            resp = await self._send_civ_raw(
+                own_civ(),
+                key=own_command,
+                dedupe=dedupe,
+                reply_timeout=min(_MAYBE_SILENT_READ_TIMEOUT_S, self._civ_get_timeout),
+            )
+            if resp is not None:
+                return resp, True
+            if self._never_answered_since_connect():
+                raise radio_not_ready(operation, self._profile.model)
+            # Callers that shared one request count it once.
+            fallback.note_direct_timeouts(silent, timeouts + 1)
+            if await self._ask_selected_receiver() != RECEIVER_MAIN:
+                raise TimeoutError(
+                    f"{operation}: {self._profile.model} did not answer for MAIN"
+                )
+        if self._own_read_query(own_command) is None:
+            # The own read was answered meanwhile: this firmware has it.
+            return await send(own_civ(), own_command), True
         return await send(plain_civ(), operation), False
 
     async def _get_frequency_main(
@@ -554,8 +560,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 raise CommandError("selected frequency readback selector mismatch")
         else:
             freq = parse_frequency_response(resp)
-        if update_cache and (
-            own or self._civ_runtime._operating_frequency_path(resp) is not None
+        # The own answer was cached when it arrived; a newer frame may have
+        # ended that value since.
+        if (
+            update_cache
+            and not own
+            and self._civ_runtime._operating_frequency_path(resp) is not None
         ):
             self._state_cache.update_freq(freq)
         return freq
@@ -837,7 +847,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 raise CommandError("selected mode readback selector mismatch")
         else:
             mode, filt = parse_mode_response(resp)
-        if update_cache:
+        if update_cache and not own:  # cached on arrival, as the frequency
             if filt is not None:
                 self._filter_width = filt
             self._state_cache.update_mode(mode.name, filt)
