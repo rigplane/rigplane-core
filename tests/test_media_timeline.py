@@ -217,7 +217,7 @@ def _device(
 ) -> list[tuple[float, int]]:
     """``(time, delay in ms)`` of every block with sound; -1 for a silent one."""
     timeline = MediaTimeline(np, RATE, 1)
-    queue = arrivals or _on_time(1000)
+    queue = arrivals or _on_time(1200)  # longer than every device here asks
     heard: list[tuple[float, int]] = []
     for now in asks_at:
         while queue and queue[0][0] <= now:
