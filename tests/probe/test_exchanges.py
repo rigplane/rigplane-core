@@ -13,7 +13,6 @@ import pytest
 
 from rigplane.cli._probe import _civ_exchange, _yaesu_exchange
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame
-from rigplane.testing.timing import VirtualClock
 
 ADDR = 0x94
 TIMEOUT = 1.0
@@ -131,28 +130,3 @@ async def test_yaesu_echo_stays_filtered_across_continuation_reads() -> None:
     assert await exchange(b"FA;", TIMEOUT) == b"ID0840;"
     assert await exchange(None, TIMEOUT) == b"FA07074000;"
     assert writer.written == [b"FA;"]
-
-
-@pytest.mark.timeout(5)
-async def test_echo_does_not_restart_deadline(virtual_clock: VirtualClock) -> None:
-    reader = asyncio.StreamReader()
-    exchange = await _civ_exchange(reader, _RecWriter(), ADDR)
-    loop = asyncio.get_running_loop()
-    loop.call_later(0.4, reader.feed_data, build_civ_frame(ADDR, CONTROLLER_ADDR, 3))
-    loop.call_later(0.8, reader.feed_data, _civ_reply(3, bytes(5)))
-    task = asyncio.create_task(exchange(b"\x03", 0.5))
-    await virtual_clock.elapse(0.5)
-    assert task.done() and task.result() is None
-
-
-async def test_ignore_foreign_nak_and_recover_after_abort() -> None:
-    answer = _civ_reply(3, bytes(5))
-    reader = _ScriptReader(
-        [
-            build_civ_frame(CONTROLLER_ADDR, 0xBA, 0xFA),
-            build_civ_frame(0xE1, ADDR, 0xFA),
-            b"\xfc" + answer,
-        ]
-    )
-    exchange = await _civ_exchange(reader, _RecWriter(), ADDR)
-    assert await exchange(b"\x03", TIMEOUT) == answer

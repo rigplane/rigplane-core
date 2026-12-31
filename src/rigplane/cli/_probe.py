@@ -30,11 +30,15 @@ import platformdirs
 from rigplane.backends.discovery import RadioDiscoveryResult, discover_serial_radios
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialFrameCodec
 from rigplane.cli._models import match_rig
-from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, command_carries_sub
+from rigplane.commands import (
+    CONTROLLER_ADDR,
+    build_civ_frame,
+    command_carries_sub,
+    parse_civ_frame,
+)
 from rigplane.core.serial_open import open_serial_port
 from rigplane.profiles.rig_loader import RigConfig, discover_rigs
 from rigplane.probe import render
-from rigplane.probe.classify import civ_reply_for_station
 from rigplane.probe.checks import ASK_TIMEOUT_S, ChecksRequest
 from rigplane.probe.journal import (
     journal_path,
@@ -304,7 +308,57 @@ async def _yaesu_exchange(reader: Any, writer: Any) -> Exchange:
     return _OwnedExchange(exchange, writer)
 
 
-async def _civ_exchange(reader: Any, writer: Any, radio_addr: int) -> Exchange:
+def _reply_from_station(reply: bytes, radio_addr: int) -> bool:
+    """Whether *reply* came from the probed radio, whatever it is addressed to.
+
+    Frames from the probed radio to any destination (including the
+    broadcast address ``0x00``) count: the runner keeps the ones that do
+    not answer the read as unsolicited. Unparseable bytes count too, so
+    the runner records them as malformed.
+    """
+    try:
+        frame = parse_civ_frame(reply)
+    except ValueError:
+        return True
+    return frame.from_addr == radio_addr
+
+
+async def _declared_reply(
+    reader: Any, sent: bytes | None, radio_addr: int, timeout: float
+) -> bytes | None:
+    """One reply for a declared-only profile, within a single deadline.
+
+    Every chunk runs through the serial codec, not only chunks holding
+    a collision byte, so a truncated frame followed by a valid reply
+    still gives the valid reply. A chunk with no recoverable frame and
+    no collision byte is the reply as it is, for the runner to record
+    as malformed. Our own echo and frames from another station are
+    skipped; the deadline still ends the wait.
+    """
+    codec = SerialFrameCodec()
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                raw: bytes = await reader.readuntil(b"\xfd")
+                recovered = codec.feed(raw)
+                if recovered:
+                    raw = recovered[-1]
+                elif b"\xfc" not in raw:
+                    return raw
+                else:
+                    continue
+                if raw == sent:
+                    continue  # USB echo of our own frame, not the answer
+                if not _reply_from_station(raw, radio_addr):
+                    continue  # another station on the shared CI-V bus
+                return raw
+    except asyncio.TimeoutError:
+        return None
+
+
+async def _civ_exchange(
+    reader: Any, writer: Any, radio_addr: int, *, declared_only: bool = False
+) -> Exchange:
     last_sent: bytes | None = None
 
     async def exchange(request: bytes | None, timeout: float) -> bytes | None:
@@ -320,24 +374,17 @@ async def _civ_exchange(reader: Any, writer: Any, radio_addr: int) -> Exchange:
             )
             writer.write(last_sent)
             await writer.drain()
+        if declared_only:
+            # IncompleteReadError (a disconnected stream, with .partial
+            # bytes kept) propagates: the runner records it as a transport
+            # failure.
+            return await _declared_reply(reader, last_sent, radio_addr, timeout)
         try:
-            # One deadline for the whole reply, including echoes or traffic
-            # from another station on the same CI-V bus.
-            async with asyncio.timeout(timeout):
-                while True:
-                    raw: bytes = await reader.readuntil(b"\xfd")
-                    # readuntil returns at most one terminated frame. Reuse
-                    # the serial codec to recover it after a CI-V collision.
-                    if b"\xfc" in raw:
-                        recovered = SerialFrameCodec(
-                            max_frame_len=max(4, len(raw))
-                        ).feed(raw)
-                        if not recovered:
-                            continue
-                        raw = recovered[-1]
-                    if raw == last_sent or not civ_reply_for_station(raw, radio_addr):
-                        continue
-                    return raw
+            while True:
+                raw: bytes = await asyncio.wait_for(reader.readuntil(b"\xfd"), timeout)
+                if raw == last_sent:
+                    continue  # USB echo of our own frame, not the answer
+                return raw
         except asyncio.TimeoutError:
             return None
         # IncompleteReadError (a disconnected stream, with .partial bytes
@@ -786,7 +833,7 @@ async def _execute_after_open(
     except OSError as exc:
         emit(f"Cannot save {saved_abs}: {exc.strerror or exc}")
         return report.exit_code or 1
-    emit(render.closing_line(str(actual)))
+    emit(render.closing_line(str(actual), declared_only=config.probe_declared_only))
     if is_tty and not yes and _stdout_is_terminal():
         opener = open_folder if open_folder is not None else open_result_folder
         emit(render.opening_folder_line(str(actual.parent)))
@@ -1025,7 +1072,9 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
                 return await _yaesu_exchange(reader, writer)
             addr = args.address if args.address is not None else config.civ_addr
             reader, writer = await open_serial_port(device, baudrate=baud)
-            return await _civ_exchange(reader, writer, addr)
+            return await _civ_exchange(
+                reader, writer, addr, declared_only=config.probe_declared_only
+            )
 
         return asyncio.run(
             execute(
@@ -1086,7 +1135,9 @@ async def _run_with_selection(
         reader, writer = await open_serial_port(
             selection.device, baudrate=selection.baud
         )
-        return await _civ_exchange(reader, writer, addr)
+        return await _civ_exchange(
+            reader, writer, addr, declared_only=config.probe_declared_only
+        )
 
     return await execute(
         config,

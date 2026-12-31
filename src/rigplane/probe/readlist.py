@@ -114,7 +114,7 @@ _MEMORY_CONTENTS_SUB = 0x00
 
 # Only these exact bodies are independently safe for a declared-only
 # CI-V profile. No parameters, borrowed commands or receiver selectors.
-_DECLARED_READS = frozenset((b"\x02", b"\x03", b"\x04", b"\x19\x00"))
+_DECLARED_READS = frozenset((b"\x03", b"\x04", b"\x19\x00"))
 
 #: Deliberately unknown requests for NAK-vs-silence classification.
 _UNKNOWN_BODIES = (

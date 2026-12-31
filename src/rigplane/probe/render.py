@@ -328,8 +328,13 @@ def pre_save_summary(
     )
 
 
-def closing_line(path: str) -> str:
+def closing_line(path: str, *, declared_only: bool = False) -> str:
     """The line printed after the file is saved; it names the full path."""
+    if declared_only:
+        return (
+            f"Saved to {path}. Keep the file on your own computer. "
+            "If you are asked to share it, send only a short summary, not the file."
+        )
     return (
         f"Saved to {path}. "
         "Nothing was uploaded. Send the file to the person who asked you for it."
