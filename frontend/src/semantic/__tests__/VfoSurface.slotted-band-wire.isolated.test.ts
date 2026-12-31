@@ -72,9 +72,14 @@ describe('slotted A/B tray tabs from the producer wire document (MOR-4711)', () 
   });
 
   /** Replay the producer envelope through the real client chain and mount. */
-  async function mountFromWire(): Promise<{ root: HTMLElement; viewModel: RadioViewModel }> {
+  async function mountFromWire(absolute = true): Promise<{ root: HTMLElement; viewModel: RadioViewModel }> {
     const entry = goldens['IC-705'];
-    const caps = validateCapabilities(structuredClone(entry.slottedAbBandsCapabilities!));
+    // Replay the historical slotted payload under an absolute provider.
+    // Current relative providers ignore legacy A/B aliases.
+    const caps = validateCapabilities({
+      ...structuredClone(entry.slottedAbBandsCapabilities!),
+      ...(absolute ? { vfoReadback: 'absolute' } : {}),
+    });
     fetchCapabilities.mockResolvedValue(caps);
     const { wsClient, store, capabilities } = await loadModules();
     expect(capabilities.setCapabilities(caps)).toBe(true);
@@ -106,7 +111,16 @@ describe('slotted A/B tray tabs from the producer wire document (MOR-4711)', () 
     return found as HTMLElement;
   }
 
-  it('the producer envelope yields the capture topology: two literal MAIN slots', async () => {
+  it('ignores the historical A/B binding with the original relative capabilities', async () => {
+    const { viewModel } = await mountFromWire(false);
+    expect(viewModel.vfos.map((vfo) => vfo.slot)).toEqual([
+      { kind: 'relative', role: 'selected' },
+      { kind: 'relative', role: 'unselected' },
+    ]);
+    expect(viewModel.vfos[0].frequencyHz).toBe(7_074_000);
+  });
+
+  it('absolute readback yields two literal MAIN slots', async () => {
     const { viewModel } = await mountFromWire();
     expect(viewModel.vfos.map((vfo) => vfo.label)).toEqual(['MAIN A', 'MAIN B']);
     expect(viewModel.vfos.map((vfo) => vfo.slot.kind)).toEqual(['slotted', 'slotted']);

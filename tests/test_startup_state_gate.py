@@ -3477,12 +3477,9 @@ async def test_application_connection_selection_follows_acquisition_before_liste
         events.append("bind")
         assert len(radio.wire.sent_frames) == (0 if read_only else 5)
         if not read_only:
-            assert (
-                server.command_state_store.snapshot()
-                .field(FieldPath.active_slot("0"))
-                .value
-                == "A"
-            )
+            fields = server.command_state_store.snapshot().as_dict()
+            assert str(FieldPath.active_slot("0")) not in fields
+            assert "receiver.0.active.freq_mode.freq_hz" in fields
         return _FakeAsyncServer()
 
     with (

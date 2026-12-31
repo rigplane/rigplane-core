@@ -452,6 +452,9 @@ def _level_for_power(value: Any, radio: Any) -> int:
     produced (any value ``> 1`` passed through raw) but by accident of
     bucketing on magnitude rather than by declared type.
     """
+    # The resolved byte keeps the profile-level (USB) meaning on every
+    # transport (MOR-6506): a per-transport wire byte is converted at the
+    # CI-V edge, in IcomRadio.set_rf_power.
     native, _ = resolve_power_level_target(
         value,
         power_native_unit=getattr(radio, "native_power_unit", "raw_255"),
@@ -2595,6 +2598,13 @@ class ControlHandler:
                 power_max_watts=power_max_watts,
                 power_min_watts=power_min_watts,
                 power_write_quantum=power_write_quantum,
+                publish_vfo_slot=not (
+                    isinstance(profile, RadioProfile)
+                    and profile.vfo_readback_for_transport(
+                        control_transport_of(self._radio)
+                    )
+                    == "selected_unselected"
+                ),
             )
         executor = None
         if descriptor is not None and descriptor.queue_policy == "coalesced":
@@ -2805,22 +2815,28 @@ class ControlHandler:
             # No await between this guard and executor-result delivery: another
             # selection may have run after the poller's transaction lock released.
             store = self._server.command_state_store
-            try:
-                field = store.snapshot().field(FieldPath.active_slot("0"))
-            except KeyError as exc:
-                raise CommandRejectedError(
-                    "VFO identity lost before readback delivery"
-                ) from exc
             if (
                 queue.capture_connection_generation() != vfo_generation
                 or store.provider_generation != params["provider_generation"]
-                or field.provider_generation != params["provider_generation"]
-                or field.freshness is not FreshnessState.FRESH
-                or field.value != params["expected_active_slot"]
             ):
                 raise CommandRejectedError(
                     "VFO identity changed before readback delivery"
                 )
+            if params["expected_active_slot"] != "selected":
+                try:
+                    field = store.snapshot().field(FieldPath.active_slot("0"))
+                except KeyError as exc:
+                    raise CommandRejectedError(
+                        "VFO identity lost before readback delivery"
+                    ) from exc
+                if (
+                    field.provider_generation != params["provider_generation"]
+                    or field.freshness is not FreshnessState.FRESH
+                    or field.value != params["expected_active_slot"]
+                ):
+                    raise CommandRejectedError(
+                        "VFO identity changed before readback delivery"
+                    )
             return CommandExecutionResult(
                 observations=() if observation is None else (observation,),
                 details=result,

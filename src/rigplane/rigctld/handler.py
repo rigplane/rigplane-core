@@ -53,6 +53,7 @@ from ..core.radio_protocol import (
     TransmitStateReadable,
 )
 from ..audio.route import apply_wsjtx_data_mod_input, profile_data_mode_count
+from ..core.radio_transport import control_transport_of
 from ..core.state_diagnostics import StateDiagnosticsRecorder, UNKNOWN_STATUS
 from ..core.state_pipeline_contracts import (
     CommandIntent,
@@ -2257,6 +2258,10 @@ class RigctldHandler:
         if main_state is not None:
             return RigctldResponse(values=[str(main_state.freq)])
         freq = await self._radio.get_freq()
+        # Relative CI-V readback already updates the canonical numeric path.
+        # A second "main" sample could outlive the next selection.
+        if self._relative_vfo_readback():
+            return RigctldResponse(values=[str(freq)])
         self._record_state_sample(
             path,
             freq,
@@ -2958,7 +2963,7 @@ class RigctldHandler:
         return None
 
     def _active_vfo_name(self) -> str:
-        """Return ``"VFOA"`` or ``"VFOB"`` reflecting current radio state.
+        """Return the current letter, or currVFO for a role-only receiver.
 
         Dual-RX: maps ``global.slow_state.active`` (``MAIN``/``SUB``) → VFOA/VFOB.
         1-Rx: maps ``radio_state.main.active_slot`` (``A``/``B``) → VFOA/VFOB.
@@ -2975,11 +2980,15 @@ class RigctldHandler:
             if state is None:
                 return "VFOA"
             return "VFOB" if state.active == "SUB" else "VFOA"
+        if self._relative_vfo_readback():
+            return "currVFO"
         projection = self._project_fields((self._active_slot_path(),))
         active_slot = projection.value(self._active_slot_path())
         if active_slot is not None:
             return "VFOB" if str(active_slot.value).upper() == "B" else "VFOA"
         state = self._radio_state(require_ready=False)
+        if state is not None and state.main.active_slot is None:
+            return "currVFO"
         if info is None or state is None:
             return "VFOA"
         return "VFOB" if state.main.active_slot == "B" else "VFOA"
@@ -3008,7 +3017,7 @@ class RigctldHandler:
             return None
         return "VFOB" if str(active_slot.value).upper() == "B" else "VFOA"
 
-    def _receiver_index_for(self, target: Literal["VFOA", "VFOB"]) -> int:
+    def _receiver_index_for(self, target: Literal["VFOA", "VFOB", "currVFO"]) -> int:
         """Map a resolved VFO target to a backend receiver index.
 
         Dual-RX profiles (``receiver_count >= 2``) honour the per-VFO
@@ -3048,7 +3057,9 @@ class RigctldHandler:
         except CommandError as exc:
             raise ValueError(str(exc)) from exc
 
-    def _resolve_target_vfo(self, vfo_arg: str | None) -> Literal["VFOA", "VFOB"]:
+    def _resolve_target_vfo(
+        self, vfo_arg: str | None
+    ) -> Literal["VFOA", "VFOB", "currVFO"]:
         """Map a Hamlib VFO arg to the canonical VFO name for routing.
 
         Used by handlers that need per-VFO routing (freq, mode, PTT) when
@@ -3075,7 +3086,7 @@ class RigctldHandler:
                 if active is None:
                     raise RigplaneTimeoutError("Waiting for active receiver readback")
                 return cast(Literal["VFOA", "VFOB"], active)
-            return cast(Literal["VFOA", "VFOB"], self._active_vfo_name())
+            return cast(Literal["VFOA", "VFOB", "currVFO"], self._active_vfo_name())
         if vfo_arg == "VFOA":
             return "VFOA"
         if vfo_arg == "VFOB":
@@ -3091,7 +3102,18 @@ class RigctldHandler:
             return
         raise ValueError(f"Unknown VFO arg: {vfo_arg!r}")
 
+    def _relative_vfo_readback(self) -> bool:
+        profile = getattr(self._radio, "profile", None)
+        return (
+            isinstance(profile, RadioProfile)
+            and profile.vfo_readback_for_transport(control_transport_of(self._radio))
+            == "selected_unselected"
+        )
+
     async def _cmd_get_vfo(self, cmd: RigctldCommand) -> RigctldResponse:
+        if self._relative_vfo_readback():
+            self._radio_state()
+            return RigctldResponse(values=["currVFO"])
         active_vfo = self._project_active_vfo_name()
         if active_vfo is None:
             if _LINK_GAP_READ_AFTER.get() is not None:
@@ -3127,6 +3149,7 @@ class RigctldHandler:
             params,
             source="rigctld",
             command_id=f"rigctld-set-vfo-{time.monotonic_ns()}",
+            publish_vfo_slot=not self._relative_vfo_readback(),
             session_id=self._session_id(),
         )
         if self._managed_tx_authority is None:
@@ -3385,6 +3408,9 @@ class RigctldHandler:
                 and main_state is not None
                 and not _is_external_rigctld_radio(self._radio)
             ):
+                # The mirror holds the public profile-level byte on every
+                # transport (MOR-6506: converted at the CI-V decode edge),
+                # so the same watts answer the same level on LAN and USB.
                 raw_power = state.power_level / 255.0
                 return RigctldResponse(values=[f"{raw_power:.6f}"])
             if (
@@ -3392,14 +3418,17 @@ class RigctldHandler:
                 and CAP_METERS not in self._radio.capabilities
             ):
                 return _err(HamlibError.ENIMPL)
+            # The live GET answers the public profile-level byte on every
+            # transport (MOR-6506: converted at the CI-V decode edge).
             raw = await self._radio.get_rf_power()
+            live_power = raw / 255.0
             self._record_state_sample(
                 self._level_path(level, receiver=receiver) or "",
-                raw,
+                live_power,
                 source="hamlib_response",
                 max_age=self._config.cache_ttl,
             )
-            return RigctldResponse(values=[f"{raw / 255.0:.6f}"])
+            return RigctldResponse(values=[f"{live_power:.6f}"])
 
         # SWR — meter call. ``get_swr`` already returns a calibrated
         # ratio (>= 1.0) per ``MetersCapable``; pass the float through
@@ -3540,10 +3569,11 @@ class RigctldHandler:
             except ValueError:
                 return _err(HamlibError.EINVAL)
         # RFPOWER resolves ONCE here, inside intent construction: the same
-        # shared call produces the wire byte (``power_native``) and the
+        # shared call produces the public byte (``power_native``) and the
         # admitted readback (``power_level``) the pending overlay expects,
         # so a whole-watt radio (MOR-4352) never answers a readback the
-        # write did not store.
+        # write did not store. A per-transport wire byte is converted at
+        # the CI-V edge (MOR-6506), never here.
         power_facts: dict[str, Any] = {}
         if level == "RFPOWER":
             profile = getattr(self._radio, "profile", None)
@@ -3593,11 +3623,11 @@ class RigctldHandler:
             # Hamlib publishes RFPOWER on the normalized 0.0-1.0 domain; an
             # out-of-range client value (``L RFPOWER 1.5``) answers EINVAL
             # here with no radio call instead of scaling to an off-band raw
-            # level (MOR-2480). The raw byte was resolved ONCE when the
+            # level (MOR-2480). The public byte was resolved ONCE when the
             # intent was built (``power_native``, MOR-4352) — the same
             # resolution the pending readback expectation came from; the
             # resolver below only serves an intent that reached this seat
-            # without one.
+            # without one. The CI-V edge converts it to the wire byte.
             if not 0.0 <= value <= 1.0:
                 return HamlibError.EINVAL
             native = power_native

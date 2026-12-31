@@ -64,11 +64,11 @@ from .notifier import (
     TciNotifier,
     announced_modulations,
     authority_keyed,
-    drive_percent,
     modulation_line,
     profile_cw_mode_target,
     project_state,
     radio_is_receive_only,
+    store_power_to_percent,
     supports_data_mode,
     tx_frequency,
     tx_role_tci,
@@ -1040,7 +1040,11 @@ class TciAdapterHandler:
             return await self._sender_current(self._read_drive("drive"))
         try:
             radio_profile = getattr(self._radio, "profile", None)
-            native, _normalized = resolve_power_level_target(
+            # The resolved byte keeps the profile-level meaning on every
+            # transport (MOR-6506): the CI-V edge converts it to the wire
+            # byte, so the reply below reports the admitted level the
+            # radio's own readback agrees with.
+            native, admitted = resolve_power_level_target(
                 pct / 100.0,
                 power_native_unit=getattr(self._radio, "native_power_unit", "raw_255"),
                 power_max_watts=getattr(radio_profile, "max_watts", None),
@@ -1059,7 +1063,7 @@ class TciAdapterHandler:
         except Exception:
             logger.debug("tci %s: set_rf_power failed", self._owner, exc_info=True)
             return await self._sender_current(self._read_drive("drive"))
-        actual = drive_percent(int(native), self._radio)
+        actual = store_power_to_percent(admitted)
         return self._reply(f"drive:0,{actual};")
 
     async def _write_key_speed(

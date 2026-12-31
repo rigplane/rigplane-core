@@ -28,7 +28,8 @@
      * panel's S-meter, or undefined when the radio has no power meter. The
      * row is structural per radio; the FRACTION is fed only to the
      * TX-target receiver's panel — every other mount gets the row unlit,
-     * never a zero-as-a-value.
+     * never a zero-as-a-value. MOR-6630: on a one-receiver radio that
+     * panel is always the TX target, unknown target or not.
      */
     readonly powerLowerScaleFor?: (receiver: ReceiverId) => LowerScaleDescriptor | undefined;
   }
@@ -49,12 +50,17 @@
     txTarget: TxTargetViewModel,
     rfState: MeterRfState,
     receiver: ReceiverId,
+    structuralReceivers = 2,
   ): LowerScaleDescriptor | undefined {
     // MOR-2509 owner rule: a radio-wide value is shown on the TX-target
     // panel only. A scale that is not this receiver's is not drawn at all —
     // an unlit row on the non-target panel would read as "measured, zero",
     // which the radio never reported; an unknown TX target draws it nowhere.
-    if (txTarget.status !== 'known' || txTarget.receiver !== receiver) return undefined;
+    // MOR-6630: with exactly ONE structural receiver transmit is always on
+    // it, so the scale stays through an unknown target; two keep the rule.
+    if (txTarget.status === 'known'
+      ? txTarget.receiver !== receiver
+      : structuralReceivers !== 1) return undefined;
     const field = meters?.power;
     if (!field?.availability.structural) return undefined;
     const presentation = projectTxMeterPresentation(field, rfState);
@@ -349,6 +355,7 @@
     if (model === null) return undefined;
     return buildPowerLowerScale(
       model.meters, model.txTarget, model.meters?.rfState ?? 'unknown', receiver,
+      new Set(model.vfos.map((record) => record.receiver)).size,
     );
   }
 
