@@ -219,9 +219,10 @@ describe.each(CASES)('$label (MOR-1441 leg 2, MOR-1488)', (
 
 // ── Notch-mode pending target (MOR-2236 remainder) ─────────────────────────
 //
-// The v3 notch choice group dispatches one command per choice ("auto" →
-// `set_auto_notch on`, "manual" → `set_manual_notch on`, "off" → BOTH off in
-// that order, MOR-1541). `getPendingNotchMode` folds the two in-flight
+// The v3 notch choice group dispatches BOTH strands per choice ("auto" →
+// `set_auto_notch on` + `set_manual_notch off`, "manual" → `set_auto_notch`
+// off + `set_manual_notch on`, "off" → BOTH off, all auto-first, MOR-2633;
+// MOR-1541 pins the OFF pair). `getPendingNotchMode` folds the two in-flight
 // boolean strands into the single requested choice the group shows pending —
 // over the SAME lifecycle decision table (`latestPendingParam`) the four
 // accessors above use, so confirmation, failure and supersession clear it by
@@ -264,6 +265,16 @@ describe('getPendingNotchMode (MOR-2236 remainder)', () => {
   it('reads the off PAIR (both strands off) as the off choice', () => {
     state.commands = [autoOff(), manualOff({ createdAt: 1 })];
     expect(getPendingNotchMode(0)).toBe('off');
+  });
+
+  it('reads the auto PAIR (auto on, manual off) as the auto choice (MOR-2633)', () => {
+    state.commands = [autoOn(), manualOff({ createdAt: 1 })];
+    expect(getPendingNotchMode(0)).toBe('auto');
+  });
+
+  it('reads the manual PAIR (auto off, manual on) as the manual choice (MOR-2633)', () => {
+    state.commands = [manualOn(), autoOff({ createdAt: 1 })];
+    expect(getPendingNotchMode(0)).toBe('manual');
   });
 
   it('a half-arrived off pair (one strand only) is not yet the off choice', () => {
