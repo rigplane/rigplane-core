@@ -31,6 +31,7 @@ Rows:
    ``test_civ_write_echo_lan.py`` ``echo-stays-keyed``; nothing covers
    it at this page-document level, so the row lives here);
    5b. after that, the same client's next OFF reaches the radio;
+   5c. if nobody presses anything, the key's time limit still sends OFF;
 6. USB serial: the device stops answering and then disappears while
    keyed, then returns — same assertions as row 1.
 
@@ -116,7 +117,14 @@ _PTT_OFF_END = bytes.fromhex("1c0000fd")
 _AUDIO_CUT_S = 3.0
 
 
-async def _stand_up_g7250_lan_stack(tmp_path: Path, *, loss: str) -> _Stack:
+# The time limit of row 5c: long enough for the 1 s release verdict to fall
+# well inside its first half.
+_KEPT_KEY_TOT_S = 8.0
+
+
+async def _stand_up_g7250_lan_stack(
+    tmp_path: Path, *, loss: str, tot_seconds: float = _LINK_FAULT_TOT_S
+) -> _Stack:
     """The production LAN stack over the G7250 wfview-mode simulator.
 
     Same shape as the matrix ``_stand_up_stack`` but for the G7250: the
@@ -124,7 +132,7 @@ async def _stand_up_g7250_lan_stack(tmp_path: Path, *, loss: str) -> _Stack:
     recorded wfview knobs, each commented with the fact it stands for.
     """
     config_path = tmp_path / "managed-tx.json"
-    ManagedTxTotConfigStore(config_path).set_timeout_seconds(_LINK_FAULT_TOT_S)
+    ManagedTxTotConfigStore(config_path).set_timeout_seconds(tot_seconds)
     profile = get_radio_profile("G7250")
     sim = MockIcomRadio(
         # 0xA0: over LAN only 0xA0 answers (rigs/g7250.toml, LIVE G7250
@@ -718,6 +726,45 @@ async def test_lan_second_off_reaches_a_radio_that_stayed_keyed(
 
         await _unkey_lane(f"{cell_id}-second", client)
         await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+@pytest.mark.realtime(reason="real UDP simulator, real time limit")
+async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) -> None:
+    """Row 5c: nobody presses anything after an echoed OFF left the radio keyed.
+
+    The time limit of that key keeps running until receive is read back and
+    sends OFF at its original deadline (MOR-7023).
+    """
+    cell_id = "g7250-lan-kept-tot"
+    stack = await _stand_up_g7250_lan_stack(
+        tmp_path, loss="hold", tot_seconds=_KEPT_KEY_TOT_S
+    )
+    sim, authority = stack.sim, stack.composition.authority
+    client = await _connect_lane(stack, "rigctld")
+    try:
+        await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)
+        await _key_lane(cell_id, client)
+        await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        keyed_at = time.monotonic()
+        sim.ignored_civ_commands.add((0x1C, 0x00))
+        try:
+            await _unkey_lane(cell_id, client)
+            await await_until(
+                lambda: time.monotonic() > keyed_at + _KEPT_KEY_TOT_S / 2,
+                timeout=_KEPT_KEY_TOT_S,
+                description="half of the time limit",
+            )
+        finally:
+            sim.ignored_civ_commands.discard((0x1C, 0x00))
+        record = (await authority.snapshot()).last_release
+        assert record is not None
+        assert record.verdict is ReleaseVerdict.STILL_TRANSMITTING, record
+        assert sim.ptt_on, f"{cell_id}: the radio left transmit before the limit"
+        await _wait_ptt(sim, False, _KEPT_KEY_TOT_S / 2 + _LEASE_BUDGET_S)
     finally:
         with contextlib.suppress(Exception):
             await client.close()
