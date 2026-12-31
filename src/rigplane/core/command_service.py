@@ -1075,7 +1075,6 @@ def resolve_power_level_target(
     power_max_watts: int | float | None = None,
     power_min_watts: int | float | None = None,
     power_write_quantum: PowerWriteQuantum | None = None,
-    power_scale: RfPowerScale | None = None,
 ) -> tuple[int, float]:
     """Resolve the native power integer and its exact normalized readback.
 
@@ -1091,13 +1090,9 @@ def resolve_power_level_target(
     :func:`_resolve_quantized_power_target`. A radio without the field,
     an invalid one, or a watts-native radio keeps today's behaviour.
 
-    On such a radio, ``power_scale`` carries the connection's real
-    transport storage map (MOR-6506,
-    ``[controls.rf_power].scale_by_transport`` resolved through
-    ``control_transport_of``): the smallest raw storing the wanted watt on
-    that link, with the admitted level in the shared watts currency every
-    link publishes in. ``None`` — every radio without the table — keeps
-    the USB storage map on every transport.
+    The value keeps the profile-level (USB) meaning on every transport: a
+    per-transport wire byte is converted at the CI-V edge, never here, so
+    this resolver takes no transport.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"level {value!r} must be an int or a normalized float")
@@ -1130,7 +1125,6 @@ def resolve_power_level_target(
             value,
             quantum,
             max_watts=power_max_watts,
-            power_scale=_valid_power_scale(power_scale),
         )
 
     if isinstance(value, float):
@@ -1175,31 +1169,20 @@ def _valid_write_quantum(
 def power_scale_for_radio(radio: Any) -> RfPowerScale | None:
     """The connection's RF power storage map, if the profile declares one.
 
-    The one shared resolution every power seat uses (MOR-6506): the
-    profile's ``[controls.rf_power].scale_by_transport`` entry for the
-    connection's real transport (``control_transport_of``). ``None`` —
-    no profile, no table entry, a hand-rolled double, or a backend that
-    declares no transport — keeps the profile-level (USB) storage map, so
-    every radio without the table behaves exactly as before.
+    The profile's ``[controls.rf_power].scale_by_transport`` entry for the
+    connection's real transport (``control_transport_of``), which the CI-V
+    edge converts through (MOR-6506). ``None`` — no profile, no table
+    entry, a hand-rolled double, a degenerate hand-built fact the loader
+    would refuse, or a backend that declares no transport — keeps the
+    profile-level (USB) map, so every radio without the table behaves
+    exactly as before on every transport.
     """
     profile = getattr(radio, "profile", None)
     resolve = getattr(profile, "power_scale_for_transport", None)
     if not callable(resolve):
         return None
     scale = resolve(control_transport_of(radio))
-    return scale if isinstance(scale, RfPowerScale) else None
-
-
-def _valid_power_scale(scale: RfPowerScale | None) -> RfPowerScale | None:
-    """The connection's transport storage map when it applies, else ``None``.
-
-    A hand-built fact with non-numeric ends, a non-positive span, or no
-    finite bound is ignored (today's behaviour), mirroring how the
-    resolver treats an invalid ``power_write_quantum``; the loader
-    guarantees shipped profiles declare ``0 <= min_watts < max_watts``
-    against ``[power].max_watts``.
-    """
-    if scale is None:
+    if not isinstance(scale, RfPowerScale):
         return None
     low, high = scale.min_watts, scale.max_watts
     if (
@@ -1220,7 +1203,6 @@ def _resolve_quantized_power_target(
     quantum: PowerWriteQuantum,
     *,
     max_watts: int | float,
-    power_scale: RfPowerScale | None = None,
 ) -> tuple[int, float]:
     """Resolve a power target through a radio's whole-watt storage model.
 
@@ -1239,12 +1221,9 @@ def _resolve_quantized_power_target(
     exact :class:`~fractions.Fraction` arithmetic — no float drift
     between the write byte and the readback expectation.
 
-    With ``power_scale`` (MOR-6506) the raw<->watts map is the
-    connection's real link map instead of the USB one: the wanted watt is
-    written as that link's smallest storing raw, and the admitted level is
-    what a read of the written raw publishes — the same shared watts
-    currency the read path decodes every reply into, so write and
-    readback of one watt agree exactly.
+    A per-transport wire byte is converted at the CI-V edge
+    (``IcomRadio.set_rf_power``), never here: the value resolved here
+    keeps the profile-level meaning on every transport.
     """
     max_w = _exact_power_fraction(max_watts)
     step = _exact_power_fraction(quantum.quantum_w)
@@ -1258,22 +1237,11 @@ def _resolve_quantized_power_target(
         target_step = round(Fraction(value) * max_w / step)
         target_step = max(lowest_step, min(highest_step, target_step))
         watts = target_step * step
-        if power_scale is None:
-            native = math.ceil(watts * 255 / max_w)
-        else:
-            native = power_scale.smallest_raw_for_watts(watts)
+        native = math.ceil(watts * 255 / max_w)
     else:
         native = value
-        if power_scale is None:
-            watts = math.floor(Fraction(value) * max_w / 255)
-        else:
-            watts = power_scale.stored_watts(value)
-    if power_scale is None:
-        admitted = math.floor(watts * 255 / max_w) / 255
-    else:
-        # What a read of the written raw publishes — never a second,
-        # parallel computation of the target watts.
-        admitted = power_scale.readback_level(native)
+        watts = math.floor(Fraction(value) * max_w / 255)
+    admitted = math.floor(watts * 255 / max_w) / 255
     return int(native), admitted
 
 
@@ -1518,7 +1486,6 @@ def command_intent_from_request(
     power_max_watts: int | float | None = None,
     power_min_watts: int | float | None = None,
     power_write_quantum: PowerWriteQuantum | None = None,
-    power_scale: RfPowerScale | None = None,
 ) -> CommandIntent:
     """Normalize a production command request into a backend-neutral intent."""
 
@@ -1593,7 +1560,6 @@ def command_intent_from_request(
             power_max_watts=power_max_watts,
             power_min_watts=power_min_watts,
             power_write_quantum=power_write_quantum,
-            power_scale=power_scale,
         )
     elif command_name == "set_split":
         normalized["split"] = bool(normalized.get("on", False))
@@ -1632,7 +1598,6 @@ def command_intent_from_request(
             power_max_watts=power_max_watts,
             power_min_watts=power_min_watts,
             power_write_quantum=power_write_quantum,
-            power_scale=power_scale,
         )
     elif command_name == "set_func":
         func = str(normalized["func"]).lower()
@@ -1985,7 +1950,6 @@ def _normalize_level_value(
     power_max_watts: int | float | None = None,
     power_min_watts: int | float | None = None,
     power_write_quantum: PowerWriteQuantum | None = None,
-    power_scale: RfPowerScale | None = None,
 ) -> None:
     level = str(params["level"]).upper()
     value = float(params["value"])
@@ -2004,18 +1968,18 @@ def _normalize_level_value(
         "ATT": "att",
     }
     if level == "RFPOWER":
-        # The one shared power encoder resolves the wire byte and the
+        # The one shared power encoder resolves the public byte and the
         # admitted readback together (MOR-4352): the pending expectation
         # records what the radio's own answer will be (a whole-watt radio
         # admits floor(W * 255 / max_w) / 255), never a second, unquantized
-        # rounding of the request.
+        # rounding of the request. The per-transport wire byte is converted
+        # at the CI-V edge, never here.
         native, admitted = resolve_power_level_target(
             value,
             power_native_unit=power_native_unit,
             power_max_watts=power_max_watts,
             power_min_watts=power_min_watts,
             power_write_quantum=power_write_quantum,
-            power_scale=power_scale,
         )
         params["power_level"] = admitted
         params["power_native"] = int(native)

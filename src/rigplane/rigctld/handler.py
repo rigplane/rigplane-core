@@ -35,7 +35,6 @@ from ..core.command_service import (
     CommandServiceResult,
     PendingOverlay,
     command_intent_from_request,
-    power_scale_for_radio,
     resolve_power_level_target,
 )
 from ..core.exceptions import (
@@ -3335,28 +3334,20 @@ class RigctldHandler:
                 and main_state is not None
                 and not _is_external_rigctld_radio(self._radio)
             ):
-                # MOR-6506: a 14 0A raw byte publishes through the
-                # connection's real transport map — same watts, same
-                # level on LAN and on USB.
-                power_scale = power_scale_for_radio(self._radio)
-                if power_scale is None:
-                    raw_power = state.power_level / 255.0
-                else:
-                    raw_power = power_scale.readback_level(state.power_level)
+                # The mirror holds the public profile-level byte on every
+                # transport (MOR-6506: converted at the CI-V decode edge),
+                # so the same watts answer the same level on LAN and USB.
+                raw_power = state.power_level / 255.0
                 return RigctldResponse(values=[f"{raw_power:.6f}"])
             if (
                 not _is_external_rigctld_radio(self._radio)
                 and CAP_METERS not in self._radio.capabilities
             ):
                 return _err(HamlibError.ENIMPL)
+            # The live GET answers the public profile-level byte on every
+            # transport (MOR-6506: converted at the CI-V decode edge).
             raw = await self._radio.get_rf_power()
-            # MOR-6506: as above — the live 14 0A GET publishes through
-            # the connection's real transport map.
-            power_scale = power_scale_for_radio(self._radio)
-            if power_scale is None:
-                live_power = raw / 255.0
-            else:
-                live_power = power_scale.readback_level(raw)
+            live_power = raw / 255.0
             self._record_state_sample(
                 self._level_path(level, receiver=receiver) or "",
                 live_power,
@@ -3504,10 +3495,11 @@ class RigctldHandler:
             except ValueError:
                 return _err(HamlibError.EINVAL)
         # RFPOWER resolves ONCE here, inside intent construction: the same
-        # shared call produces the wire byte (``power_native``) and the
+        # shared call produces the public byte (``power_native``) and the
         # admitted readback (``power_level``) the pending overlay expects,
         # so a whole-watt radio (MOR-4352) never answers a readback the
-        # write did not store.
+        # write did not store. A per-transport wire byte is converted at
+        # the CI-V edge (MOR-6506), never here.
         power_facts: dict[str, Any] = {}
         if level == "RFPOWER":
             profile = getattr(self._radio, "profile", None)
@@ -3518,9 +3510,6 @@ class RigctldHandler:
                 "power_max_watts": getattr(profile, "max_watts", None),
                 "power_min_watts": getattr(profile, "min_watts", None),
                 "power_write_quantum": getattr(profile, "power_write_quantum", None),
-                # MOR-6506: the admitted readback is admitted on the
-                # connection's real transport map.
-                "power_scale": power_scale_for_radio(self._radio),
             }
         await self._execute_write(
             command_intent_from_request(
@@ -3560,11 +3549,11 @@ class RigctldHandler:
             # Hamlib publishes RFPOWER on the normalized 0.0-1.0 domain; an
             # out-of-range client value (``L RFPOWER 1.5``) answers EINVAL
             # here with no radio call instead of scaling to an off-band raw
-            # level (MOR-2480). The raw byte was resolved ONCE when the
+            # level (MOR-2480). The public byte was resolved ONCE when the
             # intent was built (``power_native``, MOR-4352) — the same
             # resolution the pending readback expectation came from; the
             # resolver below only serves an intent that reached this seat
-            # without one.
+            # without one. The CI-V edge converts it to the wire byte.
             if not 0.0 <= value <= 1.0:
                 return HamlibError.EINVAL
             native = power_native
@@ -3578,9 +3567,6 @@ class RigctldHandler:
                     power_max_watts=getattr(profile, "max_watts", None),
                     power_min_watts=getattr(profile, "min_watts", None),
                     power_write_quantum=getattr(profile, "power_write_quantum", None),
-                    # MOR-6506: the wire byte leaves on the connection's
-                    # real transport map.
-                    power_scale=power_scale_for_radio(self._radio),
                 )
             await self._radio.set_rf_power(int(native))
             return HamlibError.OK

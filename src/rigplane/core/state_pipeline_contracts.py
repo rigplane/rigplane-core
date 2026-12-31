@@ -1211,11 +1211,34 @@ class RfPowerScale:
         (``floor(W * 255 / max_w) / 255``) — so the same stored watts read
         over LAN and over USB publish the same level.
         """
+        return self.public_raw_for_wire(raw) / 255
+
+    def public_raw_for_wire(self, wire: int) -> int:
+        """Profile-level (USB) raw byte storing the same watts as *wire*.
+
+        The wire byte differs per transport; the public value keeps the
+        meaning it has on the profile-level map, so a read over any link
+        answers the number the USB link would answer for the same watts.
+        """
         top = _exact_scale_fraction(self.max_watts)
         if top <= 0:
-            return 0.0
-        stored = _exact_scale_fraction(self.stored_watts(raw))
-        return math.floor(stored * 255 / top) / 255
+            return max(0, min(255, wire))
+        stored = _exact_scale_fraction(self.stored_watts(wire))
+        return math.floor(stored * 255 / top)
+
+    def wire_raw_for_public(self, public: int) -> int:
+        """This link's wire byte storing the same watts as *public*.
+
+        The inverse of :meth:`public_raw_for_wire` through whole watts: the
+        public byte's stored watts on the profile-level map, written as this
+        link's smallest storing raw. A public byte below this link's floor
+        clamps to raw 0, the same clamping the write quantum applies.
+        """
+        top = _exact_scale_fraction(self.max_watts)
+        if top <= 0:
+            return max(0, min(255, public))
+        watts = math.floor(Fraction(public) * top / 255)
+        return self.smallest_raw_for_watts(watts)
 
 
 @dataclass(frozen=True)

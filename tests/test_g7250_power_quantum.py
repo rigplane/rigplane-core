@@ -52,10 +52,6 @@ def _g7250_resolver_kwargs() -> dict[str, object]:
     }
 
 
-def _g7250_lan_resolver_kwargs() -> dict[str, object]:
-    return {**_g7250_resolver_kwargs(), "power_scale": _G7250_LAN_SCALE}
-
-
 # ---------------------------------------------------------------------------
 # The resolver: normalized writes land on the whole-watt lattice
 # ---------------------------------------------------------------------------
@@ -243,8 +239,13 @@ def test_loader_refuses_the_quantum_without_the_raw_band(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# MOR-6506: the LAN storage map — one radio, two raw scales
+# MOR-6506: the LAN storage map — one radio, two wire scales, one public scale
 # ---------------------------------------------------------------------------
+# Every public power value keeps the profile-level (USB) meaning on every
+# transport: an int 13 is the standing 5 W write value and a normalized
+# level admits the USB readback. Only the wire byte differs per link, and
+# it is converted at the CI-V edge (``IcomRadio.set_rf_power`` /
+# ``get_rf_power``), never in the resolver below.
 
 
 def test_g7250_profile_declares_the_lan_scale() -> None:
@@ -289,82 +290,49 @@ def test_lan_scale_matches_the_measured_write_read_pairs(
 
 
 @pytest.mark.parametrize(
-    ("watts", "expected_native", "expected_readback_raw"),
+    ("public", "expected_wire", "expected_readback_raw"),
     [
-        # Asking 5 W over LAN sends raw 0, not the USB raw 13.
-        (5, 0, 12),
-        (9, 11, 22),
-        (14, 25, 35),
-        (24, 51, 61),
-        (43, 102, 109),
-        (62, 153, 158),
-        (81, 204, 206),
-        (100, 255, 255),
+        # A public int 13 is the standing 5 W write value on USB; over LAN
+        # the same 5 W goes out as raw 0 and reads back the USB number 12.
+        (13, 0, 12),
+        (23, 11, 22),
+        (36, 25, 35),
+        (62, 51, 61),
+        (110, 102, 109),
+        (159, 153, 158),
+        (207, 204, 206),
+        (255, 255, 255),
     ],
 )
-def test_lan_write_sends_the_smallest_raw_storing_the_wanted_watt(
-    watts: int, expected_native: int, expected_readback_raw: int
+def test_lan_edge_converts_between_wire_and_public_bytes(
+    public: int, expected_wire: int, expected_readback_raw: int
 ) -> None:
-    native, admitted = resolve_power_level_target(
-        watts / 100,
-        **_g7250_lan_resolver_kwargs(),  # type: ignore[arg-type]
+    assert _G7250_LAN_SCALE.wire_raw_for_public(public) == expected_wire
+    assert _G7250_LAN_SCALE.public_raw_for_wire(expected_wire) == (
+        expected_readback_raw
     )
-    assert (native, admitted) == (expected_native, expected_readback_raw / 255)
 
 
-def test_lan_write_of_the_usb_minimum_byte_asks_5_w() -> None:
-    # The web path asking 5 W (the USB minimum byte 12/255) over a LAN
-    # connection sends raw 0, not 13 — and admits what the readback says.
-    assert resolve_power_level_target(
-        12 / 255,
-        **_g7250_lan_resolver_kwargs(),  # type: ignore[arg-type]
-    ) == (0, 12 / 255)
+def test_lan_edge_sends_public_int_13_as_wire_raw_0() -> None:
+    # Finding 1: the web command, typed batch and SDK seats pass the
+    # public int through (the USB write byte); the CI-V edge sends the
+    # resolved LAN byte. A public byte below the LAN floor clamps to 0.
+    native, _ = resolve_power_level_target(
+        13, **_g7250_resolver_kwargs()  # type: ignore[arg-type]
+    )
+    assert native == 13
+    assert _G7250_LAN_SCALE.wire_raw_for_public(native) == 0
+    assert _G7250_LAN_SCALE.wire_raw_for_public(0) == 0
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected_readback_raw"),
-    [
-        (0, 12),
-        (13, 22),
-        (26, 35),
-        (51, 61),
-        (102, 109),
-        (153, 158),
-        (204, 206),
-        (255, 255),
-    ],
-)
-def test_lan_raw_int_write_keeps_the_byte_and_admits_the_radio_readback(
-    raw: int, expected_readback_raw: int
-) -> None:
-    # A bare int is the documented raw byte and goes out as written; the
-    # admitted level follows the LAN storage model, so the pending
-    # readback expectation reconciles against the real answer.
-    assert resolve_power_level_target(
-        raw,
-        **_g7250_lan_resolver_kwargs(),  # type: ignore[arg-type]
-    ) == (raw, expected_readback_raw / 255)
-
-
-def test_every_whole_watt_5_to_100_round_trips_on_lan() -> None:
+def test_every_whole_watt_5_to_100_round_trips_through_the_lan_edge() -> None:
     for watts in range(5, 101):
-        native, admitted = resolve_power_level_target(
-            watts / 100,
-            **_g7250_lan_resolver_kwargs(),  # type: ignore[arg-type]
+        public = math.ceil(watts * 255 / 100)
+        wire = _G7250_LAN_SCALE.wire_raw_for_public(public)
+        assert _G7250_LAN_SCALE.stored_watts(wire) == watts
+        assert _G7250_LAN_SCALE.public_raw_for_wire(wire) == math.floor(
+            watts * 255 / 100
         )
-        assert _G7250_LAN_SCALE.stored_watts(native) == watts
-        assert admitted == _G7250_LAN_SCALE.readback_level(native)
-        assert admitted == math.floor(watts * 255 / 100) / 255
-
-
-def test_lan_command_intent_admits_the_lan_radio_readback() -> None:
-    intent = command_intent_from_request(
-        "set_rf_power",
-        {"level": 12 / 255},
-        source="http",
-        **_g7250_lan_resolver_kwargs(),  # type: ignore[arg-type]
-    )
-    assert intent.params["power_level"] == 12 / 255
 
 
 @pytest.mark.parametrize("model", ["IC-705", "IC-7300"])
@@ -405,16 +373,18 @@ def test_power_scale_for_radio_resolution() -> None:
         RfPowerScale(min_watts=50, max_watts=40),
     ],
 )
-def test_degenerate_hand_built_scale_keeps_todays_behaviour(
+def test_degenerate_hand_built_scale_resolves_to_no_scale(
     scale: RfPowerScale,
 ) -> None:
-    assert resolve_power_level_target(
-        12 / 255,
-        power_native_unit="raw_255",
-        power_max_watts=100,
-        power_write_quantum=_G7250_QUANTUM,
-        power_scale=scale,
-    ) == (13, 12 / 255)
+    # The loader refuses these; the edge treats a hand-built one as no
+    # table, so it converts nothing instead of dividing by a bad span.
+    radio = SimpleNamespace(
+        profile=SimpleNamespace(
+            power_scale_for_transport=lambda transport: scale
+        ),
+        backend_id="rigplane",
+    )
+    assert power_scale_for_radio(radio) is None
 
 
 def test_loader_refuses_the_scale_on_another_control(tmp_path: Path) -> None:

@@ -517,6 +517,7 @@ write_quantum_w = 1
 # 38 while a USB read answers 48, both 19 W); a LAN read returns the last
 # value written over LAN. The span tops at [power].max_watts, shared with
 # the USB link — only the link's raw-0 floor is declared here.
+# A LAN read never sees a USB/panel change (own ticket for that gap); only a LAN write moves what LAN reads back.
 [controls.rf_power.scale_by_transport.lan]
 min_watts = 5
 

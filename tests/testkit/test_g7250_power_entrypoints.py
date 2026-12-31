@@ -1,5 +1,4 @@
 """MOR-4352 fix round 1: the changed seats through their real entrypoints.
-
 Local Codex review round 1 (PR rigplane/rigplane-core#4549) found the
 whole-watt write quantum wired into the web seat only:
 
@@ -344,11 +343,11 @@ async def test_rigctld_lan_set_level_rfpower_reports_the_admitted_readback() -> 
             assert sim.power_watts == 5
 
             # Same session, immediately: the pending overlay must carry the
-            # ADMITTED readback (12/255) the LAN write resolved to.
+            # ADMITTED readback (12/255) the public write resolved to.
             assert await _cmd("l RFPOWER") == f"{12 / 255:.6f}"
-            # The radio's own LAN answer agrees: raw 0, the echo of the
-            # last LAN write.
-            assert await radio.get_rf_power() == 0
+            # Finding 2: the live LAN answer agrees in public units — 12,
+            # the USB number for 5 W, not the LAN wire byte 0.
+            assert await radio.get_rf_power() == 12
 
             # One mid value: 0.5 targets the 50 W step, written as the
             # smallest LAN raw storing 50 W (121), read back as the shared
@@ -357,7 +356,187 @@ async def test_rigctld_lan_set_level_rfpower_reports_the_admitted_readback() -> 
             assert _level_bcd_encode(121) in _lan_power_set_payloads(sim)
             assert sim.power_watts == 50
             assert await _cmd("l RFPOWER") == f"{127 / 255:.6f}"
+            assert await radio.get_rf_power() == 127
         finally:
             writer.close()
             await writer.wait_closed()
+            await server.stop()
+
+
+@pytest.mark.realtime(reason="real LAN simulator and the production web startup")
+@pytest.mark.asyncio
+async def test_web_lan_int_13_ask_sends_lan_raw_0() -> None:
+    """Finding 1, web seat: a bare-int 5 W ask sends raw 0 over LAN.
+
+    The web command passes the public int 13 through; the CI-V edge
+    converts it to the LAN wire byte. The served state still reports the
+    profile minimum (12/255) — the same watts USB publishes for 5 W.
+    """
+    from rigplane.web.server import WebServer
+    from testkit.test_g7250_session_wire import _http_post_json, _http_state
+    from test_web_server import _addr
+
+    sim = _G7250LanPowerSim()
+    async with _lan_session(sim) as (_radio, web):
+        assert isinstance(web, WebServer)  # the harness builds, we start
+        await asyncio.wait_for(web.start(), 90)
+        sim.clear_captured_civ_frames()
+
+        host, port = _addr(web)
+        status, _, body = await _http_post_json(
+            host,
+            port,
+            "/api/v1/commands",
+            {"name": "set_rf_power", "params": {"level": 13}},
+        )
+        assert status == 200, (status, body)
+
+        # The wire SET carries raw 0, BCD-encoded: the LAN byte storing 5 W.
+        assert b"\x00\x00" in _lan_power_set_payloads(sim)
+        assert sim.power_watts == 5
+
+        state = await _http_state(host, port)
+        assert state["powerLevel"] == pytest.approx(12 / 255)
+
+
+@pytest.mark.realtime(reason="real LAN simulator, no web stack")
+@pytest.mark.asyncio
+async def test_sdk_and_sync_executor_int_13_on_lan_sends_raw_0() -> None:
+    """Finding 1, SDK and sync seats: the public int converts at the edge."""
+    from types import SimpleNamespace
+
+    from rigplane.core.command_service import command_intent_from_request
+    from rigplane.runtime.sync import _SyncCommandExecutor
+    from test_g7250_power_quantum import _G7250_QUANTUM
+
+    sim = _G7250LanPowerSim()
+    async with _lan_session(sim) as (radio, _web):
+        # SDK seat: straight through the async radio.
+        await radio.set_rf_power(13)
+        assert b"\x00\x00" in _lan_power_set_payloads(sim)
+        assert sim.power_watts == 5
+        assert await radio.get_rf_power() == 12
+
+        # Sync seat: the typed-batch executor the sync wrapper runs.
+        sim.clear_captured_civ_frames()
+        intent = command_intent_from_request(
+            "set_rf_power",
+            {"value": 13},
+            source="public_api",
+            power_native_unit="raw_255",
+            power_max_watts=100,
+            power_write_quantum=_G7250_QUANTUM,
+        )
+        await _SyncCommandExecutor(SimpleNamespace(_radio=radio)).execute(intent)
+        assert b"\x00\x00" in _lan_power_set_payloads(sim)
+        assert sim.power_watts == 5
+        assert await radio.get_rf_power() == 12
+
+
+@pytest.mark.realtime(reason="real LAN simulator, no web stack")
+@pytest.mark.asyncio
+async def test_lan_getter_matches_usb_for_every_watt_5_to_100() -> None:
+    """Finding 2: the LAN getter answers the USB number for the same watts.
+
+    Each loop writes the public byte for W watts, then reads back: the
+    LAN answer must equal the USB readback byte ``floor(W * 255 / 100)``,
+    which is what a USB read of the same stored watts answers.
+    """
+    import math
+
+    sim = _G7250LanPowerSim()
+    async with _lan_session(sim) as (radio, _web):
+        for watts in range(5, 101):
+            await radio.set_rf_power(math.ceil(watts * 255 / 100))
+            assert await radio.get_rf_power() == watts * 255 // 100, watts
+
+
+@pytest.mark.realtime(reason="real LAN simulator and the real TCI server")
+@pytest.mark.asyncio
+async def test_tci_lan_drive_write_replies_the_admitted_percent() -> None:
+    """Finding 3, write reply: ``drive:0,5;`` sets 5 W and answers 5.
+
+    The pre-fix reply ran the LAN wire byte (0) through the USB percent
+    map and answered ``drive:0,0;`` for a successful 5 W write.
+    """
+    from rigplane.core.state_store import StateStore
+    from rigplane.tci_adapter.server import TciAdapterServer
+    from rigplane.ws import WS_OP_TEXT
+    from test_tci_server_sockets import RawClient
+
+    sim = _G7250LanPowerSim()
+    async with _lan_session(sim) as (radio, _web):
+        server = TciAdapterServer(
+            radio=radio,
+            state_store=StateStore(),
+            host="127.0.0.1",
+            port=0,
+        )
+        await server.start()
+        client = await RawClient.connect(server.bound_port)
+        try:
+            await client.read_until_ready()
+            await client.send_text("drive:0,5;")
+
+            line: str | None = None
+            async with asyncio.timeout(5.0):
+                while line is None:
+                    opcode, payload = await client.next_frame()
+                    if opcode != WS_OP_TEXT:
+                        continue  # watchdog pings are not commands
+                    text = payload.decode()
+                    if text.startswith("drive:"):
+                        line = text
+            assert line == "drive:0,5;"
+
+            # The wire SET carries raw 0, BCD-encoded; the radio stores 5 W.
+            assert b"\x00\x00" in _lan_power_set_payloads(sim)
+            assert sim.power_watts == 5
+        finally:
+            await client.close()
+            await server.stop()
+
+
+@pytest.mark.realtime(reason="real LAN simulator and the real TCI server")
+@pytest.mark.asyncio
+async def test_tci_lan_drive_read_falls_back_to_the_live_public_number() -> None:
+    """Finding 3, live-read fallback: ``drive;`` reads 5, not 0.
+
+    The store starts empty so the read resolves through the live radio;
+    the LAN wire byte (0) decodes through the shared scale to the USB
+    number 12, which is 5 percent — the pre-fix fallback answered
+    0 percent.
+    """
+    from rigplane.core.state_store import StateStore
+    from rigplane.tci_adapter.server import TciAdapterServer
+    from rigplane.ws import WS_OP_TEXT
+    from test_tci_server_sockets import RawClient
+
+    sim = _G7250LanPowerSim()
+    async with _lan_session(sim) as (radio, _web):
+        assert await radio.get_rf_power() == 12
+        server = TciAdapterServer(
+            radio=radio,
+            state_store=StateStore(),
+            host="127.0.0.1",
+            port=0,
+        )
+        await server.start()
+        client = await RawClient.connect(server.bound_port)
+        try:
+            await client.read_until_ready()
+            await client.send_text("drive;")
+
+            line: str | None = None
+            async with asyncio.timeout(5.0):
+                while line is None:
+                    opcode, payload = await client.next_frame()
+                    if opcode != WS_OP_TEXT:
+                        continue  # watchdog pings are not commands
+                    text = payload.decode()
+                    if text.startswith("drive:"):
+                        line = text
+            assert line == "drive:0,5;"
+        finally:
+            await client.close()
             await server.stop()

@@ -17,7 +17,6 @@ from ...core.command_service import (
     CommandService,
     admitted_level_for_intent,
     command_intent_from_request,
-    power_scale_for_radio,
     resolve_power_level_target,
 )
 from ...core.command_dispatch import (
@@ -430,6 +429,9 @@ def _level_for_power(value: Any, radio: Any) -> int:
     produced (any value ``> 1`` passed through raw) but by accident of
     bucketing on magnitude rather than by declared type.
     """
+    # The resolved byte keeps the profile-level (USB) meaning on every
+    # transport (MOR-6506): a per-transport wire byte is converted at the
+    # CI-V edge, in IcomRadio.set_rf_power.
     native, _ = resolve_power_level_target(
         value,
         power_native_unit=getattr(radio, "native_power_unit", "raw_255"),
@@ -438,9 +440,6 @@ def _level_for_power(value: Any, radio: Any) -> int:
         power_write_quantum=getattr(
             getattr(radio, "profile", None), "power_write_quantum", None
         ),
-        # MOR-6506: the wire byte leaves on the connection's real transport
-        # map — a 5 W ask over LAN sends the LAN raw, not the USB one.
-        power_scale=power_scale_for_radio(radio),
     )
     return int(native)
 
@@ -2410,9 +2409,6 @@ class ControlHandler:
         # MOR-4352: the whole-watt write quantum needs the watts scale on a
         # raw_255 radio too, so the max is threaded whenever either applies.
         power_write_quantum = getattr(profile, "power_write_quantum", None)
-        # MOR-6506: the pending readback expectation is admitted on the
-        # connection's real transport map, like the wire byte below.
-        power_scale = power_scale_for_radio(self._radio)
         if power_native_unit == "watts":
             power_max_watts = getattr(profile, "max_watts", None)
             power_min_watts = getattr(profile, "min_watts", None)
@@ -2449,7 +2445,6 @@ class ControlHandler:
                 power_max_watts=power_max_watts,
                 power_min_watts=power_min_watts,
                 power_write_quantum=power_write_quantum,
-                power_scale=power_scale,
             )
         executor = None
         if descriptor is not None and descriptor.queue_policy == "coalesced":
