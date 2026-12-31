@@ -16,10 +16,12 @@ from rigplane.core.exceptions import CommandError
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import FreshnessState, StateSnapshot
 from rigplane.core.tx_interlock_contract import (
+    RECEIVE_ONLY_STOP_BODIES,
     TX_INTERLOCK_COMMAND_FAMILY_METADATA,
     TxInterlockCommandFamily,
     TxInterlockCommandFamilyMetadata,
     TxInterlockDisposition,
+    civ_body_starts_or_arms_transmission,
 )
 from rigplane.core.tx_observation import RADIO_READBACK_SOURCES
 from rigplane.runtime._poller_types import (
@@ -72,6 +74,8 @@ __all__ = [
     "classify_raw_civ_frame_tx_family",
     "classify_tx_interlock",
     "evaluate_tx_interlock",
+    "check_receive_only_frame",
+    "receive_only_refusal",
     "get_tx_interlock_command_family_metadata",
     "is_exact_raw_dekey_frame",
     "is_exact_raw_transmission_end_frame",
@@ -633,6 +637,78 @@ def is_exact_raw_dekey_frame(frame: bytes) -> bool:
     if command == _CIV_RECEIVER_PREFIX_COMMAND:
         return len(data) == 4 and _is_exact_dekey_triple(data[1], data[2], data[3:])
     return _is_exact_dekey_triple(command, sub, data)
+
+
+def receive_only_refusal(operation: str) -> TxInterlockRefusal:
+    """The one refusal a receive-only profile answers with (MOR-7002)."""
+
+    return TxInterlockRefusal(
+        f"{operation} refused: the radio profile is receive-only",
+        reason_code="receive_only",
+    )
+
+
+def check_receive_only_frame(
+    admitted_bodies: frozenset[bytes] | None, radio_addr: int, frame: bytes
+) -> None:
+    """Admit one raw CI-V frame for a receive-only profile, else refuse.
+
+    Pure admission beside the TX-interlock policy. ``admitted_bodies`` is
+    the profile's exact admitted bare bodies
+    (``RadioProfile.receive_only_bodies``: the spec's ``allowed`` set) —
+    ``None`` (every profile without the ``[receive_only]`` table) keeps
+    today's behaviour: one ``None`` test, no parsing, no profile import.
+    The frame is admitted only if it is one well-formed envelope addressed
+    to this radio and:
+
+    * its bare (or ``0x29``-wrapped inner) body does not start or arm a
+      transmission — checked first, before any list is consulted;
+    * its bare body is one of the four stops (PTT off, tuner off, voice
+      memory stop, CW stop), bare or inside a ``0x29`` receiver wrapper
+      around exactly that stop;
+    * the radio address is not the ``00`` broadcast address, which sends
+      nothing except stops;
+    * its bare body is in ``admitted_bodies``, byte for byte.
+
+    Everything else is refused with the existing
+    :class:`TxInterlockRefusal` (``reason_code="receive_only"``): extra
+    bytes after a read, a ``0x29`` wrapper around anything but a stop, two
+    frames in one buffer, an embedded ``FE``/``FD``/``FC``, another
+    destination, an unparseable frame — and the serial power-on wake
+    preamble (repeated ``FE``), which fails the single-envelope check and
+    is refused for a receive-only profile.
+    """
+
+    if admitted_bodies is None:
+        return
+
+    def refuse() -> TxInterlockRefusal:
+        return receive_only_refusal("CI-V frame")
+
+    unwrapped = _unwrap_civ_frame(frame)
+    if unwrapped is None:
+        raise refuse()
+    if frame[2] != radio_addr:
+        raise refuse()
+    command, _sub, data = unwrapped
+    if command == _CIV_RECEIVER_PREFIX_COMMAND:
+        # Only the four stops pass wrapped; a wrapped body that starts or
+        # arms a transmission refuses before any list is consulted.
+        inner = bytes(data[1:])
+        if len(data) < 2 or civ_body_starts_or_arms_transmission(inner):
+            raise refuse()
+        if inner not in RECEIVE_ONLY_STOP_BODIES:
+            raise refuse()
+        return
+    body = bytes(frame[4:-1])
+    if civ_body_starts_or_arms_transmission(body):
+        raise refuse()
+    if body in RECEIVE_ONLY_STOP_BODIES:
+        return
+    if radio_addr == 0x00:
+        raise refuse()
+    if body not in admitted_bodies:
+        raise refuse()
 
 
 def send_civ_frame(command: int, sub: int | None, data: bytes) -> bytes | None:

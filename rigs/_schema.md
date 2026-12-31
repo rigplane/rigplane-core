@@ -506,6 +506,58 @@ disables = ["preamp"]
 reason = "DIGI-SEL overrides preamp"
 ```
 
+## `[receive_only]` — Receive-Only Profiles (MOR-7002)
+
+Optional top-level table. Its presence makes the profile receive only:
+Core sends only the exact CI-V bodies in `allowed` — reads and writes
+alike, nothing derived from `get_*` names — plus the four stops
+(PTT off `1C 00 00`, tuner off `1C 01 00`, voice memory stop `28 00 00`,
+CW stop `17 FF`). The four stops also pass inside a `0x29` receiver
+wrapper around exactly that stop; a `0x29` wrapper around anything else
+is refused. Everything else is refused with `TxInterlockRefusal`
+(`reason_code` `"receive_only"`) before a byte reaches the transport.
+Matching is byte-for-byte on the frame body: an extra byte, two frames
+in one buffer, an embedded `FE`/`FD`/`FC`, another destination, or an
+unparseable frame is refused — including a serial power-on wake preamble
+(repeated `FE`), which is refused for a receive-only profile. A profile
+without this table behaves exactly as today. A receive-only radio with
+CI-V address `00` (broadcast) sends nothing except the stops.
+
+Bodies that start or arm a transmission refuse before the list is
+consulted, bare or inside a `0x29` wrapper: `1C 00` or `1C 01` with data
+other than exactly `00`, `17` with anything but exactly `FF`, `28 00`
+with data other than exactly `00`, `22 00` with or without data, `16 46`
+or `16 47` with data other than exactly `00`. A status read without data
+(`1C 00`, `1C 01`, `16 46`, `16 47`) starts nothing.
+
+| Field     | Type    | Required | Description                                            |
+|-----------|---------|----------|--------------------------------------------------------|
+| `allowed` | int[][] | yes      | Every command body that may leave, e.g. `[[0x27, 0x10, 0x01]]` |
+
+Validation (load errors): unknown keys, a missing or non-list `allowed`,
+an empty or non-integer body, a byte outside `0x00`–`0xFF`, `FE`/`FD`/`FC`
+inside a body, an entry that starts or arms a transmission or begins with
+`0x29`, and any declaration of `ptt_off`, `stop_cw` or `set_tuner_status`
+other than exactly `ptt_off = [0x1C, 0x00, 0x00]`, `stop_cw = [0x17]` and
+`set_tuner_status = [0x1C, 0x01]` (`ptt_off` required, the other two only
+when declared, all three with no `value_variants`, so release always
+works). A profile must not contradict itself: every declared `get_*`
+command must be listed in `allowed` and have no `value_variants`, and
+`[cmd29]` routes are not accepted, because Core polls what a profile
+declares. Core adds a receiver selector to some scope reads; the body
+with the selector is the one to list, otherwise that field is not polled. A profile with this
+table that also lists the `tx` capability is a load error, as is the
+table on a non-CI-V protocol.
+
+The search for a radio on serial ports, also after a USB reconnect,
+asks the read-only identity question `19 00` before any profile applies;
+it is the same for every radio.
+
+```toml
+[receive_only]
+allowed = [[0x27, 0x10, 0x01]]
+```
+
 ## `[spectrum]` — Scope Parameters
 
 Optional section for radios that support the spectrum scope.
