@@ -4334,6 +4334,32 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         resp = await self._send_civ_expect(civ, label="get_alc_meter")
         return parse_meter_response(resp)
 
+    @property
+    def is_receive_only(self) -> bool:
+        """Whether this radio's profile forbids transmit (MOR-7010).
+
+        ``ReceiveOnlyCapable`` surface: the same fact the refusal helper
+        reads, for layers that announce it before any command.
+        """
+        return self._profile.receive_only_bodies is not None
+
+    def refuse_tx_if_receive_only(self, operation: str) -> None:
+        """Refuse transmit audio on a receive-only profile (MOR-7010).
+
+        ``ReceiveOnlyCapable`` surface: the one helper that reads the fact
+        (``receive_only_bodies is not None``) from the radio's profile. Every
+        transmit-audio start seat calls it before any stream, device or
+        transcoder is touched. No second flag, no copy of the rule per
+        backend. Stopping, releasing a lease and disconnecting never call it.
+        """
+        if self._profile.receive_only_bodies is not None:
+            logger.warning(
+                "event=receive_only_tx_refused operation=%s "
+                "the radio profile is receive-only: no transmit audio",
+                operation,
+            )
+            raise receive_only_refusal(operation)
+
     async def set_ptt(self, on: bool) -> None:
         """Toggle PTT (Push-To-Talk).
 
