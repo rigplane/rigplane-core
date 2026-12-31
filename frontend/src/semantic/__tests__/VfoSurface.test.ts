@@ -3293,8 +3293,8 @@ describe('MOR-4565 — a link that does not report a VFO change made on the radi
   const LINK_KEY = 'core.vfo.link.vfoChangeUnreported';
   const LINK = 'The network link does not report a VFO change made on the radio. '
     + 'Check the VFO on the radio before you transmit.';
-  const UNKNOWN_IDENTITY =
-    'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.';
+  // MOR-4565: the resolver keys' own reason is core#5577's identityUnknownReason, read through the catalog.
+  const UNKNOWN_IDENTITY = t('core.vfo.ops.identityUnknownReason');
 
   /** One receiver, two VFOs, no A/B identity: the shape the LAN link serves. */
   function unknownIdentity(): RadioViewModel {
