@@ -2242,13 +2242,11 @@ async def test_set_filter_reads_mode_then_sets(
     radio: IcomRadio, mock_transport: MockTransport
 ) -> None:
     """set_filter() reads current mode then calls set_mode (lines 1122-1123)."""
-    from rigplane.commands import _CMD_MODE_GET
-
     mode_civ = build_civ_frame(
         CONTROLLER_ADDR,
         IC_7610_ADDR,
-        _CMD_MODE_GET,
-        data=bytes([Mode.USB.value, 1]),
+        0x26,
+        data=bytes([0x00, Mode.USB.value, 0x00, 1]),
     )
     mock_transport.queue_response(_wrap_civ_in_udp(mode_civ))
 

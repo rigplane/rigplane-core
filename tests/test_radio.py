@@ -3260,41 +3260,77 @@ class TestSpeechTransceiverIdXfc:
 class TestStateCacheFromUnsolicitedFrames:
     """_update_state_cache_from_frame populates cache from radio-pushed frames."""
 
-    def _make_radio(self) -> IcomRadio:
-        radio = IcomRadio("192.168.1.100", model="IC-7610")
+    def _make_radio(self, model: str = "IC-7610") -> IcomRadio:
+        radio = IcomRadio("192.168.1.100", model=model)
         fake_connected(radio)
         observe_selected_receiver(radio, 0)
         return radio
 
-    def test_freq_frame_updates_cache(self) -> None:
-        """A frequency frame (cmd 0x03) updates the freq cache."""
-        radio = self._make_radio()
+    @pytest.mark.parametrize(
+        ("model", "command", "prefix"),
+        [("IC-7300", 0x03, b""), ("IC-7610", 0x25, b"\x00")],
+        ids=["plain", "main_own_address"],
+    )
+    def test_freq_frame_updates_cache(
+        self, model: str, command: int, prefix: bytes
+    ) -> None:
+        """A frequency frame that names MAIN updates the freq cache."""
+        radio = self._make_radio(model)
         assert radio.state_cache.freq_ts == 0.0
         frame = CivFrame(
             to_addr=CONTROLLER_ADDR,
-            from_addr=IC_7610_ADDR,
-            command=0x03,
-            data=bcd_encode(14_200_000),
+            from_addr=radio._radio_addr,
+            command=command,
+            data=prefix + bcd_encode(14_200_000),
         )
         radio._update_state_cache_from_frame(frame)
         assert radio.state_cache.freq == 14_200_000
         assert radio.state_cache.freq_ts > 0.0
 
-    def test_mode_frame_updates_cache(self) -> None:
-        """A mode frame (cmd 0x04) updates the mode cache."""
-        radio = self._make_radio()
+    @pytest.mark.parametrize(
+        ("model", "command", "data"),
+        [
+            ("IC-7300", 0x04, bytes([0x00, 0x01])),
+            ("IC-7610", 0x26, bytes([0x00, 0x00, 0x00, 0x01])),
+        ],
+        ids=["plain", "main_own_address"],
+    )
+    def test_mode_frame_updates_cache(
+        self, model: str, command: int, data: bytes
+    ) -> None:
+        """A mode frame that names MAIN updates the mode cache (LSB, FIL1)."""
+        radio = self._make_radio(model)
         assert radio.state_cache.mode_ts == 0.0
-        # cmd 0x04: data = [mode_byte, filter_byte]; mode 0x00=LSB, filter 0x01=FIL1
         frame = CivFrame(
             to_addr=CONTROLLER_ADDR,
-            from_addr=IC_7610_ADDR,
-            command=0x04,
-            data=bytes([0x00, 0x01]),
+            from_addr=radio._radio_addr,
+            command=command,
+            data=data,
         )
         radio._update_state_cache_from_frame(frame)
         assert radio.state_cache.mode == "LSB"
-        assert radio.state_cache.filter_width == 1
+        assert radio.state_cache.filter_num == 1
         assert radio.state_cache.mode_ts > 0.0
+
+    def test_plain_frames_do_not_stand_in_for_main(self) -> None:
+        """With a MAIN and a SUB, 00/01 and SUB's 25 01/26 01 never enter it."""
+        radio = self._make_radio("IC-7610")
+        for command, data in (
+            (0x00, bcd_encode(14_200_000)),
+            (0x01, bytes([0x03, 0x01])),
+            (0x25, b"\x01" + bcd_encode(14_200_000)),
+            (0x26, bytes([0x01, 0x03, 0x00, 0x01])),
+        ):
+            radio._update_state_cache_from_frame(
+                CivFrame(
+                    to_addr=CONTROLLER_ADDR,
+                    from_addr=IC_7610_ADDR,
+                    command=command,
+                    data=data,
+                )
+            )
+        assert radio.state_cache.freq_ts == 0.0
+        assert radio.state_cache.mode_ts == 0.0
 
     def test_ptt_frame_updates_cache(self) -> None:
         """A PTT frame (cmd 0x1C sub 0x00, data=0x01) updates ptt cache."""
@@ -3598,12 +3634,13 @@ class TestSetterTargetsNotCached:
         self,
         mock_transport: MockTransport,
         cache_ttl_s: dict[str, float] | None = None,
+        model: str = "IC-7610",
     ) -> IcomRadio:
         radio = IcomRadio(
             "192.168.1.100",
             timeout=0.5,
             cache_ttl_s=cache_ttl_s,
-            model="IC-7610",
+            model=model,
         )
         radio._ctrl_transport = mock_transport
         radio._civ_transport = mock_transport
@@ -3617,7 +3654,7 @@ class TestSetterTargetsNotCached:
     ) -> None:
         """A read cached F1, then set(F2), then a timed-out read returns F1."""
         radio = self._make_radio(mock_transport, {"freq": 10.0})
-        mock_transport.queue_response(_freq_response(14_074_000))
+        mock_transport.queue_response(_selected_freq_response(14_074_000))
         assert await radio.get_freq() == 14_074_000
         mock_transport.queue_response_on_send(
             mock_transport.send_seq + 1, _ack_response()
@@ -3642,7 +3679,7 @@ class TestSetterTargetsNotCached:
     ) -> None:
         """A mode read cached (USB, 2), then set(CW); timed-out read keeps USB."""
         radio = self._make_radio(mock_transport, {"mode": 10.0})
-        mock_transport.queue_response(_mode_response(Mode.USB, 2))
+        mock_transport.queue_response(_selected_mode_response(Mode.USB, 2))
         assert await radio.get_mode_info() == (Mode.USB, 2)
         await radio.set_mode(Mode.CW)
         assert await radio.get_mode_info() == (Mode.USB, 2)
@@ -3677,7 +3714,7 @@ class TestSetterTargetsNotCached:
         mock_transport.queue_response(_ack_response())
         await radio.set_freq(14_200_000)
         assert radio.state_cache.freq_ts == 0.0
-        mock_transport.queue_response(_freq_response(14_074_000))
+        mock_transport.queue_response(_selected_freq_response(14_074_000))
         assert await radio.get_freq() == 14_074_000
         assert radio.state_cache.freq == 14_074_000
 
@@ -3686,11 +3723,11 @@ class TestSetterTargetsNotCached:
         self, mock_transport: MockTransport
     ) -> None:
         """Unsolicited CI-V transceive frames still update the cache."""
-        radio = self._make_radio(mock_transport)
+        radio = self._make_radio(mock_transport, model="IC-7300")
         radio._update_state_cache_from_frame(
             CivFrame(
                 to_addr=CONTROLLER_ADDR,
-                from_addr=IC_7610_ADDR,
+                from_addr=radio._radio_addr,
                 command=0x00,
                 data=bcd_encode(14_200_000),
             )
@@ -3699,7 +3736,7 @@ class TestSetterTargetsNotCached:
         radio._update_state_cache_from_frame(
             CivFrame(
                 to_addr=CONTROLLER_ADDR,
-                from_addr=IC_7610_ADDR,
+                from_addr=radio._radio_addr,
                 command=0x01,
                 data=bytes([Mode.CW, 0x01]),
             )
