@@ -103,9 +103,6 @@ _AUDIO_SUPERSESSION_TIMEOUT_S: Final = 5.0
 # attaches or the attach bound passes).
 _EARLY_ATTACH_RECHECK_S: Final = 0.05
 
-#: How often a peer's packet counters are read (``PeerLink.sample``).
-_LINK_SAMPLE_INTERVAL_S: Final = 0.1
-
 
 class WebRtcSessionError(RuntimeError):
     """Raised when a session operation fails (bad SDP, unknown session)."""
@@ -284,22 +281,20 @@ class _Session:
             )
 
 
-async def _sample_peer_link(session: _Session) -> None:
-    """Tell the session's :class:`PeerLink` how much its peer was heard."""
+def _note_packets(pc: "RTCPeerConnection", link: PeerLink) -> None:
+    """Tell ``link`` of every packet of the peer before aiortc handles it."""
     try:
-        while True:
-            await asyncio.sleep(_LINK_SAMPLE_INTERVAL_S)
-            sctp = session.pc.sctp
-            if sctp is None:
-                continue
-            # aiortc publishes this counter only through RTP senders and
-            # receivers, which a data-channel peer does not have.
-            for stats in sctp.transport._get_stats().values():  # noqa: SLF001
-                session.peer_link.sample(stats.packetsReceived)
-    except Exception:
-        logger.exception(
-            "WebRTC: packet counters are unreadable; send times are ignored"
-        )
+        ice = pc.sctp.transport.transport
+        receive = ice._recv  # noqa: SLF001 - aiortc has no public hook
+
+        async def heard() -> bytes:
+            data: bytes = await receive()
+            link.heard()
+            return data
+
+        ice._recv = heard  # noqa: SLF001
+    except AttributeError:
+        logger.exception("WebRTC: cannot see the peer's packets; stamps are ignored")
 
 
 class WebRtcSessionManager:
@@ -390,9 +385,6 @@ class WebRtcSessionManager:
         # below cancels this task first (MOR-4671).
         session.negotiate_task = asyncio.current_task()
         self._sessions[session_id] = session
-        sampler = asyncio.create_task(_sample_peer_link(session))
-        session.tasks.add(sampler)
-        sampler.add_done_callback(session.tasks.discard)
 
         @pc.on("datachannel")  # type: ignore[misc, no-untyped-call, untyped-decorator]
         def _on_datachannel(channel: RTCDataChannel) -> None:
@@ -435,6 +427,7 @@ class WebRtcSessionManager:
             ):
                 offer = RTCSessionDescription(sdp=offer_sdp, type=offer_type)
                 await pc.setRemoteDescription(offer)
+                _note_packets(pc, session.peer_link)
                 answer = await pc.createAnswer()
                 await pc.setLocalDescription(answer)
         except Exception as exc:

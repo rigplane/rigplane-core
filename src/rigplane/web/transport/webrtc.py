@@ -167,7 +167,9 @@ class WebRtcDataChannelConnection(CloseNotifier):
         def _on_message(message: str | bytes) -> None:
             if self._closed:
                 return
-            if self.sent_clock and isinstance(message, bytes):
+            if isinstance(message, bytes) and (
+                self.sent_clock or self._waits_behind_attach(source)
+            ):
                 try:
                     self._sent_ms = decode_sent_mark(message)
                 except ValueError as exc:
@@ -207,6 +209,20 @@ class WebRtcDataChannelConnection(CloseNotifier):
         # imperatively so mypy keeps the handler signatures typed.
         source.on("message", _on_message)  # type: ignore[no-untyped-call]
         source.on("close", _on_close)  # type: ignore[no-untyped-call]
+
+    def _waits_behind_attach(self, source: RTCDataChannel) -> bool:
+        """Whether a message came in one burst with an attach frame not read yet.
+
+        ``sent_clock`` is not known then. A client sends nothing binary on
+        ``control`` but marks, so the mark of its first command still counts.
+        Only the station has a ``peer_link``; a client gets compressed texts.
+        """
+        return (
+            self.peer_link is not None
+            and source.label == "control"
+            and not self.serving
+            and not self._queue.empty()
+        )
 
     def begin_rigctl_admission(self) -> bool:
         """The offerer must wait for the attach result before sending CAT."""
@@ -374,7 +390,7 @@ class WebRtcDataChannelConnection(CloseNotifier):
             if any(amount > audio_frame for amount in audio):
                 return False
             if audio:
-                room -= audio_frame
+                room -= 2 * audio_frame  # the next one may be stereo
         own = self.buffered_bytes()
         if own + size > MEDIA_BACKLOG_FRAMES * size:
             return False

@@ -966,12 +966,15 @@ def runs_late(cmd: RigctldCommand) -> bool:
     return (
         not cmd.is_set
         or is_ptt_off(cmd)
-        or (
-            cmd.long_cmd == "set_func"
-            and "TUNER" in (arg.upper() for arg in cmd.args)
-            and cmd.args[-1] == "0"
-        )
+        or (cmd.long_cmd == "set_func" and _is_tuner_off_args(cmd.args))
     )
+
+
+def _is_tuner_off_args(args: tuple[str, ...]) -> bool:
+    try:
+        return args[0].upper() == "TUNER" and int(args[1]) == 0
+    except (IndexError, ValueError):
+        return False
 
 
 def _is_raw_transmission_end_args(args: tuple[str, ...]) -> bool:

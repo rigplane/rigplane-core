@@ -403,7 +403,8 @@ arrives in one burst. Frequency, mode and PTT commands up to seconds old
 must not run; a fresh command must never be refused on a healthy, lossy or
 quiet link. The rule is per peer connection. It is a break when nothing was
 received for 0.5 s from a peer that is being sent audio or spectrum, or for
-2.0 s from any peer; the break ends when something is received again. A command is
+2.0 s from any peer; the break ends when something is received again. (A station
+that itself stands still for 2 s sees a break too: what waited is just as old.) A command is
 stale when its send time is before the end of the latest break, it was
 received at or after that end, and its age is 0.3 s or more. Age is
 `(arrival - stamp) - offset`, where `stamp` is the client's own monotonic
@@ -411,8 +412,14 @@ milliseconds and `offset` the smallest `(arrival - stamp)` seen from the
 peer in the last 60 s (a window, because clocks drift). No clock comparison
 between machines happens.
 
-A stamped command is judged when it arrives (an `api` request when its `END`
-arrives): `control` commands (except
+A first stamp has no earlier one to compare with. The message then counts as one
+without a stamp, but within 2 s after a break it is stale: it may have waited in it.
+This is the one case in which a fresh command can be refused: a lossy link can be
+silent for over 2 s while a session is being set up, and the first commands after
+that are refused although nothing was cut.
+
+A stamped command is judged when it arrives (an `api` request when its `HEAD` and
+again when its `END` arrives: stale once is stale): `control` commands (except
 reads, transmission ends and stops) are refused with `controller_not_ready`
 (a stale `ptt_on` registers no waiting key, cancels nothing and ends
 nothing); `api` POST commands are refused with HTTP 503

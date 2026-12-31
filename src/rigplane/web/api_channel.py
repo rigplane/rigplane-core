@@ -1047,9 +1047,16 @@ class ApiChannelHandler:
             return
         self._highest_id = request_id
         state = _RequestState(head)
+        state.arrival = self._judge(head)
         self._requests[request_id] = state
         self._in_flight += 1
         state.task = asyncio.ensure_future(self._serve_request(request_id, state))
+
+    def _judge(self, head: ApiRequestHead) -> Arrival | None:
+        link = getattr(self._conn, "peer_link", None)
+        if head.sent_ms is None or not isinstance(link, PeerLink):
+            return None
+        return link.judge(head.sent_ms)
 
     def _on_body(self, request_id: int, payload: bytes) -> None:
         """Append one body chunk; past 1 MB the request fails ``too_large``.
@@ -1087,10 +1094,10 @@ class ApiChannelHandler:
                 "x-rigplane-controller"
             )
         )
-        # Judged now, not at the head: a break can part the two.
-        link = getattr(self._conn, "peer_link", None)
-        if state.head.sent_ms is not None and isinstance(link, PeerLink):
-            state.arrival = link.judge(state.head.sent_ms)
+        # A break can part head and end. A stale head stays so, and its stamp is
+        # not shown to the link again: it would vouch for later requests.
+        if state.arrival is None or not state.arrival.stale:
+            state.arrival = self._judge(state.head)
         if state.arrival is not None:  # knows better than the heartbeats
             state.received = state.received._replace(in_doubt=False)
         state.end_event.set()
@@ -1178,7 +1185,7 @@ class ApiChannelHandler:
             and not api_runs_late(head.method, head.path, payload)
         ):
             logger.warning(
-                "api: %s refused, %d ms old: it crossed a break of the link",
+                "api: %s refused, %s ms old: it crossed a break of the link",
                 head.path,
                 arrival.age_ms,
             )

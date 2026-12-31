@@ -1515,7 +1515,7 @@ class RigctldServer:
                 arrival = getattr(reader, "arrival", None)
                 if arrival is not None and arrival.stale and not runs_late(cmd):
                     logger.warning(
-                        "client #%d %s refused, %d ms old: it crossed a break "
+                        "client #%d %s refused, %s ms old: it crossed a break "
                         "of the link",
                         client_id,
                         cmd.long_cmd,

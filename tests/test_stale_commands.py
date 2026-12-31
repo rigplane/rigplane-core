@@ -52,32 +52,36 @@ _FRESH = Arrival(age_ms=20, stale=False)
 
 
 class _Peer:
-    """A peer whose clock runs ``skew`` s apart; packets are sampled at 10 Hz.
+    """A peer whose clock runs ``skew`` s apart.
 
-    A busy one gets sound and is heard 30 times a second, else once.
+    A busy one gets sound and is heard 50 times a second, else once.
     """
 
-    def __init__(self, *, busy: bool = True, skew: float = -900.0) -> None:
+    def __init__(
+        self, *, busy: bool = True, skew: float = -900.0, stamps: bool = True
+    ) -> None:
         self.busy = busy
         self.now = 1000.0
         self.skew = skew
         self.link = PeerLink(clock=lambda: self.now)
-        self.received = 0
+        self.link.heard()
+        if stamps:  # the first one only shows the offset
+            assert self.link.judge(self.stamp(age=0)) is None
 
     def run(self, seconds: float, *, heard: bool = True) -> None:
-        for tick in range(round(seconds * 10)):
-            self.now += 0.1
+        for tick in range(round(seconds * 50)):
+            self.now += 0.02
             if self.busy:
                 self.link.offer_media()
-            if heard:
-                self.received += 3 if self.busy else tick % 10 == 0
-            self.link.sample(self.received)
+            if heard and (self.busy or tick % 50 == 0):
+                self.link.heard()
 
     def stamp(self, *, age: float) -> int:
         """Of a message sent ``age`` s ago; the path itself takes 40 ms."""
         return round((self.now - age - 0.04 + self.skew) * 1000)
 
     def arrives(self, *, age: float) -> Arrival:
+        self.link.heard()
         arrival = self.link.judge(self.stamp(age=age))
         assert arrival is not None
         return arrival
@@ -108,6 +112,73 @@ def test_a_short_cut_of_a_busy_link_is_seen() -> None:
     assert peer.arrives(age=1).stale
 
 
+@pytest.mark.parametrize("first_frame_s", [0.0, 0.01])
+@pytest.mark.parametrize(
+    ("busy", "silence", "stale"),
+    [
+        (True, 0.51, True),
+        (True, 0.49, False),
+        (False, 2.01, True),
+        (False, 1.99, False),
+    ],
+    ids=["busy-cut", "busy-pause", "quiet-cut", "quiet-pause"],
+)
+def test_a_silence_is_measured_from_packet_to_packet(
+    busy: bool, silence: float, stale: bool, first_frame_s: float
+) -> None:
+    peer = _Peer(busy=busy)
+    peer.run(1.1)
+    peer.arrives(age=0)
+    ends_at = peer.now + silence
+    peer.now += first_frame_s
+    while busy and peer.now < ends_at:
+        peer.link.offer_media()
+        peer.now += 0.02
+    peer.now = ends_at
+    assert peer.arrives(age=0.4).stale is stale
+
+
+def test_a_stamp_without_an_earlier_one_is_not_judged() -> None:
+    peer = _Peer(stamps=False)
+    peer.run(3)
+    peer.link.heard()
+    assert peer.link.judge(peer.stamp(age=0)) is None
+    assert peer.arrives(age=0) == Arrival(0, stale=False)
+
+
+def test_first_stamps_that_come_after_a_cut_are_stale() -> None:
+    """All of them may have waited: none shows the offset for another."""
+    peer = _Peer(stamps=False)
+    peer.run(1)
+    peer.run(2, heard=False)
+    assert peer.arrives(age=1.5) == Arrival(None, stale=True)
+    assert peer.arrives(age=1.5) == Arrival(None, stale=True)
+    peer.run(2.1)
+    peer.link.heard()
+    assert peer.link.judge(peer.stamp(age=0)) is None
+    assert peer.arrives(age=0) == Arrival(0, stale=False)
+
+
+def test_first_stamps_show_nothing_over_a_second_cut_either() -> None:
+    peer = _Peer(stamps=False)
+    peer.run(1)
+    peer.run(1.1, heard=False)
+    assert peer.arrives(age=1).stale
+    peer.run(0.7, heard=False)
+    assert peer.arrives(age=1).stale
+
+
+@pytest.mark.parametrize("pause", [1.0, 1.9])
+def test_a_station_that_stalls_with_its_sound_does_not_make_a_break(
+    pause: float,
+) -> None:
+    peer = _Peer()
+    peer.run(2)
+    peer.now += pause
+    peer.link.offer_media()
+    assert not peer.arrives(age=pause - 0.1).stale
+
+
 def test_a_second_cut_soon_after_the_first_is_seen() -> None:
     peer = _after_a_cut(1)
     peer.run(0.3)
@@ -125,14 +196,14 @@ def test_a_last_write_lost_on_a_healthy_link_runs_when_it_is_sent_again(
     peer.arrives(age=0)
     peer.busy = False
     for _ in range(10):
-        peer.received += 2
+        peer.link.heard()
         peer.run(0.1)
     peer.run(1.0, heard=False)
     assert peer.arrives(age=1.0) == Arrival(1000, stale=False)
 
 
 def test_sound_that_starts_in_a_silence_does_not_make_it_a_break() -> None:
-    peer = _after_a_cut(0.8, busy=False)
+    peer = _after_a_cut(0.6, busy=False)
     peer.busy = True
     peer.run(0.2, heard=False)
     assert not peer.arrives(age=0.9).stale
@@ -180,13 +251,9 @@ def test_clocks_that_drift_apart_do_not_age_fresh_commands() -> None:
     assert peer.arrives(age=1).stale
 
 
-def test_nothing_is_judged_while_the_counters_are_not_read() -> None:
-    peer = _Peer()
-    assert peer.link.judge(peer.stamp(age=0)) is None
-    peer.run(1)
-    assert peer.link.judge(peer.stamp(age=0)) == Arrival(0, stale=False)
-    peer.now += 1.5
-    assert peer.link.judge(peer.stamp(age=0)) is None
+def test_nothing_is_judged_when_the_packets_are_not_noted() -> None:
+    link = PeerLink(clock=lambda: 1000.0)
+    assert [link.judge(5_000), link.judge(3_000)] == [None, None]
 
 
 async def test_a_mark_judges_the_next_text_and_never_reaches_the_handler() -> None:
@@ -222,6 +289,36 @@ async def test_a_mark_judges_the_next_text_and_never_reaches_the_handler() -> No
     finally:
         await client_pc.close()
         await server_pc.close()
+
+
+@pytest.mark.parametrize("at_station", [True, False])
+async def test_a_mark_in_one_burst_with_the_attach_frame_counts(
+    at_station: bool,
+) -> None:
+    """The first command can come in before the attach frame is read; and a client
+    keeps the compressed text that comes in one burst with the hello."""
+    listeners: dict[str, Any] = {}
+    channel = SimpleNamespace(
+        label="control", readyState="open", on=listeners.__setitem__
+    )
+    conn = WebRtcDataChannelConnection(
+        channel,  # type: ignore[arg-type]
+        SimpleNamespace(connectionState="connected"),  # type: ignore[arg-type]
+        peer_link=SimpleNamespace(judge=lambda _sent_ms: _STALE)  # type: ignore[arg-type]
+        if at_station
+        else None,
+    )
+    for message in ("attach", encode_sent_mark(7), "one", "two"):
+        listeners["message"](message)
+    got = [(await conn.recv(), conn.arrival) for _ in range(3)]
+    if not at_station:
+        assert got[1] == ((WS_OP_BINARY, encode_sent_mark(7)), None)
+        return
+    assert got == [
+        ((WS_OP_TEXT, b"attach"), None),
+        ((WS_OP_TEXT, b"one"), _STALE),
+        ((WS_OP_TEXT, b"two"), None),
+    ]
 
 
 # ── control channel ──────────────────────────────────────────────────────
@@ -308,6 +405,7 @@ async def test_cat_refuses_stale_writes_and_still_releases(
         (RigctldCommand("T", "set_ptt", ("0",), is_set=True), True),
         (RigctldCommand("U", "set_func", ("TUNER", "1"), is_set=True), False),
         (RigctldCommand("U", "set_func", ("TUNER", "0"), is_set=True), True),
+        (RigctldCommand("U", "set_func", ("tuner", "00"), is_set=True), True),
         (RigctldCommand("U", "set_func", ("NB", "0"), is_set=True), False),
         # ``w`` is not marked as a write, yet it can key the radio.
         (
@@ -358,6 +456,10 @@ _TRANSMIT = "/api/v1/managed-transmit/command"
             {"name": "set_tuner_status", "params": {"value": 2}},
             False,
         ),
+        ("POST", "/api/v1/commands", {"name": "stop_cw_text", "params": {}}, True),
+        ("POST", "/api/v1/commands", {"name": "stop_cw_text"}, True),
+        ("POST", "/api/v1/commands", {"name": "get_tuner_status"}, True),
+        ("POST", "/api/v1/commands", {"name": "send_cw_text", "params": {}}, False),
         ("POST", "/api/v1/commands", ["junk"], False),
     ],
 )
@@ -434,13 +536,25 @@ async def test_an_api_command_is_judged_by_its_stamp(
     assert radio.send_cw_text.await_count == int(admitted)
 
 
-@pytest.mark.parametrize("cut", [0.0, 3.0], ids=["steady", "cut-before-the-end"])
-async def test_an_api_request_is_judged_when_its_end_arrives(
+@pytest.mark.parametrize(
+    ("stamps", "cut", "admitted"),
+    [
+        (True, "none", True),
+        (True, "before-the-end", False),
+        (False, "none", True),
+        (False, "before-the-head", False),
+        (True, "before-the-head", False),
+        (False, "long-before-the-end", False),
+    ],
+)
+async def test_an_api_request_is_judged_with_its_head_and_its_end(
     station: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
-    cut: float,
+    stamps: bool,
+    cut: str,
+    admitted: bool,
 ) -> None:
-    """Its head can arrive before a break and the rest seconds later."""
+    """A break can part them; and a late head must not vouch for its own end."""
     server, _ = station
     radio = make_mock_radio()
     radio._controller_authority = server._controller
@@ -449,7 +563,7 @@ async def test_an_api_request_is_judged_when_its_end_arrives(
     monkeypatch.setattr(server, "_radio", radio)
     server.command_queue.bind_connection_generation(lambda: 1)
     key, _ = open_session(server._controller, "a")
-    peer = _Peer()
+    peer = _Peer(stamps=stamps)
     peer.run(1)
     sent: list[bytes] = []
 
@@ -470,18 +584,31 @@ async def test_an_api_request_is_judged_when_its_end_arrives(
     )
 
     async def receive(kind: ApiMessageType, data: bytes) -> None:
+        peer.link.heard()
         await handler._handle_message(WS_OP_BINARY, ApiFrame(kind, 1, data).encode())
 
+    if cut in ("before-the-head", "long-before-the-end"):
+        peer.run(3, heard=False)
     await receive(ApiMessageType.REQ_HEAD, head.encode())
-    peer.arrives(age=0)
-    peer.run(cut, heard=False)
+    if cut == "long-before-the-end":
+        peer.run(2.5)  # by now the end alone would pass
+    if cut == "before-the-end":
+        peer.run(3, heard=False)
     task = handler._requests[1].task
     await receive(ApiMessageType.REQ_BODY, b'{"text":"CQ"}')
     await receive(ApiMessageType.END, b"")
     await task
+    if cut == "long-before-the-end":
+        # The late stamp vouches for nothing: a request that waited in the
+        # next cut has no earlier one to be fresh against.
+        late = peer.stamp(age=0.45)
+        peer.run(0.8, heard=False)
+        peer.link.heard()
+        verdict = peer.link.judge(late)
+        assert verdict is not None and verdict.stale
     status = json.loads(ApiFrame.parse(sent[0]).payload)["status"]
-    assert status == (503 if cut else 200)
-    assert radio.send_cw_text.await_count == (0 if cut else 1)
+    assert status == (200 if admitted else 503)
+    assert radio.send_cw_text.await_count == int(admitted)
 
 
 # ── the whole station ────────────────────────────────────────────────────
@@ -512,9 +639,9 @@ async def test_a_station_judges_control_and_cat_by_the_link_of_their_peer(
         (session,) = stack.web._webrtc_sessions._sessions.values()  # noqa: SLF001
         link = session.peer_link
         await await_until(
-            lambda: link._received > 0,  # noqa: SLF001
+            lambda: link._heard_at is not None,  # noqa: SLF001
             timeout=10.0,
-            description="the peer's packets are counted",
+            description="the peer's packets are noted",
         )
         assert (await command("on", "ptt_on"))["ok"] is True
         assert (await command("off", "ptt_off"))["ok"] is True
@@ -530,7 +657,8 @@ async def test_a_station_judges_control_and_cat_by_the_link_of_their_peer(
         assert json.loads(frames.pop())["type"] == "attached"
 
         await peer.heartbeat()
-        link._break_ended_at = time.monotonic()  # noqa: SLF001 - the cut is over
+        # The next packet ends a silence of three seconds.
+        link._heard_at = time.monotonic() - 3  # noqa: SLF001
         old = await command("late", "ptt_on", age_ms=2000)
         assert (old["ok"], old["message"]) == (False, "controller_not_ready")
         for line, age_ms in (("T 1\n", 2000), ("T 0\n", 2000), ("f\n", 2000)):
