@@ -1306,12 +1306,17 @@ def install_ice_gathering_policy() -> None:
             or allocation.renewal_deadline(peer) is None
         ):
             return
+        due = client.channel_refresh_at[channel]
         client.channel_refresh_at[channel] = time.time() + client.channel_refresh_time
 
         async def renew() -> None:
             # The request itself reports a loss and closes the allocation.
-            with contextlib.suppress(_TurnPeerRefused, TurnAllocationError):
-                await client.channel_bind(channel, peer)
+            with contextlib.suppress(TurnAllocationError):
+                try:
+                    await client.channel_bind(channel, peer)
+                except _TurnPeerRefused:
+                    # No answer for a peer ICE does not use: the next send asks again.
+                    client.channel_refresh_at[channel] = due
 
         task = asyncio.create_task(renew())
         allocation.sends.add(task)
@@ -1388,7 +1393,7 @@ def install_ice_gathering_policy() -> None:
             return
         await asyncio.shield(_start_turn_close(self, allocation))
 
-    async def _locked_turn_request(
+    async def _bounded_turn_request(
         client: Any,
         request: Any,
         allocation: _TurnAllocation,
@@ -1488,8 +1493,11 @@ def install_ice_gathering_policy() -> None:
         if method == aioice_stun.Method.ALLOCATE:
             result = await original_turn_request(self, request)
         elif (renewal_deadline := allocation.renewal_deadline(peer)) is not None:
-            # A late answer costs nothing while the old grant lasts (MOR-7092).
-            result = await _serialized_turn_request(
+            # A late answer costs nothing while the old grant lasts (MOR-7092),
+            # and nothing else has to wait for it: no shared budget, no lock.
+            if allocation.close_task is not None:
+                raise asyncio.CancelledError
+            result = await _bounded_turn_request(
                 self, request, allocation, peer, renewal_deadline
             )
         else:
@@ -1497,9 +1505,12 @@ def install_ice_gathering_policy() -> None:
                 allocation.deadline = started + TURN_RECOVERY_TIMEOUT_S
             allocation.pending += 1
             try:
-                result = await _serialized_turn_request(
-                    self, request, allocation, peer, allocation.deadline
-                )
+                async with allocation.lock:
+                    if allocation.close_task is not None:
+                        raise asyncio.CancelledError
+                    result = await _bounded_turn_request(
+                        self, request, allocation, peer, allocation.deadline
+                    )
             finally:
                 allocation.pending -= 1
         granted = (
@@ -1509,20 +1520,6 @@ def install_ice_gathering_policy() -> None:
         )
         allocation.valid_until[peer] = started + granted
         return result
-
-    async def _serialized_turn_request(
-        client: Any,
-        request: Any,
-        allocation: _TurnAllocation,
-        peer: tuple[str, int] | None,
-        deadline: float,
-    ) -> Any:
-        async with allocation.lock:
-            if allocation.close_task is not None:
-                raise asyncio.CancelledError
-            return await _locked_turn_request(
-                client, request, allocation, peer, deadline
-            )
 
     aioice_ice.get_host_addresses = _filtered_host_addresses
     aioice_ice.Connection.get_component_candidates = _bounded_component_candidates

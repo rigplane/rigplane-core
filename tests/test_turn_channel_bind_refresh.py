@@ -1216,3 +1216,45 @@ async def test_an_expired_channel_is_bound_again_before_anything_is_sent(
         assert double.channel_data == [b"first"]
         await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
         await await_until(lambda: failures == [TURN_ALLOCATION_LOST])
+
+
+@pytest.mark.timeout(15)
+async def test_a_new_peer_is_bound_while_a_renewal_waits(
+    virtual_clock: VirtualClock,
+) -> None:
+    double = await _double_with([])
+    failures: list[TurnFailureReason] = []
+    async with _selected_relay(double, failures) as (_, client):
+        double.drop_refreshes = True
+        await virtual_clock.elapse(500)
+        await await_until(
+            lambda: any(name == "REFRESH" for name, *_ in double.requests)
+        )
+        # No clock time passes: the silent Refresh holds nothing up.
+        await client.send_data(b"new peer", (_PEER[0], _PEER[1] + 1))
+        await await_until(lambda: double.channel_data == [b"new peer"])
+        assert failures == []
+
+
+@pytest.mark.timeout(15)
+async def test_an_unanswered_renewal_for_an_unused_peer_is_asked_again(
+    virtual_clock: VirtualClock,
+) -> None:
+    """ICE may check a peer again later; its binding must not run out unseen."""
+    double = await _double_with([])
+    failures: list[TurnFailureReason] = []
+    unused_peer = (_PEER[0], _PEER[1] + 1)
+    async with _selected_relay(double, failures) as (_, client):
+        await client.send_data(b"bound", unused_peer)
+        double.drop_binds = True
+        client.channel_refresh_at[client.peer_to_channel[unused_peer]] = 0
+        await client.send_data(b"renewing", unused_peer)
+        await await_until(lambda: len(double.binds()) == 2)
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+        await await_until(lambda: not client.transactions)
+
+        double.drop_binds = False
+        binds = len(double.binds())
+        await client.send_data(b"again", unused_peer)
+        await await_until(lambda: len(double.binds()) == binds + 1)
+        assert failures == []
