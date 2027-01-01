@@ -26,7 +26,6 @@ from rigplane.profiles import get_radio_profile
 from rigplane.exceptions import TimeoutError as CivTimeoutError
 from rigplane.radio import IcomRadio
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
-from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 from rigplane.testing.timing import await_until
 from rigplane_testkit.icom import MockIcomRadio
@@ -380,12 +379,9 @@ async def test_managed_release_waits_for_the_radios_own_answer(
     try:
         radio = await _connect(sim, model="G7250")
         try:
-            runtime = ManagedRadioRuntime(
-                "test",
-                service_factory=lambda host: managed_tx_effect_service(host),
-                provider_lifecycle=radio,
-            )
-            await runtime.replace_provider(ready=True)
+            # The supervisor the connection itself armed, as ``serve`` uses it.
+            runtime = radio.managed_tx
+            assert isinstance(runtime, ManagedRadioRuntime)
             owner = TxOwner(TxSource.WEBSOCKET, "web-1")
             await runtime.request_on(owner)
             assert sim.ptt_on
