@@ -856,10 +856,9 @@ async def test_success_without_a_lifecycle_record_is_only_the_tx_drop() -> None:
     a write the radio never saw -- or ended in an applied terminal state.
 
     The property is about *shape*, not about the drop being the only
-    deliberate silence: :meth:`RigctldHandler._route_ptt` also answers
-    ``RPRT 0`` for a policy-declined unkey without writing, and it satisfies
-    this property from the other side, because that decision is taken inside
-    the executor and does leave an ``acknowledged`` record.
+    deliberate silence: a policy-declined unkey under another owner's lease
+    is refused with ``RPRT -9`` (MOR-6926), so it sits outside this
+    ``RPRT 0`` property.
 
     The dropped half uses split, which remains DEFER. The applied half keeps
     frequency, an authority-approved family that no longer consults RF state.

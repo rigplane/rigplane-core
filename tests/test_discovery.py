@@ -4242,9 +4242,19 @@ class TestCivProbeFraming:
             _PROBE_CMD,
         ],
     )
+    @pytest.mark.timeout(10)
     async def test_leading_non_id_frame_does_not_hide_valid_id(
-        self, leading, same_chunk
+        self, leading, same_chunk, virtual_clock: VirtualClock
     ):
+        """The per-baud budget survives a loaded host (MOR-7082).
+
+        Virtual clock: ``loop.time`` is frozen, so the 20 ms read deadline
+        cannot expire between the two chunk reads. On the real clock a
+        loaded runner could spend the budget inside the first read and never
+        issue the second: the valid ID in the second chunk was missed and
+        the probe returned None (Quick 2026-12-31, the two-chunk row whose
+        leading bytes are the probe echo).
+        """
         response = bytes([0xFE, 0xFE, 0xE0, 0x94, 0x19, 0, 0x94, 0xFD])
         chunks = [leading + response] if same_chunk else [leading, response]
         reader, writer = _FakeReader(chunks), _FakeWriter()

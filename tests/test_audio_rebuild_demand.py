@@ -102,51 +102,88 @@ def _innermost_wait(task: asyncio.Task[Any]) -> tuple[str, int, str]:
     return (code.co_filename, frame.f_lineno, code.co_name)
 
 
+def _loop_timers_pending(loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether ``loop`` still holds a live timer (MOR-5586)."""
+    scheduled = getattr(loop, "_scheduled", None) or []
+    return any(not handle.cancelled() for handle in scheduled)
+
+
+def _expiry(label: str, timeout: float, task: asyncio.Task[Any]) -> TimeoutError:
+    """The 2 s bound, naming where the operation kept waiting (MOR-5586)."""
+    file, line, func = _innermost_wait(task)
+    return TimeoutError(
+        f"{label} timed out after {timeout}s; "
+        f"waited at: {func} ({file.split('/')[-1]}:{line})"
+    )
+
+
 async def _await_reporting_waits(
     label: str, coro: Coroutine[Any, Any, _T], *, timeout: float = 2.0
 ) -> _T:
     """Await ``coro``; on timeout report where it kept waiting (MOR-5586).
 
-    Samples the awaiting task's innermost frame every 50 ms. A bare
-    ``wait_for`` timeout only shows where cancellation landed (usually the
-    datagram-endpoint await), never where the budgeted time went. The
-    timeout still fails the test: same budget, no retry.
+    The ``timeout`` is VIRTUAL loop time: a
+    :class:`~rigplane.testing.timing.VirtualClock` is installed on the running
+    loop, and time moves only while the operation is parked on a timer
+    (``elapse_until`` fires timer by timer up to what is left of the 2 s). A
+    loaded host that never ticks the loop spends none of the budget. When
+    nothing is scheduled at all the operation waits for a real event (socket
+    setup): ``await_until`` polls on the virtual clock with what is left of
+    the budget, spending 10 ms per poll, so a host stall longer than the old
+    real deadline cannot fail the run while budget remains; a run stuck on a
+    real event fails here with the same message instead of hanging to the
+    test-level timeout. On
+    expiry the error names the innermost frame the task was parked at.
     """
-    samples: list[tuple[str, int, str]] = []
-
-    async def _sample(task: asyncio.Task[Any]) -> None:
-        while True:
-            await asyncio.sleep(0.05)
-            samples.append(_innermost_wait(task))
-
-    async def _sampled() -> _T:
-        # ``coro`` stays inline in the task ``wait_for`` awaits, and nothing
-        # suspends after it returns, so the deadline races it as before.
-        task = asyncio.current_task()
-        assert task is not None
-        sampler = asyncio.ensure_future(_sample(task))
-        try:
-            return await coro
-        finally:
-            sampler.cancel()
-
+    loop = asyncio.get_running_loop()
+    task: asyncio.Task[_T] | None = None
     try:
-        return await asyncio.wait_for(_sampled(), timeout=timeout)
-    except TimeoutError as exc:
-        counts: dict[tuple[str, int, str], int] = {}
-        for sample in samples:
-            counts[sample] = counts.get(sample, 0) + 1
-        ranked = sorted(counts.items(), key=lambda item: -item[1])[:3]
-        if ranked:
-            spots = ", ".join(
-                f"{func} ({file.split('/')[-1]}:{line}, {seen}/{len(samples)})"
-                for (file, line, func), seen in ranked
-            )
-        else:
-            spots = "no stack sample captured within the budget"
-        raise TimeoutError(
-            f"{label} timed out after {timeout}s; waited at: {spots}"
-        ) from exc
+        async with VirtualClock.on_running_loop() as clock:
+            task = asyncio.ensure_future(coro)
+            try:
+                start = clock()
+                while not task.done():
+                    remaining = timeout - (clock() - start)
+                    if remaining <= 0:
+                        raise _expiry(label, timeout, task)
+                    if _loop_timers_pending(loop):
+                        try:
+                            await clock.elapse_until(
+                                task.done, limit=remaining, description=label
+                            )
+                        except AssertionError as exc:
+                            if _loop_timers_pending(loop):
+                                raise _expiry(label, timeout, task) from exc
+                            # The last timer vanished mid-settle: fall through to
+                            # the real-event wait below.
+                    else:
+                        deadline = start + timeout
+
+                        def _spend_poll() -> bool:
+                            assert task is not None
+                            if task.done() or _loop_timers_pending(loop):
+                                return True
+                            if clock() >= deadline:
+                                return True
+                            clock.advance(0.01)
+                            return False
+
+                        try:
+                            await await_until(
+                                _spend_poll,
+                                timeout=remaining,
+                                clock=clock,
+                                description=label,
+                            )
+                        except AssertionError as exc:
+                            raise _expiry(label, timeout, task) from exc
+            except BaseException:
+                task.cancel()
+                raise
+            return task.result()
+    finally:
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest_asyncio.fixture

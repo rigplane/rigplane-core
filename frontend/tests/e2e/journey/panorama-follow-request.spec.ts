@@ -4,7 +4,7 @@ import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import { parseCurrentScopeFrame } from '../../../src/lib/runtime/scope-frame';
 import { journeyPort, startJourneyServer, type JourneyServerHandle } from './server-process';
 import { parseScopeWriteReceipt, type ScopeWriteReceipt } from './panorama-receipt';
-import { expectPanoramaSettled, watchPanoramaErrors } from './panorama-guards';
+import { expectPanoramaSettled, watchPanoramaErrors, type PanoramaErrorWatch } from './panorama-guards';
 
 // Every test starts its own server and page, so `--shard` may cut inside this
 // file. The config keeps workers: 1, so nothing runs concurrently.
@@ -91,6 +91,137 @@ async function boot(page: Page, info: TestInfo, basePort: number): Promise<Harne
 async function settleOnFrames(h: Harness, count: number, timeout = 15_000): Promise<void> {
   const mark = h.frames.length;
   await expect.poll(() => h.frames.length, { timeout }).toBeGreaterThan(mark + count);
+}
+
+/**
+ * MOR-7082: failure-only zoom-click diagnostic. The ZOOM row below failed
+ * once in Quick (2026-12-31) with the zoom key visible, enabled and stable
+ * but the click never landing ("done scrolling", then the 10 s budget ran
+ * out), and the trace artifact expired before the cover could be named.
+ * Every overlay this row could open on its own was ruled out by reading the
+ * code path — MORE/Settings/tune-panel/help/EiBi never open here, toasts and
+ * the zoom hint sit top-right or are FIX-only, and the hatch/waiting/TX
+ * overlays are pointer-events:none — so the next failure must name its
+ * cover itself. This wraps ONLY the click: on success nothing extra runs;
+ * on failure it dumps the hit-test chain at the button's centre, every
+ * visible overlay with an interactive button over the spectrum, and the
+ * harness link state into the rethrown error. No retry, no raised budget.
+ * The page probe below has its own 5 s budget: a silent page reports
+ * "page did not answer", and a diagnostic failure never replaces the
+ * click error.
+ */
+/**
+ * Own budget for the diagnostic's page probe (MOR-7082): the red stopped
+ * after "done scrolling", i.e. the main thread may not answer at all, and an
+ * unbounded evaluate would let the 60 s test timeout replace the click error
+ * with no diagnostic printed.
+ */
+const ZOOM_DIAGNOSTIC_BUDGET_MS = 5_000;
+
+async function clickZoomCluster(
+  page: Page, h: Harness, watch: PanoramaErrorWatch, testId: 'scope-zoom-in' | 'scope-zoom-out',
+): Promise<void> {
+  const control = page.getByTestId(testId).first();
+  const started = Date.now();
+  try {
+    // Same 10 s budget as the configured actionTimeout, explicit only so
+    // the journey wait guard keeps counting this file's violations. A Node
+    // wall time far past the budget means the page was not answering.
+    await control.click({ timeout: 10_000 });
+  } catch (error) {
+    const elapsedMs = Date.now() - started;
+    // The diagnostic must never replace the click error: if describing the
+    // blocker throws, the failure is folded into the detail instead.
+    let detail: string;
+    try {
+      detail = await describeZoomBlocker(page, h, watch, testId);
+    } catch (diagnosticError) {
+      const reason = diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError);
+      detail = `diagnostic failed (${reason}); ${harnessFacts(h, watch)}`;
+    }
+    throw new Error(
+      `${testId} click failed after ${elapsedMs} ms (budget 10000 ms); ${detail}`,
+      { cause: error },
+    );
+  }
+}
+
+function harnessFacts(h: Harness, watch: PanoramaErrorWatch): string {
+  return `sockets=${h.sockets()} linkDrops=${h.linkDrops()} `
+    + `subscribes=${h.subscribes.length} frames=${h.frames.length}; `
+    + `pageErrors=${JSON.stringify(watch.pageErrors)} consoleErrors=${JSON.stringify(watch.consoleErrors)}`;
+}
+
+async function describeZoomBlocker(
+  page: Page, h: Harness, watch: PanoramaErrorWatch, testId: string,
+): Promise<string> {
+  const budgetMs = ZOOM_DIAGNOSTIC_BUDGET_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
+  try {
+    const pending = page.evaluate((id: string) => {
+      const button = document.querySelector(`[data-testid="${id}"]`);
+      const rect = button?.getBoundingClientRect();
+      const center = rect === undefined ? null : { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+      const hit = center === null ? null : document.elementFromPoint(center.x, center.y);
+      const chain: string[] = [];
+      let node: Element | null = hit;
+      for (let depth = 0; node !== null && depth < 6; depth++) {
+        const style = getComputedStyle(node);
+        const labelled = node.getAttribute('data-testid') ?? node.getAttribute('aria-label') ?? '';
+        chain.push(
+          `${node.tagName.toLowerCase()}${labelled === '' ? '' : `#${labelled}`}`
+          + `[pointer-events=${style.pointerEvents} z=${style.zIndex} pos=${style.position}]`,
+        );
+        node = node.parentElement;
+      }
+      const present = (selector: string): string => {
+        const count = [...document.querySelectorAll(selector)].filter((element) => {
+          const box = element.getBoundingClientRect();
+          return box.width > 0 && box.height > 0;
+        }).length;
+        return `${selector}:${count}`;
+      };
+      let buttonState = 'absent';
+      if (button !== null && rect !== undefined) {
+        const disabled = button instanceof HTMLButtonElement ? ` disabled=${button.disabled}` : '';
+        buttonState =
+          `rect=${JSON.stringify({ x: rect.x, y: rect.y, width: rect.width, height: rect.height })}${disabled}`;
+      }
+      return {
+        button: buttonState,
+        center,
+        hitChain: chain,
+        overlays: [
+          '[data-testid="scope-more-backdrop"]', '[data-testid="scope-more-panel"]',
+          '[data-testid="scope-hidden-overlay"]', '[data-testid="scope-turn-on"]',
+          '[data-testid="scope-tx-overlay"]', '[data-testid="scope-no-source-overlay"]',
+          '[data-testid="scope-sdr-reconnecting-overlay"]', '[data-testid="zoom-fixed-hint"]',
+          '.toast-container .toast', '[role="dialog"]', '.scope-message-layer button',
+        ].map(present).join(' '),
+        scroll: `${window.scrollX},${window.scrollY}`,
+        visibility: document.visibilityState,
+      };
+    }, testId);
+    const budget = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        reject(new Error('zoom diagnostic budget exhausted'));
+      }, budgetMs);
+    });
+    const dom = await Promise.race([pending, budget]);
+    return `button ${dom.button}; hit@${JSON.stringify(dom.center)}=${dom.hitChain.join(' < ') || 'none'}; `
+      + `overlays[${dom.overlays}] scroll=${dom.scroll} visibility=${dom.visibility}; ${harnessFacts(h, watch)}`;
+  } catch (probeError) {
+    if (expired) {
+      return `page did not answer within ${budgetMs / 1000} s (main thread blocked?); `
+        + `button probe skipped; ${harnessFacts(h, watch)}`;
+    }
+    const reason = probeError instanceof Error ? probeError.message : String(probeError);
+    return `diagnostic probe failed (${reason}); ${harnessFacts(h, watch)}`;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function switchToScrollC(page: Page, h: Harness): Promise<void> {
@@ -305,14 +436,15 @@ test('IC-705 CENTER: ZOOM after an external narrowing zooms from the shown windo
     await settleOnFrames(h, 20);
     await expect(page.getByTestId('scope-span-value').first()).toHaveText('±25k');
     const sentBefore = h.subscribes.length;
-    // The zoom keys live in the always visible spectrum-corner cluster; opening MORE first puts its
-    // backdrop over them, and the click only landed when it won the race against the panel opening.
-    await page.getByTestId('scope-zoom-in').first().click();
+    // The zoom keys live in the always visible spectrum-corner cluster, so
+    // this row never opens MORE (its backdrop covered them: MOR-5979). The
+    // clicks carry the MOR-7082 failure-only diagnostic above.
+    await clickZoomCluster(page, h, watch, 'scope-zoom-in');
     await expect.poll(() => h.subscribes.slice(sentBefore).at(-1)?.spanHz, { timeout: 10_000 }).toBe(25_000);
     await expect.poll(() => h.width(), { timeout: 10_000 }).toBe(25_000);
     await settleOnFrames(h, 20);
     const zoomOutFrom = h.subscribes.length;
-    await page.getByTestId('scope-zoom-out').first().click();
+    await clickZoomCluster(page, h, watch, 'scope-zoom-out');
     await expect.poll(() => h.subscribes.slice(zoomOutFrom).at(-1)?.spanHz, { timeout: 10_000 }).toBe(50_000);
     await expect.poll(() => h.width(), { timeout: 10_000 }).toBe(50_000);
     expectPanoramaSettled(watch);
