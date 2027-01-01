@@ -113,6 +113,7 @@ from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
 from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
+    main_has_own_read,
 )
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
@@ -2547,6 +2548,15 @@ class CivRuntime:
             ),
             record_response=record_response,
         )
+        if (
+            write_echo
+            and frame.command == 0x1C
+            and frame.sub == 0x00
+            and frame.data == b"\x00"
+        ):
+            # MOR-7035: nor does the echo of a PTT-off clear the mirrors below:
+            # they never age, so receive would stand for good.
+            return
 
         host = self._host
         _rs = getattr(host, "_radio_state", None)
@@ -2558,7 +2568,9 @@ class CivRuntime:
                 _rx_name = _rs.active
             _rx = _rs.receiver(_rx_name)
         try:
-            if frame.command in (0x03, 0x00):
+            if self._plain_frame_names_no_receiver(frame):
+                pass  # the cache is MAIN's
+            elif frame.command in (0x03, 0x00):
                 # Frequency: 0x03 = response to GET, 0x00 = unsolicited (e.g. VFO knob)
                 if len(frame.data) != _FREQ_BCD_LEN:
                     # Truncated/partial freq frame (flaky serial). Skip quietly
@@ -2769,6 +2781,17 @@ class CivRuntime:
             and frame.sub == 0x00
             and frame.data not in (b"\x00", b"\x01")
         )
+        if (
+            write_echo
+            and frame.command == 0x1C
+            and frame.sub == 0x00
+            and frame.data == b"\x00"
+        ):
+            # MOR-7035: the echo of a PTT-off says that the OFF arrived, not
+            # that the radio obeyed. TX stands until the radio's own answer,
+            # as on a radio that confirms with FB. The echo of an ON stays:
+            # it may set TX at once.
+            observations = ()
         qualifies_liveness = (
             not malformed_ptt
             and decoded
@@ -3215,6 +3238,17 @@ class CivRuntime:
                 for observation in observations
             )
 
+        if self._plain_frame_files_main(frame):
+            # Says nothing about MAIN, but the radio did speak: the same
+            # decoders tell a whole frame from a damaged one (ValueError).
+            if frame.command in (0x01, 0x04):
+                self._mode_status(frame)
+                return observations, True
+            if len(frame.data) != _FREQ_BCD_LEN:
+                return observations, False
+            parse_frequency_response(frame)
+            return observations, True
+
         from rigplane.commands._frame import decode_wire_tuple
 
         command_map = self._host._profile.command_map
@@ -3256,6 +3290,9 @@ class CivRuntime:
             and frame.data[:1] == b"\x01"
             and self._other_vfo_unreadable()
         ):
+            return ()
+
+        if self._plain_frame_files_main(frame):
             return ()
 
         if frame.command in (0x00, 0x03):
@@ -3959,6 +3996,26 @@ class CivRuntime:
 
         return receiver_id, receiver_name
 
+    def _plain_frame_names_no_receiver(self, frame: CivFrame) -> bool:
+        """Whether this is a plain 00/01/03/04 frame that says nothing about
+        MAIN (``main_has_own_read``): it is the panel-selected receiver's,
+        without saying which."""
+        profile = getattr(self._host, "_profile", None)
+        return (
+            profile is not None
+            and frame.receiver is None
+            and frame.command in (0x00, 0x01, 0x03, 0x04)
+            and main_has_own_read(profile, control_transport_of(self._host))
+        )
+
+    def _plain_frame_files_main(self, frame: CivFrame) -> bool:
+        """Whether such a frame would be filed under MAIN; one that resolves
+        to SUB is still filed as SUB."""
+        if not self._plain_frame_names_no_receiver(frame):
+            return False
+        receiver_id, _ = self._receiver_context(frame)
+        return receiver_id == "0"
+
     def _tx_receiver_for_transceiver_wide_reply(
         self, selected: TxReceiver
     ) -> tuple[TxReceiver, None] | tuple[None, TxTargetUnknownReason]:
@@ -4239,6 +4296,8 @@ class CivRuntime:
         rs: "RadioState",
     ) -> None:
         # cmd 0x03 (GET freq response) and 0x00 (unsolicited freq).
+        if self._plain_frame_files_main(frame):
+            return
         if len(frame.data) != _FREQ_BCD_LEN:
             # Truncated/partial freq frame (flaky serial — MOR-237). Skip quietly
             # before the 5-byte BCD decoder rather than raising/logging per poll.
@@ -4276,6 +4335,8 @@ class CivRuntime:
         rs: "RadioState",
     ) -> None:
         # cmd 0x04 (GET mode response) and 0x01 (unsolicited mode).
+        if self._plain_frame_files_main(frame):
+            return
         rx.mode, filt = self._mode_status(frame)
         if filt is not None:
             rx.filter = filt

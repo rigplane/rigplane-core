@@ -30,7 +30,7 @@ from ..tci.server import TciServer
 from ..ws import AllowHeaders, UpgradeDecline
 from .commands import TCI_DEFAULT_HOST, TCI_DEFAULT_PORT
 from .handler import TciAdapterConfig, TciAdapterHandler
-from .notifier import TciNotifier
+from .notifier import TciNotifier, TransmitState
 
 logger = logging.getLogger(__name__)
 
@@ -109,11 +109,12 @@ class TciAdapterServer:
         self._config = config or TciAdapterConfig()
         self._clock = clock
         self._poll_interval = poll_interval
+        self._transmit = TransmitState(state_store, managed_tx_authority)
         self._notifier = TciNotifier(
             radio=radio,
             store=state_store,
             managed_present=all(supplied),
-            managed_tx_authority=managed_tx_authority,
+            transmit=self._transmit,
         )
         self._ids = itertools.count(1)
         self._external_factory = handler_factory
@@ -144,6 +145,7 @@ class TciAdapterServer:
             state_model_service=self._state_model_service,
             config=self._config,
             clock=self._clock,
+            transmit=self._transmit,
         )
 
     @property
@@ -201,6 +203,7 @@ class TciAdapterServer:
             while True:
                 await asyncio.sleep(self._poll_interval)
                 try:
+                    self._server.correct(self._notifier.trx_line())
                     lines = await self._notifier.refresh()
                 except asyncio.CancelledError:
                     raise
