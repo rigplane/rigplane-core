@@ -13,6 +13,7 @@ from integration.test_tx_under_fault_matrix import (
     _WsKeyClient,
 )
 
+from rigplane.core.tx_observation import ObservedPtt, project_observed_ptt
 from rigplane.testing.timing import await_until
 
 pytestmark = pytest.mark.mock_integration
@@ -33,9 +34,12 @@ async def test_one_read_after_the_poll_stopped_ends_the_stale_transmit(
         assert await client.key("key")
         await _wait_ptt(stack.sim, True, 5)
         await await_until(
-            web._scope_tx_known,  # noqa: SLF001
+            lambda: (
+                project_observed_ptt(web.command_state_store.snapshot())
+                is ObservedPtt.ON
+            ),
             timeout=5,
-            description="the transmission to be known",
+            description="the radio's own transmit answer",
         )
         # As the shutdown does, before its final release.
         web._radio_poller.stop()  # noqa: SLF001
