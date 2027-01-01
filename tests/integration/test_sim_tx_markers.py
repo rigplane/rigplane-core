@@ -408,8 +408,10 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
 
         assert await session.primary.key("marker")
         await _wait_ptt(sim, True, _KEY_DEADLINE_S)
+        t_ptt_seen = time.monotonic()
         # The audio gate opens on the observed TX; wait for it explicitly.
         await _wait_rf(arena.web, RfState.TX, _GATE_TIMEOUT_S)
+        t_rf_seen = time.monotonic()
         t_ptt_on = next(t for t, on in reversed(sim.ptt_transitions) if on)
 
         rx_before = len(rx_frames)
@@ -424,6 +426,7 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
         loop = asyncio.get_running_loop()
         clock = VirtualClock(start=loop.time())
         clock.install(loop)
+        t_stream = time.monotonic()
         try:
             sent_first, arrived_first = await _send_pcm_virtual(
                 mic, pcm, rate, clock, sim
@@ -455,7 +458,12 @@ async def test_marker_streamed_while_keyed_lands_clean_in_the_sink(
         _assert_forwarding_latency(sent_first, arrived_first)
         # Real-clock stamps against real-clock stamps only (both are the
         # simulator's and the test's own ``time.monotonic()``).
-        assert first.received_at - t_ptt_on <= _PTT_ON_TO_SINK_BOUND_S
+        assert first.received_at - t_ptt_on <= _PTT_ON_TO_SINK_BOUND_S, (
+            "seconds after the simulator's PTT-on: test saw PTT "
+            f"{t_ptt_seen - t_ptt_on:.3f}, TX state observed "
+            f"{t_rf_seen - t_ptt_on:.3f}, stream started {t_stream - t_ptt_on:.3f}, "
+            f"first frame in the sink {first.received_at - t_ptt_on:.3f}"
+        )
         # Defuse the uninstall shift (MOR-4214): the clock advanced ~3 s
         # past real time, so every pending loop timer fires that late in
         # real seconds — including the RX burst loop, which would stall
