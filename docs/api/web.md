@@ -2047,6 +2047,25 @@ The shared golden `tests/fixtures/managed-tx-refusal-wire.json` is replayed by
 `frontend/src/lib/transport/__tests__/managed-tx-refusal.isolated.test.ts`
 through the browser WS consumer.
 
+### Managed-transmit notices
+
+`managedTransmit.notice` carries notice-only codes, never a failed state: the
+key went out (or the release ended) and the operator is told what the radio
+answered. A notice survives the release that follows and the next accepted key
+clears it; it never refuses, unkeys or blocks anything.
+
+| Code | Meaning |
+|------|---------|
+| `radio_not_transmitting` | An accepted key the readback kept reporting receive for (MOR-5433). |
+| `tx_state_unknown` | An accepted key with an unreadable TX state (MOR-5433 round 2). |
+| `release_unconfirmed` | An owed release whose repeats ended unconfirmed (MOR-6189). |
+| `computer_sound_needs_data_on` | An accepted key whose DATA switch for the computer's sound failed (MOR-4822). |
+
+The vocabulary is `runtime/managed_tx_state.py: NOTICE_LAST_ERRORS`. The SDK body
+record is `web/api_contract.py: ManagedTransmitBlockRecord`. Receivers must
+tolerate unknown codes, show a generic notice and retain the original code for
+support reports.
+
 ### Pushed fact records (`/api/v1/ws`, MOR-4279)
 
 Three fact groups that `GET /api/v1/managed-transmit` and `GET /api/v1/info`

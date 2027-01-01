@@ -47,7 +47,6 @@ from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.mod_input_warning import (
     MOD_INPUT_NOT_USB_CODE,
     MOD_INPUT_UNREADABLE_CODE,
-    VOICE_NEEDS_DATA_ON_CODE,
     warn_when_mod_input_blocks_voice,
 )
 from rigplane.web.radio_poller import CommandQueue, RadioPoller
@@ -289,66 +288,6 @@ async def test_profile_without_mod_input_stays_silent(
     usb_getter: AsyncMock, model: str
 ) -> None:
     ingress = _Ingress(model, getter=usb_getter)
-    await _ptt_on(ingress)
-    usb_getter.assert_not_awaited()
-    assert ingress.toasts.sent == []
-
-
-@pytest.mark.parametrize("mode", ("LSB", "USB"))
-async def test_g7250_serial_data_off_warns_voice_needs_data_on(
-    usb_getter: AsyncMock, mode: str
-) -> None:
-    """MOR-4822: the G7250's USB sound needs DATA on; DATA off warns.
-
-    ``split=None`` is the real state: this radio cannot report split.
-    """
-    store = _seeded_store(mode=mode, split=None)
-    ingress = _Ingress("G7250", getter=usb_getter, store=store)
-    assert await _ptt_on(ingress) == {"state": True}
-    assert ingress.toasts.codes() == [VOICE_NEEDS_DATA_ON_CODE]
-    usb_getter.assert_not_awaited()
-
-
-async def test_g7250_second_press_without_release_stays_silent(
-    usb_getter: AsyncMock,
-) -> None:
-    ingress = _Ingress("G7250", getter=usb_getter)
-    assert await _ptt_on(ingress) == {"state": True}
-    assert await _ptt_on(ingress) == {"state": True}
-    assert ingress.toasts.codes() == [VOICE_NEEDS_DATA_ON_CODE]
-    usb_getter.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    "facts",
-    [
-        {"data_mode": 1},
-        {"mode": "CW"},
-        {"mode": None},
-        {"data_mode": None},
-        {"stale": True},
-    ],
-)
-async def test_g7250_non_voice_or_unusable_state_stays_silent(
-    usb_getter: AsyncMock, facts: dict[str, Any]
-) -> None:
-    ingress = _Ingress("G7250", getter=usb_getter, store=_seeded_store(**facts))
-    await _ptt_on(ingress)
-    usb_getter.assert_not_awaited()
-    assert ingress.toasts.sent == []
-
-
-@pytest.mark.parametrize("model", ("IC-7300", "IC-705", "X6200"))
-async def test_other_profiles_send_no_data_on_warning(
-    usb_getter: AsyncMock, model: str
-) -> None:
-    ingress = _Ingress(model, getter=usb_getter)
-    await _ptt_on(ingress)
-    assert VOICE_NEEDS_DATA_ON_CODE not in ingress.toasts.codes()
-
-
-async def test_g7250_lan_route_stays_silent(usb_getter: AsyncMock) -> None:
-    ingress = _Ingress("G7250", getter=usb_getter, backend_id="rigplane")
     await _ptt_on(ingress)
     usb_getter.assert_not_awaited()
     assert ingress.toasts.sent == []

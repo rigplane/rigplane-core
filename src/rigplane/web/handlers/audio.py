@@ -69,7 +69,7 @@ from ..api_contract import (  # noqa: TID251
     AudioReceiveFailureRecord,
     AudioReceiveRecord,
 )
-from ..mod_input_warning import VOICE_MODES  # noqa: TID251
+from ...runtime.computer_sound_data import VOICE_MODES
 from ..protocol import (  # noqa: TID251
     AUDIO_CODEC_OPUS,
     AUDIO_CODEC_PCM16,

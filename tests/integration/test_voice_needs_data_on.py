@@ -1,8 +1,10 @@
-"""MOR-4822: the DATA notice on a simulated G7250 over USB serial, end to end.
+"""MOR-4822: the computer's sound switches DATA on around the key, silently.
 
-The production servers over ``CivSerialFake``: the notice has to come from
-what Core itself read from the radio. This radio cannot report split, so a
-row that seeds the state store by hand does not prove that.
+The production servers over ``CivSerialFake``: with a TX audio lease on the
+radio's audio session, a key turns DATA on before PTT on and restores it
+after PTT off, in this order on the wire, with no notification anywhere.
+Without a lease DATA is never written. One shared mechanism (the managed-TX
+authority) covers every keying way: a page hold, an HTTP latch and rigctld.
 """
 
 from __future__ import annotations
@@ -21,14 +23,16 @@ pytestmark = pytest.mark.mock_integration
 
 from rigplane.core.state_pipeline_contracts import FieldPath  # noqa: E402
 from rigplane.testing.timing import await_until  # noqa: E402
-from rigplane.web.mod_input_warning import (  # noqa: E402
-    VOICE_NEEDS_DATA_ON_CODE,
-)
 from test_g7250_link_loss import (  # noqa: E402
     _stand_up_g7250_serial_stack,
     _tear_down_stack,
     _unkey_lane,
+    _wait_released,
     _WsKeyClient,
+)
+from test_tx_under_fault_matrix import (  # noqa: E402
+    _http_json,
+    _RigctldKeyClient,
 )
 
 
@@ -48,43 +52,144 @@ class _Page(_WsKeyClient):
         return opcode, payload
 
 
-@pytest.mark.realtime(reason="real serial fake behind the production servers")
-async def test_g7250_over_usb_says_that_voice_needs_data_on(tmp_path: Path) -> None:
-    stack, _fake, _opens = await _stand_up_g7250_serial_stack(tmp_path)
-    page = _Page("127.0.0.1", stack.web.port)
+def _wire_order(fake: Any, mark: int) -> list[str]:
+    """DATA/PTT SET writes since ``mark``: DATA reads never land here."""
+    seq: list[str] = []
+    for frame in fake.commands[mark:]:
+        if not frame.data:
+            continue
+        if frame.command == 0x1C and frame.sub == 0:
+            seq.append("ptt_on" if bytes(frame.data)[:1] == b"\x01" else "ptt_off")
+        elif frame.command == 0x1A and frame.sub == 0x06:
+            seq.append("data_on" if bytes(frame.data)[:1] != b"\x00" else "data_off")
+    return seq
 
+
+async def _wait_clean_mode(stack: Any) -> None:
     def read(name: str) -> object:
         snapshot = stack.web.command_state_store.snapshot()
         with contextlib.suppress(KeyError):
             return snapshot.field(FieldPath.active("0", "freq_mode", name)).value
         return None
 
-    async def press(name: str) -> None:
-        assert await page.key(name)
-        await _unkey_lane(name, page)
+    await await_until(
+        lambda: read("mode") == "USB" and read("data_mode") == 0,
+        timeout=30.0,
+        description="mode and DATA read from the radio",
+    )
 
+
+async def _assert_data_around_key(fake: Any, mark: int, key: Any, unkey: Any) -> None:
+    assert await key(), "the key was refused"
+    await unkey()
+    await await_until(
+        lambda: "data_off" in _wire_order(fake, mark),
+        timeout=30.0,
+        description="DATA restored after the release",
+    )
+    seq = _wire_order(fake, mark)
+    on = seq.index("data_on")
+    ptt_on = seq.index("ptt_on")
+    ptt_off = seq.index("ptt_off")
+    off = seq.index("data_off")
+    assert on < ptt_on < ptt_off < off, f"wire order: {seq}"
+
+
+@pytest.mark.realtime(reason="real serial fake behind the production servers")
+async def test_page_hold_switches_data_around_the_key(tmp_path: Path) -> None:
+    stack, fake, _opens = await _stand_up_g7250_serial_stack(tmp_path)
+    page = _Page("127.0.0.1", stack.web.port)
+    lease = await stack.radio.audio_session.acquire_tx("voice-test")
     try:
         await page.connect()
-        await await_until(
-            lambda: read("mode") == "USB" and read("data_mode") == 0,
-            timeout=30.0,
-            description="mode and DATA read from the radio",
-        )
-        assert await page.key("data-off")
-        await page._until(
-            lambda message: message.get("code") == VOICE_NEEDS_DATA_ON_CODE
-        )
-        await _unkey_lane("data-off", page)
-
-        reply = await page.command("data", "set_data_mode", {"mode": 1})
-        assert reply.get("ok"), reply
-        await await_until(
-            lambda: read("data_mode") == 1, timeout=30.0, description="DATA on"
-        )
+        await _wait_clean_mode(stack)
+        mark = len(fake.commands)
         page.codes.clear()
-        await press("data-on")
-        await press("data-on-again")
-        assert VOICE_NEEDS_DATA_ON_CODE not in page.codes
+
+        async def key() -> bool:
+            return await page.key("data-on")
+
+        async def unkey() -> None:
+            await _unkey_lane("data-on", page)
+
+        await _assert_data_around_key(fake, mark, key, unkey)
+        assert page.codes == []
+    finally:
+        with contextlib.suppress(Exception):
+            await lease.release()
+        with contextlib.suppress(Exception):
+            await page.close()
+        await _tear_down_stack(stack)
+
+
+@pytest.mark.realtime(reason="real serial fake behind the production servers")
+async def test_http_latch_switches_data_around_the_key(tmp_path: Path) -> None:
+    stack, fake, _opens = await _stand_up_g7250_serial_stack(tmp_path)
+    lease = await stack.radio.audio_session.acquire_tx("voice-test")
+    try:
+        await _wait_clean_mode(stack)
+        mark = len(fake.commands)
+
+        async def latch() -> bool:
+            status, reply = await _http_json(
+                stack.web.port,
+                "POST",
+                "/api/v1/managed-transmit/command",
+                {"operation": "transmit_on"},
+            )
+            return status == 202 and bool(reply.get("ok"))
+
+        async def unlatch() -> None:
+            status, reply = await _http_json(
+                stack.web.port,
+                "POST",
+                "/api/v1/managed-transmit/command",
+                {"operation": "force_off"},
+            )
+            assert status == 202, reply
+
+        await _assert_data_around_key(fake, mark, latch, unlatch)
+        await _wait_released(stack.composition)
+    finally:
+        with contextlib.suppress(Exception):
+            await lease.release()
+        await _tear_down_stack(stack)
+
+
+@pytest.mark.realtime(reason="real serial fake behind the production servers")
+async def test_rigctld_key_switches_data_around_the_key(tmp_path: Path) -> None:
+    stack, fake, _opens = await _stand_up_g7250_serial_stack(tmp_path)
+    client = _RigctldKeyClient("127.0.0.1", stack.rigctld_port)
+    lease = await stack.radio.audio_session.acquire_tx("voice-test")
+    try:
+        await client.connect()
+        await _wait_clean_mode(stack)
+        mark = len(fake.commands)
+        await _assert_data_around_key(fake, mark, client.key, client.unkey)
+        await _wait_released(stack.composition)
+    finally:
+        with contextlib.suppress(Exception):
+            await lease.release()
+        with contextlib.suppress(Exception):
+            await client.close()
+        await _tear_down_stack(stack)
+
+
+@pytest.mark.realtime(reason="real serial fake behind the production servers")
+async def test_key_without_a_lease_writes_no_data(tmp_path: Path) -> None:
+    stack, fake, _opens = await _stand_up_g7250_serial_stack(tmp_path)
+    page = _Page("127.0.0.1", stack.web.port)
+    try:
+        await page.connect()
+        await _wait_clean_mode(stack)
+        mark = len(fake.commands)
+        page.codes.clear()
+        assert await page.key("data-off")
+        await _unkey_lane("data-off", page)
+        await _wait_released(stack.composition)
+        assert "data_on" not in _wire_order(fake, mark)
+        assert "data_off" not in _wire_order(fake, mark)
+        assert page.codes == []
     finally:
         with contextlib.suppress(Exception):
             await page.close()
