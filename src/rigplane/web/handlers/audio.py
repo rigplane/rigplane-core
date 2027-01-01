@@ -3786,9 +3786,7 @@ class AudioHandler:
         current = authority.cat_tx_epoch_nowait()
         if current is None:
             return False
-        return not (
-            self._tx_transmission == "new" and self._tx_cat_epoch == current
-        )
+        return not (self._tx_transmission == "new" and self._tx_cat_epoch == current)
 
     async def _push_tx(
         self,
