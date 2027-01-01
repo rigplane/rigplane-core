@@ -20,7 +20,7 @@
     getTxHandlers,
     bindVfoTunerContext,
   } from '$lib/runtime/adapters/panel-adapters';
-  import { deriveVfoOps } from '$lib/runtime/adapters/vfo-adapter';
+  import { deriveVfoEqualizeTooltip, deriveVfoOps } from '$lib/runtime/adapters/vfo-adapter';
   import { keyBlockedReasons } from '../../../semantic/rx-tx-surface';
 
   /**
@@ -51,7 +51,7 @@
 
 <div class="vfo-ctrl-panel">
   <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }} title={controlTooltip('vfoSwap')} onclick={vfoHandlers.onSwap}>A↔B</button>
-  <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }} title={controlTooltip('vfoEqualize')} onclick={vfoHandlers.onEqual}>A=B</button>
+  <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }} title={deriveVfoEqualizeTooltip()} onclick={vfoHandlers.onEqual}>A=B</button>
   {#if p.hasDualRx && !hideVfoFacts}
     <button class="lcd-btn" class:active={vfoOps.dualWatch} title={controlTooltip('dualWatch')} onclick={() => vfoHandlers.onDualWatchToggle(!vfoOps.dualWatch)}>DW</button>
   {/if}

@@ -21,3 +21,15 @@ export function controlTooltip(
   const withShortcut = shortcut ? `${text} (${shortcut})` : text;
   return reason ? `${withShortcut}\n${reason}` : withShortcut;
 }
+
+/** Server's `vfoEqualizeDirection` to the text that names that copy direction. */
+const VFO_EQUALIZE_TOOLTIPS: Readonly<Record<string, ControlTooltipName>> = {
+  selected_to_other: 'vfoEqualizeSelected',
+  a_to_b: 'vfoEqualizeAToB',
+  main_to_sub: 'vfoEqualizeMainToSub',
+};
+
+/** The A=B / M=S text; a direction the page does not know claims none. */
+export function vfoEqualizeTooltip(direction: string | undefined, reason?: string | null): string {
+  return controlTooltip(VFO_EQUALIZE_TOOLTIPS[direction ?? ''] ?? 'vfoEqualize', reason);
+}

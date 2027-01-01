@@ -363,6 +363,37 @@ class TestInfoEndpoint:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "direction"),
+        [
+            ("IC-705", "selected_to_other"),
+            ("IC-7300", "selected_to_other"),
+            ("IC-7300MK2", "selected_to_other"),
+            ("IC-7610", "main_to_sub"),
+            ("IC-9700", "main_to_sub"),
+            ("FTX-1", "main_to_sub"),
+            ("FT-991A", "a_to_b"),
+            ("TX-500", None),
+            ("X6100", None),
+        ],
+    )
+    async def test_vfo_equalize_direction_is_served_per_profile(
+        self, model, direction
+    ):
+        """MOR-6159: the A=B / M=S hover text names the side this radio overwrites."""
+        server = WebServer(_make_radio(model))
+        info_writer = _FakeWriter()
+        await server._serve_info(info_writer)  # noqa: SLF001
+        capabilities_writer = _FakeWriter()
+        await server._serve_capabilities(capabilities_writer)  # noqa: SLF001
+
+        for payload in (
+            _parse_json_body(info_writer)["capabilities"],
+            _parse_json_body(capabilities_writer),
+        ):
+            assert payload.get("vfoEqualizeDirection") == direction
+
+    @pytest.mark.asyncio
     async def test_vfo_tags_keep_partial_and_mismatched_schemes_in_parity(self):
         radio = _make_radio("IC-7300")
         radio.profile = replace(radio.profile, equal_ab_code=None)

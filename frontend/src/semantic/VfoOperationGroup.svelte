@@ -29,6 +29,7 @@
   import { HardwareButton } from '$lib/Button';
   import { t } from '$lib/i18n';
   import ActiveReceiverToggle from '../components-v2/vfo/ActiveReceiverToggle.svelte';
+  import { deriveVfoEqualizeTooltip } from '$lib/runtime/adapters/vfo-adapter';
   import { vfoEqualLabel, vfoSwapLabel } from '../components-v2/vfo/vfo-ops-utils';
   import { disabledReasonText } from './disabled-reason';
 
@@ -212,7 +213,7 @@
                 color="cyan"
                 ariaLabel={vfoEqualLabel(scheme)}
                 describedBy={id}
-                title={controlTooltip('vfoEqualize', projection.equalize.availability.reason)}
+                title={deriveVfoEqualizeTooltip(projection.equalize.availability.reason)}
                 disabled={!projection.equalize.availability.operational}
                 data={{ 'vfo-equalize': true, 'dual-action': 'equalize', op: 'copy', color: 'muted', [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
                 onclick={() => emit({ kind: 'equalize' })}
@@ -412,7 +413,7 @@
           data-op="copy" data-color="muted" data-active="false"
           data-vfo-equalize data-dual-action="equalize" aria-label={vfoEqualLabel(scheme)}
           {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
-          aria-describedby={id} title={controlTooltip('vfoEqualize', projection.equalize.availability.reason)} disabled={!projection.equalize.availability.operational}
+          aria-describedby={id} title={deriveVfoEqualizeTooltip(projection.equalize.availability.reason)} disabled={!projection.equalize.availability.operational}
           onclick={() => emit({ kind: 'equalize' })}>{vfoEqualLabel(scheme)}</button>
         {#if id}<span {id} class="sr-only">{projection.equalize.availability.reason}</span>{/if}
       {/if}

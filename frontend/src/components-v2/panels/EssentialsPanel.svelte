@@ -11,6 +11,7 @@
   import { ValueControl } from '../controls/value-control';
   import { normalizedPercentDisplay } from '../../primitives/scalar/value-control-core';
   import { finiteValue, valueText } from '../../primitives/reading-text';
+  import { deriveVfoEqualizeTooltip } from '$lib/runtime/adapters/vfo-adapter';
   import { getAfLevelControlFeedback } from '$lib/runtime/adapters/panel-adapters';
   import { RX_AF_LEVEL_MAX } from '$lib/audio/rx-player';
   import {
@@ -162,7 +163,7 @@
       data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}>
       A↔B
     </HardwareButton>
-    <HardwareButton indicator="edge-left" color="cyan" title={t('core.tooltips.phone.vfoEqualize')} onclick={onEqual}
+    <HardwareButton indicator="edge-left" color="cyan" title={deriveVfoEqualizeTooltip()} onclick={onEqual}
       data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}>
       A=B
     </HardwareButton>

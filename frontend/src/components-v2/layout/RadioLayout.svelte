@@ -16,6 +16,7 @@
   
   import { runtime } from '$lib/runtime';
   import { getWsConnected, hasEverConnected } from '$lib/stores/connection.svelte';
+  import { deriveVfoEqualizeTooltip } from '$lib/runtime/adapters/vfo-adapter';
   import { deriveLinkFault } from '$lib/runtime/adapters/link-fault';
   import { applyModeDefault } from '$lib/stores/tuning.svelte';
   import { getKeyboardConfig, getScopeSource, hasAnyScope, hasSpectrum } from '$lib/stores/capabilities.svelte';
@@ -1048,7 +1049,7 @@
         indicator="edge-left"
         color="cyan"
         ariaLabel={t('core.vfo.ops.equalize')}
-        title={controlTooltip('vfoEqualize')}
+        title={deriveVfoEqualizeTooltip()}
         onclick={vfoHandlers.onEqual}
         data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
       >
