@@ -290,14 +290,14 @@
   // are kept verbatim inside the catalog VALUE — enforced by RP-ML-013A.
   const tunable = $derived(caps?.receiveOnly !== true);
   const mobileChips = $derived([
-    { id: 'essentials', label: t('core.mobile.chip.essentials') },
+    { id: 'essentials', label: t('core.mobile.chip.essentials'), title: t('core.tooltips.phone.tab.essentials') },
     // MOR-7061: BAND, SCAN and MEMORY only tune, which a receive-only radio refuses.
-    ...(tunable ? [{ id: 'band', label: t('core.mobile.chip.band') }] : []),
+    ...(tunable ? [{ id: 'band', label: t('core.mobile.chip.band'), title: t('core.tooltips.phone.tab.band') }] : []),
     // MOR-2851: the SCOPE tab carries the panorama's view keys and the
     // semantic scope controls. It exists exactly when the radio has a
     // spectrum — the same `hasSpectrum()` gate as the panorama itself.
-    ...(hasSpectrum() ? [{ id: 'scope', label: t('core.mobile.chip.scope') }] : []),
-    ...(tunable ? [{ id: 'scan', label: t('core.mobile.chip.scan') }] : []),
+    ...(hasSpectrum() ? [{ id: 'scope', label: t('core.mobile.chip.scope'), title: t('core.tooltips.phone.tab.scope') }] : []),
+    ...(tunable ? [{ id: 'scan', label: t('core.mobile.chip.scan'), title: t('core.tooltips.phone.tab.scan') }] : []),
     // MOR-6204: the MEMORY chip is a dialog chip — selecting it opens the
     // one Memory window directly instead of switching to a dead page. It
     // never becomes the selected tab, so closing the window leaves the
@@ -305,17 +305,17 @@
     // own radio place keeps the `memory_read` gate (`memoryReadable` in
     // SemanticRadioSurfaces), so a radio without it (e.g. IC-7300) still
     // gets the number grid and the local channels.
-    ...(tunable ? [{ id: 'memory', label: t('core.mobile.chip.memory'), dialog: true }] : []),
+    ...(tunable ? [{ id: 'memory', label: t('core.mobile.chip.memory'), title: t('core.tooltips.phone.tab.memory'), dialog: true }] : []),
     // MOR-7061: on a receive-only radio the RF and DSP tabs hold nothing
     // usable — every control in RfFrontEnd/DspPanel writes, which Core
     // refuses — so neither chip is offered. The AGC panel lives in DSP.
-    ...(tunable ? [{ id: 'rf', label: t('core.mobile.chip.rf') }] : []),
+    ...(tunable ? [{ id: 'rf', label: t('core.mobile.chip.rf'), title: t('core.tooltips.phone.tab.rf') }] : []),
     // DSP chip carries the level/threshold controls that ESSENTIALS exposes
     // only as on/off toggles (codex P2 on PR #925 — removing the SETUP
     // DSP panel left no mobile path to tune NR level, NB level, notch freq).
-    ...(tunable ? [{ id: 'dsp', label: t('core.mobile.chip.dsp') }] : []),
-    ...(ritXit.hasRit || ritXit.hasXit ? [{ id: 'rit', label: t('core.mobile.chip.ritXit') }] : []),
-    ...(txCapable ? [{ id: 'tx', label: t('core.mobile.chip.tx') }] : []),
+    ...(tunable ? [{ id: 'dsp', label: t('core.mobile.chip.dsp'), title: t('core.tooltips.phone.tab.dsp') }] : []),
+    ...(ritXit.hasRit || ritXit.hasXit ? [{ id: 'rit', label: t('core.mobile.chip.ritXit'), title: t('core.tooltips.phone.tab.rit') }] : []),
+    ...(txCapable ? [{ id: 'tx', label: t('core.mobile.chip.tx'), title: t('core.tooltips.phone.tab.tx') }] : []),
   ]);
 
   // MOR-7061: the sheets can be open while the page moves to a receive-only radio.
@@ -647,6 +647,9 @@
     }
   }
 
+  let pttTitle = $derived(t(pttMode === 'latched' ? 'core.tooltips.phone.pttLatched'
+    : runtime.pttStyle === 'momentary' ? 'core.tooltips.phone.pttMomentary' : 'core.tooltips.phone.ptt'));
+
   // ── ATU status ──
   let atuStatus = $derived(tx.atuActive ? (tx.atuTuning ? 'tuning' : 'on') : 'off');
 
@@ -926,13 +929,13 @@
       <!-- MOR-7061: tune controls are not drawn on a receive-only radio;
            UNKEY and PTT below stay exactly as they are. -->
       {#if tunable}
-      <button class="m-ls-step-btn" onclick={() => (stepPickerOpen = !stepPickerOpen)}>
+      <button class="m-ls-step-btn" title={t('core.tooltips.phone.step')} onclick={() => (stepPickerOpen = !stepPickerOpen)}>
         {formatStep(tuningStep)}
       </button>
-      <button class="m-ls-tune-btn" onclick={() => tuneBy(-1)}>
+      <button class="m-ls-tune-btn" onclick={() => tuneBy(-1)} title={t('core.mobile.tune.downStep')}>
         <ChevronLeft size={20} />
       </button>
-      <button class="m-ls-tune-btn" onclick={() => tuneBy(1)}>
+      <button class="m-ls-tune-btn" onclick={() => tuneBy(1)} title={t('core.mobile.tune.upStep')}>
         <ChevronRight size={20} />
       </button>
       {/if}
@@ -946,7 +949,7 @@
           {...{ [UNKEY_ATTRIBUTE]: '' }}
           class="m-ls-unkey"
           aria-label="Unkey transmitter"
-          title="Unkey transmitter"
+          title={t('core.mobile.tx.unkey')}
           use:unkeyButton
         >UNKEY</button>
         {#if txCapable && pttFabClaim !== 'owed-on-air'}
@@ -973,7 +976,7 @@
             class:m-ptt-held={owned}
             class:m-ptt-latched={latched}
             use:pttButton
-            title={latched ? t('core.mobile.tx.unkey') : t('core.mobile.tx.pushToTalk')}
+            title={pttTitle}
           >
             {pttKeyLabel(pttMode, pttFabClaim)}
           </button>
@@ -999,6 +1002,7 @@
         <button
           class="m-step-option"
           class:m-step-active={step === tuningStep}
+          title={t('core.tooltips.phone.stepOption', { step: formatStep(step) })}
           onclick={() => { tuningStep = step; stepPickerOpen = false; }}
         >{formatStep(step)}</button>
       {/each}
@@ -1022,6 +1026,7 @@
           class="m-receiver-pill"
           class:m-receiver-pill-active={activeReceiver === 'MAIN'}
           aria-pressed={activeReceiver === 'MAIN'}
+          title={t('core.tooltips.phone.receiver')}
           disabled={!tunable}
           onclick={() => selectReceiver('MAIN')}
         >
@@ -1032,6 +1037,7 @@
           class="m-receiver-pill"
           class:m-receiver-pill-active={activeReceiver === 'SUB'}
           aria-pressed={activeReceiver === 'SUB'}
+          title={t('core.tooltips.phone.receiver')}
           disabled={!tunable}
           onclick={() => selectReceiver('SUB')}
         >
@@ -1049,7 +1055,7 @@
       </div>
       <!-- MOR-7061: the sheet holds radio settings only, all refused by a receive-only radio. -->
       {#if tunable}
-        <button class="m-settings-btn" onclick={(event) => void requestOpen('setup-entry', 'root', event.currentTarget)} aria-label={t('core.mobile.setupButton')}>
+        <button class="m-settings-btn" onclick={(event) => void requestOpen('setup-entry', 'root', event.currentTarget)} aria-label={t('core.mobile.setupButton')} title={t('core.tooltips.phone.setup')}>
           <Settings size={16} />
           <span>{t('core.mobile.sheet.setup')}</span>
         </button>
@@ -1093,11 +1099,11 @@
           <span class="m-vfo-memory"><MemoryTag tag={memoryTag} /></span>
         {/if}
         {#if ritXit.ritActive}
-          <span class="m-vfo-rit" title="RIT offset">
+          <span class="m-vfo-rit" title={t('core.tooltips.phone.ritOffset')}>
             RIT {formatOffsetDisplay(ritXit.ritOffset)}
           </span>
         {:else if ritXit.xitActive}
-          <span class="m-vfo-rit" title="XIT offset">
+          <span class="m-vfo-rit" title={t('core.tooltips.phone.xitOffset')}>
             XIT {formatOffsetDisplay(ritXit.xitOffset)}
           </span>
         {/if}
@@ -1232,7 +1238,7 @@
                owns it. -->
           <div class="m-scope-keys">
             {#if managedScopeRegion}
-              <ScopeFlatKey label="VIEW" testid="scope-key-view"
+              <ScopeFlatKey label="VIEW" testid="scope-key-view" title={t('core.tooltips.phone.scopeView')}
                 lit={managedScopeRegion.demanded}
                 onclick={() => { const region = managedScopeRegion; if (region) region.setDemand(!region.demanded); }} />
             {/if}
@@ -1246,16 +1252,16 @@
                  the desktop toolbar. The stored values live in layout state and
                  are back on return. -->
             {#if !stackedTrace}
-              <ScopeFlatKey label="AVG" testid="scope-key-avg"
+              <ScopeFlatKey label="AVG" testid="scope-key-avg" title={t('core.scope.more.average.hint')}
                 lit={scopeAvg} onclick={() => (scopeAvg = !scopeAvg)} />
             {/if}
-            <ScopeFlatKey label="SMTH" testid="scope-key-smooth"
+            <ScopeFlatKey label="SMTH" testid="scope-key-smooth" title={t('core.scope.more.smooth.hint')}
               lit={scopeSmooth} onclick={() => (scopeSmooth = !scopeSmooth)} />
             {#if !stackedTrace}
-              <ScopeFlatKey label="PEAK" testid="scope-key-peak"
+              <ScopeFlatKey label="PEAK" testid="scope-key-peak" title={t('core.scope.more.peak.hint')}
                 lit={scopePeakHold} onclick={() => (scopePeakHold = !scopePeakHold)} />
             {/if}
-            <ScopeFlatKey label="BANDS" testid="scope-key-bands"
+            <ScopeFlatKey label="BANDS" testid="scope-key-bands" title={t('core.tooltips.phone.scopeBands')}
               lit={scopeBandPlan} onclick={() => (scopeBandPlan = !scopeBandPlan)} />
           </div>
           <!-- The radio's scope controls: the existing semantic surface, the
@@ -1329,7 +1335,7 @@
                  entry reads as available (legacy no-entry fallback) while
                  `toTxProps` reports NaN, and `formatPower(NaN)` is "NaNW" —
                  so finiteness decides with it. -->
-            <button type="button" class="m-tx-info" disabled={!tx.rfPowerAvailable} onclick={() => (powerModalOpen = true)}>
+            <button type="button" class="m-tx-info" title={t('core.tooltips.phone.powerReadout')} disabled={!tx.rfPowerAvailable} onclick={() => (powerModalOpen = true)}>
               <span class="m-tx-power-value">{valueText(tx.rfPowerAvailable ? finiteValue(tx.rfPower) : null, formatPower)}</span>
               {#if managedTxRf === 'on'}
                 <!-- MOR-2658: an unread SWR renders EMPTY in the reserved
@@ -1344,6 +1350,7 @@
             <!-- ATU -->
             <button
               class="m-atu-btn"
+              title={t('core.tooltips.phone.atu')}
               {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.tune.id }}
               class:m-atu-on={atuStatus === 'on'}
               class:m-atu-tuning={atuStatus === 'tuning'}
@@ -1358,7 +1365,7 @@
             </button>
 
             <!-- TX settings -->
-            <button class="m-tx-settings-btn" onclick={() => (txSettingsOpen = true)}>
+            <button class="m-tx-settings-btn" title={t('core.tooltips.phone.txSettings')} onclick={() => (txSettingsOpen = true)}>
               <Sliders size={14} />
             </button>
 
@@ -1425,14 +1432,14 @@
   {#if showTuningStrip}
   <nav class="m-tuning-strip" data-bottom-bar use:measureHeight={(height: number) => { stripHeight = height; }}>
     {#if tunable}
-    <button class="m-tune-btn m-tune-fast" onclick={() => tuneBy(-10)} aria-label={t('core.mobile.tune.downFast')}>
+    <button class="m-tune-btn m-tune-fast" onclick={() => tuneBy(-10)} aria-label={t('core.mobile.tune.downFast')} title={t('core.tooltips.phone.tuneDownFast')}>
       <ChevronsLeft size={18} />
     </button>
-    <button class="m-tune-btn" onclick={() => tuneBy(-1)} aria-label={t('core.mobile.tune.downStep')}>
+    <button class="m-tune-btn" onclick={() => tuneBy(-1)} aria-label={t('core.mobile.tune.downStep')} title={t('core.mobile.tune.downStep')}>
       <ChevronLeft size={22} />
     </button>
     <div class="m-tune-step-wrapper">
-      <button class="m-tune-step" onclick={() => (stepPickerOpen = !stepPickerOpen)}>
+      <button class="m-tune-step" title={t('core.tooltips.phone.step')} onclick={() => (stepPickerOpen = !stepPickerOpen)}>
         {formatStep(tuningStep)}
       </button>
       {#if stepPickerOpen}
@@ -1453,6 +1460,7 @@
             <button
               class="m-step-option"
               class:m-step-active={s === tuningStep}
+              title={t('core.tooltips.phone.stepOption', { step: formatStep(s) })}
               onclick={() => selectStep(s)}
             >
               {formatStep(s)}
@@ -1461,10 +1469,10 @@
         </div>
       {/if}
     </div>
-    <button class="m-tune-btn" onclick={() => tuneBy(1)} aria-label={t('core.mobile.tune.upStep')}>
+    <button class="m-tune-btn" onclick={() => tuneBy(1)} aria-label={t('core.mobile.tune.upStep')} title={t('core.mobile.tune.upStep')}>
       <ChevronRight size={22} />
     </button>
-    <button class="m-tune-btn m-tune-fast" onclick={() => tuneBy(10)} aria-label={t('core.mobile.tune.upFast')}>
+    <button class="m-tune-btn m-tune-fast" onclick={() => tuneBy(10)} aria-label={t('core.mobile.tune.upFast')} title={t('core.tooltips.phone.tuneUpFast')}>
       <ChevronsRight size={18} />
     </button>
     {/if}
@@ -1516,7 +1524,7 @@
         {...{ [UNKEY_ATTRIBUTE]: '' }}
         class="m-portrait-unkey"
         aria-label="Unkey transmitter"
-        title="Unkey transmitter"
+        title={t('core.mobile.tx.unkey')}
         data-testid="ptt-fab-unkey"
         use:unkeyButton
       >UNKEY</button>
@@ -1525,6 +1533,7 @@
         mode={pttMode}
         hold={pttHold}
         claim={pttFabClaim}
+        title={pttTitle}
       />
     {/if}
   </nav>
@@ -1536,7 +1545,7 @@
        Remaining here: RIT/XIT (until #842 chip lands), ANTENNA, CW. -->
   <BottomSheet bind:open={setupOpen} title={t('core.mobile.sheet.setup')} onclose={returnSetupFocus}>
           {#if hasCapability('power_control') && !runtime.remoteController}
-            <button type="button" class="power-toggle-btn m-radio-power" {...{ [CAPABILITY_ATTRIBUTE]: radioPowerOn === false ? TRANSMIT_CAPABILITIES.powerOn.id : undefined }} disabled={radioPowerOn === null}
+            <button type="button" class="power-toggle-btn m-radio-power" title={t('core.tooltips.phone.radioPower')} {...{ [CAPABILITY_ATTRIBUTE]: radioPowerOn === false ? TRANSMIT_CAPABILITIES.powerOn.id : undefined }} disabled={radioPowerOn === null}
               onclick={() => { if (radioPowerOn !== null) getHostUi()?.setRadioPower(!radioPowerOn); }}>
               {powerLabel}
             </button>
@@ -1611,6 +1620,7 @@
         <div style="display: contents" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.rfPower.id }}>
           <ValueControl
             label="RF Power"
+            title={t('core.tooltips.phone.rfPower')}
             value={tx.rfPower}
             min={0}
             max={validRfPowerScale(tx.rfPowerScale).max}

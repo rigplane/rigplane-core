@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy, type Snippet } from 'svelte';
   import { HardwareButton } from '$lib/Button';
@@ -196,7 +197,7 @@
       <div class="filter-choice-group" data-testid="filter-mode" data-disabled-reason={reason(modeFilter.currentMode)}>
         {#each modeFilter.modeChoices as choice (choice)}<button type="button" class="filter-choice"
           data-testid={`filter-mode-${choice}`} aria-pressed={modeBehavior.available && modeBehavior.isSelected(choice)}
-          data-shortcut-hint={modeShortcut(choice) ?? undefined} title={disabledFieldReasonText(modeFilter.currentMode) ?? modeShortcut(choice) ?? undefined}
+          data-shortcut-hint={modeShortcut(choice) ?? undefined} title={controlTooltip('mode', disabledFieldReasonText(modeFilter.currentMode), modeShortcut(choice))}
           disabled={!modeBehavior.available} onclick={() => modeBehavior.invoke(choice)}>{choice}</button>{/each}
       </div>
     {/if}
@@ -209,7 +210,7 @@
         data-filter-status={pendingFilter !== null ? 'pending' : 'confirmed'} aria-describedby={pendingFilter !== null ? pendingId : undefined}>
         {#each modeFilter.filterChoices as choice, index (choice)}<button type="button" class="filter-choice"
           data-testid={`filter-select-${index + 1}`} aria-pressed={filterBehavior.available && filterBehavior.isSelected(index + 1)}
-          data-shortcut-hint={cycleFilterShortcut() ?? undefined} title={disabledFieldReasonText(modeFilter.currentFilter) ?? cycleFilterShortcut() ?? undefined}
+          data-shortcut-hint={cycleFilterShortcut() ?? undefined} title={controlTooltip('filterPreset', disabledFieldReasonText(modeFilter.currentFilter), cycleFilterShortcut())}
           data-pending={pendingFilter === index + 1} disabled={!filterBehavior.available}
           onclick={() => filterBehavior.invoke(index + 1)}>{choice}</button>{/each}
         {#if pendingFilter !== null}<span id={pendingId} class="sr-only">{t('core.filter.select.pendingAnnouncement')}</span>{/if}
@@ -234,7 +235,7 @@
         aria-busy={shapeBusy}
         aria-describedby={pendingFilterShape !== null ? pendingFilterShapeId : undefined}>
         {#each FILTER_SHAPES as [value, label] (value)}<button type="button" class="filter-choice"
-          data-testid={`filter-shape-${value}`} title={disabledFieldReasonText(filterPassband.filterShape)} aria-pressed={shapeBehavior.available && shapeBehavior.isSelected(value)}
+          data-testid={`filter-shape-${value}`} title={controlTooltip('filterShape', disabledFieldReasonText(filterPassband.filterShape))} aria-pressed={shapeBehavior.available && shapeBehavior.isSelected(value)}
           data-pending={pendingFilterShape === value} disabled={!shapeBehavior.available}
           data-command-phase={shapePhase}
           aria-busy={shapeBusy}
@@ -259,7 +260,7 @@
         {#if filterPassband.dataModeChoices.length > 1}
           {#each filterPassband.dataModeChoices as choice (choice.value)}<button type="button" class="filter-choice"
             data-testid={`filter-data-mode-${choice.value}`} aria-pressed={dataBehavior.available && dataBehavior.isSelected(choice.value)}
-            data-shortcut-hint={dataShortcut() ?? undefined} title={disabledFieldReasonText(filterPassband.dataMode) ?? dataShortcut() ?? undefined}
+            data-shortcut-hint={dataShortcut() ?? undefined} title={controlTooltip('dataMode', disabledFieldReasonText(filterPassband.dataMode), dataShortcut())}
             data-pending={pendingDataMode === choice.value} disabled={!dataBehavior.available}
             onclick={() => dataBehavior.invoke(choice.value)}>{choice.label ?? (choice.value === 0 ? 'OFF' : `D${choice.value}`)}</button>{/each}
         {/if}
@@ -291,7 +292,7 @@
               disabled={!modeBehavior.available} indicator="edge-left" color="cyan"
               role="radio" ariaChecked={modeBehavior.isSelected(choice)}
               armed={isPending} describedBy={isPending ? modeArmedId : undefined}
-              title={disabledFieldReasonText(modeFilter.currentMode) ?? modeShortcut(choice)}
+              title={controlTooltip('mode', disabledFieldReasonText(modeFilter.currentMode), modeShortcut(choice))}
               shortcutHint={modeShortcut(choice)}
               onclick={() => modeBehavior.invoke(choice)}
             >{choice}</HardwareButton>
@@ -320,7 +321,7 @@
               <HardwareButton
                 active={dataBehavior.available && dataBehavior.isSelected(choice.value)}
                 disabled={!dataBehavior.available} indicator="edge-left" color="cyan"
-                title={disabledFieldReasonText(filterPassband.dataMode) ?? dataShortcut()}
+                title={controlTooltip('dataMode', disabledFieldReasonText(filterPassband.dataMode), dataShortcut())}
                 shortcutHint={dataShortcut()}
                 armed={isPending} describedBy={isPending ? pendingDataModeId : undefined}
                 onclick={() => dataBehavior.invoke(choice.value)}
@@ -335,7 +336,7 @@
             data-mod-input-status={pendingModInput !== null ? 'pending' : usable(filterPassband.modInputSource) ? 'confirmed' : filterPassband.modInputSource.reading.status === 'known' ? 'retained' : 'unknown'}>
             <span class="standard-section-label">{t('core.modePanel.modInputLabel')}</span>
             {#key `${filterPassband.modInputSource.reading.status}:${filterPassband.modInputSource.reading.status === 'known' ? filterPassband.modInputSource.reading.value : ''}:${pendingModInput ?? ''}`}
-            <select data-testid="mod-input-select" title={disabledFieldReasonText(filterPassband.modInputSource)} aria-label={t('core.modePanel.modInputAria')}
+            <select data-testid="mod-input-select" title={controlTooltip('modInput', disabledFieldReasonText(filterPassband.modInputSource))} aria-label={t('core.modePanel.modInputAria')}
               aria-describedby={pendingModInput !== null ? pendingModInputId : undefined}
               data-pending-value={pendingModInput === null ? undefined : pendingModInput}
               disabled={!usable(filterPassband.modInputSource)}

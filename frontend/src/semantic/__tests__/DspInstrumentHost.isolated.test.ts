@@ -43,7 +43,7 @@ describe('DspInstrumentHost finite ownership', () => {
     flushSync();
     const button = target.querySelector<HTMLButtonElement>('[data-testid="dsp-nrActive"]')!;
     expect(button.disabled).toBe(true);
-    expect(button.title).toBe(message ?? 'Not yet observed');
+    expect(button.title.split('\n')[1]).toBe(message ?? 'Not yet observed');
     unmount(component);
   });
   it('keeps all four native handles honest across grouped and independent arrangements', () => {

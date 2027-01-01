@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy, type Snippet } from 'svelte';
   import type { ScalarAppearance } from '../../component-kit-api/src/index';
@@ -241,7 +242,7 @@
       data-max={max}
       data-step={step}
       aria-busy={currentFeedback?.busy}
-      title={disabledReason}
+      title={controlTooltip(field, disabledReason)}
       use:retireHBarStatus={{ field, form }}
     >
       <span class="tx-aux-name" class:sr-only={explicitPresentation}
@@ -255,7 +256,7 @@
           showValue={explicitPresentation ? presentation?.showValue ?? true : false}
           compact={explicitPresentation ? presentation?.compact ?? false : true}
           variant={presentation?.variant ?? 'modern'}
-          title={disabledReason}
+          title={controlTooltip(field, disabledReason)}
           {accessibility}
           skin={scalarAppearance}
           {presentationIsCurrent}
@@ -269,7 +270,7 @@
           showValue={explicitPresentation ? presentation?.showValue ?? true : false}
           compact={explicitPresentation ? presentation?.compact ?? false : true}
           variant={presentation?.variant ?? 'modern'}
-          title={disabledReason}
+          title={controlTooltip(field, disabledReason)}
           {accessibility}
           skin={scalarAppearance}
           {presentationIsCurrent}

@@ -792,6 +792,45 @@ describe('tune strip buttons have accessible names (MOR-2949)', () => {
   });
 });
 
+// MOR-6159 — the source scan (tooltip-coverage) proves every phone control has
+// a title; these rows prove the state-dependent ones tell the truth.
+describe('phone tooltips follow the state (MOR-6159)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    ['latch', 'Hold to transmit; double-tap to stay on transmit.'],
+    ['momentary', 'Transmits while held; release to receive.'],
+  ] as const)('PTT promises a lock only when the %s style allows one', (style, title) => {
+    vi.spyOn(runtime, 'pttStyle', 'get').mockReturnValue(style);
+    expect(mountMobile().querySelector<HTMLElement>('.ptt-fab')!.title).toBe(title);
+    expect(mountLandscape().querySelector<HTMLElement>('.m-ls-ptt')!.title).toBe(title);
+  });
+
+  it('a latched PTT button says how to stop', () => {
+    tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'unknown', releaseRequired: true });
+    expect(mountMobile().querySelector<HTMLElement>('.ptt-fab')!.title)
+      .toBe('Transmit is held on; press to stop.');
+  });
+
+  it('each step in the list says how far one press tunes', () => {
+    const t = mountMobile();
+    t.querySelector<HTMLButtonElement>('.m-tune-step')!.click();
+    flushSync();
+    const options = [...t.querySelectorAll<HTMLElement>('.m-step-option')];
+    expect(options.length).toBeGreaterThan(0);
+    for (const option of options) {
+      expect(option.title).toBe(`One arrow press tunes by ${option.textContent!.trim()}.`);
+    }
+  });
+
+  it('every section tab carries its own explanation', () => {
+    const titles = [...mountMobile().querySelectorAll<HTMLElement>('.m-chip')].map((chip) => chip.title);
+    expect(titles.length).toBeGreaterThan(0);
+    expect(titles).not.toContain('');
+    expect(new Set(titles).size).toBe(titles.length);
+  });
+});
+
 // MOR-2240 — phone-landscape must consume the full viewport width, and every
 // scalar the mobile path mounts must render through a formatter (percent/dB),
 // never the raw normalized float the bench caught on the AF slider.
@@ -2083,7 +2122,7 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
 
   // MOR-6429, second step: the landscape key reads the shared rule, so a
   // locked key names every locked claim like the FAB — TX LOCK, TX… LOCK,
-  // KEYING… — and in each stays an ungated release (the UNKEY title, no
+  // KEYING… — and in each stays an ungated release (the latched tooltip, no
   // aria-label since the text names the key, no capability gate).
   it.each([
     ['TX LOCK', { intent: 'transmit', observedPtt: 'on', releaseRequired: true }],
@@ -2095,19 +2134,19 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
     expect(ptt.textContent).toContain(label);
     expect(ptt.type).toBe('button');
-    expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.unkey'));
+    expect(ptt.getAttribute('title')).toBe(translate('core.tooltips.phone.pttLatched'));
     expect(ptt.hasAttribute('aria-label')).toBe(false);
     expect(ptt.hasAttribute(CAPABILITY_ATTRIBUTE)).toBe(false);
     expect(landscapeUnkeyEl(t)).not.toBeNull();
   });
 
-  it('unlocked landscape PTT keeps the push-to-talk title, no aria-label, and the hold gate', () => {
+  it('unlocked landscape PTT keeps the push-to-talk tooltip, no aria-label, and the hold gate', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
     const t = mountLandscape();
     const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
     expect(ptt.textContent).toContain('PTT');
     expect(ptt.type).toBe('button');
-    expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.pushToTalk'));
+    expect(ptt.getAttribute('title')).toBe(translate('core.tooltips.phone.ptt'));
     expect(ptt.hasAttribute('aria-label')).toBe(false);
     expect(ptt.getAttribute(CAPABILITY_ATTRIBUTE)).toBe(TRANSMIT_CAPABILITIES.txHold.id);
   });
@@ -2115,7 +2154,7 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
   // MOR-6429: a locked landscape transmission keeps BOTH keys — the PTT
   // reads TX LOCK like the portrait FAB and a tap on it releases through
   // the shared recognizer, exactly once; UNKEY beside it releases too.
-  // While locked the key only releases: its title names the UNKEY action,
+  // While locked the key only releases: its tooltip says a press stops,
   // the text names the key (no aria-label), and like the FAB it carries
   // no capability gate — Unkey is never gated.
   it('locked landscape TRANSMIT keeps PTT beside UNKEY, and either releases exactly once', () => {
@@ -2129,7 +2168,7 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     const ptt = t.querySelector<HTMLButtonElement>('.m-ls-ptt')!;
     const unkey = landscapeUnkeyEl(t);
     expect(ptt.textContent).toContain('TX LOCK');
-    expect(ptt.getAttribute('title')).toBe(translate('core.mobile.tx.unkey'));
+    expect(ptt.getAttribute('title')).toBe(translate('core.tooltips.phone.pttLatched'));
     expect(ptt.hasAttribute('aria-label')).toBe(false);
     expect(ptt.hasAttribute(CAPABILITY_ATTRIBUTE)).toBe(false);
     // MOR-6412: a floating window keeps clear of every release button.

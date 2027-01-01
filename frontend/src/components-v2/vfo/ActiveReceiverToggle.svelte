@@ -26,6 +26,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { HardwareButton } from '$lib/Button';
   import { hasCommandModifier } from '../layout/keyboard-map';
 
@@ -173,7 +174,7 @@
           active={isActive}
           ariaLabel={segmentLabels?.[receiver] ?? longLabel(receiver)}
           describedBy={reasonId}
-          title={availability.reason}
+          title={controlTooltip('receiverSelect', availability.reason)}
           disabled={!availability.operational}
           tabindex={availability.operational ? receiver === focusableReceiver ? 0 : -1 : undefined}
           onkeydown={(event) => handleKeydown(event, receiver)}
@@ -198,7 +199,7 @@
         aria-checked={isActive}
         aria-label={segmentLabels?.[receiver] ?? longLabel(receiver)}
         aria-describedby={reasonId}
-        title={availability.reason}
+        title={controlTooltip('receiverSelect', availability.reason)}
         disabled={!availability.operational}
         tabindex={availability.operational ? receiver === focusableReceiver ? 0 : -1 : undefined}
         use:registerSegment={receiver}

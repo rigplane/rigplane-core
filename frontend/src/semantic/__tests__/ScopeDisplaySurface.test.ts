@@ -138,7 +138,7 @@ describe('the accessible text reflects the facts, never a default', () => {
   it('composes the fully-observed status line into the tooltip text', () => {
     withSurface(base(), (s) => {
       expect(s.text()).toBe('SRC hardware · connected · HW on');
-      expect(s.title()).toBe('SRC hardware · connected · HW on');
+      expect(s.title()?.split('\n')[1]).toBe('SRC hardware · connected · HW on');
     });
   });
 
@@ -271,13 +271,13 @@ describe('structural availability never renders as a guessed value', () => {
 });
 
 describe('MOR-2545: the indicator text carries no placeholder in ANY unread mix', () => {
-  it('falls back to the section label with no tooltip when every part is unread', () => {
+  it('falls back to the section label and the plain explanation when every part is unread', () => {
     let view = withField(base(), 'source', { unknown: true, availability: UNOBSERVED });
     view = withField(view, 'health', { unknown: true, availability: UNOBSERVED });
     view = withField(view, 'hardwareConnected', { unknown: true, availability: UNOBSERVED });
     withSurface(view, (s) => {
       expect(s.text()).toBe('Scope status');
-      expect(s.title()).toBeNull();
+      expect(s.title()).toBe('Where the panorama comes from and whether it is working.');
     });
   });
 

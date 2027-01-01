@@ -284,7 +284,7 @@ describe('StatusBar power toggle (MOR-1673, in-page confirm)', () => {
     // disabled-reason sentence. The button keeps no accessible name that
     // says "unknown"; the old pin was `btn.title === 'Radio power state unknown'`.
     expect(btn.getAttribute('aria-label')).toBeNull();
-    expect(btn.title).toBe('');
+    expect(btn.title).toBe('Waiting for the radio to report its power state.');
     expect(`${btn.getAttribute('aria-label') ?? ''} ${btn.title}`).not.toMatch(/unknown/i);
 
     // Defence in depth: strip the disabled attribute and click anyway —

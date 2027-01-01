@@ -8,6 +8,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
+import { controlTooltip } from '$lib/i18n/control-tooltip';
 
 const h = vi.hoisted(() => ({
   state: null as unknown,
@@ -100,13 +101,15 @@ function key(label: string): HTMLButtonElement {
 }
 
 const KEYS = ['ANT1', 'ANT2', 'RX ANT'];
+const tooltipFor = (label: string, reason?: string) =>
+  controlTooltip(label === 'RX ANT' ? 'rxAntenna' : 'txAntenna', reason);
 
 describe('AntennaPanel transmit gate (MOR-4876)', () => {
   it('sends one command per press on a receiving radio', () => {
     render();
     for (const label of KEYS) {
       expect(key(label).disabled).toBe(false);
-      expect(key(label).getAttribute('title')).toBeNull();
+      expect(key(label).getAttribute('title')).toBe(tooltipFor(label));
       vi.mocked(sendCommand).mockClear();
       key(label).click();
       expect(sendCommand, label).toHaveBeenCalledTimes(1);
@@ -123,7 +126,8 @@ describe('AntennaPanel transmit gate (MOR-4876)', () => {
     flushSync();
     for (const label of KEYS) {
       expect(key(label).disabled, label).toBe(true);
-      expect(key(label).getAttribute('title'), label).toBe(antennaBlockedTitle(blocks));
+      expect(key(label).getAttribute('title'), label)
+        .toBe(tooltipFor(label, antennaBlockedTitle(blocks)));
       key(label).click();
     }
     expect(sendCommand).not.toHaveBeenCalled();
@@ -138,7 +142,8 @@ describe('AntennaPanel transmit gate (MOR-4876)', () => {
     render();
     for (const label of KEYS) {
       expect(key(label).disabled, label).toBe(true);
-      expect(key(label).getAttribute('title'), label).toBe(antennaBlockedTitle(['tuner-not-ready']));
+      expect(key(label).getAttribute('title'), label)
+        .toBe(tooltipFor(label, antennaBlockedTitle(['tuner-not-ready'])));
       key(label).click();
     }
     expect(sendCommand).not.toHaveBeenCalled();

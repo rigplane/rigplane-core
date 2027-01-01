@@ -118,14 +118,14 @@ describe('persistent antenna handles', () => {
     expect(target.querySelector('[data-testid="independent-blocked"]')).toBeNull();
     expect(port.getAttribute('aria-describedby')).toBeNull();
     expect(toggle.getAttribute('aria-describedby')).toBeNull();
-    expect(port.title).toBe('');
+    expect(port.title).not.toContain('\n');
     const p = source(); p.state!.tunerStatus = 2;
     p.state!.fieldStatus!.tunerStatus = { ...p.state!.fieldStatus!.tunerStatus!, freshness: 'fresh', observed: true };
     r.publish(p); flushSync();
-    expect(port.title).toBe('Waiting for the tuner to confirm it is idle');
-    expect(toggle.title).toBe('Waiting for the tuner to confirm it is idle');
+    expect(port.title.split('\n')[1]).toBe('Waiting for the tuner to confirm it is idle');
+    expect(toggle.title.split('\n')[1]).toBe('Waiting for the tuner to confirm it is idle');
     r.publish(source()); flushSync();
-    expect(port.title).toBe('');
+    expect(port.title).not.toContain('\n');
   });
   it('admits an unknown absolute destination but refuses unknown relative RX and unoffered ports', () => {
     const r = render(); const p = source(); p.state!.txAntenna = undefined; r.publish(p); flushSync();
@@ -192,8 +192,8 @@ describe('persistent antenna handles', () => {
     const port = target.querySelector<HTMLButtonElement>('[data-testid="antenna-port-2"]')!;
     const toggle = target.querySelector<HTMLButtonElement>('[data-testid="antenna-rx-toggle"]')!;
     expect(port.disabled).toBe(true); expect(toggle.disabled).toBe(true);
-    expect(port.title).toBe('Waiting for the tuner to confirm it is idle');
-    expect(toggle.title).toBe('Waiting for the tuner to confirm it is idle');
+    expect(port.title.split('\n')[1]).toBe('Waiting for the tuner to confirm it is idle');
+    expect(toggle.title.split('\n')[1]).toBe('Waiting for the tuner to confirm it is idle');
     invoke(r.pair());
     expect(r.onSelectPort).not.toHaveBeenCalled(); expect(r.onToggleRxAnt).not.toHaveBeenCalled();
   });
