@@ -41,7 +41,7 @@ let target: HTMLDivElement;
 beforeEach(() => { target = document.createElement('div'); document.body.appendChild(target); });
 afterEach(() => { target.remove(); });
 
-type Handlers = { onRequestKey: () => void; onRequestUnkey: () => void };
+type Handlers = { onRequestKey: () => void; onRequestUnkey: () => void; momentary?: boolean };
 const inertHandlers = (): Handlers => ({ onRequestKey: vi.fn(), onRequestUnkey: vi.fn() });
 function render(
   view: RadioViewModel, tx: TxAuthoritySnapshot, handlers: Handlers = inertHandlers(),
