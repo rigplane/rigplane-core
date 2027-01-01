@@ -50,14 +50,10 @@ const h = vi.hoisted(() => ({
   pending: [] as Pending[],
   loadSkin: vi.fn(),
   provideCalls: 0,
-  document: null as unknown,
-  stale: true,
 }));
 
 vi.mock('$lib/stores/managed-transmit.svelte', () => ({
-  // MOR-7129: a press needs a fresh snapshot — these TX-flow tests read
-  // fresh (reset per test in `beforeEach`), never staleness.
-  managedTransmitSnapshot: () => h.document, managedTransmitIsStale: () => h.stale,
+  managedTransmitSnapshot: () => null, managedTransmitIsStale: () => true,
   managedTransmitRemainingMs: () => null, refreshManagedTransmit: vi.fn(async () => {}),
   invalidateManagedTransmit: vi.fn(), setManagedTransmitTot: vi.fn(async () => {}), submitManagedTransmit: h.submit,
   managedTransmitAppliedRevision: () => 0,
@@ -282,16 +278,6 @@ describe('MOR-1086 — TX authority identity across a presentation switch', () =
     h.registerBarrier.mockReset().mockImplementation(() => () => {});
     h.runtimeState = { stateRevision: 1 };
     h.runtimeCaps = { tx: true };
-    h.stale = false;
-    h.document = {
-      schemaVersion: 1, sampledAt: '2026-09-04T00:00:00Z',
-      managedTransmit: {
-        status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
-        lastError: null, lastActuation: null, abortErrors: [],
-        tot: { configuredSeconds: 180, active: false, remainingMs: null, expiresAt: null },
-      },
-      txObservation: { observedPtt: 'off' },
-    };
   });
 
   afterEach(() => {

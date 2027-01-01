@@ -25,9 +25,6 @@ export interface ManagedTxDependencies {
    * check `sendCommand` applies to a hold, wired in browser-dependencies to
    * stay inert while the control session is down. Absent in unit fakes. */
   isLiveRadioAvailable?: () => boolean;
-  /** MOR-7129: the station answered it has no transmit authority, so the
-   * stale-start refusal skips that answer (the server refuses the start). */
-  isAuthorityUnavailable?: () => boolean;
   /** A stop the page asked for did not go through; the page shows one notice. */
   onStopFailed?(error?: unknown): void;
   /** MOR-5766: own key sent with no readable answer yet; stale data then read uncertain. */
@@ -174,7 +171,7 @@ export class ManagedTxController {
       return true;
     }
     this.#stopPress = false;
-    if (this.#radioLinkDown() || (!this.dependencies.snapshot().fresh && !this.#authorityUnavailable())) {
+    if (this.#radioLinkDown()) {
       this.#refuseLocalStart('ptt_on');
       return false;
     }
@@ -386,10 +383,6 @@ export class ManagedTxController {
 
   #radioLinkDown(): boolean {
     return this.dependencies.isLiveRadioAvailable?.() === false;
-  }
-
-  #authorityUnavailable(): boolean {
-    return this.dependencies.isAuthorityUnavailable?.() === true;
   }
 
   /**

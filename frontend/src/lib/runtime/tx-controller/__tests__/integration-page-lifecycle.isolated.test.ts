@@ -255,26 +255,6 @@ describe('App page-lifecycle TX release — real App.svelte + real app-host + re
     h.destroyMedia.mockReset();
     h.runtimeState = { stateRevision: 1 };
     h.runtimeCaps = { tx: true };
-    // MOR-7129: a press needs a fresh snapshot — serve the managed reads so
-    // the mounted App's first read lands instead of failing into stale.
-    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
-      const url = String(input);
-      if (url === '/api/v1/managed-transmit') {
-        return new Response(JSON.stringify({
-          schemaVersion: 1, sampledAt: '2026-09-04T00:00:00Z',
-          managedTransmit: {
-            status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
-            lastError: null, lastActuation: null, abortErrors: [],
-            tot: { configuredSeconds: 180, active: false, remainingMs: null, expiresAt: null },
-          },
-          txObservation: { observedPtt: 'off' },
-        }), { status: 200 });
-      }
-      if (url === '/api/v1/managed-transmit/command') {
-        return new Response(JSON.stringify({}), { status: 202 });
-      }
-      return new Response('not found', { status: 404 });
-    }));
   });
 
   afterEach(() => {
@@ -290,7 +270,6 @@ describe('App page-lifecycle TX release — real App.svelte + real app-host + re
     // `wsClient.connect(...)` isn't a no-op against an already-open one.
     wsClient.disconnectAll();
     globalThis.WebSocket = originalWebSocket;
-    vi.unstubAllGlobals();
   });
 
   it('pagehide during an owned key releases the lease — fail-closed OFF reaches the wire', async () => {
