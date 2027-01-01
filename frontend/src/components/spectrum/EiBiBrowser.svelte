@@ -9,8 +9,7 @@
   const vfoHandlers = getVfoHandlers();
   const vfoContext = bindVfoTunerContext();
 
-  // `tunable` is false on a receive-only radio, which is tuned at the radio (MOR-7061).
-  let { visible = $bindable(false), tunable = true } = $props();
+  let { visible = $bindable(false) } = $props();
 
   // ── State ──
   let loaded = $state(false);
@@ -167,7 +166,7 @@
   }
 
   function handleRowDblClick(s: any) {
-    if (tunable) tuneToStation(s);
+    tuneToStation(s);
   }
 
   function handleSearch() {
@@ -373,11 +372,9 @@
                           <span class="detail-label">Schedule:</span>
                           <span>{s.time_str} UTC {s.days || '(daily)'}</span>
                         </div>
-                        {#if tunable}
                         <button class="tune-btn" onclick={() => tuneToStation(s)}>
                           📻 Tune to {s.freq_khz} kHz
                         </button>
-                        {/if}
                       </div>
                     </td>
                   </tr>

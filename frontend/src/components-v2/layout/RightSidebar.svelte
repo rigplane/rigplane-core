@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { getCapabilities, hasCapability, hasAudioFft } from '$lib/stores/capabilities.svelte';
+  import { hasCapability, hasAudioFft } from '$lib/stores/capabilities.svelte';
   import RxAudioPanel from '../panels/RxAudioPanel.svelte';
   import DspPanel from '../panels/DspPanel.svelte';
   import TxPanel from '../panels/TxPanel.svelte';
@@ -62,7 +62,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if showRx && drag.order.includes('dsp') && !declared.has('dsp') && getCapabilities()?.receiveOnly !== true}
+  {#if showRx && drag.order.includes('dsp') && !declared.has('dsp')}
     <CollapsiblePanel title="DSP" panelId="dsp" draggable onDragStart={drag.handleDragStart} style={drag.dragStyle('dsp')}>
       <DspPanel />
     </CollapsiblePanel>
@@ -80,8 +80,7 @@
     </CollapsiblePanel>
   {/if}
 
-  <!-- MOR-7061: a stored channel exists to be tuned to, which a receive-only radio refuses. -->
-  {#if drag.order.includes('memory') && !declared.has('memory') && getCapabilities()?.receiveOnly !== true}
+  {#if drag.order.includes('memory') && !declared.has('memory')}
     <CollapsiblePanel title="MEMORY" panelId="memory" draggable onDragStart={drag.handleDragStart} style={drag.dragStyle('memory')}>
       <!-- MOR-6204: the panel no longer lists channels — it opens the one
            Memory window through the shared opener. -->

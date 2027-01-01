@@ -233,8 +233,6 @@
     hiddenLayers = toggleLayerFn(hiddenLayers, layer);
   }
 
-  /** MOR-7061: Core refuses every write to this radio: no tuning step and no radio-held scope key. */
-  let receiveOnly = $derived(runtime.caps?.receiveOnly === true);
   let stepHz = $derived(getTuningStep());
   let stepLabel = $derived(formatStep(stepHz));
   let autoStep = $derived(isAutoStep());
@@ -400,12 +398,7 @@
   <!-- MOR-2545 PR3 — the host's row tail, placed by the surface between the
        receiver capsule and [MORE ▾]: STEP · BANDS · spacer · the wide-only
        AVG/PEAK quick keys (hidden FIRST by the container query, before the
-       receiver). BANDS keeps its lit state; its layers stay in More.
-       MOR-7061: STEP is the tuning-step store — every consumer tunes
-       (click-snap, wheel, keyboard, media keys), all of it dropped on a
-       receive-only radio — so with the key the stepper is not drawn, in
-       either copy. It writes nothing itself. -->
-  {#if !receiveOnly}
+       receiver). BANDS keeps its lit state; its layers stay in More. -->
   <span class="scope-stepper scope-capsule" data-overflow="step" data-testid="toolbar-row-step">
     <button type="button" class="scope-step-key" onclick={cycleStepDown}
       title={moreText('step.hint')} aria-label="Decrease tuning step">&#8249;</button>
@@ -417,7 +410,6 @@
     <button type="button" class="scope-step-key" onclick={cycleStep}
       title={moreText('step.hint')} aria-label="Increase tuning step">&#8250;</button>
   </span>
-  {/if}
   <button type="button" class="scope-flat-key" data-lit={showBandPlan} aria-pressed={showBandPlan}
     onclick={() => (showBandPlan = !showBandPlan)} title={controlTooltip('bandPlan')}>BANDS</button>
   <div class="toolbar-spacer"></div>
@@ -453,7 +445,6 @@
     </div>
   {/snippet}
   {#snippet tuning()}
-    {#if !receiveOnly}
     <div class="toolbar-group toolbar-step-copy more-screen-row" data-testid="scope-more-step">
       {@render moreCopy('step')}
       <span class="scope-stepper scope-capsule">
@@ -467,7 +458,6 @@
           title={moreText('step.hint')} aria-label={moreText('increase', { control: moreText('step') })}>{moreText('glyph.next')}</button>
       </span>
     </div>
-    {/if}
     {#if !hideAutoStepToggle}
       {@render displayKey('autoStep', '', autoStep, toggleAutoStep, true)}
     {/if}
@@ -542,7 +532,6 @@
   {:else}
   <!-- Group A: Tuning (no wash) — the UNHOSTED faces only (v1 desktop,
        mobile, flagship probe); their look is out of MOR-2545 PR3 scope. -->
-  {#if !receiveOnly}
   <div class="toolbar-group step-group">
     <button
       class="toolbar-btn small step-arrow"
@@ -573,7 +562,6 @@
       >AUTO</button>
     {/if}
   </div>
-  {/if}
   {#if hasCapability('scope')}
     <div class="toolbar-separator"></div>
     <!-- Group B: Scope mode (cyan wash) -->
@@ -585,7 +573,7 @@
         onclick={() => onScopeDemandChange(!scopeDemandOn)}
         title="Request scope viewer data"
       >VIEW {scopeDemandOn ? 'ON' : 'OFF'}</button>
-      {#if !hideScopeControls && !receiveOnly}
+      {#if !hideScopeControls}
         <div class="toolbar-sub-separator"></div>
         <div class="toolbar-group">
           {#each MODE_BUTTONS as [m, label]}
@@ -618,7 +606,6 @@
       <div class="toolbar-separator"></div>
       <!-- Group C: Scope data (cyan wash) -->
       <div class="toolbar-group-c">
-      {#if !receiveOnly}
       {#if spanApplicable}
         <div class="toolbar-group step-group">
           <button class="toolbar-btn small step-arrow" disabled={!spanUsable} onclick={() => cycleSpan(-1)} title="Decrease span">◀</button>
@@ -645,7 +632,6 @@
         <button class="toolbar-btn" class:active={scopeHold === true} disabled={scopeHold === null} onclick={toggleHold} title="Scope hold">HOLD</button>
       </div>
       <div class="toolbar-sub-separator hide-mobile"></div>
-      {/if}
       <div class="toolbar-group hide-mobile" data-testid="scope-toolbar-ref-offset">
         <span class="toolbar-label">{useAutoFloor ? moreText('waterfallOffset') : 'REF'}</span>
         <button class="toolbar-btn small" disabled={refDisabled} onclick={() => changeRef(-5)} title={moreText(useAutoFloor ? 'waterfallOffset.hint' : 'ref.hint')}>−</button>
@@ -662,7 +648,7 @@
           onclick={() => (autoFloor = !autoFloor)}
           title="Automatic waterfall noise floor">AUTO</button>
       </div>
-      {#if !hideSourceControls && hasDualReceiver() && !receiveOnly}
+      {#if !hideSourceControls && hasDualReceiver()}
         <div class="toolbar-sub-separator"></div>
         <div class="toolbar-group">
           <button class="toolbar-btn" class:active={scopeDual === true} disabled={scopeDual === null} onclick={toggleDual} title="Dual scope">DUAL</button>
@@ -799,7 +785,7 @@
     {/if}
     </div>
   </div>
-  {#if hasCapability('scope') && !hideScopeControls && !receiveOnly}
+  {#if hasCapability('scope') && !hideScopeControls}
     <div class="toolbar-separator"></div>
     <!-- Group E: Settings (no wash) -->
     <div class="toolbar-group settings-group">
