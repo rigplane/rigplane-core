@@ -11,7 +11,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MockWebSocket, instances } from '../../transport/__tests__/support/fake-ws-backend';
 
-const station = vi.hoisted(() => ({ model: 'TEST' }));
+const station = vi.hoisted(() => ({ model: 'TEST', audio: true }));
 const mic = vi.hoisted(() => ({ started: 0 }));
 
 vi.mock('$lib/audio/rx-player', () => ({
@@ -71,7 +71,7 @@ vi.mock('$lib/transport/http-client', async (original) => ({
   ...await original<typeof import('$lib/transport/http-client')>(),
   fetchInfo: vi.fn(async () => ({})),
   fetchCapabilities: vi.fn(async () => ({
-    model: station.model, scope: false, audio: true, tx: false, capabilities: ['audio'],
+    model: station.model, scope: false, audio: station.audio, tx: false, capabilities: station.audio ? ['audio'] : [],
     receivers: 1, vfoScheme: 'single', freqRanges: [], modes: [], filters: [],
     audioConfig: { sampleRate: 48_000, channels: 1, codecs: [] },
     webrtc: { available: false, enabled: false }, txBands: null,
@@ -192,6 +192,7 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     serverMute = null;
     identity = null;
     station.model = 'TEST';
+    station.audio = true;
     originalWebSocket = globalThis.WebSocket;
     // @ts-expect-error install the fake socket as the global WebSocket
     globalThis.WebSocket = MockWebSocket;
@@ -205,6 +206,7 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     stopWatchingToasts = undefined;
     for (const done of cleanups) await done();
     cleanups = [];
+    document.querySelectorAll('meta[name="rigplane-local-supervisor"]').forEach((meta) => meta.remove());
     vi.useRealTimers();
     globalThis.WebSocket = originalWebSocket;
   });
@@ -374,7 +376,7 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     await stationUp();
     first.choose('mute');
     await settle();
-    expect(choiceOf('TEST')).toBeNull();
+    expect(choiceOf('TEST')).toBe('mute');
     await quit(first);
 
     const again = await openPage();
@@ -478,5 +480,72 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     await openPending();
     expect(page.runtime.rxEnabled).toBe(false);
     expect(rxStarts()).toBe(2);
+  });
+
+  /** The page is served by Pro for this connection (MOR-7056). */
+  function servedFor(remoteStation: unknown): void {
+    document.querySelectorAll('meta[name="rigplane-local-supervisor"]').forEach((meta) => meta.remove());
+    const meta = document.createElement('meta');
+    meta.name = 'rigplane-local-supervisor';
+    meta.content = JSON.stringify({ version: 1, report: true, language: true, remoteStation });
+    document.head.append(meta);
+  }
+
+  it('starts LIVE by itself on a remote station nobody has chosen a mode for, and writes nothing to the radio', async () => {
+    servedFor(true);
+    const page = await openPage();
+    expect(page.runtime.rxEnabled).toBe(true);
+    expect(rxStarts()).toBe(1);
+    expect(radioWrites()).toEqual([]);
+    expect(commands('set_monitor_mute')).toEqual([]);
+    expect(mic.started).toBe(0);
+    expect([...visibleToasts]).toEqual([]);
+    // Nobody chose it, so nothing is remembered.
+    expect(choiceOf('TEST')).toBeNull();
+    expect(choiceOf('remote:TEST')).toBeNull();
+
+    // RADIO ends it, and a later state message does not start it again.
+    page.choose('local');
+    await settle();
+    await radioReturns(3);
+    expect(page.runtime.rxEnabled).toBe(false);
+    expect(rxStarts()).toBe(1);
+  });
+
+  it.each(['local', 'mute'] as const)('keeps a remote station silent after %s was chosen there', async (mode) => {
+    servedFor(true);
+    const first = await openPage();
+    first.choose(mode);
+    await settle();
+    await quit(first);
+
+    const again = await openPage();
+    expect(again.runtime.rxEnabled).toBe(false);
+    expect(rxStarts()).toBe(0);
+    await quit(again);
+  });
+
+  it('leaves a remote station alone that somebody muted, or that sends no audio', async () => {
+    servedFor(true);
+    serverMute = { on: true, savedAf: { main: 50 / 255 } };
+    const muted = await openPage();
+    expect(muted.runtime.rxEnabled).toBe(false);
+    expect(commands('set_monitor_mute')).toEqual([]);
+    await quit(muted);
+
+    serverMute = null;
+    station.audio = false;
+    const silent = await openPage();
+    expect(silent.runtime.rxEnabled).toBe(false);
+    expect(audios()).toHaveLength(0);
+    await quit(silent);
+  });
+
+  it.each([false, undefined, 'true', 1])('does not start LIVE when the host says remoteStation: %s', async (value) => {
+    servedFor(value);
+    const page = await openPage();
+    expect(page.runtime.rxEnabled).toBe(false);
+    expect(rxStarts()).toBe(0);
+    await quit(page);
   });
 });

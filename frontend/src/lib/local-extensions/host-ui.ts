@@ -1,6 +1,5 @@
 import type { CanonicalLayoutMode, LayoutMode } from '../../presentation/layout-mode';
 import type { Capabilities } from '$lib/types/capabilities';
-import { LOCAL_SUPERVISOR_META_NAME } from './manifest';
 import { runtime } from '$lib/runtime';
 import { getRadioPowerOn } from '$lib/stores/connection.svelte';
 import { hasCapability } from '$lib/stores/capabilities.svelte';
@@ -15,6 +14,8 @@ import { followFallbackChain, getLayout, TOPOLOGY_CLASSES, type TopologyClass } 
 import '../../presentation/layouts/declarations';
 import { t } from '$lib/i18n';
 
+export { parseHostDeclaration, readHostDeclaration, type LocalExtensionHostDeclaration } from './host-declaration';
+
 export function powerRequestAllowed(on: boolean, origin?: 'powered-off-overlay'): boolean {
   if (runtime.remoteController) return false;
   const power = getRadioPowerOn();
@@ -25,33 +26,6 @@ export function powerRequestAllowed(on: boolean, origin?: 'powered-off-overlay')
         || runtime.radioHealth?.likelyCause === 'radio_powered_off_likely');
   }
   return hasCapability('power_control') && power !== null && power !== on;
-}
-
-/** Injected by the embedding host, never by an extension manifest. */
-export interface LocalExtensionHostDeclaration {
-  version: 1;
-  report: boolean;
-  language: boolean;
-  /** The host supplies connection health and connect/disconnect controls. */
-  health?: boolean;
-}
-
-export function parseHostDeclaration(value: unknown): LocalExtensionHostDeclaration {
-  const declaration = value as Partial<LocalExtensionHostDeclaration> | null;
-  const valid = declaration?.version === 1 && typeof declaration.report === 'boolean' && typeof declaration.language === 'boolean';
-  return { version: 1, report: valid && declaration.report === true,
-    language: valid && declaration.language === true,
-    health: valid && declaration.health === true };
-}
-
-export function readHostDeclaration(doc: Document | undefined = globalThis.document): LocalExtensionHostDeclaration {
-  try {
-    return parseHostDeclaration(JSON.parse(doc?.querySelector<HTMLMetaElement>(
-      `meta[name="${LOCAL_SUPERVISOR_META_NAME}"]`,
-    )?.content ?? 'null'));
-  } catch {
-    return parseHostDeclaration(null);
-  }
 }
 
 /**

@@ -22,6 +22,7 @@ import {
 } from '$lib/stores/capabilities.svelte';
 import { getFieldStatus, isFieldAvailable, isFieldFreshlyObserved } from '$lib/state/field-status';
 import { runtime } from '../frontend-runtime';
+import { readHostDeclaration } from '$lib/local-extensions/host-declaration';
 import { consumePendingFocus, setPendingFocus } from '$lib/radio/pending-focus';
 import { getModeFilter } from '$lib/radio/mode-filter-memory';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
@@ -863,7 +864,7 @@ const LS_SUB_DB = 'icom.audio.sub_gain_db';
  *  one entry per radio beside the entries above. The radio is its model — the
  *  identity every provider publishes in its capabilities — so two radios keep
  *  their own choice, and a radio without an entry was never listened to here:
- *  it keeps RADIO. The connect-time `connection.identity` is deliberately not
+ *  it keeps RADIO, or starts on LIVE behind a remote station (MOR-7056). The connect-time `connection.identity` is deliberately not
  *  the key: its `answered_id` names the radio's native model id (the same for
  *  every unit of that model) and is often absent, so it cannot tell two units
  *  apart — model stays the key and no backend field is added for this. */
@@ -883,10 +884,6 @@ function _ls<T>(key: string, parse: (raw: string) => T | null): T | null {
 
 function _lsSet(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* quota / private mode — ignore */ }
-}
-
-function _lsRemove(key: string): void {
-  try { localStorage.removeItem(key); } catch { /* quota / private mode — ignore, as _lsSet does */ }
 }
 
 export function makeAudioRoutingHandlers() {
@@ -1617,24 +1614,35 @@ function unmuteServerMonitor(): void {
 }
 
 /** MOR-6872: the listening choice a radio was last left on here. LIVE and
- *  RADIO are the two listening choices. MUTE is not one: it is the server's
- *  state (MOR-2583) and restoring it would write the radio's AF, so choosing
- *  MUTE forgets the remembered choice and the next session starts at RADIO,
- *  as it does today. */
-export type RememberedMonitorChoice = 'live' | 'radio';
+ *  RADIO are the two listening choices. MUTE is the server's state (MOR-2583)
+ *  and restoring it would write the radio's AF, so it is remembered only as
+ *  "no sound was wanted here": it is never restored, and a remote station does
+ *  not start LIVE over it (MOR-7056). */
+export type RememberedMonitorChoice = 'live' | 'radio' | 'mute';
+
+/** MOR-7056: the same model on this computer and behind a remote station are
+ *  two places to listen, so a remote station has its own entry. */
+function monitorKey(model: string, remoteStation: boolean): string {
+  return LS_MONITOR + (remoteStation ? 'remote:' : '') + model;
+}
+
+const parseMonitorChoice = (raw: string): RememberedMonitorChoice | null =>
+  raw === 'live' || raw === 'radio' || raw === 'mute' ? raw : null;
 
 /** The choice remembered for `model`, or null for a radio never listened to on
- *  this computer (or one left on MUTE). */
+ *  this computer. A remote station without an entry of its own follows the one
+ *  written before the two were told apart. */
 export function readRememberedMonitorChoice(model: string | null | undefined): RememberedMonitorChoice | null {
   if (!model) return null;
-  return _ls<RememberedMonitorChoice>(LS_MONITOR + model, (raw) => (raw === 'live' || raw === 'radio' ? raw : null));
+  const own = readHostDeclaration().remoteStation ? _ls(monitorKey(model, true), parseMonitorChoice) : null;
+  return own ?? _ls(monitorKey(model, false), parseMonitorChoice);
 }
 
 function rememberMonitorChoice(mode: string): void {
   const model = getCapabilities()?.model;
   if (!model) return;
-  if (mode === 'mute') _lsRemove(LS_MONITOR + model);
-  else _lsSet(LS_MONITOR + model, mode === 'live' ? 'live' : 'radio');
+  _lsSet(monitorKey(model, readHostDeclaration().remoteStation === true),
+    mode === 'live' || mode === 'mute' ? mode : 'radio');
 }
 
 /** The LIVE listening choice: the page unmuted, the server's monitor mute off

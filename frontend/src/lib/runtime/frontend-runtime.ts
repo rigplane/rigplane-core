@@ -39,6 +39,7 @@ import { fetchInfo, fetchMemoryPage } from '$lib/transport/http-client';
 import { controllerClient, CONTROLLER_TOAST_CODES, type PttStyle } from '$lib/transport/controller-client';
 import { audioManager } from '$lib/audio/audio-manager';
 import { makeAudioRoutingHandlers, readRememberedMonitorChoice, selectLiveMonitor } from './commands/panel-commands';
+import { readHostDeclaration } from '$lib/local-extensions/host-declaration';
 import { clearLegacyPendingModInputRestore } from './adapters/mod-input-auto.svelte';
 import { derivePresentationCapabilities } from './adapters/presentation-capabilities';
 import { systemController } from './system-controller';
@@ -633,6 +634,9 @@ class FrontendRuntime {
    * the radio beyond what choosing LIVE sends, and the microphone and PTT are
    * never touched. A demand already held is the operator's own LIVE press and
    * is left alone.
+   *
+   * MOR-7056: a remote station nobody has chosen a listening mode for starts on
+   * LIVE: its own speaker is at the station, not where the operator sits.
    */
   private _restoreRememberedMonitor(): void {
     if (this._bootstrapCleanup === null
@@ -641,7 +645,10 @@ class FrontendRuntime {
     if (!model) return;
     if (this._monitorChoiceRestoredKeys.has(model)) return;
     this._monitorChoiceRestoredKeys.add(model);
-    if (readRememberedMonitorChoice(model) !== 'live' || this._rxAudioLease !== null) return;
+    const choice = readRememberedMonitorChoice(model)
+      ?? (readHostDeclaration().remoteStation && getCapabilities()?.capabilities.includes('audio')
+        ? 'live' : 'radio');
+    if (choice !== 'live' || this._rxAudioLease !== null) return;
     // Somebody muted the server monitor since — another browser, or a page
     // that never wrote here: restoring LIVE would send the unmute over them
     // (MOR-2583). Leave the monitor as it is; choosing LIVE by hand still
