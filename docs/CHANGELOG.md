@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A page whose host says that the radio is at a station on another computer (`X-RigPlane-Remote-Station` on the capabilities answer) starts listening (LIVE) by itself, unless LIVE, RADIO or MUTE was chosen for that model at a remote station before, or somebody muted the station. Without that header nothing starts by itself, as before. The listening choice is now remembered separately for a radio on this computer and for one at a station. (MOR-7056)
+
 ### Fixed
 
 - CW text or a tune that waited on the control channel during a network cut is refused instead of going on the air when the link returns, seconds after the operator saw it fail. The same requests and a latched `transmit_on` sent over HTTP are refused when they reach the server during the cut or in about 2 seconds after it; an HTTP request that arrives later is still accepted. The answer is `controller_not_ready`. A held PTT, every release and Stop, CAT programs and clients without a controller session work as before. (MOR-6805)
