@@ -2041,10 +2041,18 @@ class RadioPoller:
 
         A web grace may still be pending (MOR-5420): it is flushed at
         once here, before the radio link goes away with the caller.
+
+        The poll loop has stopped, so after a release the last PTT reading can
+        still say transmit, and the session would refuse. One solicited read
+        brings the radio's own answer into the state the session asks
+        (MOR-7062); without an answer the refusal stands.
         """
         session = self._radio.scope_session()
         await session.set_demand(ScopeDemand(0, 0))
         await session.set_inputs(ready=True, tx=False)
+        read = getattr(self._radio, "read_transmit_state", None)
+        if read is not None and session.tx_probe is not None and session.tx_probe():
+            await read()
         await session.flush_pending_restore()
         if session.restoring:
             raise CommandError("scope restore did not settle")

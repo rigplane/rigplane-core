@@ -122,7 +122,7 @@ from rigplane.web.radio_poller import (
 from _acquisition_query_helpers import acquisition_query, send_state_query
 from rigplane.core.capabilities import CAP_AUDIO
 from rigplane.web.runtime_helpers import build_public_state_payload_from_snapshot
-from rigplane.web.web_startup import stop_web_server
+from rigplane.web.web_startup import _SHUTDOWN_SCOPE_RESTORE_TIMEOUT_S, stop_web_server
 
 _TEARDOWN = ["stop_tx", "restart_rx"]
 
@@ -6137,6 +6137,91 @@ async def test_shutdown_scope_restore_failure_never_delays_final_unkey(
     expected = "timed out" if failure == "timeout" else "failed"
     assert expected in caplog.text
     assert "state remains pending" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# MOR-7062: shutdown scope restore after a release that missed its answer.
+# ---------------------------------------------------------------------------
+
+
+async def _stale_tx_scope_poller(read_transmit_state):
+    """A panorama to restore while the last PTT reading still says transmit.
+
+    ``read_transmit_state`` gets a function that stores the radio's answer, as
+    the receive path does for a solicited read.
+    """
+    from rigplane.runtime.scope_session import ScopeSession, ScopeState
+
+    radio = _Radio()
+    radio.capabilities.add(CAP_SCOPE)
+    radio.restore_scope_session_state = AsyncMock()
+    transmitting = False
+
+    def answered(value: bool) -> None:
+        nonlocal transmitting
+        transmitting = value
+
+    async def read():
+        return ScopeState(True, False)
+
+    async def write(name, value, receiver):
+        if name == "output_on" and not value:
+            await radio.restore_scope_session_state((True, False))
+
+    session = ScopeSession(read, write, ready=True, tx_probe=lambda: transmitting)
+    radio.scope_session = lambda: session
+    await session.set_output(True)
+    answered(True)
+    radio.read_transmit_state = AsyncMock(
+        side_effect=lambda: read_transmit_state(answered)
+    )
+    radio.calls.clear()
+    queue = CommandQueue()
+    queue.put(PttOff(), command_id="shutdown-off", source="websocket")
+    poller = RadioPoller(radio, queue)
+    return _shutdown_server(poller, [], scope_enabled=True), radio
+
+
+@pytest.mark.asyncio
+async def test_a_release_and_a_close_at_once_still_restore_the_panorama() -> None:
+    async def receive(answered) -> None:
+        answered(False)
+
+    server, radio = await _stale_tx_scope_poller(receive)
+
+    await stop_web_server(server)  # type: ignore[arg-type]
+
+    radio.read_transmit_state.assert_awaited_once()
+    radio.restore_scope_session_state.assert_awaited_once_with((True, False))
+    assert radio.calls == ["set_ptt(False)", *_TEARDOWN]
+    assert not server._radio_scope_session.active
+
+
+@pytest.mark.parametrize("answer", ["transmit", "none", "error", "never"])
+@pytest.mark.asyncio
+async def test_without_a_receive_answer_the_shutdown_writes_no_panorama_setting(
+    answer: str, caplog: pytest.LogCaptureFixture, virtual_clock: VirtualClock
+) -> None:
+    async def read(answered) -> None:
+        if answer == "transmit":
+            answered(True)
+        elif answer == "error":
+            raise RadioConnectionError("link down")
+        elif answer == "never":
+            await asyncio.Event().wait()
+
+    server, radio = await _stale_tx_scope_poller(read)
+
+    with caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"):
+        stop = asyncio.create_task(stop_web_server(server))  # type: ignore[arg-type]
+        await virtual_clock.elapse(_SHUTDOWN_SCOPE_RESTORE_TIMEOUT_S)
+        await asyncio.wait_for(stop, 1)
+
+    radio.read_transmit_state.assert_awaited_once()
+    radio.restore_scope_session_state.assert_not_awaited()
+    assert radio.calls == ["set_ptt(False)", *_TEARDOWN]
+    assert server._radio_scope_session.restoring
+    assert "pending" in caplog.text
 
 
 # ---------------------------------------------------------------------------
