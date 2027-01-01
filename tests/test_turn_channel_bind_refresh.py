@@ -1189,10 +1189,13 @@ async def test_closing_during_a_channel_renewal_releases_the_allocation(
         await connection.send(b"second")
         await await_until(lambda: len(double.binds()) == 2)
         await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S + 1)
+    await await_until(
+        lambda: not (asyncio.all_tasks() - tasks_before),
+        description="the renewal and the deletion finished",
+    )
     assert double.deletions == 1
     assert failures == []
     assert not client.transactions
-    assert not (asyncio.all_tasks() - tasks_before)
 
 
 @pytest.mark.timeout(15)
