@@ -1096,7 +1096,7 @@ async def test_cat_keyed_nowait_cat_key_is_true() -> None:
 
 @pytest.mark.asyncio
 async def test_cat_keyed_nowait_released_but_owed_is_true() -> None:
-    """A CAT key still reads as CAT-keyed while its release is owed."""
+    """The block lasts past the settled release, until the page's own key."""
     managed, *_ = authority()
     await _cat_key(managed, "a")
     gate = managed._lane.block_next()
@@ -1107,7 +1107,10 @@ async def test_cat_keyed_nowait_released_but_owed_is_true() -> None:
     gate.set()
     await release.wait_settlement()
     assert not (await managed.snapshot()).state.release_required
+    assert managed.cat_keyed_nowait() is True
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
     assert managed.cat_keyed_nowait() is False
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
     await managed.close()
 
 
@@ -1120,18 +1123,21 @@ async def test_cat_keyed_nowait_latched_transmit_after_cat_key_is_false() -> Non
     assert await managed.transmit_on() is ManagedTxOutcome.ACCEPTED
     assert managed.cat_keyed_nowait() is False
     await managed.force_off()
-    assert managed.cat_keyed_nowait() is False
+    assert managed.cat_keyed_nowait() is True
     await managed.close()
 
 
 @pytest.mark.asyncio
-async def test_cat_keyed_nowait_force_off_leaves_false() -> None:
-    """After a force off settles, nothing reads as CAT-keyed."""
+async def test_cat_keyed_nowait_force_off_keeps_block_until_page_key() -> None:
+    """A force off after a CAT key still blocks, until the page's own key."""
     managed, *_ = authority()
     await _cat_key(managed, "a")
     assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
     assert not (await managed.snapshot()).state.release_required
+    assert managed.cat_keyed_nowait() is True
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
     assert managed.cat_keyed_nowait() is False
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
     await managed.close()
 
 

@@ -1988,9 +1988,12 @@ earlier handling (the socket closes).
 
 An `audio_start` with `direction: "tx"` may carry `source: "microphone"`
 (MOR-7091): the page's microphone stream. It never feeds a transmission a
-CAT channel started — while the CAT key is on or its release is still owed.
-Such frames are dropped with a throttled log line, in the audio path and in
-the push submission guard, so a frame already in flight is stopped too.
+CAT channel started — while the CAT key is on, and afterwards until the
+page's own next key (or a latched transmit). The release debt is no part of
+the block: a CAT release the station gave up on still blocks the page
+microphone while the radio reports transmit. Such frames are dropped with a
+throttled log line, in the audio path and in the push submission guard, so
+a frame already in flight is stopped too.
 Absent or any other value keeps the legacy stream, which serves whatever
 transmission is keyed while it is armed (the Pro cable bridge sends one
 unmarked start per connection over many keys). Local and remote tickets

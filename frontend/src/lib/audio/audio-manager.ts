@@ -357,6 +357,7 @@ class AudioManager {
     promise: Promise<string | null>;
     resolve: (error: string | null) => void;
   } | null = null;
+
   // Reactive state (read externally)
   get rxEnabled(): boolean { return this._rxEnabled; }
   get txEnabled(): boolean { return this._txEnabled; }

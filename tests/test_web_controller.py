@@ -31,7 +31,12 @@ from rigplane.runtime.controller_authority import (
     decode_controller_heartbeat_trace,
 )
 from rigplane.runtime.managed_tx_authority import TxChannel
-from rigplane.runtime.managed_tx_state import ManagedTxIntentKind, ManagedTxOutcome
+from rigplane.runtime.managed_tx_state import (
+    ActuationResult,
+    ManagedTxIntentKind,
+    ManagedTxOutcome,
+    ReleaseGivenUp,
+)
 from rigplane.testing.timing import VirtualClock
 from rigplane.web import eibi as eibi_module
 from rigplane.web import server as server_module
@@ -969,6 +974,38 @@ async def test_mor7091_cat_release_tail_blocks_mic_until_settled(station):
     await _page_down(managed, server._controller, primary, owner)
     await handler._handle_tx_audio(_pcm_tx_frame(b"page-again"))
     assert radio.pushed == [b"page-again"]
+    await handler._stop_tx(reason="disconnect")
+    await _page_up(managed, owner)
+
+
+async def test_mor7091_given_up_cat_release_still_blocks_page_mic(station):
+    """A CAT release the station gave up on still blocks the page mic."""
+    server, managed = station
+    key, primary = _session_key(server)
+    owner = primary.tx_owner
+    radio = _SessionLanRadio()
+    handler = _audio_on_socket(server, radio, key)
+    await _start_tx_mic(handler)
+    await _cat_down(managed, server._controller, primary, owner)
+    await handler._handle_tx_audio(_pcm_tx_frame(b"under-cat"))
+    assert radio.pushed == []
+    managed._lane.results.append(ActuationResult.UNCERTAIN)
+    release = await managed.submit_ptt(False, owner)
+    assert release.outcome is ManagedTxOutcome.ACCEPTED
+    await release.wait_settlement()
+    assert (await managed.snapshot()).state.release_required
+    async with managed._lock:
+        given_up = managed._reduce_locked(ReleaseGivenUp())  # noqa: SLF001
+    assert given_up.outcome is ManagedTxOutcome.APPLIED
+    assert not (await managed.snapshot()).state.release_required
+    assert managed.cat_keyed_nowait() is True
+    _set_observed_ptt(server, ObservedPtt.ON)
+    assert await handler._tx_gate() is True
+    await handler._handle_tx_audio(_pcm_tx_frame(b"page-after-give-up"))
+    assert radio.pushed == []
+    await _page_down(managed, server._controller, primary, owner)
+    await handler._handle_tx_audio(_pcm_tx_frame(b"page-on-own-key"))
+    assert radio.pushed == [b"page-on-own-key"]
     await handler._stop_tx(reason="disconnect")
     await _page_up(managed, owner)
 
