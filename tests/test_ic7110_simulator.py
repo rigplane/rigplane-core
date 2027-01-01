@@ -49,6 +49,8 @@ from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.profiles import ReceiveOnlySpec
 from rigplane.profiles.rig_loader import discover_rigs
+from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
+from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime import _civ_rx
 from rigplane.runtime._state_queries import (
@@ -791,6 +793,25 @@ async def test_sub_mode_and_filter_writes_leave_main_alone(
                 bytes.fromhex("1A060000"),
             ]
             assert (fake.mode, fake.filter_width) == (0x01, 1)
+
+            # A logging program over rigctld: DATA goes on with the filter of
+            # the asked passband, not with FIL1.
+            handler = RigctldHandler(radio, RigctldConfig())
+            for passband, filter_num, data_on in (
+                ("2400", 2, "FEFEBAE01A060102FD"),
+                ("1800", 3, "FEFEBAE01A060103FD"),
+            ):
+                command = RigctldCommand(
+                    short_cmd="M",
+                    long_cmd="set_mode",
+                    args=("PKTUSB", passband),
+                    is_set=True,
+                )
+                assert (await _read(clock, handler.execute(command))).ok
+                assert _literal(data_on) in fake.wire_frames
+                assert (fake.sub_mode, fake._sub_data_mode) == (0x01, 1)
+                assert fake.sub_filter_width == filter_num
+            assert (fake.mode, fake._data_mode, fake.filter_width) == (0x01, 0, 1)
         finally:
             await radio.disconnect()
 
@@ -818,6 +839,14 @@ async def test_vfo_choice_on_sub_keeps_subs_own_frequency(
             store = radio.state_store
             poller = RadioPoller(radio, CommandQueue(), state_store=store)
             main, sub = (FieldPath.active(rx, "freq_mode", "freq_hz") for rx in "01")
+            for selected in (True, False):
+                await _read(clock, radio.read_relative_vfo(selected=selected))
+            main_pair = [
+                role("0", "freq_mode", name)
+                for role in (FieldPath.active, FieldPath.unselected)
+                for name in ("freq_hz", "mode")
+            ]
+            before = [store.field(path).value for path in main_pair]
             await _read(clock, radio.select_receiver(1))
             assert await _read(clock, radio.get_freq(receiver=1)) == _FREQ_2M
             assert store.field(sub).value == _FREQ_2M
@@ -826,6 +855,8 @@ async def test_vfo_choice_on_sub_keeps_subs_own_frequency(
             await _read(clock, poller._execute(SelectVfo("B")))  # noqa: SLF001
             assert _literal("FEFEBAE00701FD") in fake.wire_frames
             assert store.field(sub).value == fake.sub_frequency_hz == _FREQ_SUB
+            # MAIN's pair is known as before.
+            assert [store.field(path).value for path in main_pair] == before
             await _read(clock, poller._execute(SelectVfo("A")))  # noqa: SLF001
             assert store.field(sub).value == _FREQ_2M + 25_000
             assert fake.frequency_hz == _FREQ_MAIN

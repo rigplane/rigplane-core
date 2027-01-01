@@ -394,7 +394,9 @@ class CivSerialFake(UsbPresenceListeners):
             command_map.has("set_vfo") and profile.supports_command("set_vfo")
         )
         self._data_mode_count = profile.data_mode_count
-        self._reads_tx_frequency = profile.supports_command("get_tx_target")
+        self._reads_tx_frequency = self._dual_band and profile.supports_command(
+            "get_tx_target"
+        )
         self._can_read_data_mode = profile.supports_command("get_data_mode")
         self._can_write_data_mode = profile.supports_command("set_data_mode")
         if model_id is None:

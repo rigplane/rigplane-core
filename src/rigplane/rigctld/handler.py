@@ -1309,8 +1309,7 @@ class RigctldHandler:
         profile = getattr(self._radio, "profile", None)
         cmd_map = getattr(profile, "command_map", None)
         if (
-            receiver == 0
-            and filter_width is not None
+            filter_width is not None
             and callable(getattr(type(self._radio), "set_data_mode_with_filter", None))
             and cmd_map is not None
             and cmd_map._has_value_variants("set_data_mode")
@@ -1318,7 +1317,7 @@ class RigctldHandler:
             # Some Icom DATA variants include a filter. Carry the explicit M
             # passband through that second write instead of resetting it.
             setter = getattr(self._radio, "set_data_mode_with_filter")
-            await setter(data_mode, filter_width=filter_width)
+            await setter(data_mode, filter_width=filter_width, receiver=receiver)
         elif receiver == 0:
             await self._radio.set_data_mode(data_mode)
         else:
