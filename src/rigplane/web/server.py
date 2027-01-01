@@ -2686,6 +2686,18 @@ class WebServer:
             return
         self._spawn(self._read_managed_tx_keyed(authority))
 
+    async def reread_managed_tx_keyed(self) -> None:
+        """Take ``tx_active_hint`` from the authority now.
+
+        For the end of :meth:`stop`, which detaches the change listener before
+        the last release: without this the hint keeps the old key (MOR-7062).
+        """
+        authority = self._managed_tx_authority()
+        if authority is None:
+            self._managed_tx_keyed = False
+            return
+        await self._read_managed_tx_keyed(authority)
+
     async def _read_managed_tx_keyed(self, authority: object) -> None:
         try:
             projection = await authority.snapshot()  # type: ignore[attr-defined]
