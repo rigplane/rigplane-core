@@ -83,6 +83,10 @@ const SERVER_TX_REFUSAL = 'audio_start: TX audio unavailable';
 // the server refused the transmit start alone; receive on the same socket
 // goes on.
 const SERVER_TX_DEVICE_REFUSAL_PREFIX = 'audio_start: TX audio failed to start:';
+// Close reason of a remote client's local proxy: its control grant was
+// suspended (and the radio released) since this transmit stream started.
+// Mirrors AUDIO_TX_SUSPENDED_CLOSE_REASON in rigplane-pro proxy/server.py.
+const TX_SUSPENDED_CLOSE_REASON = 'controller_grant_suspended';
 const SERVER_RX_REFUSAL_PREFIX = 'audio_start: RX audio failed to start:';
 // The publishable RX-start failure categories (src/rigplane/audio/
 // usb_driver.py: audio_start_failure_reason) that mean the radio's USB
@@ -316,6 +320,11 @@ class AudioManager {
   private capabilitiesUnsubscribe: (() => void) | null = null;
   private backoff = BACKOFF_MIN;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** MOR-6805: which step a pending `reconnectTimer` runs — the epoch of a
+   *  recovery probe (`_scheduleRecoveryProbe`), or null for an ordinary
+   *  reconnect (`connect()`). The control-connected trigger replays the same
+   *  step early; it never turns a pending probe into an upgrade. */
+  private reconnectPendingProbeEpoch: number | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private _listeners: Set<() => void> = new Set();
   // Stable identity for reconnect coalescing (MOR-924); see makeClientId.
@@ -846,8 +855,10 @@ class AudioManager {
     if ((!this._rxEnabled && !this._txEnabled) || this.ws !== null || this.reconnectTimer !== null) return;
     const delay = this.backoff;
     this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
+    this.reconnectPendingProbeEpoch = null;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
+      this.reconnectPendingProbeEpoch = null;
       this.connect();
     }, delay);
   }
@@ -857,10 +868,35 @@ class AudioManager {
     if ((!this._rxEnabled && !this._txEnabled) || this.ws !== null || this.reconnectTimer !== null) return;
     const delay = this.backoff;
     this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
+    this.reconnectPendingProbeEpoch = epoch;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
+      this.reconnectPendingProbeEpoch = null;
       void this._reauthAndRetry(epoch);
     }, delay);
+  }
+
+  /** MOR-6805: the control channel is connected again — run a pending retry
+   *  step now instead of at its backoff tick. The same step: a pending
+   *  recovery probe stays a probe and never becomes an upgrade. Nothing
+   *  pending means nothing to do; the timer stays the fallback and the
+   *  backoff is untouched. Transmit demand alone starts nothing here.
+   */
+  notifyControlConnected(): void {
+    if (this.reconnectTimer === null) return;
+    // Receive demand only: transmit audio is never started by this trigger.
+    if (!this._rxEnabled) return;
+    if (this.controller?.remote() && !this.controller.ready()) return;
+    if (this.ws?.state === 'open' || this.ws?.state === 'connecting') return;
+    const probeEpoch = this.reconnectPendingProbeEpoch;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.reconnectPendingProbeEpoch = null;
+    if (probeEpoch !== null) {
+      void this._reauthAndRetry(probeEpoch);
+    } else {
+      this.connect();
+    }
   }
 
   /** MOR-5837: recovery was given up — one notice, then the audio stays down until demanded again. */
@@ -900,8 +936,10 @@ class AudioManager {
       if (canReconnectChannel() && this.reconnectTimer === null) {
         const delay = this.backoff;
         this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
+        this.reconnectPendingProbeEpoch = null;
         this.reconnectTimer = setTimeout(() => {
           this.reconnectTimer = null;
+          this.reconnectPendingProbeEpoch = null;
           this.connect();
         }, delay);
       }
@@ -1024,8 +1062,11 @@ class AudioManager {
       // ANY socket close, regardless of session currency: it never keyed the
       // radio, so there is nothing to resume, and holding it pending would
       // hang the caller's PTT press through an unbounded reconnect backoff.
+      // MOR-6805: a suspension of the remote grant ended the operator's key,
+      // so the microphone waits for a new press; any other loss resumes.
       if (this._txEnabled
         && (this.txAdmission !== null
+          || info.reason === TX_SUSPENDED_CLOSE_REASON
           || (protocols.length > 0 && this.controller?.current(epoch) !== true))) {
         this._failTxAudio('Удалённое TX-аудио потеряно.');
       }
@@ -1042,10 +1083,17 @@ class AudioManager {
         if (this._rxEnabled) setRxAttemptFailed(true);
         return;
       }
-      // Reconnect with backoff
+      // Reconnect with backoff. The handle is cleared before connect() runs:
+      // if connect() returns early because the controller is not ready, the
+      // expired handle must not block the next deferred retry (MOR-6805).
       const delay = this.backoff;
       this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
-      this.reconnectTimer = setTimeout(() => this.connect(), delay);
+      this.reconnectPendingProbeEpoch = null;
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.reconnectPendingProbeEpoch = null;
+        this.connect();
+      }, delay);
     });
   }
 
@@ -1459,6 +1507,7 @@ class AudioManager {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+      this.reconnectPendingProbeEpoch = null;
     }
     const ws = this.ws;
     this.ws = null;

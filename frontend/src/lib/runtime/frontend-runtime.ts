@@ -434,6 +434,7 @@ class FrontendRuntime {
 
     let stopScopePower: (() => void) | undefined;
     let stopRxResume: (() => void) | undefined;
+    let stopControlAudioRetry: (() => void) | undefined;
     const abort = () => controllerClient.lose();
     let cleanupInFlight: Promise<void> | undefined;
     const cleanup = () => {
@@ -442,6 +443,7 @@ class FrontendRuntime {
         stopController();
         stopScopePower?.();
         stopRxResume?.();
+        stopControlAudioRetry?.();
         signal?.removeEventListener('abort', abort);
         // MOR-3753: bootstrap cleanup is automatic — the remote disconnect
         // must preserve a latched audio failure for the operator, not
@@ -512,6 +514,13 @@ class FrontendRuntime {
       stopRxResume = audioManager.onChange(
         () => queueMicrotask(() => this._resumeRxAfterRadioReturn(radio.current)),
       );
+      // MOR-6805: control is back — run a pending audio retry at once
+      // instead of waiting for its backoff tick. The manager owns the retry;
+      // this only forwards the connected transition (the one trigger, not
+      // the grant path), after protocol validation on the control socket.
+      stopControlAudioRetry = transport.onControlSessionTransition((transition) => {
+        if (transition.state === 'connected') audioManager.notifyControlConnected();
+      });
       transport.connect('/api/v1/ws');
       systemController.connect();
       transport.sendRaw({ type: 'subscribe', streams: ['events'] });

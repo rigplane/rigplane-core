@@ -664,6 +664,39 @@ describe('remote TX audio admission before managed PTT', () => {
     expect(r.submit).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { reason: 'controller_grant_suspended', resumes: false },
+    { reason: '', resumes: true },
+  ])('after an audio loss with reason "$reason" the microphone resumes by itself: $resumes', async ({ reason, resumes }) => {
+    // MOR-6805: a CAT key of the same session may follow a suspension before
+    // the page reads the released state. The snapshot then says `momentary`,
+    // which the page takes for its own key, so only the reason stops the mic.
+    const r = await rig();
+    r.controller.pttOn();
+    await vi.advanceTimersByTimeAsync(0);
+    serverText(r.socket, ack);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
+
+    r.socket.serverClose(1000, reason);
+    await vi.advanceTimersByTimeAsync(1000);
+    const next = FakeWebSocket.instances.at(-1)!;
+    expect(next).not.toBe(r.socket);
+    next.open();
+    await r.controller.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    txSend?.(new ArrayBuffer(4));
+
+    const start = JSON.stringify({ type: 'audio_start', direction: 'tx' });
+    expect(next.sent.includes(start)).toBe(resumes);
+    expect(r.audioManager.txEnabled).toBe(resumes);
+    if (!resumes) {
+      expect(next.sent.some((frame) => frame instanceof ArrayBuffer)).toBe(false);
+      expect(r.audioManager.rxEnabled).toBe(true);
+      expect(r.sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
+    }
+  });
+
   it('does not release a pending positive after authority loss and a late acknowledgement', async () => {
     const r = await rig();
     r.controller.pttOn();
