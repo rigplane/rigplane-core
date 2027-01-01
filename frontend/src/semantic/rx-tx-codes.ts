@@ -92,12 +92,7 @@ export const isReleaseUnconfirmedNotice = (fault: string | null | undefined): bo
  * The key command was accepted yet DATA could not be turned on for the
  * computer's sound, so the voice may not go out. Same informational class
  * as the other notices: never key-blocking, never a refusal — the fault
- * line and the support report carry it. Surfaces that classify notices
- * read this predicate — never a second `=== 'computer_sound_needs_data_on'`
- * table elsewhere.
+ * line and the support report carry it.
  */
 export const COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE = 'computer_sound_needs_data_on';
-/** True for the computer-sound DATA notice rather than a blocking fault. */
-export const isComputerSoundNeedsDataOnNotice = (fault: string | null | undefined): boolean =>
-  fault === COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE;
 export type FaultReasonCode = (typeof FAULT_REASON_CODES)[number];

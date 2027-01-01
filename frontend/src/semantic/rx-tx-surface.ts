@@ -160,7 +160,7 @@ export const targetUnknownMessage = (reason: TxTargetUnknownReason): string =>
  * `rx-tx-codes.ts` (MOR-2718) so the page guard's scan can import them;
  * re-exported here to keep this module's surface unchanged.
  */
-export { COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE, FAULT_REASON_CODES, NOT_TRANSMITTING_FAULT, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault, isComputerSoundNeedsDataOnNotice, isNotTransmittingNotice, isReleaseUnconfirmedNotice, isUnknownTxStateNotice } from './rx-tx-codes';
+export { COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE, FAULT_REASON_CODES, NOT_TRANSMITTING_FAULT, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault, isNotTransmittingNotice, isReleaseUnconfirmedNotice, isUnknownTxStateNotice } from './rx-tx-codes';
 export type TxIneligibilityReason = (typeof FAULT_REASON_CODES)[number];
 /**
  * Per-leg catalog keys. Same F4 doctrine as `TARGET_REASON_KEY` above: each

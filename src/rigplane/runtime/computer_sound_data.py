@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_protocol import Radio
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
@@ -39,9 +40,10 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-#: A DATA switch or restore never holds a key more than this.
+#: A DATA switch (one write) or restore (read, write, read) never holds a
+#: key more than this.
 COMPUTER_SOUND_PREPARE_BOUND_S = 1.0
-COMPUTER_SOUND_RESTORE_BOUND_S = 1.0
+COMPUTER_SOUND_RESTORE_BOUND_S = 1.5
 
 #: Modes whose TX audio is the operator's voice, not data or CW.
 VOICE_MODES: frozenset[str] = frozenset({"USB", "LSB", "AM", "FM"})
@@ -226,13 +228,11 @@ class ComputerSoundDataMode:
     async def prepare(self) -> bool:
         """Turn DATA on when the coming key needs it; never refuse the key.
 
-        True means the key may go out (switched, nothing to do, or the
-        debt of an earlier key still owed). False means the switch failed
+        True means switched or nothing to do. False means the switch failed
         and the caller must report it; cancellation propagates and the
-        recorded debt stays.
+        recorded debt stays. An older debt does not skip the write: its
+        restore may have reached the radio already.
         """
-        if self._owed is not None:
-            return True
         if not self.needs_switch():
             return True
         self._owed = 0
@@ -241,8 +241,7 @@ class ComputerSoundDataMode:
                 await self._write_data_on()
         except Exception as exc:
             logger.warning(
-                "computer-sound: DATA on failed (%s: %s); the key goes out "
-                "without it",
+                "computer-sound: DATA on failed (%s: %s); the key goes out without it",
                 type(exc).__name__,
                 exc,
             )
@@ -256,21 +255,15 @@ class ComputerSoundDataMode:
             return True
         try:
             async with asyncio.timeout(COMPUTER_SOUND_RESTORE_BOUND_S):
-                current = await self._radio.get_data_mode()
-        except Exception as exc:
-            logger.warning(
-                "computer-sound: DATA readback failed (%s: %s); the restore "
-                "debt is kept",
-                type(exc).__name__,
-                exc,
-            )
-            return False
-        if current != 1:
-            self._owed = None
-            return True
-        try:
-            async with asyncio.timeout(COMPUTER_SOUND_RESTORE_BOUND_S):
+                if await self._radio.get_data_mode() != 1:
+                    # Somebody else changed DATA meanwhile: theirs stands.
+                    self._owed = None
+                    return True
                 await self._radio.set_data_mode(self._owed)
+                # The ACK does not refresh the state; the read does. Without it
+                # the next key could still see DATA on and go out silent.
+                if await self._radio.get_data_mode():
+                    raise CommandError("DATA still reads on")
         except Exception as exc:
             logger.warning(
                 "computer-sound: DATA restore failed (%s: %s); the debt is kept",

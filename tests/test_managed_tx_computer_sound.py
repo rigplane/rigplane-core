@@ -69,15 +69,32 @@ def _store(
     return store
 
 
+def _observe_data(store: StateStore, value: int) -> None:
+    store.apply(
+        Observation(
+            path=FieldPath.active("0", "freq_mode", "data_mode"),
+            value=value,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=10.0,
+            max_age=60.0,
+        )
+    )
+
+
 class _Radio:
-    """A G7250-shaped radio: serial claim, DATA writes on a shared order log."""
+    """A G7250-shaped radio: serial claim, DATA writes on a shared order log.
+
+    The store learns DATA the way Core does: from a read, never from an ACK.
+    """
 
     def __init__(
         self,
         order: list[tuple[Any, ...]],
+        store: StateStore,
         *,
         tx_demand: int | None = 1,
     ) -> None:
+        self._store = store
         self.profile = resolve_radio_profile(model="G7250")
         self.backend_id = "icom_serial"
         self._audio_session = (
@@ -89,6 +106,7 @@ class _Radio:
         self.set_gate: asyncio.Event | None = None
 
     async def get_data_mode(self) -> int:
+        _observe_data(self._store, self.data_mode)
         return self.data_mode
 
     async def set_data_mode(self, on: int | bool, receiver: int = 0) -> None:
@@ -124,8 +142,8 @@ def _rig(
     clock, wakeup = FakeClock(), FakeWakeup()
     order: list[tuple[Any, ...]] = []
     lane = FakeLane(order)
-    radio = _Radio(order)
     store = _store()
+    radio = _Radio(order, store)
     managed = ManagedTxAuthority(
         lane,
         FakeConfigStore(None),
@@ -206,9 +224,10 @@ async def test_release_during_prepare_keys_nothing_and_restores() -> None:
         await _until(lambda: ("data", 1) in order, "prepare never reached the radio")
         await _unkey(managed)
         radio.set_gate.set()
-        submission = await keyed
-        assert submission.outcome is ManagedTxOutcome.REJECTED
+        with pytest.raises(asyncio.CancelledError):
+            await keyed
         assert ActuationOperation.PTT_ON not in _effects(order)
+        radio.data_mode = 1  # the write may have landed before the cancel
         await _fire_due(managed, clock, wakeup)
         await _until(lambda: ("data", 0) in order, "no DATA restore ran")
     finally:
@@ -225,16 +244,8 @@ async def test_cancelled_key_during_prepare_keys_nothing_and_restores() -> None:
         with pytest.raises(asyncio.CancelledError):
             await keyed
         assert ActuationOperation.PTT_ON not in _effects(order)
-        # The cancelled key unwinds through the release retry.
-        revision = wakeup.revision
-        clock.now += 3.0
-        wakeup.wake()
-        await wakeup.wait_after(revision)
-        await _until(
-            lambda: ActuationOperation.FORCE_RECEIVE in _effects(order),
-            "no release retry went out",
-        )
-        radio.set_gate.set()
+        radio.data_mode = 1  # the write may have landed before the cancel
+        radio.set_gate = None
         state = (await managed.snapshot()).state
         assert state.intent.kind.value == "rx"
         await _fire_due(managed, clock, wakeup)
@@ -288,7 +299,7 @@ async def test_release_completes_while_restore_hangs() -> None:
         await release.wait_settlement()
         with pytest.raises(asyncio.CancelledError):
             await keyed
-        assert ActuationOperation.PTT_ON not in _effects(order)
+        assert _effects(order).count(ActuationOperation.PTT_ON) == 1
         radio.set_gate.set()
         await _until(lambda: ("data", 0) in order, "no DATA restore ran")
     finally:
@@ -296,10 +307,11 @@ async def test_release_completes_while_restore_hangs() -> None:
 
 
 async def test_new_key_before_restore_writes_once_and_restores_once() -> None:
-    managed, clock, wakeup, _lane, _radio, order = _rig()
+    managed, clock, wakeup, _lane, radio, order = _rig()
     try:
         await _key(managed, "first")
         await _unkey(managed, "first")
+        await radio.get_data_mode()  # Core's own poll
         await _key(managed, "second")
         await _unkey(managed, "second")
         assert [entry for entry in order if entry[0] == "data"] == [("data", 1)]
@@ -309,6 +321,26 @@ async def test_new_key_before_restore_writes_once_and_restores_once() -> None:
             ("data", 1),
             ("data", 0),
         ]
+    finally:
+        await managed.close()
+
+
+async def test_key_right_after_the_restore_switches_again() -> None:
+    """The restore leaves the state saying DATA off, not the value of the key."""
+    managed, clock, wakeup, _lane, radio, order = _rig()
+    try:
+        await _key(managed)
+        await radio.get_data_mode()  # Core's own poll: the state says on
+        await _unkey(managed)
+        await _fire_due(managed, clock, wakeup)
+        await _until(lambda: ("data", 0) in order, "no DATA restore ran")
+        await _key(managed)
+        assert [entry for entry in order if entry[0] == "data"] == [
+            ("data", 1),
+            ("data", 0),
+            ("data", 1),
+        ]
+        await _unkey(managed)
     finally:
         await managed.close()
 
@@ -392,8 +424,9 @@ async def test_three_failed_restores_then_quiet(
         for attempt in range(1, 4):
             await _fire_due(managed, clock, wakeup)
             await _until(
-                lambda: len([entry for entry in order if entry == ("data", 0)])
-                >= attempt,
+                lambda: (
+                    len([entry for entry in order if entry == ("data", 0)]) >= attempt
+                ),
                 f"restore attempt {attempt} never ran",
             )
         # The debt is dropped after the third failure: a fourth due stays quiet.

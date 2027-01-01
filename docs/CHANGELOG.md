@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Xiegu G7250 over USB: speech from the computer goes on the air in voice modes. The radio sends it only with DATA on, so RigPlane turns DATA on before a transmission that carries the computer's sound and puts it back after the release; if the radio refuses, a notice says so and the transmission goes on. (MOR-4822)
 - When a CAT program sends PTT off (`T 0`) while another program holds the transmission, it now gets a refusal (`RPRT -9`), and a following `t` answers what the radio last reported; before, both told it that the radio was in receive. The transmission goes on, as before. (MOR-6926)
 - A remote client that vanishes without closing its connection loses control, and the transmission it holds, 6 seconds after its last heartbeat; before, it could take almost 8. (MOR-6997)
 

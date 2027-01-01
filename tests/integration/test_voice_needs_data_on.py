@@ -113,6 +113,8 @@ async def test_page_hold_switches_data_around_the_key(tmp_path: Path) -> None:
             await _unkey_lane("data-on", page)
 
         await _assert_data_around_key(fake, mark, key, unkey)
+        # At once again, before the next poll: the state must already say off.
+        await _assert_data_around_key(fake, len(fake.commands), key, unkey)
         assert page.codes == []
     finally:
         with contextlib.suppress(Exception):

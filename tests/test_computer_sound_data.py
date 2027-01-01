@@ -204,14 +204,30 @@ async def test_prepare_without_claim_writes_nothing() -> None:
     assert sound.restore_owed is False
 
 
-async def test_prepare_keeps_an_earlier_debt() -> None:
-    """A new key before the restore writes nothing and keeps the debt."""
+async def test_prepare_writes_again_while_the_state_still_says_off() -> None:
+    """A new key before the restore: one more write is harmless, silence is not."""
+    radio = _FakeRadio(with_filter=False)
+    sound = _sound(radio, _seeded_store())
+    assert await sound.prepare() is True
+    assert await sound.prepare() is True
+    assert radio.set_calls == [("set", 1), ("set", 1)]
+    radio.data_mode = 1
+    assert await sound.restore() is True
+    assert radio.set_calls[-1] == ("set", 0)
+
+
+async def test_restore_keeps_the_debt_when_data_still_reads_on() -> None:
+    """Acknowledged but not applied is a failure, not a success."""
     radio = _FakeRadio(with_filter=False)
     sound = _sound(radio, _seeded_store())
     assert await sound.prepare() is True
     radio.data_mode = 1
-    assert await sound.prepare() is True
-    assert radio.set_calls == [("set", 1)]
+
+    async def ack_only(on: int | bool, receiver: int = 0) -> None:
+        radio.set_calls.append(("set", int(on)))
+
+    radio.set_data_mode = ack_only  # type: ignore[method-assign]
+    assert await sound.restore() is False
     assert sound.restore_owed is True
 
 

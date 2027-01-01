@@ -785,6 +785,15 @@ class ManagedTxAuthority:
                 # admitted frame's push and this keying transition can never
                 # interleave.
                 async with self._tx_admission_lock:
+                    # Before the commit: a release or a cancellation meanwhile
+                    # revokes the token, and the block below refuses the key.
+                    computer_sound_failed = await self._prepare_computer_sound(
+                        controller_ticket=controller_ticket,
+                        generation=generation,
+                        token=token,
+                        channel_closed=channel_closed,
+                        expires_at_monotonic=expires_at_monotonic,
+                    )
                     async with self._lock:
                         self._require_ingress_open_locked()
                         if self._provider_retiring:
@@ -818,64 +827,6 @@ class ManagedTxAuthority:
                             )
                         if key is not None and transition.effects:
                             self._started_by = (key, transition.state.effect_epoch)
-                    try:
-                        computer_sound_failed = await self._prepare_computer_sound(
-                            generation=generation,
-                            token=token,
-                            channel_closed=channel_closed,
-                            expires_at_monotonic=expires_at_monotonic,
-                        )
-                    except asyncio.CancelledError:
-                        # The key is cancelled while it switches DATA (a
-                        # dropped submission cancels its worker): unwind the
-                        # committed intent through the same rejection path
-                        # as a cancelled ``before_on``, then propagate — the
-                        # submission still ends cancelled, but nothing stays
-                        # stranded.
-                        async with self._lock:
-                            on_effect = next(
-                                (
-                                    effect
-                                    for effect in transition.effects
-                                    if effect.operation
-                                    in (
-                                        ActuationOperation.PTT_ON,
-                                        ActuationOperation.TRANSMIT_ON,
-                                    )
-                                ),
-                                None,
-                            )
-                            intact = False
-                            if (
-                                on_effect is not None
-                                and transition.outcome is ManagedTxOutcome.ACCEPTED
-                            ):
-                                if on_effect.operation is ActuationOperation.PTT_ON:
-                                    intact = self._key_intact_locked(owner)
-                                else:
-                                    intact = (
-                                        self._state.intent,
-                                        self._state.effect_epoch,
-                                    ) == (
-                                        transition.state.intent,
-                                        transition.state.effect_epoch,
-                                    )
-                            if intact:
-                                assert on_effect is not None
-                                self._reduce_locked(
-                                    ActuationSettled(
-                                        token=on_effect.token,
-                                        operation=on_effect.operation,
-                                        result=ActuationResult.REJECTED,
-                                        error="computer-sound prepare cancelled",
-                                    )
-                                )
-                                # The normal dispatch path refreshes the
-                                # release retry inside _execute; this path
-                                # never starts one, so refresh here.
-                                self._refresh_retry_locked()
-                                self._wakeup.wake()
-                        raise
                     if (
                         before_on is not None
                         and transition.outcome is ManagedTxOutcome.ACCEPTED
@@ -934,7 +885,6 @@ class ManagedTxAuthority:
                             # ACCEPTED here is still current: the stale branch
                             # above replaces it with REJECTED.
                             self._note_computer_sound_locked()
-                        self._refresh_computer_sound_restore_locked()
                 if execution is None:
                     return transition, None
                 return transition, await asyncio.shield(execution)
@@ -1073,6 +1023,7 @@ class ManagedTxAuthority:
     async def _prepare_computer_sound(
         self,
         *,
+        controller_ticket: ControllerTicket | None,
         generation: int | None,
         token: TxAbortToken,
         channel_closed: asyncio.Event | None,
@@ -1080,40 +1031,38 @@ class ManagedTxAuthority:
     ) -> bool:
         """Switch DATA on for a key carrying the computer's sound (MOR-4822).
 
-        Runs holding ``_tx_admission_lock`` but NOT ``_lock``: the switch
-        awaits radio I/O, which ``_lock`` holders also await. A short
-        read-only look under ``_lock`` first skips the preparation
-        whenever the commit block above would refuse the key anyway — no
-        ingress, a retiring provider, a revoked token, a closed channel,
-        a past limit, an unclean state, or a radio TX report — so DATA is
-        never changed under somebody else's transmission. Nothing is
-        committed yet, so a release or a cancellation meanwhile simply
-        revokes the token and the commit refuses the key.
+        Runs holding ``_tx_admission_lock`` but NOT ``_lock``, before the key
+        commits. The look under ``_lock`` skips it for every key the commit
+        would refuse or join to a running transmission, so DATA never changes
+        under somebody else's transmission.
 
         True means the switch failed and the accepted key must carry the
-        notice; anything else (switched, nothing to do) reads False. A
-        failed switch never refuses the key. Cancellation propagates and
-        the recorded debt stays.
+        notice. A failed switch never refuses the key.
         """
         sound = self._computer_sound
         if sound is None:
             return False
         async with self._lock:
-            willing = (
-                not (self._closing or self._closed or self._terminated)
-                and not (self._shutdown_requested or self._shutting_down)
-                and not self._provider_retiring
-                and generation is not None
-                and self._provider_generation == generation
-                and self._abort_fence.is_current(token)
-                and (channel_closed is None or not channel_closed.is_set())
-                and not self._is_past(expires_at_monotonic)
-                and self._state_is_clean_locked()
-                and self._radio_tx_refusal_locked() is None
-            )
-        if not willing:
-            return False
-        return not await sound.prepare()
+            self._require_ingress_open_locked()
+            if controller_ticket is not None:
+                controller_ticket.authority.validate_positive(controller_ticket)
+            if (
+                self._provider_retiring
+                or generation is None
+                or self._provider_generation != generation
+                or not self._abort_fence.is_current(token)
+                or (channel_closed is not None and channel_closed.is_set())
+                or self._is_past(expires_at_monotonic)
+                or not self._state_is_clean_locked()
+                or self._radio_tx_refusal_locked() is not None
+            ):
+                return False
+        try:
+            return not await sound.prepare()
+        finally:
+            # Armed here for a key that is refused or cancelled from now on;
+            # the commit disarms it. No await, so ``_lock`` is not needed.
+            self._refresh_computer_sound_restore_locked()
 
     def _note_computer_sound_locked(self) -> None:
         """Notice-only verdict for a key whose DATA switch failed (MOR-4822).
@@ -1151,38 +1100,19 @@ class ManagedTxAuthority:
             if self._computer_sound_restore_due is None and (
                 task is None or task.done()
             ):
-                self._computer_sound_restore_due = (
-                    self._clock() + RELEASE_CHECK_DELAY_S
-                )
+                self._computer_sound_restore_due = self._clock() + RELEASE_CHECK_DELAY_S
                 self._wakeup.wake()
         else:
             self._computer_sound_restore_due = None
-
-    def _computer_sound_tx_reported_locked(self) -> bool:
-        """Whether the radio reads as transmitting (MOR-4822 restore gate).
-
-        The same readback as the admission refusal, without its clean-state
-        and receive-only legs: the caller already holds a clean state, and
-        a receive-only radio never owes a DATA debt.
-        """
-        if self._control_rf_state_since is not None:
-            return self._control_rf_state_since(self._idle_since) is RfState.TX
-        return self._radio_tx is not None and self._radio_tx.radio_tx_since(
-            self._idle_since
-        )
 
     def _start_computer_sound_restore(self) -> None:
         """Start one background DATA restore; the scheduler never awaits it."""
         task = self._computer_sound_restore_task
         if task is not None and not task.done():
             return
-        started = asyncio.create_task(self._restore_computer_sound())
-        self._computer_sound_restore_task = started
-        started.add_done_callback(self._forget_computer_sound_restore)
-
-    def _forget_computer_sound_restore(self, task: asyncio.Task[None]) -> None:
-        if self._computer_sound_restore_task is task:
-            self._computer_sound_restore_task = None
+        self._computer_sound_restore_task = asyncio.create_task(
+            self._restore_computer_sound()
+        )
 
     async def _restore_computer_sound(self) -> None:
         """Restore DATA after the release, one attempt per scheduler due.
@@ -1204,7 +1134,7 @@ class ManagedTxAuthority:
                     # The provider is gone; ``provider_available`` arms an
                     # attempt once it is back and the state is still clean.
                     return
-                if self._computer_sound_tx_reported_locked():
+                if self._radio_tx_refusal_locked() is not None:
                     self._computer_sound_restore_due = (
                         self._clock() + RELEASE_CHECK_DELAY_S
                     )
@@ -1233,10 +1163,9 @@ class ManagedTxAuthority:
         """Cancel and join the background DATA restore; no leaked task."""
         task = self._computer_sound_restore_task
         self._computer_sound_restore_task = None
-        if task is not None and not task.done():
+        if task is not None:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _start_ptt_operation(
         self, on: bool, owner: str, *, ready: asyncio.Future[Any] | None = None
@@ -1764,12 +1693,11 @@ class ManagedTxAuthority:
                 )
             else:
                 logger.info("managed TX shutdown: no transmission of ours to release")
-            if self._computer_sound is not None and self._computer_sound.restore_owed:
-                # The OFF is already confirmed above; put DATA back before
-                # the provider goes away. Bounded and best effort.
-                with contextlib.suppress(Exception):
-                    await self._computer_sound.restore()
+            await self._cancel_computer_sound_restore()
             if generation is not None:
+                if self._computer_sound is not None:
+                    # After the confirmed OFF, before the radio goes away.
+                    await self._computer_sound.restore()
                 await retire_provider(generation)
             async with self._lock:
                 if self._provider_generation != generation:
@@ -2187,7 +2115,6 @@ class ManagedTxAuthority:
         ):
             self._retry_due = None
             self._not_transmitting_due = None
-            self._computer_sound_restore_due = None
             self._note_release(None)
         if transition.outcome is ManagedTxOutcome.APPLIED and (
             isinstance(event, ReleaseGivenUp)
