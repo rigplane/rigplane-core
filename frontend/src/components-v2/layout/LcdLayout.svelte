@@ -181,7 +181,12 @@
          stays suppressed while it mounts (`segmentlineStage`) and both
          sidebars keep `hideTxPanel`. -->
     <div class="content-right">
+      <!-- MOR-7061: every key in this panel (A↔B, A=B, DW, SPLIT, XIT,
+           CLR, TUNE, BK) dispatches a radio write, which Core refuses on a
+           receive-only radio — the whole panel stays unmounted. -->
+      {#if runtime.caps?.receiveOnly !== true}
       <VfoControlPanel hideVfoFacts />
+      {/if}
       {#if !segmentlineStage}
         <div class="semantic-slot">
           <SemanticRadioSurfaces />

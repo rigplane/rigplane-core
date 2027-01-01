@@ -3229,7 +3229,10 @@
     {@render zoned('cwKeyer', view?.cwKeyer !== undefined, body, allowBare, chrome)}
   {/snippet}
   {#snippet hostedMemory(allowBare = allowBareSurfaces, chrome?: PanelChrome)}
-    {@render zoned('memory', true, memorySurface, allowBare, chrome)}
+    <!-- MOR-7061: a stored channel exists to be tuned to, which a
+         receive-only radio refuses — the surface stays unmounted, so no
+         declared zone keeps an empty memory frame. -->
+    {@render zoned('memory', runtime.caps?.receiveOnly !== true, memorySurface, allowBare, chrome)}
   {/snippet}
   {#snippet hostedRepeater(allowBare = allowBareSurfaces, chrome?: PanelChrome)}
     {@render zoned('repeater', repeaterReceiver(view) !== null, repeaterSurface, allowBare, chrome)}

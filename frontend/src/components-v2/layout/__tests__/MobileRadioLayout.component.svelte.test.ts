@@ -2934,3 +2934,113 @@ describe('mobile UNKEY press rule (MOR-5766)', () => {
     pinPressMatrix(mountLandscapeOwed, '.m-ls-unkey', OWED_UNKNOWN, '.m-ls-ptt', unmountLayout);
   });
 });
+
+describe('MobileRadioLayout receive-only radio (MOR-7061)', () => {
+  function withReceiveOnly<R>(run: () => R): R {
+    const previous = getCapabilities();
+    vi.mocked(getCapabilities).mockReturnValue({ ...previous, receiveOnly: true } as Capabilities);
+    try {
+      return run();
+    } finally {
+      vi.mocked(getCapabilities).mockReturnValue(previous);
+    }
+  }
+
+  function chipLabels(t: HTMLElement): string[] {
+    return Array.from(t.querySelectorAll('.m-chip-bar .m-chip')).map(
+      (b) => b.textContent?.trim() ?? '',
+    );
+  }
+
+  it('offers no tuning chip, keeps ESSENTIALS', () => {
+    withReceiveOnly(() => {
+      const labels = chipLabels(mountMobile());
+      expect(labels).toContain('ESSENTIALS');
+      for (const dead of ['BAND', 'SCAN', 'MEMORY', 'RF', 'DSP']) {
+        expect(labels, `chip ${dead} must not be offered`).not.toContain(dead);
+      }
+    });
+  });
+
+  it('keeps the SCOPE chip browser keys while the radio-held controls go', () => {
+    vi.mocked(hasSpectrum).mockReturnValue(true);
+    withReceiveOnly(() => {
+      const t = mountMobile();
+      expect(chipLabels(t)).toContain('SCOPE');
+      t.querySelectorAll<HTMLButtonElement>('.m-chip-bar .m-chip').find(
+        (b) => b.textContent?.trim() === 'SCOPE',
+      )!.click();
+      flushSync();
+      expect(t.querySelector('#m-chip-panel-scope')).not.toBeNull();
+      // Browser-side keys stay; the radio-held surface is not drawn.
+      expect(t.querySelector('.m-scope-keys')).not.toBeNull();
+      expect(t.querySelector('.m-scope-controls')).toBeNull();
+    });
+  });
+
+  it('pills stay drawn and marked, but disabled — tapping dispatches nothing', () => {
+    vi.mocked(hasDualReceiver).mockReturnValue(true);
+    withReceiveOnly(() => {
+      const t = mountMobile();
+      const [mainPill, subPill] = Array.from(
+        t.querySelectorAll<HTMLButtonElement>('.m-receiver-pill'),
+      );
+      expect(mainPill.getAttribute('aria-pressed')).toBe('true');
+      expect(mainPill.classList.contains('m-receiver-pill-active')).toBe(true);
+      expect(mainPill.disabled).toBe(true);
+      expect(subPill.disabled).toBe(true);
+      mainPill.click();
+      subPill.click();
+      expect(onMainVfoClickSpy).not.toHaveBeenCalled();
+      expect(onSubVfoClickSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  it('ESSENTIALS keeps browser sound and drops every write row', () => {
+    withReceiveOnly(() => {
+      const t = mountMobile();
+      const texts = Array.from(
+        t.querySelectorAll('#m-chip-panel-essentials button'),
+      ).map((b) => b.textContent?.trim());
+      for (const dead of ['SPLIT', 'A↔B', 'A=B', 'More…', 'NB', 'NR', 'NOTCH']) {
+        expect(texts, `key ${dead} must not be offered`).not.toContain(dead);
+      }
+      for (const live of ['LOCAL', 'LIVE', 'MUTE']) {
+        expect(texts, `browser sound ${live} stays`).toContain(live);
+      }
+    });
+  });
+
+  it('draws no tuning strip without a TX path', () => {
+    vi.mocked(hasTx).mockReturnValue(false);
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    withReceiveOnly(() => {
+      expect(mountMobile().querySelector('.m-tuning-strip')).toBeNull();
+    });
+  });
+
+  it('keeps PTT as today while the tuning keys go', () => {
+    vi.mocked(hasTx).mockReturnValue(true);
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    withReceiveOnly(() => {
+      const t = mountMobile();
+      const strip = t.querySelector('.m-tuning-strip');
+      expect(strip).not.toBeNull();
+      expect(strip!.querySelectorAll('.m-tune-btn')).toHaveLength(0);
+      expect(strip!.querySelector('.m-tune-step')).toBeNull();
+      expect(strip!.querySelector('.ptt-fab')).not.toBeNull();
+    });
+  });
+
+  it('landscape hides mode/step/tune/filter, keeps PTT as today', () => {
+    vi.mocked(hasTx).mockReturnValue(true);
+    withReceiveOnly(() => {
+      const t = mountLandscape();
+      expect(t.querySelector('.m-ls-quick-modes')).toBeNull();
+      expect(t.querySelectorAll('.m-ls-tune-btn')).toHaveLength(0);
+      expect(t.querySelector('.m-ls-step-btn')).toBeNull();
+      expect(t.querySelector('.m-ls-filter')).toBeNull();
+      expect(t.querySelector('.m-ls-ptt')).not.toBeNull();
+    });
+  });
+});
