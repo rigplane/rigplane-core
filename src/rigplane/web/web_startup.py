@@ -1263,6 +1263,17 @@ async def _stop_web_server(server: WebServer) -> None:
         )
     except (TimeoutError, Exception) as exc:
         logger.warning("audio relay stop: %s", exc)
+    finally:
+        # A temporary relay stop only resets the FreeDV decoder (it stays
+        # restartable); shutdown closes it. This runs even when stopping
+        # the relay itself failed (MOR-3139). Guarded like the other
+        # optional shutdown steps: stand-ins without a decoder expose no
+        # such attribute, and the existing unkey/panorama order is untouched.
+        shutdown_voice = getattr(
+            server._audio_broadcaster, "shutdown_digital_voice", None
+        )
+        if callable(shutdown_voice):
+            shutdown_voice()
 
     # 2a. Tear down any live WebRTC transport sessions (A2.3 / MOR-307).
     if server._webrtc_sessions is not None:

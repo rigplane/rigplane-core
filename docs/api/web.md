@@ -2172,10 +2172,33 @@ types live in `rigplane.web.api_contract` (`ManagedTransmitDocument`,
   receiver; `sync`, `snr_db`, `tune_hint` and `overloaded` are its live
   status (the off-state record — no sync, no SNR, no hint, not overloaded —
   while switched off). The `set_digital_voice` command (`enabled: bool`,
-  `receiver?: int=0`) switches it; enabling on a non-USB receiver first
-  replays `set_mode` to USB. The `digital_voice` capability tag in
+  `receiver?: int=0`) switches it; it never touches the radio — set the
+  receiver to USB with the ordinary `set_mode` command first. A failing
+  decoder switches it back off with a `digitalVoiceSwitchedOff`
+  notification. The `digital_voice` capability tag in
   `GET /api/v1/capabilities` says the station offers it (decoder configured
   and PCM RX audio). Refused without a decoder or on Opus-native radios.
+  Without a decoder the state and info documents omit the leaf entirely;
+  a missing `digitalVoice` reads as off. The panel shows
+  "radio is not in USB" from the observed mode instead of the server
+  guarding it.
+  A listener asks for the decoded speech with `rx_digital_voice: true` on
+  its RX `audio_start`:
+
+  ```json
+  {"type":"audio_start","direction":"rx","rx_digital_voice":true}
+  ```
+
+  The default is `false`, and the flag is strictly opt-in: only a boolean
+  `true` requests speech — an unknown or non-boolean value keeps today's
+  radio sound, as does `false`. When the station decoder is switched off
+  (or the station offers no digital voice at all) a flagged listener also
+  keeps today's bytes; nothing is refused and no error is sent. Only
+  flagged listeners hear the speech while FreeDV is on; everyone else —
+  and the taps — keep the radio audio. When the requested receiver is not
+  in the current RX stream the relay keeps the radio sound for that
+  listener and the operator gets a `digitalVoiceSwitchedOff` notification
+  with reason `receiver_not_in_stream`.
 
 ### `set_band` workflow (`/api/v1/ws`)
 
