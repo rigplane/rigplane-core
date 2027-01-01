@@ -3774,7 +3774,7 @@ class AudioHandler:
         authority = self._managed_tx_authority
         if authority is None:
             return True
-        return authority.microphone_may_feed_nowait()
+        return authority.microphone_may_feed_nowait() is True
 
     def _mic_drop_is_cat_tx(self) -> bool:
         """Whether a withheld mic frame fell under a CAT transmission."""
