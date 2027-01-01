@@ -6,7 +6,7 @@
 # Only an explicit model name selects this profile
 # (`rigplane --model IC-7110`, `rigplane probe IC-7110`); nothing selects it
 # by CI-V address, discovery, or default. Anything the cited pages do not
-# state is left out, not guessed: no audio, no TX of any kind. The panorama
+# state is left out, not guessed: no TX of any kind. The panorama
 # (receive only) is declared: the shared scope path reads it, the
 # `[receive_only]` list admits those reads plus the two flag writes, and
 # every viewport write (mode, span, edge, source, dual) is refused.
@@ -38,6 +38,12 @@ address = 0xBA
 # (G p.7), so the status stays UNVERIFIED until hardware answers.
 expected_ids = []
 
+[audio]
+# One channel to every listener: how many channels the radio's USB sound
+# device has, and what each carries with Dualwatch on, is unknown until a
+# radio is connected. The shared path mixes a two-channel device down.
+codec_preference = ["PCM_1CH_16BIT"]
+
 [scope]
 # The 27 15 span numbers are ±half-widths (G p.33): the same 2.5, 5, 10,
 # 25, 50, 100, 250, 500 kHz ladder the IC-9700 profile declares, and the
@@ -52,6 +58,12 @@ span_preset_semantics = "half_width"
 
 [capabilities]
 features = [
+    # USB receive sound (MOR-7005). The guide gives no USB ids of the sound
+    # device, so there is no `[usb]` section: the operator's own choice or
+    # the shared pairing by USB port and device name finds it. The radio's
+    # menu can send a 12 kHz IF signal there instead of sound (`1A 05 01 11`,
+    # G p.10); Core neither reads nor changes that. Wi-Fi sound is MOR-7006.
+    "audio",
     # Two receivers with a panel-selected band (G p.5).
     "dual_rx",
     # The 16 59 dual-watch read (G p.7).

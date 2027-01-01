@@ -22,18 +22,25 @@ __all__ = [
 
 @dataclass(frozen=True)
 class CommandOutcome:
-    """What one command sends: replies to the sender, sync to the rest."""
+    """What one command sends: replies to the sender, sync to the rest.
+
+    ``refusal`` marks a reply that turns a request down and does not say what
+    the state is: it does not count as the last state the sender was told.
+    """
 
     to_sender: tuple[str, ...] = ()
     to_others: tuple[str, ...] = ()
+    refusal: bool = False
 
     def __init__(
         self,
         to_sender: Sequence[str] = (),
         to_others: Sequence[str] = (),
+        refusal: bool = False,
     ) -> None:
         object.__setattr__(self, "to_sender", tuple(to_sender))
         object.__setattr__(self, "to_others", tuple(to_others))
+        object.__setattr__(self, "refusal", refusal)
 
 
 class TciHandler(Protocol):
