@@ -2823,6 +2823,13 @@ async def _run_web_station_with_busy_hold(
     """
     event = _startup_busy_hold_event_of(session)
     assert event is not None
+    # The voice demodulator factory travels only when set, so callers
+    # without the feature see the pre-feature ``_cmd_web`` signature.
+    voice_kwargs: dict[str, Any] = (
+        {}
+        if voice_demodulator_factory is None
+        else {"voice_demodulator_factory": voice_demodulator_factory}
+    )
     radio = session._radio if isinstance(session, _ManagedTxRadioSession) else session
     enter_task: asyncio.Task[Any] = asyncio.ensure_future(session.__aenter__())
     busy_waiter: asyncio.Task[bool] = asyncio.ensure_future(event.wait())
@@ -2849,7 +2856,7 @@ async def _run_web_station_with_busy_hold(
                 managed_tx_composition=managed_tx_composition,
                 shutdown_backstop=shutdown_backstop,
                 listening_pipeline_factory=listening_pipeline_factory,
-                voice_demodulator_factory=voice_demodulator_factory,
+                **voice_kwargs,
             )
         except BaseException as exc:
             await session.__aexit__(type(exc), exc, exc.__traceback__)
@@ -2867,7 +2874,7 @@ async def _run_web_station_with_busy_hold(
             shutdown_backstop=shutdown_backstop,
             startup_enter=enter_task,
             listening_pipeline_factory=listening_pipeline_factory,
-            voice_demodulator_factory=voice_demodulator_factory,
+            **voice_kwargs,
         )
     except BaseException as exc:
         await _settle_background_enter(enter_task)
@@ -3232,13 +3239,21 @@ async def _run_with_startup_output(
                     return 1
                 return await _cmd_levels(radio, args)
             elif args.command in ("web", "station"):
+                # The voice demodulator factory travels only when set:
+                # fakes of the web command that predate the feature take
+                # no such keyword.
+                web_voice_kwargs: dict[str, Any] = (
+                    {}
+                    if voice_demodulator_factory is None
+                    else {"voice_demodulator_factory": voice_demodulator_factory}
+                )
                 return await _cmd_web(
                     radio,
                     args,
                     managed_tx_composition=managed_tx_composition,
                     shutdown_backstop=backstop,
                     listening_pipeline_factory=listening_pipeline_factory,
-                    voice_demodulator_factory=voice_demodulator_factory,
+                    **web_voice_kwargs,
                 )
             elif args.command == "scope":
                 return await _cmd_scope(radio, args)
@@ -5155,7 +5170,8 @@ async def _cmd_web(
         config_kwargs["radio_model"] = _radio_model
     config_kwargs["await_initial_state"] = True
     config_kwargs["listening_pipeline_factory"] = listening_pipeline_factory
-    config_kwargs["voice_demodulator_factory"] = voice_demodulator_factory
+    if voice_demodulator_factory is not None:
+        config_kwargs["voice_demodulator_factory"] = voice_demodulator_factory
     config = WebConfig(**config_kwargs)
     _print_serial_identity_no_response(radio)
     _print_serial_baud_notice(radio)
@@ -5947,11 +5963,18 @@ def main(
         try:
             loop = asyncio.new_event_loop()
             try:
+                # The voice demodulator factory travels only when set: fakes
+                # of ``_run`` that predate the feature take no such keyword.
+                run_kwargs: dict[str, Any] = (
+                    {}
+                    if voice_demodulator_factory is None
+                    else {"voice_demodulator_factory": voice_demodulator_factory}
+                )
                 exit_code = loop.run_until_complete(
                     _run(
                         args,
                         listening_pipeline_factory=listening_pipeline_factory,
-                        voice_demodulator_factory=voice_demodulator_factory,
+                        **run_kwargs,
                     )
                 )
             except (KeyboardInterrupt, asyncio.CancelledError):

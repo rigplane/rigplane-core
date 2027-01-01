@@ -320,7 +320,7 @@ directly and/or use `asyncio`). They are **not** batch-eligible. Use
 | `get_band_edge_freq` | — | `band_edge` | No | Returns `{freq: int}` (Hz). |
 | `get_xfc_status` | — | `xfc` | No | Returns `{on: bool}`. |
 | `cw_auto_tune` | — | — | No | Detects CW tone via audio FFT and shifts VFO to zero-beat. Requires active audio relay; times out after 3 s. On successful detection: `{detected: int, cw_pitch: int, delta: int, applied: bool}`. On timeout or no tone found: `{detected: null, applied: false}`. Experimental. |
-| `set_digital_voice` | `enabled: bool`, `receiver?: int=0` | `digital_voice` | No | Server-owned FreeDV receive (MOR-3139). Switches the station decoder on/off for one receiver; enabling on a non-USB receiver first replays `set_mode` to USB. Returns `{enabled, receiver}`. |
+| `set_digital_voice` | `enabled: bool`, `receiver?: int=0` | `digital_voice` | Yes | Server-owned FreeDV receive (MOR-3139). Switches the station decoder on/off for one receiver; enabling queues `set_mode` to USB unless fresh USB is known, confirmed only by a newer USB readback (timeout or a superseding mode change switches back off with a `digitalVoiceSwitchedOff` notification). Returns `{enabled, receiver}`. |
 
 <!-- catalog:end -->
 

@@ -1065,6 +1065,7 @@ class AudioBroadcaster:
         listening_pipeline_factory: ListeningPipelineFactory | None = None,
         voice_demodulator_factory: VoiceDemodulatorFactory | None = None,
         on_digital_voice_change: Callable[[], None] | None = None,
+        on_digital_voice_notice: Callable[[str], None] | None = None,
     ) -> None:
         self.HIGH_WATERMARK = get_audio_broadcaster_high_watermark()
         self._radio = radio
@@ -1093,10 +1094,17 @@ class AudioBroadcaster:
         # speech; everyone else keeps today's bytes.
         self._voice_demodulator_factory = voice_demodulator_factory
         self._on_digital_voice_change = on_digital_voice_change
+        self._on_digital_voice_notice = on_digital_voice_notice
         self._digital_voice_enabled = False
         self._digital_voice_receiver = 0
         self._voice_demodulator: VoiceDemodulator | None = None
-        self._voice_format: tuple[object, int] | None = None
+        # What the demodulator is currently decoding: the audio source
+        # format, the decoded receiver, and the source generation of the
+        # packet it last decoded. A change in any of the three resets the
+        # decoder and the published status (MAIN to SUB with the same
+        # format, a reconnect with a kept subscription); the first packet
+        # after enabling only records the key.
+        self._voice_decode_key: tuple[tuple[object, int], int, int | None] | None = None
         self._voice_status_last: VoiceDemodStatus = {
             "sync": False,
             "snr_db": None,
@@ -1105,6 +1113,10 @@ class AudioBroadcaster:
         }
         self._voice_status_at = 0.0
         self._voice_failure_logged = False
+        # The operator notice already delivered for this enable episode
+        # (provider failure, receiver not in the stream): status polls and
+        # later packets must not re-toast it.
+        self._voice_notice_sent: str | None = None
         self._client_digital_voice: dict[int, bool] = {}
         # Stable per-browser identity supplied by the client on audio_start
         # (MOR-924 reconnect coalescing). When a browser's audio WS drops on
@@ -2114,9 +2126,17 @@ class AudioBroadcaster:
                     "this station has no voice demodulator"
                 )
             if self._voice_demodulator is None:
-                self._voice_demodulator = self._voice_demodulator_factory()
-                self._voice_format = None
+                try:
+                    self._voice_demodulator = self._voice_demodulator_factory()
+                except Exception as exc:
+                    logger.warning(
+                        "audio: digital voice demodulator factory failed",
+                        exc_info=exc,
+                    )
+                    raise
+                self._voice_decode_key = None
                 self._voice_failure_logged = False
+                self._voice_notice_sent = None
                 self._voice_status_at = 0.0
                 self._voice_status_last = {
                     "sync": False,
@@ -2126,28 +2146,88 @@ class AudioBroadcaster:
                 }
             self._digital_voice_receiver = receiver
             self._digital_voice_enabled = True
+            # Speech must never share a 20 ms egress frame with the radio
+            # audio it replaces: drop every client's half-filled Opus/PCM
+            # accumulator when the switch toggles (queues keep flowing).
+            self._clear_digital_voice_egress()
         else:
-            self._digital_voice_enabled = False
-            demodulator, self._voice_demodulator = self._voice_demodulator, None
-            if demodulator is not None:
-                try:
-                    demodulator.close()
-                except Exception:
-                    logger.debug(
-                        "audio: digital voice demodulator close failed",
-                        exc_info=True,
-                    )
+            self.shutdown_digital_voice()
+            self._clear_digital_voice_egress()
+
+    def shutdown_digital_voice(self) -> None:
+        """Final FreeDV switch-off for server shutdown (MOR-3139).
+
+        Idempotent: closes and drops the demodulator, clears the flag and
+        the published status. A temporary relay stop stays restartable —
+        it only resets — so the shutdown path calls this even when
+        stopping the relay already failed.
+        """
+        demodulator, self._voice_demodulator = self._voice_demodulator, None
+        was_on = self._digital_voice_enabled
+        self._digital_voice_enabled = False
+        if demodulator is not None:
+            try:
+                demodulator.close()
+            except Exception as exc:
+                logger.warning(
+                    "audio: digital voice demodulator close failed",
+                    exc_info=exc,
+                )
+        self._voice_decode_key = None
+        self._voice_status_last = self._voice_status_off()
+        if was_on or demodulator is not None:
+            self._notify_digital_voice_change()
+
+    def _clear_digital_voice_egress(self) -> None:
+        """Drop half-filled per-client Opus/PCM accumulators only."""
+        for client_id in list(self._clients):
+            self._client_opus_pcm_buffers.pop(client_id, None)
+
+    def _digital_voice_stream_channel(self) -> int | None:
+        """Which stream channel carries the decoded receiver, if any.
+
+        Reuses the dual-RX routing rules (``CAP_LAN_DUAL_RX_AUDIO_ROUTING``
+        with stereo: channel per receiver, MAIN on 0 and SUB on 1). Any
+        other stream carries one receiver — MAIN on a single-receiver
+        profile, otherwise the observed selected receiver — on channel 0;
+        stereo without dual routing is never assumed MAIN/SUB. ``None``
+        when the requested receiver is not in the stream.
+        """
+        channels = max(1, self._channels)
+        if (
+            channels == 2
+            and self._radio is not None
+            and CAP_LAN_DUAL_RX_AUDIO_ROUTING in self._radio.capabilities
+        ):
+            if 0 <= self._digital_voice_receiver < channels:
+                return self._digital_voice_receiver
+            return None
+        profile = getattr(self._radio, "profile", None)
+        if isinstance(profile, RadioProfile) and profile.receiver_count == 1:
+            carried: int | None = 0
+        elif isinstance(profile, RadioProfile):
+            active = (
+                derive_active_receiver_value(self._state_store)
+                if self._state_store is not None
+                else None
+            )
+            carried = 0 if active == "MAIN" else (1 if active == "SUB" else None)
+        else:
+            carried = 0
+        if carried is None or self._digital_voice_receiver != carried:
+            return None
+        return 0
 
     def digital_voice_status(self) -> VoiceDemodStatus:
         """The current demodulator status, or the off-state record."""
         if not self.digital_voice_enabled:
-            return dict(self._voice_status_off())
+            return self._voice_status_off()
         assert self._voice_demodulator is not None
         try:
             return self._read_voice_status(self._voice_demodulator)
-        except Exception:
-            self._voice_provider_failed("status read")
-            return dict(self._voice_status_off())
+        except Exception as exc:
+            self._voice_provider_failed("status read", exc)
+            return self._voice_status_off()
 
     @staticmethod
     def _voice_status_off() -> VoiceDemodStatus:
@@ -2163,30 +2243,36 @@ class AudioBroadcaster:
             overloaded=bool(status.get("overloaded", False)),
         )
 
-    def _voice_provider_failed(self, where: str) -> None:
+    def _voice_provider_failed(self, where: str, exc: Exception | None = None) -> None:
         """Drop FreeDV after a demodulator failure; the relay goes on.
 
         The relay never stops for a provider exception: FreeDV switches
-        off, the failure is logged once per episode, the state is
-        published, and every client hears radio sound again.
+        off, the failure is logged once per episode (at warning level,
+        with the exception), the operator is told once through the
+        notice callback, the state is published, and every client hears
+        radio sound again.
         """
         demodulator, self._voice_demodulator = self._voice_demodulator, None
         if demodulator is not None:
             try:
                 demodulator.close()
-            except Exception:
-                logger.debug(
-                    "audio: digital voice demodulator close failed", exc_info=True
+            except Exception as close_exc:
+                logger.warning(
+                    "audio: digital voice demodulator close failed",
+                    exc_info=close_exc,
                 )
         self._digital_voice_enabled = False
-        self._voice_status_last = dict(self._voice_status_off())
+        self._voice_decode_key = None
+        self._voice_status_last = self._voice_status_off()
         if not self._voice_failure_logged:
             self._voice_failure_logged = True
             logger.warning(
                 "audio: digital voice provider failed (%s); "
                 "FreeDV switched off, clients hear radio sound again",
                 where,
+                exc_info=exc,
             )
+        self._notify_digital_voice_notice("provider_error")
         self._notify_digital_voice_change()
 
     def _notify_digital_voice_change(self) -> None:
@@ -2196,6 +2282,23 @@ class AudioBroadcaster:
             self._on_digital_voice_change()
         except Exception:
             logger.debug("audio: digital voice change callback failed", exc_info=True)
+
+    def _notify_digital_voice_notice(self, key: str) -> None:
+        """Tell the operator once per enable episode (MOR-3139).
+
+        ``key`` names the episode (``provider_error``,
+        ``receiver_not_in_stream``); repeats while the same instance
+        stays switched on are silent.
+        """
+        if self._on_digital_voice_notice is None:
+            return
+        if self._voice_notice_sent == key:
+            return
+        self._voice_notice_sent = key
+        try:
+            self._on_digital_voice_notice(key)
+        except Exception:
+            logger.debug("audio: digital voice notice callback failed", exc_info=True)
 
     def _sample_voice_status(self) -> None:
         """Poll the demodulator status at most twice a second (MOR-3139).
@@ -2212,43 +2315,54 @@ class AudioBroadcaster:
         self._voice_status_at = now
         try:
             status = self._read_voice_status(demodulator)
-        except Exception:
-            self._voice_provider_failed("status poll")
+        except Exception as exc:
+            self._voice_provider_failed("status poll", exc)
             return
         if status != self._voice_status_last:
             self._voice_status_last = status
             self._notify_digital_voice_change()
 
-    def _run_voice_demodulator(self, pcm_data: bytes) -> bytes | None:
+    def _run_voice_demodulator(
+        self, pcm_data: bytes, *, source_generation: int | None = None
+    ) -> bytes | None:
         """Decode one relay packet's channel to speech (MOR-3139).
 
         Runs the enabled receiver's channel through the demodulator once
         per packet and returns the full interleaved frame with only that
         channel replaced. ``None`` when there is nothing to decode
-        (switched off, Opus-native radio) — the caller then serves today's
-        bytes. A codec or sample-rate change resets the demodulator first.
+        (switched off, Opus-native radio, or the requested receiver is
+        not in the stream) — the caller then serves today's bytes. A
+        format, decoded-receiver or source-generation change resets the
+        decoder and the published status first.
         """
         demodulator = self._voice_demodulator
         if demodulator is None or not self._digital_voice_enabled:
             return None
         if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
             return None
+        channel = self._digital_voice_stream_channel()
+        if channel is None:
+            # The wrong receiver must never be decoded: keep ordinary
+            # audio and say so once per enable episode.
+            self._notify_digital_voice_notice("receiver_not_in_stream")
+            return None
 
         import numpy as np
 
         try:
-            source_format = (self._radio_codec, self._sample_rate)
-            if self._voice_format != source_format:
-                # A fresh demodulator has nothing to reset.
-                if self._voice_format is not None:
-                    demodulator.reset()
-                self._voice_format = source_format
-            channels = max(1, self._channels)
-            channel = (
-                self._digital_voice_receiver
-                if self._digital_voice_receiver < channels
-                else 0
+            decode_key = (
+                (self._radio_codec, self._sample_rate),
+                self._digital_voice_receiver,
+                source_generation,
             )
+            if self._voice_decode_key != decode_key:
+                # A fresh demodulator has nothing to reset.
+                if self._voice_decode_key is not None:
+                    demodulator.reset()
+                    self._voice_status_last = self._voice_status_off()
+                    self._notify_digital_voice_change()
+                self._voice_decode_key = decode_key
+            channels = max(1, self._channels)
             source: np.ndarray[Any, np.dtype[np.int16]] = np.frombuffer(
                 pcm_data, dtype="<i2"
             ).reshape(-1, channels)
@@ -2261,8 +2375,8 @@ class AudioBroadcaster:
                 np.int16
             )
             return bytes(frame.tobytes())
-        except Exception:
-            self._voice_provider_failed("PCM processing")
+        except Exception as exc:
+            self._voice_provider_failed("PCM processing", exc)
             return None
 
     def record_client_stats(
@@ -3052,7 +3166,15 @@ class AudioBroadcaster:
                 # everyone else keeps today's bytes.
                 voice_frame: bytes | None = None
                 if self.digital_voice_enabled:
-                    voice_frame = self._run_voice_demodulator(audio_data)
+                    span = pkt.span
+                    voice_frame = self._run_voice_demodulator(
+                        audio_data,
+                        source_generation=(
+                            getattr(span, "generation", None)
+                            if span is not None
+                            else None
+                        ),
+                    )
 
                 if (
                     self._clients
@@ -3236,17 +3358,17 @@ class AudioBroadcaster:
         # stopped relay leaves stale decoder state behind and the published
         # status would keep its last values (for example sync true). Reset
         # the demodulator and publish the off-signal status; the FreeDV
-        # switch itself stays as the operator left it.
+        # switch itself stays as the operator left it, so a temporary
+        # stop stays restartable. A demodulator whose reset fails is
+        # faulty: switch that instance off instead of keeping it.
         if self._voice_demodulator is not None:
             try:
                 self._voice_demodulator.reset()
-            except Exception:
-                logger.debug(
-                    "audio: digital voice demodulator reset failed",
-                    exc_info=True,
-                )
-            self._voice_status_last = dict(self._voice_status_off())
-            self._notify_digital_voice_change()
+            except Exception as exc:
+                self._voice_provider_failed("relay stop reset", exc)
+            else:
+                self._voice_status_last = self._voice_status_off()
+                self._notify_digital_voice_change()
         logger.info("audio-broadcaster: relay stopped")
 
 

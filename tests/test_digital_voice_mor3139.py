@@ -17,6 +17,7 @@ Fix regression pins (lead review of the first pass):
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -26,8 +27,13 @@ import pytest
 
 from rigplane.audio import AudioPacket
 from rigplane.audio.bus import AudioBus
+from rigplane.audio.media_clock import MediaSpan
 from rigplane.audio.session import AudioSession
-from rigplane.capabilities import CAP_AUDIO, CAP_DIGITAL_VOICE
+from rigplane.capabilities import (
+    CAP_AUDIO,
+    CAP_DIGITAL_VOICE,
+    CAP_LAN_DUAL_RX_AUDIO_ROUTING,
+)
 from rigplane.core.radio_protocol import AudioCapable
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -42,6 +48,7 @@ from rigplane.web.protocol import AUDIO_HEADER_SIZE, MSG_TYPE_AUDIO_RX
 from rigplane.core import state_store as state_store_module
 from rigplane.web import server as web_server_module
 from rigplane.web.server import WebServer, WebConfig
+from rigplane.web.web_startup import stop_web_server
 
 _SOURCE = SourceMetadata(source="poll_response", provider="test")
 
@@ -449,6 +456,9 @@ def test_enable_queues_usb_mode_and_confirms_on_observation(
     }
     queue.put.assert_called_once_with(SetMode("USB", receiver=0))
     assert srv._digital_voice_confirmed is False  # noqa: SLF001
+    # Only a USB readback newer than the queued change confirms: the clock
+    # must move past the request first.
+    server_clock.advance(1.0)
     _observe_mode(srv, server_clock, "USB")
     srv._reconcile_digital_voice(0, "USB")  # noqa: SLF001
     assert srv._digital_voice_confirmed is True  # noqa: SLF001
@@ -511,14 +521,25 @@ def test_mode_change_switches_freedv_off(server_clock: VirtualClock) -> None:
     }
 
 
-def test_stale_pre_change_mode_does_not_switch_off() -> None:
-    """Before USB is observed, a non-USB reading is stale: stay on."""
+def test_stale_snapshot_mode_does_not_switch_off(
+    server_clock: VirtualClock,
+) -> None:
+    """A snapshot LSB reading while the USB write is in flight is stale.
+
+    Store readings cannot say whether the queued change has executed yet,
+    so a non-USB snapshot while unconfirmed only keeps waiting (the
+    confirmation timeout bounds it). An executed non-USB write arriving
+    as a poller event is different: see the supersession test below.
+    """
     demodulator = _FakeDemodulator()
     srv, _, queue = _server(lambda: demodulator)
     srv.set_digital_voice(enabled=True, receiver=0, queue=queue)
     assert srv._digital_voice_confirmed is False  # noqa: SLF001
-    srv._reconcile_digital_voice(0, "LSB")  # noqa: SLF001
+    queue.put.assert_called_once_with(SetMode("USB", receiver=0))
+    _observe_mode(srv, server_clock, "LSB")
+    srv._reconcile_digital_voice_from_snapshot()  # noqa: SLF001
     assert srv._digital_voice_enabled is True  # noqa: SLF001
+    assert srv._digital_voice_confirmed is False  # noqa: SLF001
     srv._reconcile_digital_voice(0, None)  # noqa: SLF001
     assert srv._digital_voice_enabled is True  # noqa: SLF001
     srv._reconcile_digital_voice(1, "LSB")  # noqa: SLF001
@@ -579,3 +600,363 @@ def test_digital_voice_state_payload_off_and_on() -> None:
         "tune_hint": 0,
         "overloaded": False,
     }
+
+
+# ── Review fixes (MOR-7150): confirmation, timeout, supersession ────────────
+
+
+def test_mode_changed_usb_event_alone_does_not_confirm(
+    monkeypatch: pytest.MonkeyPatch, server_clock: VirtualClock
+) -> None:
+    """A ``mode_changed`` USB event is the sent command, not a readback.
+
+    The store still reads the old FRESH LSB afterwards: no confirmation
+    and no switch-off. Only a newer USB readback confirms.
+    """
+    demodulator = _FakeDemodulator()
+    srv, _, queue = _server(lambda: demodulator)
+    _observe_mode(srv, server_clock, "LSB")
+    srv.set_digital_voice(enabled=True, receiver=0, queue=queue)
+    assert srv._digital_voice_confirmed is False  # noqa: SLF001
+    monkeypatch.setattr(srv, "_broadcast_state_update", lambda *a, **k: None)
+    srv._on_poller_state_event("mode_changed", {"receiver": 0, "mode": "USB"})
+    assert srv._digital_voice_enabled is True  # noqa: SLF001
+    assert srv._digital_voice_confirmed is False  # noqa: SLF001
+    server_clock.advance(1.0)
+    _observe_mode(srv, server_clock, "USB")
+    srv._reconcile_digital_voice_from_snapshot()  # noqa: SLF001
+    assert srv._digital_voice_confirmed is True  # noqa: SLF001
+
+
+def test_confirmation_timeout_switches_off_and_notifies(
+    monkeypatch: pytest.MonkeyPatch, server_clock: VirtualClock
+) -> None:
+    """A USB wait that never confirms switches off and tells the operator."""
+    demodulator = _FakeDemodulator()
+    srv, _, queue = _server(lambda: demodulator)
+    _observe_mode(srv, server_clock, "LSB")
+    srv.set_digital_voice(enabled=True, receiver=0, queue=queue)
+    notices: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        srv, "broadcast_notification", lambda *a, **k: notices.append((a, k))
+    )
+    server_clock.advance(web_server_module.DIGITAL_VOICE_USB_CONFIRM_TIMEOUT_S + 1.0)
+    srv._reconcile_digital_voice_from_snapshot()  # noqa: SLF001
+    assert srv._digital_voice_enabled is False  # noqa: SLF001
+    assert demodulator.close_calls == 1
+    assert len(notices) == 1
+    (args, kwargs) = notices[0]
+    assert args[0] == "warning"
+    assert kwargs.get("code") == "digitalVoiceSwitchedOff"
+    assert kwargs.get("params", {}).get("reason") == "timeout"
+    assert srv._digital_voice_payload()["enabled"] is False  # noqa: SLF001
+
+
+def test_superseded_setmode_switches_off_and_notifies(
+    monkeypatch: pytest.MonkeyPatch, server_clock: VirtualClock
+) -> None:
+    """A later SetMode replaces the queued USB one; its execution ends FreeDV.
+
+    The command queue coalesces by type, so the test first pins that the
+    newer write really displaced the queued USB request.
+    """
+    demodulator = _FakeDemodulator()
+    srv, _, _ = _server(lambda: demodulator)
+    _observe_mode(srv, server_clock, "LSB")
+    srv.set_digital_voice(enabled=True, receiver=0, queue=srv._command_queue)
+    assert srv._command_queue.pending_count == 1
+    srv._command_queue.put(SetMode("LSB", receiver=0))
+    assert srv._command_queue.pending_count == 1
+    entry = srv._command_queue.take_entry()
+    assert entry is not None and entry.command == SetMode("LSB", receiver=0)
+    notices: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        srv, "broadcast_notification", lambda *a, **k: notices.append((a, k))
+    )
+    monkeypatch.setattr(srv, "_broadcast_state_update", lambda *a, **k: None)
+    srv._on_poller_state_event("mode_changed", {"receiver": 0, "mode": "LSB"})
+    assert srv._digital_voice_enabled is False  # noqa: SLF001
+    assert demodulator.close_calls == 1
+    assert len(notices) == 1
+    assert notices[0][1].get("params", {}).get("reason") == "superseded"
+
+
+def test_generation_change_rearms_usb_request(server_clock: VirtualClock) -> None:
+    """A new provider generation never confirms from an old epoch's readings."""
+    demodulator = _FakeDemodulator()
+    srv, _, _ = _server(lambda: demodulator)
+    _observe_mode(srv, server_clock, "LSB")
+    srv.set_digital_voice(enabled=True, receiver=0, queue=srv._command_queue)
+    assert srv._command_queue.pending_count == 1
+    srv.command_state_store.begin_provider_generation()
+    srv._reconcile_digital_voice_from_snapshot()  # noqa: SLF001
+    assert srv._digital_voice_enabled is True  # noqa: SLF001
+    assert srv._digital_voice_confirmed is False  # noqa: SLF001
+    assert (  # noqa: SLF001
+        srv._digital_voice_generation == srv.command_state_store.provider_generation
+    )
+    # The re-armed USB write coalesces into the still-pending one (the
+    # queue folds same-type writes, as the supersede test pins), so the
+    # wait is re-armed without a second entry. The re-arm evidence is the
+    # generation above; the entry below is still the USB switch.
+    assert srv._command_queue.pending_count == 1
+    entry = srv._command_queue.take_entry()
+    assert entry is not None and entry.command == SetMode("USB", receiver=0)
+
+
+def test_digital_voice_notice_broadcasts_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Demodulator episodes reach the operator through the notice callback."""
+    demodulator = _FakeDemodulator()
+    srv, _, _ = _server(lambda: demodulator)
+    notices: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        srv, "broadcast_notification", lambda *a, **k: notices.append((a, k))
+    )
+    srv._on_digital_voice_notice("provider_error")  # noqa: SLF001
+    assert len(notices) == 1
+    (args, kwargs) = notices[0]
+    assert args[0] == "warning"
+    assert kwargs.get("code") == "digitalVoiceSwitchedOff"
+    assert kwargs.get("params") == {"reason": "provider_error"}
+    srv._on_digital_voice_notice("bogus")  # noqa: SLF001
+    assert len(notices) == 1
+
+
+def test_factory_failure_warns_with_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A raising factory fails the command and logs the exception."""
+
+    def _raise() -> _FakeDemodulator:
+        raise RuntimeError("no librade")
+
+    srv, _, queue = _server(_raise)
+    with caplog.at_level(logging.WARNING, logger="rigplane.web.handlers.audio"):
+        with pytest.raises(RuntimeError, match="no librade"):
+            srv.set_digital_voice(enabled=True, receiver=0, queue=queue)
+    assert srv._digital_voice_enabled is False  # noqa: SLF001
+    assert any(
+        record.levelno == logging.WARNING
+        and "factory" in record.getMessage()
+        and record.exc_info is not None
+        for record in caplog.records
+    )
+
+
+def test_payload_reuses_fetched_status(server_clock: VirtualClock) -> None:
+    """One status snapshot per payload: a fetched status is never re-read."""
+    demodulator = _FakeDemodulator()
+    srv, _, queue = _server(lambda: demodulator)
+    _observe_mode(srv, server_clock, "USB")
+    srv.set_digital_voice(enabled=True, receiver=0, queue=queue)
+    demodulator._synced = True
+    calls = 0
+    real_status = demodulator.status
+
+    def _counting() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return real_status()
+
+    demodulator.status = _counting  # type: ignore[method-assign]
+    fetched = srv._audio_broadcaster.digital_voice_status()
+    assert calls == 1
+    payload = srv._digital_voice_payload(fetched)  # noqa: SLF001
+    assert calls == 1
+    assert payload["sync"] is True
+
+
+@pytest.mark.timeout(30)
+async def test_receiver_1_on_mono_main_stream_keeps_radio_sound() -> None:
+    """Receiver 1 is not in a mono MAIN stream: ordinary audio plus a notice."""
+    radio = _DigitalVoiceRadio()
+    radio.capabilities = {"audio", "dual_rx"}
+    demodulator = _FakeDemodulator()
+    notices: list[str] = []
+    broadcaster = AudioBroadcaster(
+        radio,
+        voice_demodulator_factory=lambda: demodulator,
+        on_digital_voice_notice=notices.append,
+    )
+    broadcaster.set_digital_voice(True, 1)
+    flagged = await broadcaster.subscribe(ws=_make_ws(), rx_digital_voice=True)
+    try:
+        assert radio.rx_callback is not None
+        packet = _pcm_packet()
+        radio.rx_callback(packet)
+        assert await _first_payload(flagged) == packet.data
+        assert demodulator.process_calls == 0
+        radio.rx_callback(packet)
+        assert await _first_payload(flagged) == packet.data
+        assert notices == ["receiver_not_in_stream"]
+        assert broadcaster.digital_voice_enabled is True
+    finally:
+        await broadcaster.unsubscribe(flagged)
+
+
+@pytest.mark.timeout(30)
+async def test_decoded_receiver_change_resets_decoder_and_status() -> None:
+    """MAIN to SUB with the same format resets the decoder and the status."""
+    radio = _DigitalVoiceRadio(codec=AudioCodec.PCM_2CH_16BIT)
+    radio.capabilities = {"audio", CAP_LAN_DUAL_RX_AUDIO_ROUTING}
+    demodulator = _FakeDemodulator()
+    notes: list[str] = []
+    broadcaster = _broadcaster(radio, lambda: demodulator, notes)
+    broadcaster.set_digital_voice(True, 0)
+    flagged = await broadcaster.subscribe(ws=_make_ws(), rx_digital_voice=True)
+    try:
+        assert radio.rx_callback is not None
+        packet = _pcm_packet(channels=2)
+        radio.rx_callback(packet)
+        assert await _first_payload(flagged) == b"\xff\x7f\x34\x12" * 160
+        assert demodulator.reset_calls == 0
+        broadcaster.set_digital_voice(True, 1)
+        radio.rx_callback(packet)
+        assert await _first_payload(flagged) == b"\x00\x00\xff\x7f" * 160
+        assert demodulator.reset_calls == 1
+        # The published cache is reset too; the live read follows the signal.
+        assert broadcaster._voice_status_last["sync"] is False  # noqa: SLF001
+        assert broadcaster.digital_voice_status()["sync"] is True
+        assert notes == ["change", "change"]
+    finally:
+        await broadcaster.unsubscribe(flagged)
+
+
+@pytest.mark.timeout(30)
+async def test_source_generation_change_resets_decoder() -> None:
+    """A reconnect with a kept subscription resets the decoder and status."""
+    radio = _DigitalVoiceRadio()
+    demodulator = _FakeDemodulator()
+    broadcaster = _broadcaster(radio, lambda: demodulator)
+    broadcaster.set_digital_voice(True, 0)
+    flagged = await broadcaster.subscribe(ws=_make_ws(), rx_digital_voice=True)
+    try:
+        assert radio.rx_callback is not None
+        first = AudioPacket(
+            ident=0x0080,
+            send_seq=1,
+            data=b"\x01\x00" * 160,
+            span=MediaSpan(7, 0, 160),
+        )
+        radio.rx_callback(first)
+        assert await _first_payload(flagged) == b"\xff\x7f" * 160
+        assert demodulator.reset_calls == 0
+        second = AudioPacket(
+            ident=0x0080,
+            send_seq=2,
+            data=b"\x01\x00" * 160,
+            span=MediaSpan(9, 0, 160),
+        )
+        radio.rx_callback(second)
+        assert await _first_payload(flagged) == b"\xff\x7f" * 160
+        assert demodulator.reset_calls == 1
+        assert broadcaster._voice_status_last["sync"] is False  # noqa: SLF001
+    finally:
+        await broadcaster.unsubscribe(flagged)
+
+
+@pytest.mark.timeout(30)
+async def test_toggle_drops_half_filled_egress_buffers() -> None:
+    """Toggling never mixes speech and radio audio in one egress frame."""
+    radio = _DigitalVoiceRadio()
+    broadcaster = _broadcaster(radio, lambda: _FakeDemodulator())
+    plain = await broadcaster.subscribe(ws=_make_ws())
+    try:
+        client_id = id(plain)
+        broadcaster._client_opus_pcm_buffers[client_id] = bytearray(b"half")  # noqa: SLF001
+        broadcaster.set_digital_voice(True, 0)
+        assert client_id not in broadcaster._client_opus_pcm_buffers  # noqa: SLF001
+        broadcaster._client_opus_pcm_buffers[client_id] = bytearray(b"half")  # noqa: SLF001
+        broadcaster.set_digital_voice(False, 0)
+        assert client_id not in broadcaster._client_opus_pcm_buffers  # noqa: SLF001
+    finally:
+        await broadcaster.unsubscribe(plain)
+
+
+@pytest.mark.timeout(30)
+async def test_failing_provider_notifies_once_and_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A raising decoder switches off, notifies once, and warns with the error."""
+    radio = _DigitalVoiceRadio()
+    demodulator = _FakeDemodulator(fail=RuntimeError("no librade"))
+    notices: list[str] = []
+    broadcaster = AudioBroadcaster(
+        radio,
+        voice_demodulator_factory=lambda: demodulator,
+        on_digital_voice_notice=notices.append,
+    )
+    broadcaster.set_digital_voice(True, 0)
+    flagged = await broadcaster.subscribe(ws=_make_ws(), rx_digital_voice=True)
+    try:
+        assert radio.rx_callback is not None
+        with caplog.at_level(logging.WARNING, logger="rigplane.web.handlers.audio"):
+            packet = _pcm_packet()
+            radio.rx_callback(packet)
+            assert await _first_payload(flagged) == packet.data
+            radio.rx_callback(packet)
+            assert await _first_payload(flagged) == packet.data
+        assert broadcaster.digital_voice_enabled is False
+        assert demodulator.close_calls == 1
+        assert notices == ["provider_error"]
+        assert any(
+            record.levelno == logging.WARNING
+            and "provider failed" in record.getMessage()
+            and record.exc_info is not None
+            for record in caplog.records
+        )
+    finally:
+        await broadcaster.unsubscribe(flagged)
+
+
+@pytest.mark.timeout(30)
+async def test_shutdown_closes_demodulator_once() -> None:
+    """The final switch-off is idempotent: one close, restartable relay."""
+    radio = _DigitalVoiceRadio()
+    demodulator = _FakeDemodulator()
+    broadcaster = _broadcaster(radio, lambda: demodulator)
+    broadcaster.set_digital_voice(True, 0)
+    broadcaster.shutdown_digital_voice()
+    broadcaster.shutdown_digital_voice()
+    assert demodulator.close_calls == 1
+    assert broadcaster.digital_voice_enabled is False
+    assert broadcaster.digital_voice_status()["sync"] is False
+    # A temporary relay stop only resets: the switch stays restartable.
+    broadcaster.set_digital_voice(True, 0)
+    await broadcaster._stop_relay()  # noqa: SLF001
+    assert demodulator.close_calls == 1
+    assert demodulator.reset_calls == 1
+    assert broadcaster.digital_voice_enabled is True
+
+
+@pytest.mark.timeout(30)
+async def test_server_stop_closes_decoder_even_when_relay_stop_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Server shutdown closes the decoder, also when relay stop fails."""
+    demodulator = _FakeDemodulator()
+    srv, _, queue = _server(lambda: demodulator)
+    srv.set_digital_voice(enabled=True, receiver=0, queue=queue)
+    srv._stopping = True  # noqa: SLF001
+
+    async def _fail() -> None:
+        raise RuntimeError("relay stop exploded")
+
+    monkeypatch.setattr(srv._audio_broadcaster, "_stop_relay", _fail)
+    await stop_web_server(srv)
+    assert demodulator.close_calls == 1
+    assert srv._audio_broadcaster.digital_voice_enabled is False
+
+
+@pytest.mark.timeout(30)
+async def test_server_stop_closes_decoder_on_clean_relay_stop() -> None:
+    """Server shutdown closes the decoder when relay stop succeeds too."""
+    demodulator = _FakeDemodulator()
+    srv, _, queue = _server(lambda: demodulator)
+    srv.set_digital_voice(enabled=True, receiver=0, queue=queue)
+    srv._stopping = True  # noqa: SLF001
+    await stop_web_server(srv)
+    assert demodulator.close_calls == 1
+    assert srv._audio_broadcaster.digital_voice_enabled is False

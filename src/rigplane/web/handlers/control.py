@@ -3031,7 +3031,8 @@ class ControlHandler:
         set_voice = getattr(server, "set_digital_voice", None)
         if not callable(set_voice):
             raise RuntimeError("digital voice is not available")
-        return set_voice(enabled=enabled, receiver=rx, queue=q)
+        result: dict[str, Any] = set_voice(enabled=enabled, receiver=rx, queue=q)
+        return result
 
     async def _apply_monitor_mute(
         self, params: dict[str, Any], radio: "Radio | None"
