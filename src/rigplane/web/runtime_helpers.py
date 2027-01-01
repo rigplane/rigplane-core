@@ -40,6 +40,10 @@ from ..radio_protocol import (
     UsbAudioCapable,
 )
 from ..radio_state import RadioState
+from ..runtime.computer_sound_data import (
+    _snapshot_receiver_key,
+    primary_receiver_snapshot_ids,
+)
 
 if TYPE_CHECKING:
     from ..radio_protocol import Radio
@@ -70,12 +74,6 @@ VFO_CAPABILITY_TAGS: frozenset[str] = frozenset(
 )
 
 _RECEIVER_KEY_MAP = {"freq": "freqHz"}
-_SNAPSHOT_RECEIVER_IDS = {
-    "0": "main",
-    "1": "sub",
-    "main": "main",
-    "sub": "sub",
-}
 # VFO/memory tuning source + selected memory channel (MOR-5759 A2): the
 # ``global.vfo.*`` store paths projected to the top-level camelCase leaves, in
 # wire order with their unobserved value. ``tuning_source`` /
@@ -1464,34 +1462,6 @@ def _null_unobserved_public_leaves(payload: dict[str, Any]) -> None:
                 break
         if holder is not None and parts[-1] in holder:
             holder[parts[-1]] = None
-
-
-def _snapshot_receiver_key(receiver_id: str | None) -> str | None:
-    if receiver_id is None:
-        return None
-    return _SNAPSHOT_RECEIVER_IDS.get(receiver_id)
-
-
-def primary_receiver_snapshot_ids() -> tuple[str, ...]:
-    """Return the backend-native receiver-ids for the primary receiver.
-
-    Snapshots key the primary receiver under different ids depending on the
-    backend: the legacy Icom state poller uses ``"0"`` while Yaesu CAT and
-    rigctld backends use ``"main"``. Both normalize to the canonical public
-    key ``"main"`` via :data:`_SNAPSHOT_RECEIVER_IDS`.
-
-    Consumers that need a single freq/mode (e.g. the audio FFT scope center
-    frequency) should try these ids in order and use the first one present in
-    the snapshot, rather than hardcoding a scheme-specific id.
-
-    The order is significant: ``"0"`` precedes ``"main"`` to preserve the
-    historical Icom-first lookup behavior.
-    """
-    return tuple(
-        receiver_id
-        for receiver_id, canonical in _SNAPSHOT_RECEIVER_IDS.items()
-        if canonical == "main"
-    )
 
 
 def _set_receiver_value(

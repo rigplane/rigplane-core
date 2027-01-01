@@ -619,7 +619,7 @@ def _observed_receiver_mode(server: Any, receiver: int) -> str | None:
 
     Snapshots key the primary receiver under "0" (legacy Icom poller) or
     "main" (Yaesu CAT, rigctld) — see
-    ``web/runtime_helpers._SNAPSHOT_RECEIVER_IDS`` — so both spellings are
+    ``runtime/computer_sound_data._SNAPSHOT_RECEIVER_IDS`` — so both spellings are
     probed, "0" first to preserve the historical Icom-first lookup order
     documented on ``primary_receiver_snapshot_ids``. A stale mode is omitted
     rather than used to admit against the wrong table. Pinned by
