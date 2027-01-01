@@ -683,6 +683,7 @@ class TciNotifier:
         self._baseline = store.snapshot()
         self._modulation = "USB"
         self._last_sent: dict[str, str] = {}
+
     @property
     def managed_present(self) -> bool:
         """Whether the managed TX composition backs this server (spec 7.2)."""
