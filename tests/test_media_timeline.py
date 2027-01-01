@@ -174,7 +174,7 @@ def test_sound_held_back_by_a_cut_is_not_played_afterwards() -> None:
     assert played.timeline.anchors == 1
 
 
-@pytest.mark.parametrize("later", [0.37, 0.45, 1.2])
+@pytest.mark.parametrize("later", [0.37, 0.45, 1.0])
 def test_a_path_that_stays_slower_is_followed_within_a_second(later: float) -> None:
     """MOR-7124: on the real relay this was nine seconds of silence."""
     arrivals = [(at + later * (at > 20), index) for at, index in _on_time(3000)]
@@ -184,6 +184,14 @@ def test_a_path_that_stays_slower_is_followed_within_a_second(later: float) -> N
     low, high = played.delay_ms(20 + later + 1.5)
     assert high - low <= 1
     assert played.silence_ms() <= 1000 * later + 1100
+
+
+def test_a_path_later_by_more_is_followed_after_the_long_window() -> None:
+    arrivals = [(at + 1.5 * (at > 20), index) for at, index in _on_time(3000)]
+    played = _replay(arrivals, 60)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(33) == 0
+    assert 10_000 <= played.silence_ms() <= 12_500
 
 
 @pytest.mark.parametrize("jitter", [0.02, 0.06])
@@ -230,6 +238,26 @@ def test_two_old_packets_ahead_of_a_burst_are_no_slower_path() -> None:
         (held.get(index, 12.031 + (index - 500) * 1e-4), index)
         if 498 <= index < 600
         else (at, index)
+        for at, index in _on_time(1500)
+    ]
+    played = _replay(arrivals, 30)
+    low, high = played.delay_ms()
+    assert high - low <= 1
+    assert played.timeline.anchors == 1
+
+
+@pytest.mark.parametrize("pieces", [(513,), (513, 539), (513, 539, 565)])
+def test_dense_pieces_of_sound_from_an_outage_are_not_played(
+    pieces: tuple[int, ...],
+) -> None:
+    """A 5 s outage; the held sound comes in lumps half a second apart."""
+
+    def arrives(index: int, at: float) -> float:
+        lump = sum(index >= first for first in pieces)
+        return max(at, 15.001 + lump * 0.52 + (index % 26) * 1e-4)
+
+    arrivals = [
+        (arrives(index, at) if index >= 500 else at, index)
         for at, index in _on_time(1500)
     ]
     played = _replay(arrivals, 30)
