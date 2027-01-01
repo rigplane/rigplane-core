@@ -340,6 +340,31 @@ describe('MOR-7129: a repeated read that still owes the release keeps both stop 
     holdStop.resolve('accepted');
     await flush();
   });
+
+  it('fresh momentary transmission owing the release clears the latch debt; the next press keys, never stops', async () => {
+    // Own latch stopped, its answer lost; the fresh document shows somebody
+    // else's momentary transmission (an active PTT always owes the release).
+    // The latch debt is gone, so the next press sends no `force_off`.
+    const rig = createRig();
+    rig.controller.transmitOn();
+    await flush();
+    const stop = deferred<Outcome>();
+    rig.hold('force_off', stop.promise);
+    void rig.controller.forceOff();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+
+    rig.emitOnRefresh({ intent: 'ptt', observedPtt: 'on', releaseRequired: true });
+    await rig.controller.refresh();
+    await flush();
+
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+    stop.resolve('accepted');
+    await flush();
+  });
 });
 
 describe('MOR-5766 hole 2: one claim for overlapping own keys', () => {

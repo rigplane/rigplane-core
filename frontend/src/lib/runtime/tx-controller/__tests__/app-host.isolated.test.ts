@@ -14,7 +14,7 @@ import type { ControlSessionTransition } from '$lib/transport/ws-client';
 import type { ManagedTxDependencies } from '../managed-controller';
 import type { ManagedTxState } from '../managed-state';
 import { getAudioState, setTxError } from '../../../stores/audio.svelte';
-import { receiveManagedTransmitSnapshot } from '$lib/stores/managed-transmit.svelte';
+import { managedTransmitSnapshot, receiveManagedTransmitSnapshot } from '$lib/stores/managed-transmit.svelte';
 
 type SessionHandler = (session: ControlSessionTransition) => void;
 const h = vi.hoisted(() => ({
@@ -686,13 +686,16 @@ describe('managed App TX host', () => {
       h.state = { ...idle(), fresh: false };
       h.refresh.mockRejectedValue(new Error('link timeout'));
       const host = provideManagedAppTxHost(bindings());
-      // The previous radio answered it has no transmit authority.
+      // The previous radio answered it has no transmit authority. The
+      // stamp is later than every document before it in this file (the
+      // previous test leaves 2026-12-25), so the store really holds it.
       receiveManagedTransmitSnapshot({
         schemaVersion: 1,
-        sampledAt: '2026-12-24T00:00:00.000Z',
+        sampledAt: '2026-12-26T00:00:00.000Z',
         managedTransmit: { status: 'unavailable', reason: 'authority_not_composed' },
         txObservation: { observedPtt: 'unknown' },
       });
+      expect(managedTransmitSnapshot()?.managedTransmit.status).toBe('unavailable');
       host.refreshAuthority(3);
       h.session!({ state: 'connected', epoch: 4 });
       await flush();
@@ -711,7 +714,7 @@ describe('managed App TX host', () => {
       // Leave no trace: the store module is shared with every later test.
       receiveManagedTransmitSnapshot({
         schemaVersion: 1,
-        sampledAt: '2026-12-25T00:00:00.000Z',
+        sampledAt: '2026-12-27T00:00:00.000Z',
         managedTransmit: {
           status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
           lastError: null, lastActuation: null, abortErrors: [],
