@@ -259,6 +259,7 @@ async def test_refusal_reaches_sender_only() -> None:
         await session_b.finish()
 
 
+@pytest.mark.realtime(reason="waits for frames a session's own sender task writes")
 async def test_a_correction_goes_to_every_session_told_something_else() -> None:
     """MOR-7065: what a client was told belongs to its own session.
 
@@ -302,6 +303,7 @@ async def test_a_correction_goes_to_every_session_told_something_else() -> None:
         await late.finish()
 
 
+@pytest.mark.realtime(reason="waits for frames a session's own sender task writes")
 async def test_a_refusal_is_not_the_state_the_sender_was_told() -> None:
     """MOR-7065: a refused key is not followed by "transmitting".
 
