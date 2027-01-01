@@ -1077,14 +1077,20 @@ async function buildAuditCases(capabilities: Capabilities): Promise<AuditCase[]>
       panel: 'DSP',
       control: 'Notch',
       action: 'click A-NOTCH',
-      expected: 'set_auto_notch { on: true, receiver: 0 }',
+      expected: 'set_auto_notch { on: true, receiver: 0 } + set_manual_notch { on: false, receiver: 0 }',
       locate: (page) => panelByHeader(page, 'DSP').getByRole('button', { name: 'A-NOTCH' }),
       act: async (_page, locator) => locator.click(),
       verify: (_ctx, commands) =>
-        verifySingleCommand(commands, {
-          name: 'set_auto_notch',
-          params: { on: true, receiver: 0 },
-        }),
+        verifyAllCommands(commands, [
+          {
+            name: 'set_auto_notch',
+            params: { on: true, receiver: 0 },
+          },
+          {
+            name: 'set_manual_notch',
+            params: { on: false, receiver: 0 },
+          },
+        ]),
       cleanup: async (ctx) => {
         const commands = [];
         if (ctx.originalState.main.autoNotch) {

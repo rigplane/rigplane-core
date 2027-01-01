@@ -453,11 +453,11 @@ class TestGetVfoSlot:
         assert await ic7610.get_vfo_slot(receiver=1) == "A"
 
     @pytest.mark.asyncio
-    async def test_ic7300_after_set_b_returns_b(
+    async def test_ic7300_after_set_b_still_has_no_letter(
         self, ic7300: IcomRadio, mock_transport: MockTransport
     ) -> None:
         await ic7300.set_vfo_slot("B", receiver=0)
-        assert await ic7300.get_vfo_slot(receiver=0) == "B"
+        assert await ic7300.get_vfo_slot(receiver=0) is None
 
     @pytest.mark.asyncio
     async def test_ic7300_receiver_1_raises_value_error(

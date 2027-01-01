@@ -67,8 +67,8 @@ type Receiver = 0 | 1;
 export interface DirectVfoFrequencyRequest {
   readonly frequencyHz: number;
   readonly receiver: 'MAIN' | 'SUB';
-  readonly slot: 'A' | 'B';
-  readonly expectedActiveSlot: 'A' | 'B';
+  readonly slot: 'A' | 'B' | 'selected' | 'unselected';
+  readonly expectedActiveSlot: 'A' | 'B' | 'selected';
   readonly providerGeneration: number;
   readonly sessionEpoch: number;
 }
@@ -1047,18 +1047,25 @@ export function makeDspHandlers() {
       if (!hasCapability('notch') || receiver === null
         || knownReceiverField('manualNotch') !== receiver
         || (mode !== 'auto' && mode !== 'manual' && mode !== 'off')) return;
+      // MOR-2633: the OFF/AUTO/MANUAL choice is exclusive on every radio —
+      // each choice dispatches BOTH strands (auto first, then manual), so the
+      // choice always ends in exactly the chosen state. Before this, AUTO
+      // sent only `set_auto_notch on` and MANUAL only `set_manual_notch on`,
+      // which left both confirmed on (FTX-1) with the group still showing
+      // AUTO. MOR-1541 pins the OFF pair below: both NOTCH and A-NOTCH
+      // legitimately arm until each is confirmed — an honest reflection of
+      // what is actually in flight, not a bug (owner-decided: keep this
+      // behavior). Dispatch-order pin: panel-commands.intent.isolated.test.ts
+      // "ends the three-way notch choice in exactly the chosen state".
+      // Rendered-armed pin (both buttons show data-armed together):
+      // mor1536-armed-adoption.isolated.test.ts, "DspPanel notch armed signal".
       if (mode === 'auto') {
         dispatchRadioIntent({ name: 'set_auto_notch', params: { on: true, receiver } });
+        dispatchRadioIntent({ name: 'set_manual_notch', params: { on: false, receiver } });
       } else if (mode === 'manual') {
+        dispatchRadioIntent({ name: 'set_auto_notch', params: { on: false, receiver } });
         dispatchRadioIntent({ name: 'set_manual_notch', params: { on: true, receiver } });
       } else {
-        // MOR-1541: notch-off genuinely dispatches BOTH commands, so both
-        // NOTCH and A-NOTCH legitimately arm until each is confirmed —
-        // that is an honest reflection of what is actually in flight, not
-        // a bug (owner-decided: keep this behavior). Dispatch-order pin:
-        // panel-commands.intent.isolated.test.ts:396. Rendered-armed pin
-        // (both buttons show data-armed together): mor1536-armed-adoption
-        // .isolated.test.ts, "DspPanel notch armed signal".
         dispatchRadioIntent({ name: 'set_auto_notch', params: { on: false, receiver } });
         dispatchRadioIntent({ name: 'set_manual_notch', params: { on: false, receiver } });
       }
@@ -1976,10 +1983,13 @@ export function makeVfoHandlers() {
         || !Number.isSafeInteger(request.providerGeneration) || request.providerGeneration < 0
         || generation !== request.providerGeneration
         || context.caps.providerGeneration !== request.providerGeneration
-        || !observedAvailableField(context.state, 'main.activeSlot')
-        || (activeSlot !== 'A' && activeSlot !== 'B')
-        || activeSlot !== request.expectedActiveSlot
-        || (request.slot !== 'A' && request.slot !== 'B')
+        || (request.expectedActiveSlot === 'selected'
+          ? context.caps.vfoReadback !== 'selected_unselected'
+            || (request.slot !== 'selected' && request.slot !== 'unselected')
+          : !observedAvailableField(context.state, 'main.activeSlot')
+            || (activeSlot !== 'A' && activeSlot !== 'B')
+            || activeSlot !== request.expectedActiveSlot
+            || (request.slot !== 'A' && request.slot !== 'B'))
         || !Number.isSafeInteger(request.frequencyHz) || request.frequencyHz <= 0
         || !context.caps.freqRanges.some(
           (range) => request.frequencyHz >= range.start && request.frequencyHz <= range.end,

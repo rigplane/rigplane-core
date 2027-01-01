@@ -17,6 +17,7 @@ import zlib
 
 import pytest
 
+from rigplane.tci.handler import TciHandler
 from rigplane.tci.server import TciServer
 from rigplane.ws import (
     WS_OP_BINARY,
@@ -44,7 +45,7 @@ class FakeClock:
         return self.now
 
 
-class FakeHandler:
+class FakeHandler(TciHandler):
     def __init__(self) -> None:
         self.disconnect_calls = 0
 

@@ -2971,27 +2971,40 @@ async def test_cli_bridge_gain_flags_reach_playback_and_transmitted_pcm(
     args = _build_parser().parse_args(argv)
     task = asyncio.create_task(_run(args))
     try:
-        await managed.ptt_down("web")
+        from test_audio_bridge import _echo_tail_frame_count
+
         if route != "audio":
             await asyncio.wait_for(serving.wait(), timeout=2)
-        await until(
-            lambda: (
-                backend.rx_streams
-                and backend.rx_streams[0].running
-                and radio.state == "transmitting"
-            )
-        )
+        await until(lambda: backend.rx_streams and backend.rx_streams[0].running)
         frame = b"\xd0\x07\x30\xf8" * (SAMPLES_PER_FRAME // 2)  # +2000, -2000
+        # Gate closed: received audio reaches the cable (MOR-4935 holds it
+        # off while the radio is keyed).
         radio.audio_bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=1, data=frame))
-        backend.rx_streams[0].inject_frame(frame)
-        await until(lambda: backend.tx_streams[0].written_frames and radio.pushed)
+        await until(lambda: backend.tx_streams[0].written_frames)
         playback = (
             b"\xe8\x03\x18\xfc" * (SAMPLES_PER_FRAME // 2) if with_gain else frame
         )
+        assert backend.tx_streams[0].written_frames == [playback]
+        # Gate open: the first 0.30 s of captured audio after the key is
+        # dropped, so feed the echo-tail frames before the asserted one.
+        await managed.ptt_down("web")
+        await until(lambda: radio.state == "transmitting")
+        bridge = servers[0]._audio_bridge if servers else None
+        if bridge is not None and bridge._tx_gate is not None:
+            backend.rx_streams[0].inject_frame(frame)
+            await until(lambda: bridge._tx_gate_echo_budget_bytes > 0)
+            for _ in range(_echo_tail_frame_count() - 1):
+                backend.rx_streams[0].inject_frame(frame)
+            await until(
+                lambda: (
+                    bridge._tx_queue.empty() and bridge._tx_gate_echo_budget_bytes <= 0
+                )
+            )
+        backend.rx_streams[0].inject_frame(frame)
+        await until(lambda: radio.pushed)
         transmitted = (
             b"\xa0\x0f\x60\xf0" * (SAMPLES_PER_FRAME // 2) if with_gain else frame
         )
-        assert backend.tx_streams[0].written_frames == [playback]
         assert radio.pushed == [transmitted]
     finally:
         task.cancel()

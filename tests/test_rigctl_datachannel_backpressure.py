@@ -78,7 +78,8 @@ async def test_full_datachannel_line_queue_exits_on_eof_or_cancel(
             feed.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await feed
-            assert list(reader._lines) == [b"f\n"] * _MAX_QUEUED_LINES
+            lines = [line for line, _arrival in reader._lines]
+            assert lines == [b"f\n"] * _MAX_QUEUED_LINES
             reader.feed_eof()
             assert await reader.readline() == b""
     finally:

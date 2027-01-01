@@ -23,6 +23,7 @@ from rigplane.web import server as web_server
 from rigplane.web.protocol import decode_json
 from rigplane.web.radio_poller import CommandQueue, SetTunerStatus
 from rigplane.web.handlers.control import ControlHandler
+from support.key_registry import KeyRegistry
 
 _UNOBSERVED = object()
 
@@ -97,6 +98,7 @@ def _make_handler(
             *,
             ready: asyncio.Future[None],
             expires_at_monotonic: float,
+            key: object,
         ) -> asyncio.Task[object]:
             async def complete() -> object:
                 await ready
@@ -106,6 +108,9 @@ def _make_handler(
             return asyncio.create_task(complete())
 
         authority.start_ptt_submission = start_ptt_submission
+        keys = KeyRegistry()
+        authority.receive_key = keys.receive_key
+        authority.key_is_registered = keys.key_is_registered
 
     handler = ControlHandler(
         ws=ws,

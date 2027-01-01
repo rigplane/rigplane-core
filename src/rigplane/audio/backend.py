@@ -204,6 +204,11 @@ class TxStreamHealth:
     refill_events: int = 0
     playback_read_ratio: float = 1.0
     fill_target_ms: float = 0.0
+    # MOR-6799 cumulative zero-filled output of the adaptive playback
+    # callback after playback had started (the starved block and each refill
+    # block; initial priming excluded). Streams that do not measure it
+    # (immediate playout, other stream classes) report None, not 0.0.
+    callback_silence_audio_ms: float | None = None
 
     def __post_init__(self) -> None:
         self._sync_alias_pair("enqueued_audio_ms", "queued_audio_ms", 0.0)
@@ -276,6 +281,7 @@ class TxStreamHealth:
             "refill_events": self.refill_events,
             "playback_read_ratio": self.playback_read_ratio,
             "fill_target_ms": self.fill_target_ms,
+            "callback_silence_audio_ms": self.callback_silence_audio_ms,
         }
 
 
@@ -1487,6 +1493,7 @@ class _PortAudioTxStream:
         self._overrun_events: int = 0
         self._underrun_audio_ms: float = 0.0
         self._underrun_events: int = 0
+        self._silence_audio_ms: float = 0.0
         self._callback_errors: int = 0
         self._callback_status_flags: dict[str, int] = {}
         self._write_calls_per_sec_ewma: float | None = None
@@ -1546,6 +1553,11 @@ class _PortAudioTxStream:
                 refill_events=self._refill_events,
                 playback_read_ratio=round(self._drift_ratio, 5),
                 fill_target_ms=self._fill_target_ms,
+                callback_silence_audio_ms=(
+                    round(self._silence_audio_ms, 3)
+                    if self._playout == "adaptive"
+                    else None
+                ),
             )
 
     async def start(self) -> None:
@@ -2004,6 +2016,9 @@ class _PortAudioTxStream:
             self._adaptive_max_ratio = max(self._adaptive_max_ratio, self._drift_ratio)
         elif self._adaptive_dry_fill_bytes is not None:
             self._adaptive_dry_frames += frames
+            self._silence_audio_ms += self._audio_ms_for_bytes(
+                frames * self._bytes_per_audio_frame
+            )
         else:
             return  # initial priming is not a stall
         self._adaptive_min_fill_bytes = min(

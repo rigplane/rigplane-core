@@ -394,7 +394,11 @@ def test_readme_supported_radios_match_profiles(capsys) -> None:
     rigs = discover_available_rigs(cli._rigs_dir())
     for value in values:
         assert _models.match_rig(rigs, value) is not None, value
-    command_models = {entry["model"] for entry in _json_entries(capsys)}
+    # Experimental profiles are chosen by name only and stay out of the
+    # Supported radios table (MOR-7003); `models` still lists them.
+    command_models = {
+        entry["model"] for entry in _json_entries(capsys) if not entry["experimental"]
+    }
     assert set(values) == command_models
     assert {"IC-7610", "IC-7300", "FTX-1", "TX-500", "X6100"} <= set(values)
 

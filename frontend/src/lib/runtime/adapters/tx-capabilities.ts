@@ -54,6 +54,11 @@ function normalizeTarget(caps: Capabilities, target: TxTarget): TxTarget {
       ? { ...target, slot: null }
       : { status: 'unknown', reason: 'contradiction' };
   }
+  if (caps.vfoScheme === 'ab' && caps.vfoReadback === 'selected_unselected') {
+    return receiver === 'MAIN'
+      ? { ...target, slot: null }
+      : { status: 'unknown', reason: 'contradiction' };
+  }
   const valid = caps.vfoScheme === 'single'
     ? receiver === 'MAIN' && slot === null
     : caps.vfoScheme === 'ab'

@@ -11,12 +11,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- CW text or a tune that waited on the control channel during a network cut is refused instead of going on the air when the link returns, seconds after the operator saw it fail. The same requests and a latched `transmit_on` sent over HTTP are refused when they reach the server during the cut or in about 2 seconds after it; an HTTP request that arrives later is still accepted. The answer is `controller_not_ready`. A held PTT, every release and Stop, CAT programs and clients without a controller session work as before. (MOR-6805)
+- Remote access over WebRTC: after a network cut, frequency, mode, PTT and other commands that waited in it are refused instead of running all at once when the link returns. This needs a client that marks its commands with their send time (`sent_clock` on `control`, version 2 on `rigctl`, `sent_ms` on `api`); other clients work as before. Reads, releases and Stop always run, and a PTT held through the cut stays held. The answer is `controller_not_ready`, or `RPRT -9` for CAT. (MOR-6982)
+- Remote access over WebRTC: when the link is slow or loses packets, the station skips received-audio frames once a short backlog is waiting to be sent. Before, it queued every frame, and because the control channel shares that queue, control replies could arrive seconds late. (MOR-6858)
+- Remote access over WebRTC: on such a link the station also skips spectrum frames, and holds state updates back until it can send one current state. Before, both were queued without limit in front of control replies. (MOR-6805)
+- Remote access over WebRTC: when a link cannot carry both, received audio goes before spectrum. (MOR-6805)
+- Remote access over WebRTC: a client can ask for long control messages in compressed form (`text_deflate`). The full state of a radio then takes about an eighth of the bytes, so on a slow or lossy link received audio and control wait less behind it. (MOR-6805)
+- Remote access: subscribing to `events` alone no longer sends the full state a second time right after the connection opened. On a slow link the received audio of a new session waited behind it. (MOR-6805)
+- When a CAT program sends PTT off (`T 0`) while another program holds the transmission, it now gets a refusal (`RPRT -9`), and a following `t` answers what the radio last reported; before, both told it that the radio was in receive. The transmission goes on, as before. (MOR-6926)
+- A remote client that vanishes without closing its connection loses control, and the transmission it holds, 6 seconds after its last heartbeat; before, it could take almost 8. (MOR-6997)
+
+## [3.6.14] - 2026-12-31
+
+### Added
+
+- The server's audio health now counts the silence it had to insert into playback, so a gap can be told apart from quiet audio. (MOR-6799)
+
+### Changed
+
+- When the radio's transmit audio rate is 8, 16 or 24 kHz and the browser sends uncompressed audio, the audio is now resampled continuously across 20 ms blocks instead of block by block. Default 48 kHz setups are not affected. (MOR-5849)
+- In desktop layouts, the MOD-input warning and the transmit-fault notice now float over the bottom of the spectrum instead of sitting next to the TX panel. (MOR-6737)
+
+### Fixed
+
+- Over LAN, the program now keeps the radio's audio channel alive from session start even when nobody is listening: it answers the radio's audio keep-alive pings and discards incoming audio until a listener starts, so the radio never sends to a port where nothing listens. The audio stream itself still opens on demand. (MOR-6892)
+- A PTT press that is still waiting for a slow radio or a lost link is cancelled by a release, Stop, a closed connection or its own time limit, whichever client or CAT program sent it; before, the radio could start transmitting after the release. A release takes effect as soon as it arrives, also from a TCI program that has commands waiting. CW text and tuning received before a Stop are not started. (MOR-6862)
+- RigPlane stops repeating an unconfirmed release only after one that was really sent to the radio. (MOR-6862)
+- While the radio is keyed and the web server's audio bridge runs in both directions, it writes silence into the virtual cable instead of received audio, so a CAT program's transmission no longer puts the receiver's own audio back on the air; audio already queued for playback is discarded at the keying edge. To keep the receiver's echo off the air, when the transmit path opens at keying the first 0.3 seconds of your program's audio are not transmitted, whatever TX device is configured. If a program starts its audio right after PTT and loses the beginning (packet radio, for example), add 0.3 seconds to its transmit delay (TXDELAY). A bridge set to receive only keeps playing received audio. (MOR-4935)
+- In Firefox and Safari, transmit audio is no longer slowed down when the radio's audio rate is set to something other than 48 kHz, for example 16 kHz. (MOR-5849)
+- The MOD-input warning no longer pushes the KEY and UNKEY buttons down while you transmit. (MOR-6737)
+- Choosing OFF, AUTO or MANUAL notch now ends in exactly that state. (MOR-2633)
+- Monitor MUTE no longer fails on a radio where one receiver's volume cannot be set, such as the IC-9700. (MOR-2974)
+- A frequency reply of 0 Hz from a Yaesu radio is no longer shown as a frequency. (MOR-6818)
+- LCD Cockpit and LCD Scope no longer show NB and NR as on while they are off. (MOR-6586)
+- Light themes: pale and dim texts in the status bar, scope panels and dialogs are readable. (MOR-6436)
+- On a phone, extension panels and their buttons no longer cover controls or PTT. One extension panel is open at a time and scrolls if needed; opening another closes it. What you open on a phone is not saved, and Float, Dock and Resize are not offered there. (MOR-6398)
+
+## [3.6.13] - 2026-12-30
+
 ### Added
 
 - Icom LAN: `probe_lan_radio` and `discover_lan_radios` accept `holds_no_session=True`, which says goodbye (DISCONNECT) to radios that answered, so that a radio serving only the computer it answered last is free for other computers again. The default is `False` and sends nothing, and the command-line discovery keeps it: the radio takes a goodbye as the end of the whole session its sender's computer holds with it, whatever program holds it, so a probe that always said goodbye ended a live connection from the same computer. Pass `True` only when nothing else on this computer is connected to the radio. That has to hold for the whole call, so do not connect while it runs. `probe_lan_radio` says goodbye only to a reply from the probed address. (MOR-6784)
 
 ### Fixed
 
+- If you quit the program while a transmission RigPlane started is on and the radio link has just come back, RigPlane now tries to send the stop-transmit command as soon as the link is open again, without first waiting for the radio to answer a read. (MOR-6465)
+- In the light themes, bottom sheets, dialogs, collapsed panel buttons and the station list now follow the theme instead of staying dark. (MOR-6393)
+- On the first press of LIVE the window says it is connecting until the first sound arrives, instead of saying the audio link was lost. (MOR-1822)
 - Up to four rigctl programs can share a controller session. Each can control the radio, and only the rigctl channel that keyed can end that transmission through rigctl PTT. (MOR-6770)
 - Listening in the program (LIVE) is remembered for each radio on this computer and comes back on its own after a disconnect and reconnect or after the program is restarted. A radio never listened to here still starts on RADIO, and a radio left on MUTE is not switched back to LIVE. With RADIO selected and the radio's AF at 0, the audio panel says "Turn on LIVE to hear it." (MOR-6872)
 

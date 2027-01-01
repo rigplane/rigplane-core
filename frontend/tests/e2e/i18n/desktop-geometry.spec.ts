@@ -120,6 +120,7 @@ async function boot(page: Page, layout: string, width: number, known: boolean, l
     ? { state: structuredClone(mockState), caps: structuredClone(mockCapabilities) } : fixture(known);
   options.patch?.(state, caps);
   if (options.absoluteVfoPair) {
+    caps.vfoReadback = 'absolute';
     const observed = (storePath: string) => ({ storePath, observed: true as const,
       freshness: 'fresh' as const, availability: 'available' as const, lastObservedMonotonic: 0 });
     state.main.vfoA = { freqHz: state.main.freqHz, mode: state.main.mode,

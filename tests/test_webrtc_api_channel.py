@@ -1788,6 +1788,9 @@ class _StubConn:
     def buffered_bytes(self) -> int:
         return self.buffered
 
+    def accepted_bytes(self) -> int:
+        raise NotImplementedError
+
     def set_buffer_low_watermark(self, value: int) -> None:
         self.watermark = value
 

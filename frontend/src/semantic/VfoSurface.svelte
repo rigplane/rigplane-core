@@ -309,7 +309,8 @@
         : null),
   );
   let relativeSelectionPending = $state(false);
-  const relativeSelectionHelp = 'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.';
+  const relativeSelectionHelp = $derived(t('core.vfo.ops.identityUnknownReason'));
+  const ABSOLUTE_SELECT_IDS = ['A', 'B'] as const;
 
   /** MOR-1481: this instance's id prefix for disabled-reason
    *  `aria-describedby` targets (mirrors `TxAuxSurface`'s `reasonIdPrefix`). */
@@ -340,14 +341,8 @@
     return undefined;
   }
 
-  /** MOR-1481 rework (R2): this is the OPS ROW's own reason — no button here
-   *  "selects a VFO" (that is what `relativeSelectionHelp` describes, and it
-   *  is correct on the Select VFO A/B resolver buttons below, which DO). On
-   *  equalize/swap the operator has not selected anything; the honest claim
-   *  is that identity itself is unresolved, so this draws from its own catalog
-   *  key instead of reusing the resolver buttons' English-only literal. */
   function identityOnlyReasonText(): string | undefined {
-    return relativeIdentityUnknown ? t('core.vfo.ops.identityUnknownReason') : undefined;
+    return relativeIdentityUnknown ? relativeSelectionHelp : undefined;
   }
 
   function localVfoOperationInput(): VfoOperationProjectionInput {
@@ -451,6 +446,15 @@
     // pins a degraded view with no stray receiver string in textContent).
     node.textContent = '';
     roleWidth = `${Math.ceil(widest)}px`;
+  });
+
+  // MOR-6630: the panel header label's place is reserved in characters, never
+  // measured (that raced the webfont); only a surface that can sit in the
+  // unknown-A/B state reserves it, from what the CURRENT locale can show.
+  let panelLabelWidth = $derived.by(() => {
+    if (!relativeIdentityUnknown) return undefined;
+    const chars = Math.max([...'MAIN A'].length, [...t(ACTIVE_ROLE_KEY)].length);
+    return `calc(${chars}ch + ${chars} * 0.1em)`;
   });
 
   /**
@@ -872,7 +876,7 @@
 
 </script>
 
-<div class="vfo-surface" role="group" aria-label={groupLabel ?? t('core.vfo.groupLabel')} data-testid="vfo-surface" data-vfo-appearance={appearance} style:--vfo-role-width={roleWidth}>
+<div class="vfo-surface" role="group" aria-label={groupLabel ?? t('core.vfo.groupLabel')} data-testid="vfo-surface" data-vfo-appearance={appearance} style:--vfo-role-width={roleWidth} style:--vfo-panel-label-width={panelLabelWidth}>
   <span class="vfo-role-measure" bind:this={roleMeasure} aria-hidden="true"></span>
   {#snippet activeReceiverStatus()}
   {#if showRadioWideFacts && hasDualReceiver}
@@ -1123,8 +1127,20 @@
         >{slot}</HardwareButton>
       {/each}
     </div>
-    {:else}
-      {@render identitySelectors()}
+    {:else if !suppressIdentitySelectors && relativeReceiver !== null}
+      {@const absoluteReason = disabled ? t('core.vfo.select.receiverUnavailableReason') : relativeSelectionPending ? t('core.vfo.select.pendingReason') : undefined}
+      {@const absoluteReasonId = reasonId('select-absolute', absoluteReason)}
+      <div class="standard-vfo-selectors" aria-label="Select VFO">
+        {#each ABSOLUTE_SELECT_IDS as id (id)}
+          <HardwareButton indicator="edge-left" color="cyan" ariaLabel={`SELECT ${id}`}
+            title={absoluteReason ?? relativeSelectionHelp}
+            describedBy={absoluteReasonId} disabled={disabled || relativeSelectionPending}
+            data={{ 'standard-select-vfo': id, 'vfo-select-absolute': id }}
+            onclick={() => selectAbsoluteSlot(id)}
+          >{id}</HardwareButton>
+        {/each}
+      </div>
+      {#if absoluteReason !== undefined}<span id={absoluteReasonId} class="sr-only">{absoluteReason}</span>{/if}
     {/if}
   {/snippet}
 
@@ -1200,6 +1216,7 @@
         data-vfo-tx-target={dominant?.isTxTarget}>
         <VfoPanel
           receiver={receiver === 'SUB' ? 'sub' : 'main'} receiverLabel={fixed ? roleLabel(fixed) : receiver}
+          frequencyLabel={dominant?.slot.kind === 'relative' ? dominant.label : undefined}
           frequency={receiverInstruments !== undefined && dominant && frequencyHandle
             && (fixed === undefined || fixed.isActiveSlot)
             ? hostedFrequency : undefined}

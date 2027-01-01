@@ -621,11 +621,18 @@ describe('one managed scope owner through the real region and panel', () => {
       expect(region!()!.passband.state).toBe('unknown');
     }
   });
-  it('preserves explicit relative-slot unknown instead of selecting MAIN/A', async () => {
+  it('uses receiver-level passband readings for the selected role', async () => {
     fixture('ab'); setCapabilities({ ...getCapabilities()!, vfoReadback: 'selected_unselected' });
-    deliver((s) => { s.fieldStatus!['main.activeSlot'].observed = false; });
+    deliver((s) => {
+      s.fieldStatus!['main.activeSlot'].observed = false;
+      s.main.activeSlot = null;
+      s.main.vfoA!.freqHz = 14_051_000; // A stale letter must not move the selected passband.
+    });
     const project = vi.spyOn(passband, 'projectScopePassbandDisplay'); await render(false);
-    expect(project.mock.lastCall?.[1].selection).toBeNull(); expect(region!()!.passband.state).toBe('unknown');
+    expect(project.mock.lastCall?.[1].selection).toEqual({ receiver: 'MAIN', slot: 'single' });
+    expect(region!()!.passband).toMatchObject({
+      state: 'current', tuple: { frequencyHz: 14_050_000, mode: 'USB', widthHz: 2400 },
+    });
   });
   it.each(['unknown receiver', 'generation mismatch'])('clears a live projection for %s', async boundary => {
     setCapabilities({ ...getCapabilities()!, receivers: 2, vfoScheme: 'ab_shared', capabilities: [...getCapabilities()!.capabilities, 'dual_rx'] });
@@ -884,9 +891,8 @@ describe('MOR-3094 declared no-readback raw hardware scope', () => {
  * ws-client over a fake socket, the same seam the CTR case above uses)
  * and the real store → adapter → wiring chain, with only the scope
  * hardware faked (this file's `ScopeController` harness). The read-only
- * width must still draw the overlay with the known-zero shift — and with
- * `vfoReadback: 'selected_unselected'` the same unresolved slot must
- * never project a known selection.
+ * width must still draw the overlay with the known-zero shift for both
+ * kinds of receiver-level readout.
  */
 describe('G7250 passband overlay from the connected producer documents (MOR-5172 review round 2)', () => {
   type Envelope = { data: unknown };
@@ -1105,17 +1111,14 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
     }
   });
 
-  it('an unresolved selected_unselected slot never projects a known selection', async () => {
+  it('selected_unselected uses the selected frequency without an A/B letter', async () => {
     deliverConnected({ vfoReadback: 'selected_unselected' });
     try {
       const project = vi.spyOn(passband, 'projectScopePassbandDisplay');
       await render();
       frameOverDial();
-      // The same relative shape is a TRANSIENT unknown on a radio that does
-      // report its slot: the mapping yields no selection, never an invented
-      // slot letter, and the overlay stays down.
-      expect(project.mock.calls.at(-1)![1].selection).toBeNull();
-      expect(overlay()).toBeNull();
+      expect(project.mock.calls.at(-1)![1].selection).toEqual({ receiver: 'MAIN', slot: 'single' });
+      expect(overlay()).not.toBeNull();
     } finally {
       disconnectTransport();
     }

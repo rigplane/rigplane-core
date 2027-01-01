@@ -128,7 +128,7 @@ def test_every_shipped_profile_declares_a_tx_policy_section():
     contents are right is the business of the per-rig pins below.
     """
     rigs = discover_rigs(RIGS_DIR)
-    assert len(rigs) == 12, "shipped rig count changed; re-run the TX policy ruling"
+    assert len(rigs) == 13, "shipped rig count changed; re-run the TX policy ruling"
 
     undeclared = [
         path.name
@@ -159,7 +159,7 @@ def test_icom_siblings_inherit_the_measured_civ_receiving_byte():
     inheritors = (
         {model for model in rigs if _routes_onto_the_shared_icom_read(model)}
         - MEASURED
-        - {"X6100"}
+        - {"X6100", "IC-7110"}
     )
 
     assert inheritors == {
@@ -190,6 +190,19 @@ def test_x6100_declares_an_empty_map_with_an_explicit_hardware_ruling():
         profile_text
     )
     assert "its TX state is read through the native 1C 00 decode" in profile_text
+    assert "which does not consume tx_state_map" in profile_text
+
+
+def test_ic7110_declares_an_empty_map_with_an_explicit_hardware_ruling():
+    """MOR-7003 keeps IC-7110's map empty despite its shared serial decode."""
+    rigs = discover_rigs(RIGS_DIR)
+
+    assert _routes_onto_the_shared_icom_read("IC-7110")
+    assert rigs["IC-7110"].to_profile().tx_policy == TxPolicy()
+    profile_text = (RIGS_DIR / "ic7110.toml").read_text(encoding="utf-8")
+    assert "No receiving byte verified on IC-7110 hardware" in profile_text
+    assert "TX state reads through" in profile_text
+    assert "the native 1C 00 decode" in profile_text
     assert "which does not consume tx_state_map" in profile_text
 
 

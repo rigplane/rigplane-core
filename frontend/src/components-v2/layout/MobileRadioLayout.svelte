@@ -1,6 +1,7 @@
 <script lang="ts">
   import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { runtime } from '$lib/runtime';
+  import { EXTENSION_LAYOUT, type ExtensionLayout } from '$lib/local-extensions/dock-layout';
   import { getHostUi, subscribeHostSnapshot, type RadioLinkNotice } from '$lib/local-extensions/host-ui';
   import { t } from '$lib/i18n';
   import { isStackedTraceEnabled, isStackedTraceUnavailable, setStackedTraceEnabled } from '$lib/stores/stacked-trace.svelte';
@@ -89,7 +90,7 @@
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { createManagedTxGesture, createPttHold, createUnkeyPress } from '../wiring/managed-tx-gesture';
   import { vibrate } from '$lib/utils/haptics';
-  import { onMount, onDestroy, setContext, tick } from 'svelte';
+  import { getContext, onMount, onDestroy, setContext, tick } from 'svelte';
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
 
   // ── State — via runtime ──
@@ -726,6 +727,7 @@
   // the old one leaves in, in either order — the destroy below must not
   // delete the value the new bar has just published. Only the column
   // element that wrote last owns the property.
+  let headerBottom = $state(0);
   let headerBottomWriter: HTMLElement | null = null;
   function overlayColumnBottom(column: HTMLElement) {
     const host = document.documentElement;
@@ -739,6 +741,7 @@
         if (getComputedStyle(part).visibility === 'hidden') continue;
         bottom = Math.max(bottom, part.getBoundingClientRect().bottom);
       }
+      headerBottom = bottom;
       host.style.setProperty('--m-header-bottom', `${bottom}px`);
       headerBottomWriter = column;
     };
@@ -780,25 +783,39 @@
       },
     };
   }
-  // MOR-6531: the live height of the notice above the tuning strip, 0 while
-  // none shows, as `--m-mod-notice-height` on the document element: the
-  // collapsed extension buttons float above the strip outside this layout and
-  // must stay above the notice too, or they would cover its close button.
-  function modNoticeHeight(host: HTMLElement) {
-    const root = document.documentElement;
-    const sync = () => root.style.setProperty('--m-mod-notice-height', `${host.getBoundingClientRect().height}px`);
-    // Absent in the component-test DOM, as above.
+
+  const layout = getContext<ExtensionLayout | undefined>(EXTENSION_LAYOUT);
+  const panels = $derived(layout?.panels ?? 'none');
+  let panelHeight = $state(0);
+  let stripHeight = $state(0);
+  let noticeHeight = $state(0);
+  const notice = $derived(txCapable && !txSettingsOpen ? noticeHeight : 0);
+  const bottomInset = $derived(isLandscape ? 0 : stripHeight + notice);
+
+  function measureHeight(node: HTMLElement, publish: (height: number) => void) {
+    const sync = () => publish(node.getBoundingClientRect().height);
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(sync);
-    resize?.observe(host);
+    resize?.observe(node);
     sync();
-    return {
-      destroy() {
-        resize?.disconnect();
-        root.style.removeProperty('--m-mod-notice-height');
-      },
-    };
+    return { destroy: () => resize?.disconnect() };
   }
+
+  $effect(() => {
+    if (layout) {
+      layout.phone = { headerBottom, bottom: bottomInset, height: panelHeight };
+    }
+  });
+  onDestroy(() => { if (layout) layout.phone = null; });
 </script>
+
+<!-- Let flexbox split the remaining space with the radio. Both orientations
+     reserve the same slot for the persistent, app-owned extension host. -->
+{#snippet extensionSpace()}
+  {#if panels !== 'none'}
+    <div class="m-extension-space" class:collapsed={panels === 'collapsed'}
+      use:measureHeight={(height: number) => { panelHeight = height; }}></div>
+  {/if}
+{/snippet}
 
 <!-- MOR-6056: the ONE definition of a status line — the link-loss line or
      the RX-audio line, never both; the link-loss line wins. Both
@@ -820,7 +837,7 @@
 <!-- ═══ LANDSCAPE: fullscreen spectrum + VFO overlay ═══ -->
 <div class="m-landscape" data-link-fault={linkFaultAttribute}>
   <KeyboardHandler config={keyboardConfig} onAction={keyboardHandlers.dispatch} />
-  <div class="m-ls-body">
+  <div class="m-ls-body" class:with-extensions={panels === 'open'}>
   <!-- MOR-2511 — a radio without a spectrum renders no stage at all; the
        overlay below is absolutely positioned over .m-ls-body and does not
        depend on this element. Pinned by the no-spectrum orientation tests in
@@ -843,11 +860,11 @@
     </div>
   {/if}
   </div>
+  {@render extensionSpace()}
   <!-- MOR-6056: the top overlay is ONE absolutely positioned column holding
        the bar first and, below it, whichever status line is showing — the
-       link-loss line or the RX-audio line, never both. The line takes no
-       layout space (it is drawn over the scope), so the bar — the mode keys,
-       tuning, UNKEY and PTT — never moves when a line shows or hides. -->
+       link-loss line or the RX-audio line, never both. The bar — the mode
+       keys, tuning, UNKEY and PTT — stays put when a line shows or hides. -->
   <div class="m-ls-overlay" use:overlayColumnBottom>
     <div class="m-ls-bar">
     <!-- MOR-6431: the readings and the mode keys share one wrapping box, so
@@ -952,7 +969,7 @@
       onclick={() => (stepPickerOpen = false)}
       onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); stepPickerOpen = false; } }}
     ></div>
-    <div class="m-ls-step-picker">
+    <div class="m-ls-step-picker" class:with-extensions={panels !== 'none'}>
       {#each availableSteps as step}
         <button
           class="m-step-option"
@@ -1349,6 +1366,8 @@
     {/snippet}
   </SemanticRadioSurfaces>
 
+  {@render extensionSpace()}
+
   <!-- MOR-617 / MOR-6531: the MOD-input TX notice, in the page flow between
        the scrolling keys and the strip: the key area gets shorter and
        scrolls, no key lies under the notice, and PTT keeps its place under
@@ -1358,13 +1377,14 @@
        sheet has its own PTT, covers this row, and carries no notice of its
        own (MOR-1245). -->
   {#if txCapable}
-    <div class="m-mod-input-warning" class:m-mod-input-flow={!txSettingsOpen} use:modNoticeHeight>
+    <div class="m-mod-input-warning" class:m-mod-input-flow={!txSettingsOpen}
+      use:measureHeight={(height: number) => { noticeHeight = height; }}>
       <ModInputTxWarning />
     </div>
   {/if}
 
   <!-- ═══ TUNING STRIP ═══ -->
-  <nav class="m-tuning-strip" data-bottom-bar>
+  <nav class="m-tuning-strip" data-bottom-bar use:measureHeight={(height: number) => { stripHeight = height; }}>
     <button class="m-tune-btn m-tune-fast" onclick={() => tuneBy(-10)} aria-label={t('core.mobile.tune.downFast')} title={t('core.tooltips.phone.tuneDownFast')}>
       <ChevronsLeft size={18} />
     </button>
@@ -1384,7 +1404,11 @@
           onclick={() => (stepPickerOpen = false)}
           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); stepPickerOpen = false; } }}
         ></div>
-        <div class="m-step-picker">
+        <div
+          class="m-step-picker"
+          style:margin-bottom={panels === 'collapsed' ? `${panelHeight + notice}px` : undefined}
+          style:max-height={panels === 'collapsed' ? `calc(100dvh - ${headerBottom + bottomInset + panelHeight}px)` : undefined}
+        >
           {#each availableSteps as s}
             <button
               class="m-step-option"
@@ -1632,26 +1656,34 @@
 
   /* ── Landscape layout ── */
   .m-landscape {
-    position: fixed;
-    top: var(--rp-chrome-top, 0px); /* MOR-3845 */
+    position: relative;
     left: 0;
     width: 100dvw;
-    height: calc(100dvh - var(--rp-chrome-top, 0px));
     background: #000;
-    z-index: 50;
-    display: flex;
-    flex-direction: column;
   }
 
-  /* The landscape body: the spectrum fills it. The overlay bar and the one
-     status line float above it (see .m-ls-overlay) — nothing inside this
-     box moves when a line shows or hides. */
+  /* With a sheet open the spectrum and sheet split the space below
+     the visible header. Otherwise the bar floats over the spectrum. */
   .m-ls-body {
     flex: 1;
     min-height: 0;
     position: relative;
     display: flex;
     flex-direction: column;
+  }
+
+  .m-ls-body.with-extensions {
+    margin-top: calc(var(--m-header-bottom, 0px) - var(--rp-chrome-top, 0px));
+  }
+
+  .m-extension-space {
+    flex: 1;
+    min-height: 0;
+    max-height: 420px;
+  }
+
+  .m-extension-space.collapsed {
+    flex: 0 1 48px;
   }
 
   .m-ls-spectrum {
@@ -1970,6 +2002,12 @@
     padding: 2px 4px;
   }
 
+  .m-ls-step-picker.with-extensions {
+    bottom: env(safe-area-inset-bottom, 0px);
+    max-height: calc(100dvh - var(--m-header-bottom, 0px) - env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+  }
+
   .m-ls-step-picker {
     position: fixed;
     bottom: 50%;
@@ -1986,14 +2024,18 @@
   }
 
   /* ── Base layout ── */
+  .m-landscape,
   .m-layout {
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
     height: calc(100vh - var(--rp-chrome-top, 0px));
     height: calc(100dvh - var(--rp-chrome-top, 0px));
-    background: linear-gradient(180deg, var(--v2-bg-gradient-start) 0%, var(--v2-bg-darkest) 100%);
     overflow: hidden;
+  }
+
+  .m-layout {
+    background: linear-gradient(180deg, var(--v2-bg-gradient-start) 0%, var(--v2-bg-darkest) 100%);
     padding-top: env(safe-area-inset-top, 0px);
   }
 
@@ -2544,9 +2586,6 @@
   }
 
   /* ── Tuning strip ── */
-  /* MOR-6379: the single source for the bottom-bar height. The strip uses it,
-     and collapsed extension pills read it (only while the strip is in the DOM)
-     to sit above the bar instead of over the PTT button. */
   :global(:root) {
     /* MOR-2874: 76px hosts the 72px PTT FAB (2px clearance) as a fixed
        flex sibling of the tuning keys — the FAB's own reserved place in
@@ -2668,7 +2707,7 @@
     background: var(--v2-bg-card);
     border: 1px solid var(--v2-border-panel, #333);
     border-radius: 8px;
-    overflow: hidden;
+    overflow-y: auto;
     box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.5);
     z-index: 150;
     min-width: 100px;

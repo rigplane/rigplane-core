@@ -14,7 +14,9 @@ def test_start_screen_names_profile_port_and_count() -> None:
         "Radio profile: FT-991A    Port: COM5 @ 38400\n"
         "This run asks about 140 read questions, one at a time, "
         "usually under a minute.\n"
-        "It changes nothing and never transmits. "
+        "It sends no command that transmits or changes a setting. "
+        "Opening the port can still pulse DTR or RTS; "
+        "if your radio keys from those lines, switch that off first. "
         "Press Ctrl-C at any time to stop.\n"
         "Continue? [Y/n] "
     )
@@ -212,9 +214,41 @@ def test_probe_help_mentions_read_only() -> None:
     text = render.probe_help()
     assert "rigplane probe" in text
     assert "only READS" in text
-    assert "does not transmit" in text
+    assert "sends no command that" in text
+    assert "transmits" in text
+    assert "never transmits" not in text
+    assert "does not transmit" not in text
+    assert "DTR" in text and "RTS" in text
     assert "Nothing is uploaded" in text
     assert "--include-private" in text
+
+
+def test_no_probe_text_promises_never_transmits() -> None:
+    texts = [
+        render.probe_help(),
+        render.probe_help(core=True),
+        render.start_screen(
+            profile_name="FT-991A", port_label="COM5 @ 38400", n_questions=140
+        ),
+        render.start_screen(
+            profile_name="FT-991A",
+            port_label="COM5 @ 38400",
+            n_questions=140,
+            checks=True,
+        ),
+        render.start_screen(
+            profile_name="IC-7110",
+            port_label="COM5 @ 115200",
+            n_questions=3,
+            declared_only=True,
+        ),
+        render.discovery_announcement(),
+        render.checks_block_start(2),
+    ]
+    for text in texts:
+        assert "None of them transmits" not in text
+        assert "never transmits" not in text
+        assert "does not transmit" not in text
 
 
 def test_pre_save_summary_marks_an_aborted_run() -> None:

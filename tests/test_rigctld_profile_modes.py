@@ -162,6 +162,10 @@ async def test_mode_only_write_preserves_verified_filter(model: str) -> None:
 
 def _profile_cases():
     for model, rig in discover_rigs(ROOT / "rigs").items():
+        if rig.receive_only is not None:
+            # A [receive_only] profile refuses every mode write, so the
+            # set-every-mode round trip cannot pass and is not attempted.
+            continue
         reason = _SKIP_REASONS.get(model)
         yield (
             pytest.param(rig, id=model, marks=pytest.mark.skip(reason=reason))

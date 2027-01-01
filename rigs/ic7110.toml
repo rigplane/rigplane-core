@@ -1,0 +1,328 @@
+# IC-7110 — experimental, receive-only profile (MOR-7003).
+#
+# Nothing here is hardware-verified: no IC-7110 has ever been on the bench,
+# so every fact below comes from the maker's paper, not from a measurement
+# (Icom IC-7110 CI-V Reference Guide A7897-9EX (G), IC-7110 Basic Manual (B)).
+# Only an explicit model name selects this profile
+# (`rigplane --model IC-7110`, `rigplane probe IC-7110`); nothing selects it
+# by CI-V address, discovery, or default. Anything the cited pages do not
+# state is left out, not guessed: no audio, no TX of any kind. The panorama
+# (receive only) is declared: the shared scope path reads it, the
+# `[receive_only]` list admits those reads plus the two flag writes, and
+# every viewport write (mode, span, edge, source, dual) is refused.
+
+[radio]
+id = "icom_ic7110"
+model = "IC-7110"
+# The default address; the radio's CI-V address setting can change it (G p.4).
+civ_addr = 0xBA
+# The USB serial port needs no baud setting of its own (G pp.3-5).
+default_baud = 115200
+# Two receivers; 25 00 / 26 00 always read MAIN's selected VFO, whatever
+# band the panel has selected (G pp.20, 32).
+receiver_count = 2
+# Wi-Fi only, no Ethernet jack. has_lan stays false: nothing in the loader
+# needs it for a later Wi-Fi ticket, and true would offer a LAN backend no
+# hardware has verified.
+has_lan = false
+has_wifi = true
+# Hardware unverified: explicit-name-only selection (MOR-7003).
+experimental = true
+
+[protocol]
+type = "civ"
+address = 0xBA
+
+[identity]
+# The guide lists the 19 00 request but gives no expected reply bytes
+# (G p.7), so the status stays UNVERIFIED until hardware answers.
+expected_ids = []
+
+[scope]
+# The 27 15 span numbers are ±half-widths (G p.33): the same 2.5, 5, 10,
+# 25, 50, 100, 250, 500 kHz ladder the IC-9700 profile declares, and the
+# centre-mode waveform carries that same value (G p.33, "Scope waveform
+# data").
+span_presets_hz = [2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000]
+span_preset_semantics = "half_width"
+# No fixed-edge ranges, no reference range: the guide names no fixed-edge
+# table and no adjustable reference the profile could bound, so the web
+# offers centre mode only and refuses a reference write for a missing
+# range instead of guessing one.
+
+[capabilities]
+features = [
+    # Two receivers with a panel-selected band (G p.5).
+    "dual_rx",
+    # The 16 59 dual-watch read (G p.7).
+    "dual_watch",
+    # The 15 02 S-meter read (G p.6).
+    "meters",
+    # The 27 10 / 27 11 panorama flags and the 27 12 / 27 14-16 reads
+    # below (G pp.20, 33); every viewport write is refused by
+    # `[receive_only]`, so the panorama is looked at only.
+    "scope",
+]
+
+[modes]
+# CI-V mode codes (G p.21, G p.32): LSB 00, USB 01, AM 02, CW 03, RTTY 04,
+# FM 05, WFM 06, CW-R 07, RTTY-R 08, DV 17.
+list = ["LSB", "USB", "AM", "CW", "RTTY", "FM", "WFM", "CW-R", "RTTY-R", "DV"]
+# MOR-3679: the CW modes, named once here for every client.
+families = { cw = ["CW", "CW-R"] }
+entries = { "CW-R" = { hamlib = "CWR" }, "RTTY-R" = { hamlib = "RTTYR" } }
+
+[filters]
+list = ["FIL1", "FIL2", "FIL3"]
+
+[vfo]
+scheme = "main_sub"
+# 25 00 / 26 00 read MAIN's selected VFO (G pp.20, 32).
+readback = "selected_unselected"
+# 25 01 / 26 01 address MAIN's other VFO, never the SUB receiver (G p.32).
+split_tx_target = "main_unselected"
+
+# Receive coverage; the maker guarantees only parts of that span (B p.88).
+# Every band row below is rx_only with no bsr_code: this profile never
+# transmits and declares no band stacking command. Edges and defaults
+# follow rigs/ic705.toml (4m follows rigs/ic7300.toml); 2200m and 630m
+# have no row.
+[[freq_ranges.ranges]]
+label = "HF-VHF"
+start_hz = 30_000
+end_hz = 199_999_999
+
+[[freq_ranges.ranges.bands]]
+name = "160m"
+start_hz = 1_800_000
+end_hz = 2_000_000
+default_hz = 1_825_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "80m"
+start_hz = 3_500_000
+end_hz = 4_000_000
+default_hz = 3_700_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "60m"
+start_hz = 5_250_000
+end_hz = 5_450_000
+default_hz = 5_357_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "40m"
+start_hz = 7_000_000
+end_hz = 7_300_000
+default_hz = 7_100_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "30m"
+start_hz = 10_100_000
+end_hz = 10_150_000
+default_hz = 10_130_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "20m"
+start_hz = 14_000_000
+end_hz = 14_350_000
+default_hz = 14_200_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "17m"
+start_hz = 18_068_000
+end_hz = 18_168_000
+default_hz = 18_120_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "15m"
+start_hz = 21_000_000
+end_hz = 21_450_000
+default_hz = 21_200_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "12m"
+start_hz = 24_890_000
+end_hz = 24_990_000
+default_hz = 24_940_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "10m"
+start_hz = 28_000_000
+end_hz = 29_700_000
+default_hz = 28_500_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "6m"
+start_hz = 50_000_000
+end_hz = 54_000_000
+default_hz = 50_125_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "4m"
+start_hz = 70_000_000
+end_hz = 70_500_000
+default_hz = 70_200_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "2m"
+start_hz = 144_000_000
+end_hz = 148_000_000
+default_hz = 146_520_000
+rx_only = true
+
+[[freq_ranges.ranges]]
+label = "UHF"
+start_hz = 400_000_000
+end_hz = 470_000_000
+
+[[freq_ranges.ranges.bands]]
+name = "70cm"
+start_hz = 430_000_000
+end_hz = 450_000_000
+default_hz = 446_000_000
+rx_only = true
+
+[power]
+# Power commands (guide 18 01, 18 00) are not part of this stage: no
+# power-on claim by command on any transport.
+power_on_by_command = { serial = "unsupported", lan = "unsupported" }
+
+[commands]
+# 07 D0, 07 D1 and 07 B0 also select a band or VFO (G); left out on purpose,
+# so Core never moves the operator's selection.
+# 03 operating frequency (G p.21).
+get_freq = [0x03]
+# 04 operating mode (G p.21).
+get_mode = [0x04]
+# 25 00 frequency of MAIN's selected VFO, whatever band is selected (G p.20).
+get_selected_freq = [0x25, 0x00]
+# 26 00 mode, DATA flag and filter of MAIN's selected VFO (G p.32).
+get_selected_mode = [0x26, 0x00]
+# 25 01 frequency of MAIN's other VFO, never the SUB receiver (G p.32).
+get_unselected_freq = [0x25, 0x01]
+# 26 01 mode of MAIN's other VFO, never the SUB receiver (G p.32).
+get_unselected_mode = [0x26, 0x01]
+# 19 00 transceiver ID request; the reply bytes are undocumented (G p.7).
+get_transceiver_id = [0x19, 0x00]
+# 07 D2 selected band, 00 MAIN, 01 SUB (G p.5).
+get_main_sub_band = [0x07, 0xD2]
+# 16 59 dual watch (G p.7).
+get_dual_watch = [0x16, 0x59]
+# 15 02 S-meter: 0 is S0, 120 is S9, 241 is S9+60 dB (G p.6).
+get_s_meter = [0x15, 0x02]
+# 15 01 squelch state (G p.6).
+get_s_meter_sql_status = [0x15, 0x01]
+# 1C 00 transmit state, read only (G p.19).
+get_transceiver_status = [0x1C, 0x00]
+# 1C 00 00 PTT off: release must always work (G p.19).
+ptt_off = [0x1C, 0x00, 0x00]
+# Scope reads the shared panorama path sends (G pp.20, 33). The two flag
+# reads (27 10 panel, 27 11 waveform output) come from `get_scope_session_state`
+# and the health flag reads; the receiver views (27 14 mode, 27 15 span,
+# 27 16 edge, each with the 00 MAIN / 01 SUB selector) come from the
+# restore capture and the follow-view mode check. 27 12 names which
+# receiver's scope the radio shows (00 MAIN, 01 SUB); 27 13 is always 00,
+# single scope. The setters the shared path builds from these same keys
+# (mode, span, edge, source, dual) are NOT admitted: their writes are
+# refused before a byte leaves. No hold (27 17), reference (27 19),
+# speed (27 1A), TX scope (27 1B), centre type (27 1C) or VBW (27 1D) row
+# is declared: the shared path never sends them, so there is nothing to
+# allow and no control may offer them.
+scope_on = [0x27, 0x10]
+scope_off = [0x27, 0x10]
+scope_data_output = [0x27, 0x11]
+get_scope_main_sub = [0x27, 0x12]
+set_scope_main_sub = [0x27, 0x12]
+get_scope_single_dual = [0x27, 0x13]
+get_scope_mode = [0x27, 0x14]
+get_scope_span = [0x27, 0x15]
+get_scope_edge = [0x27, 0x16]
+
+[tx_policy]
+# No receiving byte verified on IC-7110 hardware; TX state reads through
+# the native 1C 00 decode, which does not consume tx_state_map.
+refused_during_tx = []
+tx_state_map = { }
+
+[receive_only]
+# Every read [commands] declares, listed by hand, plus the four flag
+# writes the shared panorama path sends; every other write is refused.
+allowed = [
+    [0x19, 0x00],
+    [0x03],
+    [0x04],
+    [0x25, 0x00],
+    [0x25, 0x01],
+    [0x26, 0x00],
+    [0x26, 0x01],
+    [0x07, 0xD2],
+    [0x16, 0x59],
+    [0x15, 0x01],
+    [0x15, 0x02],
+    [0x1C, 0x00],
+    # Scope flag reads: 27 10 panel, 27 11 waveform output (G p.20).
+    [0x27, 0x10],
+    [0x27, 0x11],
+    # Scope receiver read: 27 12, 00 MAIN, 01 SUB (G p.20).
+    [0x27, 0x12],
+    # Single/dual read: 27 13, always 00, single scope (G p.20).
+    [0x27, 0x13],
+    # Receiver views: 27 14 mode, 27 15 span, 27 16 edge, each with the
+    # 00 MAIN / 01 SUB selector (G p.33). The bare forms stay listed
+    # because the loader admits only declared reads it can see: Core
+    # always sends the selector, so the bare bodies never leave.
+    [0x27, 0x14],
+    [0x27, 0x15],
+    [0x27, 0x16],
+    [0x27, 0x14, 0x00],
+    [0x27, 0x14, 0x01],
+    [0x27, 0x15, 0x00],
+    [0x27, 0x15, 0x01],
+    [0x27, 0x16, 0x00],
+    [0x27, 0x16, 0x01],
+    # Scope flag writes: 27 10 00/01 panel, 27 11 00/01 output (G p.20).
+    [0x27, 0x10, 0x00],
+    [0x27, 0x10, 0x01],
+    [0x27, 0x11, 0x00],
+    [0x27, 0x11, 0x01],
+]
+
+[state_acquisition]
+provider = "icom_civ"
+
+[state_acquisition.capabilities]
+polling_only = [
+    "receiver.main.active.freq_mode.freq_hz",
+    "receiver.main.active.freq_mode.mode",
+    "receiver.main.active.freq_mode.filter_num",
+    "receiver.main.unselected.freq_mode.freq_hz",
+    "receiver.main.unselected.freq_mode.mode",
+    # The panel-selected band (G p.5); no SUB leaf is polled.
+    "global.slow_state.active",
+    # 15 01 files its answer under MAIN while the panel has MAIN selected.
+    "receiver.main.operator_toggles.dcd",
+    # What the panorama shows (27 12-16, G p.20), polled as on the IC-9700:
+    # Core files the mode of a wave frame only for the receiver 27 12 names.
+    "scope_controls.global.display.receiver",
+    "scope_controls.global.display.dual",
+    "scope_controls.global.display.mode",
+    "scope_controls.global.display.span",
+    "scope_controls.global.display.edge",
+]
+stream_like_meters = [
+    # 15 02 files its answer under MAIN while the panel has MAIN selected.
+    "receiver.main.meters.s_meter",
+]
