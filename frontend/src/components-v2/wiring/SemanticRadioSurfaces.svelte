@@ -1017,6 +1017,11 @@
     }
   };
 
+  // MOR-7061: the window can be open while the tab moves to a receive-only radio.
+  $effect(() => {
+    if (runtime.caps?.receiveOnly === true) closeMemoryWindow();
+  });
+
   const stopWatchingTx = tx.subscribe((next) => {
     txState = next;
     publishStationMeters();

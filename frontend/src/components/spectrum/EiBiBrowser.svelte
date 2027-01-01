@@ -4,13 +4,13 @@
   } from '$lib/runtime/adapters/panel-adapters';
   import { getAuthHeaders } from '$lib/auth';
   import { apiFetch } from '$lib/api/api-fetch';
-  import { getCapabilities } from '$lib/stores/capabilities.svelte';
   import { activeTuneReceiver } from '../../components-v2/wiring/dual-receiver-strips';
 
   const vfoHandlers = getVfoHandlers();
   const vfoContext = bindVfoTunerContext();
 
-  let { visible = $bindable(false) } = $props();
+  // `tunable` is false on a receive-only radio, which is tuned at the radio (MOR-7061).
+  let { visible = $bindable(false), tunable = true } = $props();
 
   // ── State ──
   let loaded = $state(false);
@@ -167,7 +167,7 @@
   }
 
   function handleRowDblClick(s: any) {
-    tuneToStation(s);
+    if (tunable) tuneToStation(s);
   }
 
   function handleSearch() {
@@ -373,8 +373,7 @@
                           <span class="detail-label">Schedule:</span>
                           <span>{s.time_str} UTC {s.days || '(daily)'}</span>
                         </div>
-                        <!-- MOR-7061: a receive-only radio is tuned at the radio. -->
-                        {#if getCapabilities()?.receiveOnly !== true}
+                        {#if tunable}
                         <button class="tune-btn" onclick={() => tuneToStation(s)}>
                           📻 Tune to {s.freq_khz} kHz
                         </button>

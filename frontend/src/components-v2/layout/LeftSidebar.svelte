@@ -78,7 +78,8 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('mode') && !declared.has('filter')}
+  <!-- MOR-7061: a receive-only radio refuses both choices; the readouts keep the values. -->
+  {#if drag.order.includes('mode') && !declared.has('filter') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="MODE" panelId="mode"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('mode')}>
@@ -86,7 +87,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('filter') && !declared.has('filter')}
+  {#if drag.order.includes('filter') && !declared.has('filter') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="FILTER" panelId="filter"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('filter')}>

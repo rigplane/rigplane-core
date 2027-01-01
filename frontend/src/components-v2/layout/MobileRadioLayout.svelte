@@ -318,6 +318,11 @@
     ...(txCapable ? [{ id: 'tx', label: t('core.mobile.chip.tx') }] : []),
   ]);
 
+  // MOR-7061: the sheets can be open while the page moves to a receive-only radio.
+  $effect(() => {
+    if (!tunable) modeModalOpen = filterModalOpen = false;
+  });
+
   // Reset to ESSENTIALS if the active chip disappears from the list
   // (e.g., capability refresh after reconnecting to a non-TX radio).
   $effect(() => {

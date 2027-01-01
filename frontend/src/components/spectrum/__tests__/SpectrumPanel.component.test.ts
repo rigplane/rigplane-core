@@ -2890,6 +2890,9 @@ describe('SpectrumPanel component', () => {
     target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-out"]')!.click();
     flushSync();
     expect(target.querySelector('[data-testid="zoom-fixed-ctr"]')).toBeNull();
+    for (const key of ['scope-zoom-segment', 'scope-zoom-band']) {
+      expect(target.querySelector<HTMLButtonElement>(`[data-testid="${key}"]`)!.disabled).toBe(true);
+    }
   });
 
   it('explains a ZOOM− no-op at the fixed edges and offers one-tap CTR (MOR-4387 owner b4)', async () => {
