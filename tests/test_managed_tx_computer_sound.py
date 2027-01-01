@@ -128,6 +128,18 @@ class _Transmitting:
         return False
 
 
+class _HandMicrophone:
+    """A radio whose own transmission starts when the test says so."""
+
+    transmitting = False
+
+    def radio_tx_since(self, since: float) -> bool:
+        return self.transmitting
+
+    def radio_rx_since(self, since: float) -> bool:
+        return not self.transmitting
+
+
 def _rig(
     *,
     radio_tx: Any | None = None,
@@ -390,6 +402,27 @@ async def test_shutdown_while_keyed_sends_off_first_then_data_back() -> None:
         assert order.index(("data", 0)) > order.index(
             ("effect", ActuationOperation.FORCE_RECEIVE)
         )
+    finally:
+        await managed.close()
+
+
+async def test_shutdown_writes_no_data_while_the_radio_transmits_by_itself() -> None:
+    """The operator keyed the hand microphone before the restore came due."""
+    probe = _HandMicrophone()
+    managed, _clock, _wakeup, _lane, _radio, order = _rig(radio_tx=probe)
+    try:
+        await _key(managed)
+        await _unkey(managed)
+        probe.transmitting = True
+
+        async def retire(generation: int) -> None:
+            return None
+
+        result = await managed.shutdown(
+            retire_provider=retire, termination=asyncio.Event()
+        )
+        assert result is ShutdownResult.DRAINED
+        assert [entry for entry in order if entry[0] == "data"] == [("data", 1)]
     finally:
         await managed.close()
 

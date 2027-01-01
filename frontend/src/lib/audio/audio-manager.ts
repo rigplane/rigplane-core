@@ -732,7 +732,9 @@ class AudioManager {
     }
     if (!this.txMic.active) return 'TX MIC: capture stopped before start completed';
     let admission: Promise<string | null> | null = null;
-    if (this.controller?.remote()) {
+    // The key travels on another socket. Where the radio needs DATA on for
+    // this sound, the station must know the sound before the key (MOR-4822).
+    if (this.controller?.remote() || getCapabilities()?.computerVoiceNeedsData) {
       let resolve!: (error: string | null) => void;
       admission = new Promise((settle) => { resolve = settle; });
       this.txAdmission = { promise: admission, resolve };

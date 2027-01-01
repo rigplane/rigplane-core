@@ -12,6 +12,7 @@ from typing import Protocol, runtime_checkable
 
 from rigplane.core.radio_protocol import (
     ManagedTxSupervisor,
+    Radio,
     ReceiveOnlyCapable,
     TransmitStateReadable,
 )
@@ -192,8 +193,10 @@ class ManagedTxComposition:
         receive_only = isinstance(actuator, ReceiveOnlyCapable) and bool(
             actuator.is_receive_only
         )
-        self._computer_sound = ComputerSoundDataMode(
-            actuator, lambda: self._state_store
+        computer_sound = (
+            ComputerSoundDataMode(actuator, lambda: self._state_store)
+            if isinstance(actuator, Radio)
+            else None
         )
         self._authority = ManagedTxAuthority(
             self._effect_lane,
@@ -204,7 +207,7 @@ class ManagedTxComposition:
             release_readback_is_current=self._release_readback_is_current,
             control_rf_state_since=self._control_rf_state_since,
             is_receive_only=receive_only,
-            computer_sound=self._computer_sound,
+            computer_sound=computer_sound,
         )
         self._local_tx_work_runner = LocalTxWorkRunner(
             self._abort_fence, on_key_start=self._authority.note_local_tx_start

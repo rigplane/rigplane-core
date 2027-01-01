@@ -1139,7 +1139,12 @@ class ManagedTxAuthority:
                     # The provider is gone; ``provider_available`` arms an
                     # attempt once it is back and the state is still clean.
                     return
-                if self._radio_tx_refusal_locked() is not None:
+                if (
+                    self._radio_tx_refusal_locked() is not None
+                    or not sound.restore_ready
+                ):
+                    # The radio transmits by itself, or another VFO is
+                    # selected and the write would change that one instead.
                     self._computer_sound_restore_due = (
                         self._clock() + RELEASE_CHECK_DELAY_S
                     )
@@ -1165,7 +1170,8 @@ class ManagedTxAuthority:
                         self._wakeup.wake()
 
     async def _cancel_computer_sound_restore(self) -> None:
-        """Cancel and join the background DATA restore; no leaked task."""
+        """Disarm, cancel and join the background DATA restore."""
+        self._computer_sound_restore_due = None
         task = self._computer_sound_restore_task
         self._computer_sound_restore_task = None
         if task is not None:
@@ -1700,7 +1706,9 @@ class ManagedTxAuthority:
                 logger.info("managed TX shutdown: no transmission of ours to release")
             await self._cancel_computer_sound_restore()
             if generation is not None:
-                if self._computer_sound is not None:
+                async with self._lock:
+                    radio_transmits = self._radio_tx_refusal_locked() is not None
+                if self._computer_sound is not None and not radio_transmits:
                     # After the confirmed OFF, before the radio goes away.
                     await self._computer_sound.restore()
                 await retire_provider(generation)

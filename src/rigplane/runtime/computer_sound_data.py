@@ -168,6 +168,9 @@ class ComputerSoundData(Protocol):
     @property
     def restore_owed(self) -> bool: ...
 
+    @property
+    def restore_ready(self) -> bool: ...
+
     async def prepare(self) -> bool: ...
 
     async def restore(self) -> bool: ...
@@ -182,7 +185,8 @@ class ComputerSoundDataMode:
     DATA commands all read off it); ``store_provider`` hands the current
     web StateStore, or ``None`` before it is bound. The debt (DATA was 0
     and this layer turned it on) is recorded before the write, so a key
-    refused after the switch still restores.
+    refused after the switch still restores. It belongs to the VFO that was
+    selected then, because a DATA write reaches the selected VFO only.
     """
 
     def __init__(
@@ -192,16 +196,35 @@ class ComputerSoundDataMode:
     ) -> None:
         self._radio = radio
         self._store_provider = store_provider
-        self._owed: int | None = None
+        self._owed: set[object] = set()
+        # An OFF went out but no read confirmed it: the store may still say on.
+        self._off_unverified = False
 
     @property
     def restore_owed(self) -> bool:
         """Whether DATA was switched on and still has to be put back."""
-        return self._owed is not None
+        return bool(self._owed)
+
+    @property
+    def restore_ready(self) -> bool:
+        """Whether the VFO selected now is one whose DATA is owed."""
+        return self._selected() in self._owed
 
     def drop_debt(self) -> None:
-        """Forget an unrecoverable debt; the radio keeps whatever it has."""
-        self._owed = None
+        """Forget the selected VFO's debt; the radio keeps whatever it has."""
+        self._owed.discard(self._selected())
+
+    def _selected(self) -> object:
+        """The selected VFO's letter, or ``None`` when it is not known."""
+        store = self._store_provider()
+        if store is None:
+            return None
+        snapshot = store.snapshot()
+        for receiver_id in primary_receiver_snapshot_ids():
+            slot = _fresh(snapshot, FieldPath.active_slot(receiver_id))
+            if slot is not None:
+                return slot
+        return None
 
     def needs_switch(self) -> bool:
         """Whether this key must turn DATA on. Sync, no I/O."""
@@ -223,7 +246,9 @@ class ComputerSoundDataMode:
         facts = tx_voice_facts(store, profile, transport)
         if facts is None:
             return False
-        return facts.mode in VOICE_MODES and facts.data_mode == 0
+        return facts.mode in VOICE_MODES and (
+            facts.data_mode == 0 or self._off_unverified
+        )
 
     async def prepare(self) -> bool:
         """Turn DATA on when the coming key needs it; never refuse the key.
@@ -235,10 +260,11 @@ class ComputerSoundDataMode:
         """
         if not self.needs_switch():
             return True
-        self._owed = 0
+        self._owed.add(self._selected())
         try:
             async with asyncio.timeout(COMPUTER_SOUND_PREPARE_BOUND_S):
                 await self._write_data_on()
+            self._off_unverified = False
         except Exception as exc:
             logger.warning(
                 "computer-sound: DATA on failed (%s: %s); the key goes out without it",
@@ -250,20 +276,24 @@ class ComputerSoundDataMode:
         return True
 
     async def restore(self) -> bool:
-        """Put DATA back after the release. True when nothing is owed."""
-        if self._owed is None:
+        """Put the selected VFO's DATA back. True when nothing is owed on it."""
+        selected = self._selected()
+        if selected not in self._owed:
             return True
         try:
             async with asyncio.timeout(COMPUTER_SOUND_RESTORE_BOUND_S):
                 if await self._radio.get_data_mode() != 1:
                     # Somebody else changed DATA meanwhile: theirs stands.
-                    self._owed = None
+                    self._owed.discard(selected)
+                    self._off_unverified = False
                     return True
-                await self._radio.set_data_mode(self._owed)
+                self._off_unverified = True
+                await self._radio.set_data_mode(0)
                 # The ACK does not refresh the state; the read does. Without it
                 # the next key could still see DATA on and go out silent.
                 if await self._radio.get_data_mode():
                     raise CommandError("DATA still reads on")
+                self._off_unverified = False
         except Exception as exc:
             logger.warning(
                 "computer-sound: DATA restore failed (%s: %s); the debt is kept",
@@ -271,7 +301,7 @@ class ComputerSoundDataMode:
                 exc,
             )
             return False
-        self._owed = None
+        self._owed.discard(selected)
         logger.info("computer-sound: DATA back off after the key")
         return True
 
