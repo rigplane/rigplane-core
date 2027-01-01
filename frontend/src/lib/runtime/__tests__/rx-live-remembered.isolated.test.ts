@@ -573,19 +573,40 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     await quit(page);
   });
 
-  it('does not start LIVE on another radio the companion switches to under an open page', async () => {
+  /** The companion serves another radio to the page that is still open. */
+  async function switchedTo(model: string): Promise<void> {
+    const { setCapabilities, getCapabilities } = await import('$lib/stores/capabilities.svelte');
+    station.model = model;
+    setCapabilities({ ...getCapabilities()!, model });
+    await linkLost();
+  }
+
+  it.each([
+    ['LIVE that started by itself', undefined, 'local'],
+    ['RADIO chosen', 'local', 'local'],
+    ['LIVE chosen', 'live', 'live'],
+  ] as const)('another radio served to the open page, after %s', async (_what, chosen, expected) => {
     servedFor(true);
     const page = await openPage();
-    page.choose('local');
+    if (chosen) page.choose(chosen);
     await settle();
-    const before = rxStarts();
 
-    const { setCapabilities, getCapabilities } = await import('$lib/stores/capabilities.svelte');
-    setCapabilities({ ...getCapabilities()!, model: 'OTHER' });
-    await radioReturns(2);
+    await switchedTo('OTHER');
+
+    // Only a LIVE the operator chose goes on, as it always did.
+    expect(page.runtime.rxEnabled).toBe(expected === 'live');
+    await quit(page);
+  });
+
+  it('does not start LIVE on another radio when the station never answered for its own', async () => {
+    servedFor(true);
+    const page = await openPage(false);
+    expect(rxStarts()).toBe(0);
+
+    await switchedTo('OTHER');
 
     expect(page.runtime.rxEnabled).toBe(false);
-    expect(rxStarts()).toBe(before);
+    expect(rxStarts()).toBe(0);
     await quit(page);
   });
 
