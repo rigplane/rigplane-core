@@ -34,7 +34,7 @@ from rigplane.audio.lan_stream import AudioStream  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
 from rigplane.runtime import radio_reconnect  # noqa: E402
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state  # noqa: E402
-from rigplane.testing.timing import VirtualClock  # noqa: E402
+from rigplane.testing.timing import VirtualClock, await_until  # noqa: E402
 from rigplane.web.protocol import (  # noqa: E402
     AUDIO_CODEC_PCM16,
     MSG_TYPE_AUDIO_RX,
@@ -107,43 +107,102 @@ async def _send_pcm_virtual(
     moves the virtual clock and is therefore measured; a descheduled host
     does not move it and is not. The simulator's own ``received_at`` is a
     real ``time.monotonic()`` stamp and must not be mixed with these.
+
+    Only what the measurement needs is waited for, never per frame (MOR-5577):
+    the server forwards frames sequentially, so while an earlier frame's
+    ``push_tx`` sits in a virtual-clock sleep (or a virtual stall) the next
+    frame cannot enter and a per-frame wait that never advances virtual
+    time deadlocks. After the FIRST frame is sent the wait below is on the
+    real delivery and advances no virtual time; later frames only ride the
+    paced ``elapse`` steps. Once the first push has RETURNED (its virtual
+    delay, if any, is over) and the frame is not yet in the sink, the sink
+    wait below is again real time with no virtual advance, so a loop stall
+    (the ``analysis_stalls_loop`` variant stalls the loop on purpose) never
+    blocks a wait that needs virtual time to move.
     """
     frame_bytes = sample_rate * 2 * _FRAME_MS // 1000
     step_s = _FRAME_MS / 1000
     sent_first: float | None = None
     arrived_first: float | None = None
     seq = 0
+    real_push_tx = AudioStream.push_tx
+    first_entered = asyncio.Event()
+    first_returned = asyncio.Event()
+    entered_first_call = False
+
+    async def _tracking_push_tx(self: AudioStream, audio_data: bytes) -> None:
+        nonlocal entered_first_call
+        is_first = not entered_first_call
+        if is_first:
+            entered_first_call = True
+            first_entered.set()
+        try:
+            await real_push_tx(self, audio_data)
+        finally:
+            if is_first:
+                first_returned.set()
 
     def note_arrival() -> None:
         nonlocal arrived_first
         if arrived_first is None and sim.audio_tx_frames:
             arrived_first = clock()
 
-    for offset in range(0, len(pcm), frame_bytes):
-        chunk = pcm[offset : offset + frame_bytes]
-        if sent_first is None:
-            sent_first = clock()
-        await mic.send_binary(
-            encode_audio_frame(
-                MSG_TYPE_AUDIO_TX,
-                AUDIO_CODEC_PCM16,
-                seq,
-                sample_rate // 100,
-                1,
-                _FRAME_MS,
-                chunk,
-            )
+    async def _wait_sink_real() -> None:
+        await await_until(
+            lambda: bool(sim.audio_tx_frames),
+            timeout=_GATE_TIMEOUT_S,
+            description="the sink to hold the first streamed frame",
         )
-        seq = (seq + 1) & 0xFFFF
-        await clock.elapse(step_s)
-        note_arrival()
-    # A first frame still in flight when the stream ends: keep stepping
-    # virtual time (bounded) so a late arrival is stamped late, not lost.
-    for _ in range(int(_FIRST_FRAME_GRACE_S / step_s)):
-        if arrived_first is not None:
-            break
-        await clock.elapse(step_s)
-        note_arrival()
+
+    setattr(AudioStream, "push_tx", _tracking_push_tx)
+    try:
+        first_send = True
+        for offset in range(0, len(pcm), frame_bytes):
+            chunk = pcm[offset : offset + frame_bytes]
+            if sent_first is None:
+                sent_first = clock()
+            await mic.send_binary(
+                encode_audio_frame(
+                    MSG_TYPE_AUDIO_TX,
+                    AUDIO_CODEC_PCM16,
+                    seq,
+                    sample_rate // 100,
+                    1,
+                    _FRAME_MS,
+                    chunk,
+                )
+            )
+            seq = (seq + 1) & 0xFFFF
+            if first_send:
+                first_send = False
+                await await_until(
+                    lambda: first_entered.is_set(),
+                    timeout=_GATE_TIMEOUT_S,
+                    description="the server's TX push for a streamed frame",
+                )
+            await clock.elapse(step_s)
+            if (
+                first_returned.is_set()
+                and arrived_first is None
+                and not sim.audio_tx_frames
+            ):
+                await _wait_sink_real()
+            note_arrival()
+        # A first frame still in flight when the stream ends: keep stepping
+        # virtual time (bounded) so a late arrival is stamped late, not lost.
+        # Once the first push returned, the sink wait is real time before the
+        # next virtual advance.
+        for _ in range(int(_FIRST_FRAME_GRACE_S / step_s)):
+            if arrived_first is not None:
+                break
+            if first_returned.is_set() and not sim.audio_tx_frames:
+                await _wait_sink_real()
+                note_arrival()
+                break
+            await clock.elapse(step_s)
+            note_arrival()
+    finally:
+        setattr(AudioStream, "push_tx", real_push_tx)
     assert sent_first is not None
     return sent_first, arrived_first if arrived_first is not None else float("inf")
 
@@ -524,6 +583,12 @@ async def test_forwarding_latency_check_rejects_a_delayed_first_frame(
         finally:
             clock.uninstall(loop)
         assert delayed, await _describe_forwarding_miss(
+            arena, sent_first, arrived_first
+        )
+        # The control must have seen the frame at all: with no arrival,
+        # arrived_first is inf and passes BOTH checks below vacuously
+        # (MOR-5577).
+        assert arrived_first != float("inf"), await _describe_forwarding_miss(
             arena, sent_first, arrived_first
         )
         # Float timestamps: the 20 ms pacing steps accumulate rounding, so an
