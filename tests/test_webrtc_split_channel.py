@@ -53,6 +53,7 @@ class _FakeChannel:
         self.maxRetransmits = maxRetransmits
         self.maxPacketLifeTime = maxPacketLifeTime
         self.readyState = "open"
+        self.bufferedAmount = 0
         self.sent: list[str | bytes] = []
         self._listeners: dict[str, list[Callable[..., None]]] = {}
 
@@ -244,6 +245,65 @@ def test_halves_pair_in_either_order() -> None:
         (conn,) = served
         assert (conn._channel, conn._text_channel) == (binary, text)
         assert session.unpaired == {}
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("first", ["audio", "audio-text"])
+def test_audio_and_scope_of_one_peer_get_one_send_budget(first: str) -> None:
+    """MOR-6858: they share one SCTP association, so also one backlog limit;
+    another peer's backlog does not count."""
+
+    async def _run() -> None:
+        manager, session, served = _answerer()
+        channels = {
+            label: _FakeChannel(label)
+            for label in dict.fromkeys(
+                (first, "audio-text", "audio", "scope", "scope-text", "control")
+            )
+        }
+        for channel in channels.values():
+            manager._dispatch_channel("sid", session, channel)
+        await asyncio.gather(*session.tasks)
+        audio = next(c for c in served if c._channel is channels["audio"])
+        channels["control"].bufferedAmount = 10 * webrtc.MEDIA_BACKLOG_BYTES
+        assert audio.admits_media(1928)
+        channels["scope"].bufferedAmount = webrtc.MEDIA_BACKLOG_BYTES
+        assert not audio.admits_media(1928)
+
+        _, _, others = other = _answerer()
+        for label in ("audio", "audio-text"):
+            other[0]._dispatch_channel("sid", other[1], _FakeChannel(label))
+        await asyncio.gather(*other[1].tasks)
+        assert others[0].admits_media(1928)
+
+    asyncio.run(_run())
+
+
+def test_a_replaced_audio_channel_counts_until_its_bytes_are_gone() -> None:
+    """MOR-6858: a re-attach must not get a second budget while the closed
+    channel's frames are still queued in the shared association."""
+
+    async def _run() -> None:
+        manager, session, served = _answerer()
+
+        async def attach(kind: str) -> tuple[Any, _FakeChannel]:
+            binary = _FakeChannel(kind)
+            manager._dispatch_channel("sid", session, binary)
+            manager._dispatch_channel("sid", session, _FakeChannel(f"{kind}-text"))
+            await asyncio.gather(*session.tasks)
+            return served[-1], binary
+
+        old, old_channel = await attach("audio")
+        old_channel.bufferedAmount = webrtc.MEDIA_BACKLOG_BYTES
+        old.abort()
+        new, new_channel = await attach("audio")
+        assert not new.admits_media(1928)
+
+        old_channel.bufferedAmount = 0
+        assert new.admits_media(1928)
+        _, scope_channel = await attach("scope")
+        assert session.media_channels == [new_channel, scope_channel]
 
     asyncio.run(_run())
 

@@ -17,6 +17,12 @@ logger = logging.getLogger(__name__)
 
 _HEARTBEAT_GAP_LIMIT = 5
 _LEASE_LAPSE_LIMIT = 5
+#: Heartbeats come every 2 s. A lost one is resent after 1 s, so 3 s is a slow
+#: link and more than this is a cut one.
+LINK_GAP_S = 3.5
+#: The heartbeat that ends a gap may be an old one, and so may those right behind
+#: it. The first one this much later was sent after the cut.
+LINK_DOUBT_S = 1.5
 
 
 class HandledHeartbeatTrace(TypedDict):
@@ -41,12 +47,22 @@ class _HeartbeatTrace:
     gaps_ms: deque[int] = field(
         default_factory=lambda: deque(maxlen=_HEARTBEAT_GAP_LIMIT)
     )
+    #: When a heartbeat ended a gap; ``None`` once a later one proved the link.
+    doubt_since: float | None = None
 
     def record(self, now: float) -> None:
         age = self.age_ms(now)
         if age is not None:
             self.gaps_ms.append(age)
+        if self.in_gap(now):
+            self.doubt_since = now
+        elif self.doubt_since is not None and now - self.doubt_since >= LINK_DOUBT_S:
+            self.doubt_since = None
         self.last_handled_at = now
+
+    def in_gap(self, now: float) -> bool:
+        last = self.last_handled_at
+        return last is not None and now - last > LINK_GAP_S
 
     def age_ms(self, now: float) -> int | None:
         if self.last_handled_at is None:
@@ -94,6 +110,8 @@ class _Session:
 
 
 _current: ContextVar[ControllerTicket | None] = ContextVar("controller", default=None)
+#: Whether the link was in doubt when the request being handled was received.
+received_in_doubt: ContextVar[bool] = ContextVar("received_in_doubt", default=False)
 
 
 @contextmanager
@@ -517,6 +535,26 @@ class ControllerAuthority:
                 ready = False
             if not ready:
                 raise ControllerError("controller_not_ready", 503)
+
+    def link_in_doubt(self, ticket: ControllerTicket | None = None) -> bool:
+        """Whether what this lease (default: the ambient one) sends may be old.
+
+        True in a heartbeat gap, and after it until a heartbeat proves the
+        link: what waited in the network arrives in one burst (MOR-6805).
+        A ticket without a lease sends no heartbeats and is never in doubt.
+        """
+        if ticket is None:
+            ticket = _current.get()
+        if ticket is None or ticket.authority is not self:
+            return False
+        if ticket.tx_owner is not None:
+            session = self._sessions.get(ticket.tx_owner)
+            trace = None if session is None else session.heartbeat_trace
+        else:
+            trace = self._exclusive_heartbeat_trace if ticket.remote else None
+        return trace is not None and (
+            trace.doubt_since is not None or trace.in_gap(self._clock())
+        )
 
     def add_channel(self, ticket: ControllerTicket, close: Callable[[], None]) -> None:
         self.validate(ticket)
