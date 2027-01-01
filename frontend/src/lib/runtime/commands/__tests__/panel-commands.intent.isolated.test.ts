@@ -556,7 +556,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
 
   it('remembers LIVE, RADIO and MUTE for the current radio (MOR-6872, MOR-7056)', () => {
     const rxAudio = makeRxAudioHandlers();
-    const at = (model: string, remoteStation?: true) => { h.caps = { ...h.caps, model, remoteStation }; };
+    const at = (model: string, remoteStation?: string) => { h.caps = { ...h.caps, model, remoteStation }; };
     const stored = (key: string) => localStorage.getItem(`icom.audio.monitor:${key}`);
 
     at('IC-705');
@@ -574,7 +574,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     expect(readRememberedMonitorChoice()).toBe('mute');
 
     // The same model behind a station is another place to listen.
-    at('IC-705', true);
+    at('IC-705', 'home');
     expect(readRememberedMonitorChoice()).toBeNull();
     rxAudio.onMonitorModeChange('radio');
     expect(stored('remote:IC-705')).toBe('radio');
@@ -583,7 +583,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     // An entry written before the two were told apart counts for both; an
     // unknown value reads as no choice.
     localStorage.setItem('icom.audio.monitor:IC-7610', 'radio');
-    at('IC-7610', true);
+    at('IC-7610', 'home');
     expect(readRememberedMonitorChoice()).toBe('radio');
     at('IC-7610');
     expect(readRememberedMonitorChoice()).toBe('radio');

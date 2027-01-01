@@ -363,10 +363,11 @@ export interface Capabilities {
   keyboard?: KeyboardConfig | null;
   antennas?: number;      // Number of antenna ports
   hasRxAntenna?: boolean;
-  /** MOR-7056: the radio is reached through a station on another computer. Not
-   *  from the backend: the host that serves this page says it with the
-   *  `X-RigPlane-Remote-Station: 1` header of this very answer. */
-  remoteStation?: true;
+  /** MOR-7056: the radio is reached through a station on another computer; the
+   *  value is opaque and tells one station from another. Not from the backend:
+   *  the host that serves this page says it with the
+   *  `X-RigPlane-Remote-Station` header of this very answer. */
+  remoteStation?: string;
   /** Full view widths in Hz (end - start), NOT radio presets: on CENTER a
    *  half-width (Icom CI-V) preset appears as twice its number
    *  (server: `profile.scope_span_view_widths_hz`, since #4565). The native

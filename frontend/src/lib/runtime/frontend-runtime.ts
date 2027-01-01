@@ -110,8 +110,8 @@ class FrontendRuntime {
    *  first radio consume the restore for every radio the server switches to
    *  afterwards in the same tab. */
   private _monitorChoiceRestoredKeys = new Set<string>();
-  /** MOR-7056: the radio LIVE runs for because nobody chose otherwise; null for
-   *  a LIVE the operator chose. */
+  /** MOR-7056: the radio and station LIVE runs for because nobody chose
+   *  otherwise; null for a LIVE the operator chose. */
   private _defaultLiveKey: string | null = null;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
@@ -641,19 +641,24 @@ class FrontendRuntime {
    *
    * MOR-7056: a remote station nobody has chosen a listening mode for starts on
    * LIVE: its own speaker is at the station, not where the operator sits. Such a
-   * LIVE ends when this page is served another radio.
+   * LIVE ends when this page is served another radio or the same model at another
+   * station, and that one is then looked at anew, its server mute included.
    */
   private _restoreRememberedMonitor(): void {
     if (this._bootstrapCleanup === null
       || !this._rxRadioReady(radio.current)) return;
-    const key = currentMonitorKey();
-    if (key === null) return;
-    if (this._defaultLiveKey !== null && this._defaultLiveKey !== key) this.setRxLive(false);
+    const caps = getCapabilities();
+    const choiceKey = currentMonitorKey();
+    if (choiceKey === null) return;
+    const key = `${choiceKey}@${caps?.remoteStation ?? ''}`;
+    if (this._defaultLiveKey !== null && this._defaultLiveKey !== key) {
+      this._monitorChoiceRestoredKeys.delete(this._defaultLiveKey); // back there, it starts again
+      this.setRxLive(false);
+    }
     if (this._monitorChoiceRestoredKeys.has(key)) return;
     this._monitorChoiceRestoredKeys.add(key);
-    const caps = getCapabilities();
     const remembered = readRememberedMonitorChoice();
-    const byDefault = remembered === null && caps?.remoteStation === true && caps.audio;
+    const byDefault = remembered === null && caps?.remoteStation !== undefined && caps.audio;
     if ((remembered !== 'live' && !byDefault) || this._rxAudioLease !== null) return;
     // Somebody muted the server monitor since — another browser, or a page
     // that never wrote here: restoring LIVE would send the unmute over them

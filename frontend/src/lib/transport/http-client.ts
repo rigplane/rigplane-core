@@ -21,7 +21,8 @@ export async function fetchCapabilities(): Promise<Capabilities> {
   const caps = validateCapabilities(await res.json());
   // MOR-7056: asked again for every control session, so it always speaks of the
   // radio these capabilities describe.
-  if (res.headers.get('X-RigPlane-Remote-Station') === '1') caps.remoteStation = true;
+  const station = res.headers.get('X-RigPlane-Remote-Station');
+  if (station) caps.remoteStation = station;
   else delete caps.remoteStation; // never from the body: only the host knows it
   return caps;
 }
