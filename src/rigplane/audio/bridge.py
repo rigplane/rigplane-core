@@ -956,8 +956,8 @@ class AudioBridge:
         self._tx_task = None
 
         # Release the RX demand with the TX lease still held: the session
-        # sequences stop_tx → RX drop (MOR-574); the lease release after
-        # that is a no-op state-wise.
+        # sequences the legs in the transport's order (MOR-574), and the
+        # lease release closes a transmit leg that stayed up (MOR-7119).
         if self._rx_sub is not None:
             await self._rx_sub.release()
             self._rx_sub = None
@@ -1067,6 +1067,17 @@ class AudioBridge:
                     self._reconnect_attempt,
                     exc,
                 )
+                # A failed attempt keeps nothing (MOR-7119): a transmit lease
+                # left behind, above all after the last attempt, would hold
+                # the radio's sound device open for nobody.
+                try:
+                    await self._teardown_streams()
+                except Exception:
+                    logger.warning(
+                        "%s: cleanup after a failed reconnect attempt failed",
+                        self._label,
+                        exc_info=True,
+                    )
                 self._set_state(
                     BridgeState.RECONNECTING, "retry_failed", self._reconnect_attempt
                 )
