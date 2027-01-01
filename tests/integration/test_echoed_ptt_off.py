@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tci_adapter_stub import observe
 from integration.test_tx_under_fault_matrix import (
     _http_json,
     _RigctldKeyClient,
@@ -28,7 +27,11 @@ from integration.test_tx_under_fault_matrix import (
     _WsKeyClient,
 )
 
-from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.core.tx_observation import (
     OBSERVED_PTT_PATH,
     ObservedPtt,
@@ -379,11 +382,14 @@ async def test_a_reading_from_before_the_release_is_not_sent_after_it(
         await programs.send("false")
         store = stack.web.command_state_store
         assert project_observed_ptt(store.snapshot()) is ObservedPtt.ON
-        observe(
-            store,
-            FieldPath.active("main", "freq_mode", "freq_hz"),
-            14_123_000,
-            at=time.monotonic(),
+        store.apply_current(
+            Observation(
+                path=FieldPath.active("main", "freq_mode", "freq_hz"),
+                value=14_123_000,
+                source=SourceMetadata(source="poll_response", provider="test"),
+                timestamp_monotonic=time.monotonic(),
+                max_age=60.0,
+            )
         )
 
         lines = await programs.server.notifier.refresh()
