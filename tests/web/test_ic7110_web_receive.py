@@ -3,7 +3,7 @@
 The real server and the real serial radio run on the simulator, which is
 synthetic: no IC-7110 has been on the bench. While one browser holds the
 audio and the panorama WebSocket open, the state document follows the dial
-and the S-meter of MAIN, the sound frames carry the simulated tone, and
+and the S-meter of MAIN (in dB over S9), the sound frames carry the simulated tone, and
 nothing that could key the radio is on the wire.
 """
 
@@ -21,7 +21,6 @@ import pytest
 
 from rigplane.backends.config import LanBackendConfig
 from rigplane.backends.factory import create_radio
-from rigplane.profiles import get_radio_profile
 from rigplane.scope.models import FollowView, Subscription
 from rigplane.testing.timing import await_until
 from rigplane.web.protocol import (
@@ -31,7 +30,7 @@ from rigplane.web.protocol import (
     decode_scope_frame_v2,
     encode_scope_subscription,
 )
-from rigplane_testkit.icom import MockIcomRadio
+from rigplane_testkit.icom.scope_control import ScopeControlSimulator
 from rigplane_testkit.usb_audio import SimulatedRadioUsbAudioBackend
 from tests.runtime.test_scope_session_review import web
 from tests.test_ic7110_usb_audio import (
@@ -143,7 +142,7 @@ async def test_one_browser_gets_state_meter_panorama_and_sound(
                     lambda state: (
                         state["main"]["freqHz"] == _FREQ_MAIN
                         and state["main"]["mode"] == "USB"
-                        and state["main"]["sMeter"] == 120
+                        and state["main"]["sMeter"] == 0
                     ),
                 )
 
@@ -155,7 +154,7 @@ async def test_one_browser_gets_state_meter_panorama_and_sound(
                     base,
                     lambda state: (
                         state["main"]["freqHz"] == _FREQ_LATER
-                        and state["main"]["sMeter"] == 40
+                        and state["main"]["sMeter"] == -36
                     ),
                 )
                 async with asyncio.timeout(_STUCK_S):
@@ -188,7 +187,7 @@ async def test_one_browser_gets_the_same_over_wifi() -> None:
     The waves are the simulator's recorded IC-7610 sweeps with this radio's
     address: they prove the one-part network framing, not this radio's picture.
     """
-    sim = MockIcomRadio(
+    sim = ScopeControlSimulator(
         radio_addr=0xBA,
         enable_audio=True,
         scope_stream=True,
@@ -237,7 +236,7 @@ async def test_one_browser_gets_the_same_over_wifi() -> None:
                     lambda state: (
                         state["main"]["freqHz"] == _FREQ_MAIN
                         and state["main"]["mode"] == "USB"
-                        and state["main"]["sMeter"] == 120
+                        and state["main"]["sMeter"] == 0
                     ),
                 )
                 sim._frequency = _FREQ_LATER  # noqa: SLF001 - the dial moves
@@ -251,8 +250,8 @@ async def test_one_browser_gets_the_same_over_wifi() -> None:
         await radio.disconnect()
         await sim.stop()
 
-    allowed = get_radio_profile("IC-7110").receive_only_bodies
-    assert allowed is not None
-    other = {bytes(frame[4:-1]) for frame in sim.civ_frames_received} - allowed
-    assert other <= {b"\x1c\x00\x00"}, [body.hex() for body in other]
+    bodies = {bytes(frame[4:-1]) for frame in sim.civ_frames_received}
+    # 1C 00 is PTT: only the release (value 00) may ever be written.
+    assert b"\x1c\x00\x01" not in bodies
+    assert not [body for body in bodies if body[:1] == b"\x17"]  # CW text
     assert sim.audio_tx_frames == []

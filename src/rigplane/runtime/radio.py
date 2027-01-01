@@ -3126,10 +3126,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         return parse_data_mode_response(resp)
 
     async def set_data_mode_with_filter(
-        self, on: int | bool, *, filter_width: int
+        self, on: int | bool, *, filter_width: int, receiver: int = 0
     ) -> None:
         """Apply DATA with an explicit filter using the declared value variant."""
-        await self.set_data_mode(on, filter_width=filter_width)
+        await self.set_data_mode(on, receiver=receiver, filter_width=filter_width)
 
     async def set_data_mode(
         self, on: int | bool, receiver: int = 0, *, filter_width: int | None = None

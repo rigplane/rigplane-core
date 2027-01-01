@@ -1577,12 +1577,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             if civ_epoch != self._civ_epoch:
                 return
             if self._profile.vfo_letter_unclaimed(control_transport_of(self)):
-                self._clear_relative_vfo_cache()
-                self._civ_runtime._notify_state_store_changed(
-                    self._state_store.reset_relative_vfo_retention(
-                        generation=self._state_store.provider_generation
+                # The relative pair is MAIN's: a choice on SUB leaves it alone.
+                if receiver == RECEIVER_MAIN:
+                    self._clear_relative_vfo_cache()
+                    self._civ_runtime._notify_state_store_changed(
+                        self._state_store.reset_relative_vfo_retention(
+                            generation=self._state_store.provider_generation
+                        )
                     )
-                )
             else:
                 rx_state = self._radio_state.receiver(_receiver_name(receiver))
                 rx_state.active_slot = norm_slot

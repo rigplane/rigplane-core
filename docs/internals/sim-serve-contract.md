@@ -184,8 +184,10 @@ unverified placeholder (`00`), never verified. The scope is synthetic
 (MOR-7005): while wave output is on, whole 11-part USB sweeps built live
 from the panel state stream at the assumed 2 sweeps/s, so
 `python -m rigplane_testkit.sim serve --radio ic7110` shows the picture
-once a client enables the panorama. `GET /state` keeps the serial shape;
-the profile's `gaps` list what is not modelled.
+once a client enables the panorama. The served radio takes the profile's
+declared writes — tune, mode, VFO select and swap, dualwatch, DATA, scope
+views, key and unkey — as the maker's guide describes them. `GET /state`
+keeps the serial shape; the profile's `gaps` list what is not modelled.
 
 ### Events (all take effect immediately)
 

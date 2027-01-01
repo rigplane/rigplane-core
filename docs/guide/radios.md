@@ -10,8 +10,6 @@ serial CAT radios can use the [Hamlib / external rigctld provider](hamlib-rigctl
 which emits structured discovery candidates and maps Hamlib control into
 RigPlane capabilities through an external `rigctld` process.
 
-Looking for the IC-7110? The [development-only USB check in Radio Probe](radio-probe.md#ic-7110) is separate from the supported radios below.
-
 ## Native Radios
 
 ### IC-7610
@@ -234,6 +232,21 @@ These radios are also supported by native backends.
 !!! tip "Setup Guide"
     **[IC-9700 USB Serial & LAN Setup](ic9700-usb-setup.md)** — Setup guide covering
     serial USB and LAN Ethernet configuration.
+
+### IC-7110 (experimental)
+
+- **CI-V Address:** `0xBA`
+- **Connectivity:** Wi-Fi + USB serial (CI-V)
+- **VFO scheme:** Dual watch (MAIN/SUB)
+- **Rig profile:** `rigs/ic7110.toml`
+- **Features:** frequency, mode, filter, S-meter, scope/waterfall, audio RX/TX,
+  PTT, CW keying
+- **Status:** Experimental. The profile follows Icom's CI-V reference guide and
+  has been checked on a simulator only, never on a real IC-7110. Choose it by
+  name (`--model IC-7110`): automatic discovery does not select it.
+
+The [USB check in Radio Probe](radio-probe.md#ic-7110) compares the radio's
+display with its CI-V replies.
 
 ## Using Presets
 

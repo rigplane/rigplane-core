@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Icom IC-7110 (experimental, never tested on a real radio): tuning, mode, filter, panorama, sound and transmit over USB and Wi-Fi, like on the other Icom radios. Choose it by name (`--model IC-7110`); automatic search does not select it. (MOR-7138)
+
 ### Changed
 
 - A page whose host says that the radio is at a station on another computer (`X-RigPlane-Remote-Station` on the capabilities answer) starts listening (LIVE) by itself, unless LIVE, RADIO or MUTE was chosen for that model at a remote station before, or somebody muted the station. Without that header a radio never listened to here still starts on RADIO, as before. The listening choice is now remembered separately for a radio on this computer and for one at a station. (MOR-7056)

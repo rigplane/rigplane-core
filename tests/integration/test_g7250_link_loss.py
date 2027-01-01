@@ -44,6 +44,10 @@ with its link cut, so the session-loss PTT behaviour is UNRECORDED and
 rows 1-3 cover both ``ptt_on_session_loss`` values the
 way the IC-7610 matrix does.
 
+Rows 1, 1b and 6 also run for the IC-7110 on the common Icom stacks
+(MOR-7138): no one here can key a real one, so the release after a lost
+link is proven on the simulator.
+
 FAKE RADIOS ONLY — the simulator and the serial fake; nothing here can
 key a real radio. Assertions pin the required behaviour; a row that
 fails on current code is a product defect, never a reason to weaken the
@@ -72,6 +76,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 pytestmark = pytest.mark.mock_integration
 
 from rigplane.backends.ic705.serial import XieguSerialRadio  # noqa: E402
+from rigplane.backends.ic9700.serial import Ic9700SerialRadio  # noqa: E402
 from rigplane.backends.icom7610.drivers.serial_civ_link import (  # noqa: E402
     SerialCivLink,
 )
@@ -112,6 +117,7 @@ from test_tx_under_fault_matrix import (  # noqa: E402
     _WATCHDOG_TIMEOUT_S,
     _http_json,
     _serve_radio,
+    _stand_up_stack,
     _tear_down_stack,
     _wait_ptt,
     _wait_ptt_observed,
@@ -121,6 +127,11 @@ from test_tx_under_fault_matrix import (  # noqa: E402
 )
 
 _LaneClient = _WsKeyClient | _RigctldKeyClient
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_IC7110_SIM_PROFILE = (
+    _REPO_ROOT / "rigplane_testkit" / "sim" / "profiles" / "ic7110.toml"
+)
 
 # A CI-V PTT-OFF frame tail (``1C 00 00`` + ``FD``), matched against the
 # whole CI-V-port datagram the way ``_PTT_ON_END`` is in the matrix.
@@ -249,21 +260,44 @@ async def _stand_up_g7250_lan_stack(
         raise
 
 
-async def _stand_up_g7250_serial_stack(
+async def _stand_up_ic7110_lan_stack(
     tmp_path: Path,
-) -> tuple[_Stack, CivSerialFake, list[bool]]:
-    """The production serial stack over a G7250 USB-serial fake.
+    *,
+    loss: str,
+    keepalive_hold_s: float = DEFAULT_KEEPALIVE_HOLD_S,
+) -> _Stack:
+    """The common Icom LAN stack of the matrix for the IC-7110 (MOR-7138)."""
+    return await _stand_up_stack(
+        tmp_path,
+        loss=loss,
+        tot_seconds=_LINK_FAULT_TOT_S,
+        unsolicited=False,
+        sim_options={"keepalive_hold_s": keepalive_hold_s},
+        # As in the G7250 stack: the data watchdog finds the cut first.
+        watchdog_timeout=30.0,
+        model="IC-7110",
+    )
 
-    Same servers as the LAN stack over ``XieguSerialRadio`` (the G7250
-    command set comes from its own profile) on ``CivSerialFake``. The
-    profile declares no ``[identity].expected_ids``, so the fake takes
-    its token explicitly: the recorded 19 00 answer ``b"\\xa0"``
-    (MOR-4436), the same token the G7250 operator-control fake uses.
-    ``opens`` records every device open attempt (``False`` = failed).
+
+_LAN_STACKS = pytest.mark.parametrize(
+    "stand_up",
+    [
+        pytest.param(_stand_up_g7250_lan_stack, id="G7250"),
+        pytest.param(_stand_up_ic7110_lan_stack, id="IC-7110"),
+    ],
+)
+
+
+async def _stand_up_serial_stack(
+    tmp_path: Path, model: str, radio_class: type[Any], fake: CivSerialFake
+) -> tuple[_Stack, CivSerialFake, list[bool]]:
+    """The production USB-serial stack of *model* over *fake*.
+
+    Same servers as the LAN stack. ``opens`` records every device open
+    attempt (``False`` = failed).
     """
     config_path = tmp_path / "managed-tx.json"
     ManagedTxTotConfigStore(config_path).set_timeout_seconds(_LINK_FAULT_TOT_S)
-    fake = CivSerialFake(model="G7250", model_id=b"\xa0")
     opens: list[bool] = []
     real_open = fake.open_serial_connection
 
@@ -279,13 +313,31 @@ async def _stand_up_g7250_serial_stack(
     # Synthetic node name; no real path is opened (as in the
     # link-returns-in-drain rows).
     link = SerialCivLink(device="civ-serial-fake", open_serial_connection=recorded)
-    radio = XieguSerialRadio(
+    radio = radio_class(
         device="civ-serial-fake",
-        model="G7250",
+        model=model,
         civ_link=link,
         _enumerate_serial_ports_fn=lambda: [],
     )
     return await _serve_radio(fake, radio, config_path), fake, opens
+
+
+async def _stand_up_g7250_serial_stack(
+    tmp_path: Path,
+) -> tuple[_Stack, CivSerialFake, list[bool]]:
+    """The G7250 profile declares no ``[identity].expected_ids``, so the fake
+    takes its token explicitly: the recorded 19 00 answer ``b"\\xa0"``
+    (MOR-4436), the same token the G7250 operator-control fake uses."""
+    fake = CivSerialFake(model="G7250", model_id=b"\xa0")
+    return await _stand_up_serial_stack(tmp_path, "G7250", XieguSerialRadio, fake)
+
+
+async def _stand_up_ic7110_serial_stack(
+    tmp_path: Path,
+) -> tuple[_Stack, CivSerialFake, list[bool]]:
+    """The IC-7110 over its simulator profile (MOR-7138)."""
+    fake = CivSerialFake.from_profile(_REPO_ROOT, _IC7110_SIM_PROFILE)
+    return await _stand_up_serial_stack(tmp_path, "IC-7110", Ic9700SerialRadio, fake)
 
 
 # ---------------------------------------------------------------------------
@@ -445,9 +497,10 @@ def _cut_everything() -> FaultPlan:
 
 
 @pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
+@_LAN_STACKS
 @pytest.mark.parametrize("lane", ["ws", "rigctld"])
 async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
-    lane: str, tmp_path: Path
+    lane: str, stand_up: Any, tmp_path: Path
 ) -> None:
     """Row 1: all datagrams dropped both ways while keyed (hold).
 
@@ -456,8 +509,9 @@ async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
     After the return the first PTT write is OFF, no PTT ON is written,
     the simulator ends in receive, and a new press afterwards works.
     """
-    cell_id = f"g7250-lan-hold-{lane}"
-    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
+    stack = await stand_up(tmp_path, loss="hold")
+    model = stack.radio.model
+    cell_id = f"{model}-lan-hold-{lane}"
     sim = stack.sim
     client = await _connect_lane(stack, lane)
     try:
@@ -512,9 +566,10 @@ async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
 
 
 @pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
+@_LAN_STACKS
 @pytest.mark.parametrize("lane", ["ws", "rigctld"])
 async def test_lan_long_cut_still_keyed_is_released_after_return(
-    lane: str, tmp_path: Path, record_property: Any
+    lane: str, stand_up: Any, tmp_path: Path, record_property: Any
 ) -> None:
     """Row 1b: the cut outlasts the session hold while keyed (hold).
 
@@ -524,10 +579,9 @@ async def test_lan_long_cut_still_keyed_is_released_after_return(
     OFF, no ON is ever written, the simulator ends in receive, the
     release debt is cleared, and a new press afterwards works.
     """
-    cell_id = f"g7250-lan-long-hold-{lane}"
-    stack = await _stand_up_g7250_lan_stack(
-        tmp_path, loss="hold", keepalive_hold_s=_ROW3_SESSION_HOLD_S
-    )
+    stack = await stand_up(tmp_path, loss="hold", keepalive_hold_s=_ROW3_SESSION_HOLD_S)
+    model = stack.radio.model
+    cell_id = f"{model}-lan-long-hold-{lane}"
     sim = stack.sim
     client = await _connect_lane(stack, lane)
     try:
@@ -577,13 +631,13 @@ async def test_lan_long_cut_still_keyed_is_released_after_return(
         assert not sim.ptt_on
         await _wait_released(stack.composition)
         line = (
-            f"G7250 long cut [{lane}]: link back -> first OFF written "
+            f"{model} long cut [{lane}]: link back -> first OFF written "
             f"{offs[0][0] - returned_at:.1f} s, "
             f"-> receive {received_at - returned_at:.1f} s, "
             f"logins {logins} -> {sim.login_count}"
         )
         print(line)
-        record_property("g7250_long_cut", line)
+        record_property("long_cut", line)
         warnings.warn(line, UserWarning)
         client = await _reconnect_lane(stack, lane, client)
         recheck = [on for _at, on in sim.ptt_set_writes[writes:]]
@@ -1127,9 +1181,16 @@ async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) ->
 
 
 @pytest.mark.realtime(reason="real serial fake, backend reconnect timing")
+@pytest.mark.parametrize(
+    "stand_up",
+    [
+        pytest.param(_stand_up_g7250_serial_stack, id="G7250"),
+        pytest.param(_stand_up_ic7110_serial_stack, id="IC-7110"),
+    ],
+)
 @pytest.mark.parametrize("lane", ["ws", "rigctld"])
 async def test_serial_vanish_while_keyed_releases_first_on_return(
-    lane: str, tmp_path: Path
+    lane: str, stand_up: Any, tmp_path: Path
 ) -> None:
     """Row 6: the USB serial device stops answering, disappears, returns.
 
@@ -1138,8 +1199,8 @@ async def test_serial_vanish_while_keyed_releases_first_on_return(
     receive and a new key is refused; after the return the first PTT
     write is OFF, nothing keys, and a new press works afterwards.
     """
-    cell_id = f"g7250-serial-{lane}"
-    stack, fake, opens = await _stand_up_g7250_serial_stack(tmp_path)
+    stack, fake, opens = await stand_up(tmp_path)
+    cell_id = f"{stack.radio.model}-serial-{lane}"
     client = await _connect_lane(stack, lane)
     try:
         await _wait_ptt_observed(stack.web, _GATE_TIMEOUT_S)

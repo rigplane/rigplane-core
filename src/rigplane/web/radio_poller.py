@@ -2793,7 +2793,9 @@ class RadioPoller:
                     self._refuse_unsupported_receiver(
                         receiver, operation="select_vfo_slot"
                     )
-                    if self._vfo_readback() == "selected_unselected":
+                    # The relative readback (25/26 00, 01) is MAIN's only, so
+                    # SUB's slot is selected without it (MOR-7138).
+                    if receiver == 0 and self._vfo_readback() == "selected_unselected":
                         await self._select_and_read_vfos(
                             slot,
                             receiver=receiver,
@@ -2807,6 +2809,10 @@ class RadioPoller:
                         set_vfo_slot = getattr(radio, "set_vfo_slot", None)
                         if set_vfo_slot is not None:
                             await set_vfo_slot(slot, receiver=receiver)
+                            if receiver == 1:
+                                # Nothing polls SUB's dial: read its new VFO.
+                                await radio.get_freq(receiver=1)
+                                await radio.get_mode(receiver=1)
                         else:
                             legacy_set_vfo = getattr(radio, "set_vfo", None)
                             if legacy_set_vfo is None:
@@ -4125,7 +4131,7 @@ class RadioPoller:
         the just-read snapshot with no ``await`` in between, so it always
         stamps the store's current provider generation.
         """
-        # The native-read profile (IC-7610's own 1C 03 answer, MOR-2540)
+        # A native-read profile (the radio's own 1C 03 answer, MOR-2540)
         # publishes through the CI-V observation path instead, and this
         # method must not become a second writer for it: only a profile
         # that declares the native ``get_tx_target`` source keeps the
@@ -4136,10 +4142,7 @@ class RadioPoller:
         # publishes ``_compute_tx_target()``'s sticky ``unsupported`` —
         # never nothing — so the projection can tell "no source" apart
         # from "not yet read" (MOR-4433).
-        if (
-            self._vfo_readback() != "selected_unselected"
-            and self._profile.supports_command("get_tx_target")
-        ):
+        if self._profile.supports_command("get_tx_target"):
             return
 
         target = self._compute_tx_target()
