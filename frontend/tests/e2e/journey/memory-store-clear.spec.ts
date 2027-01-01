@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { availableParallelism, loadavg } from 'node:os';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { journeyPort, startJourneyServer, type JourneyServerHandle } from './server-process';
 
@@ -58,13 +60,33 @@ function lap(label: string): void {
   trail.push(`${label}@${Date.now() - trailStart}ms`);
 }
 
+let stallProbe: ReturnType<typeof setTimeout> | undefined;
+
+/** What the host is busy with: load and the five busiest programs (names only). */
+function hostSnapshot(): string {
+  const busiest = execFileSync('ps', ['-A', '-o', 'pcpu=,rss=,comm='], { encoding: 'utf8' })
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/))
+    .filter((fields) => fields.length >= 3)
+    .sort((a, b) => Number(b[0]) - Number(a[0]))
+    .slice(0, 5)
+    .map(([cpu, rss, ...name]) => `${name.join(' ').split('/').pop()} ${cpu}% ${Math.round(Number(rss) / 1024)}MB`);
+  return `load ${loadavg().map((n) => n.toFixed(1)).join('/')} on ${availableParallelism()} cpus; ${busiest.join(' | ')}`;
+}
+
 // No fixtures here, so the clock starts before the page exists.
 test.beforeEach(() => {
   trail = [];
   trailStart = Date.now();
+  stallProbe = setTimeout(() => lap(`still no page [${hostSnapshot()}]`), 8_000);
+});
+
+test.beforeEach(({ context: _context }) => {
+  lap('context ready');
 });
 
 test.beforeEach(({ page }) => {
+  clearTimeout(stallProbe);
   lap('page ready');
   page.on('requestfinished', (request) => {
     const took = Math.round(request.timing().responseEnd);
