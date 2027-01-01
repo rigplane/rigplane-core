@@ -33,6 +33,7 @@ from rigplane.audio.backend import (
     PortAudioBackend,
     RxStreamHealth,
 )
+from rigplane.audio.media_clock import CaptureStream
 from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError, UsbAudioDriver
 from rigplane.audio_bridge import AudioBridge
 from rigplane.testing.timing import await_until
@@ -766,9 +767,11 @@ class TestYaesuExclusiveDuplexTx:
             assert len(backend.rx_streams) == 1
             assert backend.duplex_streams == [] and backend.tx_streams == []
             # RX frames reach the bus BEFORE the TX arm.
-            backend.rx_streams[0].inject_frame(b"\x01\x02")
+            backend.rx_streams[0].inject_frame(b"\x01\x02" * 960)
             pkt = await sub.get(timeout=1.0)
-            assert pkt is not None and pkt.data == b"\x01\x02"
+            assert pkt is not None and pkt.data == b"\x01\x02" * 960
+            assert pkt.span is not None
+            generations = [pkt.span.generation]
 
             lease = await session.acquire_tx("web-tx")
             try:
@@ -779,9 +782,11 @@ class TestYaesuExclusiveDuplexTx:
                 assert backend.duplex_streams[0].running
                 # RX frames keep flowing DURING the TX arm — the bus
                 # callback survived the RX → duplex handoff.
-                backend.duplex_streams[0].inject_frame(b"\x03\x04")
+                backend.duplex_streams[0].inject_frame(b"\x03\x04" * 960)
                 pkt = await sub.get(timeout=1.0)
-                assert pkt is not None and pkt.data == b"\x03\x04"
+                assert pkt is not None and pkt.data == b"\x03\x04" * 960
+                assert pkt.span is not None
+                generations.append(pkt.span.generation)
                 # TX frames ride the duplex stream's TX queue.
                 await lease.push(b"\x05\x06")
                 assert backend.duplex_streams[0].written_frames == [b"\x05\x06"]
@@ -793,9 +798,13 @@ class TestYaesuExclusiveDuplexTx:
             assert not backend.duplex_streams[0].running
             running_rx = [s for s in backend.rx_streams if s.running]
             assert len(running_rx) == 1
-            running_rx[0].inject_frame(b"\x07\x08")
+            running_rx[0].inject_frame(b"\x07\x08" * 960)
             pkt = await sub.get(timeout=1.0)
-            assert pkt is not None and pkt.data == b"\x07\x08"
+            assert pkt is not None and pkt.data == b"\x07\x08" * 960
+            # MOR-6858: the device was closed twice for an unknown time.
+            assert pkt.span is not None
+            generations.append(pkt.span.generation)
+            assert generations == sorted(set(generations))
         finally:
             await sub.release()
 
@@ -928,6 +937,25 @@ class TestUsbDriverExclusiveHandoff:
         # TX frames ride the duplex stream's TX queue.
         await driver._push_tx_pcm(b"\x05\x06")
         assert backend.duplex_streams[0].written_frames == [b"\x05\x06"]
+
+    @pytest.mark.asyncio()
+    async def test_each_frame_comes_with_the_capture_that_delivered_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MOR-6858: the duplex stream takes the TX caller's frame length."""
+        driver, backend = _exclusive_driver(monkeypatch)
+        captures: list[CaptureStream | None] = []
+        await driver.start_rx(lambda _frame: captures.append(driver.rx_capture))
+        backend.rx_streams[0].inject_frame(b"\x01\x02")
+        await driver.start_tx(frame_ms=40)
+        backend.duplex_streams[0].inject_frame(b"\x03\x04")
+        await driver.stop_tx()
+        backend.rx_streams[-1].inject_frame(b"\x05\x06")
+        await driver.stop_rx()
+
+        assert [c.frame_ms for c in captures if c] == [20, 40, 20]
+        generations = [c.generation for c in captures if c]
+        assert generations == sorted(set(generations))
 
     @pytest.mark.asyncio()
     async def test_start_rx_joins_the_running_duplex_stream(

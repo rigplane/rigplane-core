@@ -15,6 +15,7 @@ from typing import Callable
 
 from rigplane.core.transport import IcomTransport
 from rigplane.core.types import AudioCodec, PacketType
+from .media_clock import MediaClock, MediaSpan
 from .usb_driver import AudioAlreadyStartedError, AudioNotStartedError
 
 __all__ = [
@@ -67,6 +68,8 @@ class AudioPacket:
               PCM16, uLaw, or Opus).  Bytes after Icom LAN header.
         received_at: Monotonic LAN arrival time when tracked by playout.
         concealed: Packet synthesized for a missed deadline.
+        span: Position on the source's timeline; ``None`` when the source has
+            no known format to count samples in, or no playout to see losses.
     """
 
     ident: int
@@ -74,6 +77,7 @@ class AudioPacket:
     data: bytes
     received_at: float | None = field(default=None, compare=False, repr=False)
     concealed: bool = False
+    span: MediaSpan | None = field(default=None, compare=False, repr=False)
 
 
 class AudioState(StrEnum):
@@ -357,6 +361,7 @@ _RX_HEADROOM = 0.040
 _RX_LATE_GRACE = 0.040
 # The radio sends 20 ms blocks: a later fragment is early by its place in one.
 _RX_BLOCK = 0.020
+_RX_MAX_FRAGMENTS = 4
 _RX_CALM_WINDOW = 30.0
 _RX_DECAY_RATE = 0.020
 _RX_MAX_DATAGRAMS = 192
@@ -436,6 +441,14 @@ class _RxPlayoutBuffer:
         self.clock = clock
         self._frame_bytes = _PCM_FRAME_BYTES.get(codec, 0)
         self._bytes_per_second = self._frame_bytes * sample_rate
+        self._sample_rate = sample_rate
+        self._positions = MediaClock()
+        # ``_media_at`` up to which positions are assigned. It lags behind while
+        # slots pass without audio, also those dropped to shorten the delay, and
+        # runs ahead while inserted silence is given back.
+        self._covered = 0.0
+        # The part of ``_lag`` that is delay moved to the clock, not silence.
+        self._moved = 0.0
         self._sample_width = _PCM_SAMPLE_WIDTH.get(codec)
         self._silence_byte = (
             b"\xff"
@@ -448,6 +461,14 @@ class _RxPlayoutBuffer:
         self._block_durations: list[float] = []
         self._fragment_pattern: tuple[float, ...] = ()
         self._fragment_phase = 0
+        # Durations of the last consecutive datagrams of a stream that does not
+        # flag the first fragment of a block (G7250, Opus).
+        self._run: deque[float] = deque(maxlen=2 * _RX_MAX_FRAGMENTS)
+        self._run_next = 0
+        # Opus packets of this stream have had different durations.
+        self._opus_varied = False
+        # A lost datagram's duration was only a guess.
+        self._gap_unknown = False
         self._buffer: dict[int, _RxDatagram] = {}
         self._payload_bytes = 0
         self._next_seq: int | None = None
@@ -571,8 +592,7 @@ class _RxPlayoutBuffer:
         if ms <= 0:
             return
         self.delay -= ms / 1000
-        self._media_at += ms / 1000
-        self._lag += ms / 1000
+        self._move_to_clock(ms / 1000)
         self._peaks = deque((at, peak - ms) for at, peak in self._peaks)
 
     def _track_cadence(self, now: float, arrival: float) -> None:
@@ -637,8 +657,7 @@ class _RxPlayoutBuffer:
             self.delay - _RX_MIN_DELAY, max(0.0, self._source_time() - self._media_at)
         )
         self.delay -= reclassified
-        self._media_at += reclassified
-        self._lag += reclassified
+        self._move_to_clock(reclassified)
         self._peaks.clear()
         self._last_excursion = float("-inf")
         self._decay_at = now
@@ -669,6 +688,26 @@ class _RxPlayoutBuffer:
         ):
             self._block_durations.append(duration)
 
+    def _learn_repetition(self, seq: int, duration: float) -> None:
+        """Without a flag: take whole blocks whose sizes came twice in a row."""
+        if not self._frame_bytes and self._run and duration != self._run[-1]:
+            self._opus_varied = True
+        if self._opus_varied:  # nobody can tell how long a lost packet was
+            self._fragment_pattern = ()
+            return
+        if seq != self._run_next:
+            self._run.clear()
+        self._run.append(duration)
+        run = list(self._run)
+        # Opus packets are not fragments: only a constant length is a layout.
+        for count in range(1, (len(run) // 2 if self._frame_bytes else 1) + 1):
+            blocks = sum(run[-count:]) / _RX_BLOCK
+            whole = abs(blocks - round(blocks)) < 1e-6 or not self._frame_bytes
+            if whole and run[-count:] == run[-2 * count : -count]:
+                self._fragment_pattern = tuple(run[-count:])
+                self._fragment_phase = seq + 1
+                return
+
     def push(self, packet: AudioPacket, now: float) -> None:
         size = len(packet.data)
         plc = b""
@@ -683,7 +722,7 @@ class _RxPlayoutBuffer:
 
         if self._next_seq is None:
             self._next_seq = packet.send_seq
-            self._media_at = now
+            self._media_at = self._covered = now
         delta = ((packet.send_seq - self._next_seq + 0x8000) & 0xFFFF) - 0x8000
         seq = self._next_seq + delta
         # Whether the datagram shows the radio further than ever before.
@@ -716,6 +755,11 @@ class _RxPlayoutBuffer:
                 # cursor (``pop``) until ingress reaches it.
                 self._behind = True
             missed_at = self._missed.pop(seq, None)
+            if missed_at is not None and not self._frame_bytes:
+                # Its slot was given the length of its neighbours.
+                if duration != self._guess_duration(seq):
+                    self._gap_unknown = self._opus_varied = True
+                    self._fragment_pattern = ()
             if (
                 missed_at is not None
                 and now - missed_at <= 2 * _RX_MAX_DELAY
@@ -737,9 +781,8 @@ class _RxPlayoutBuffer:
             self._buffer.clear()
             self._payload_bytes = 0
             self._next_seq = seq
-            self._media_at = now
+            self._restart_media(now)
             self._silence_elapsed = 0.0
-            self._lag = 0.0
             self._cadence_samples.clear()
             self._cadence_low = None
             self._waiting = None
@@ -798,8 +841,7 @@ class _RxPlayoutBuffer:
                 # Restart at the newest arrival like a new stream: buffer it for
                 # the delay the link needed before the gap. The burst's peaks
                 # were measured on the clock this restart replaces (MOR-6520).
-                self._media_at = arrival
-                self._lag = 0.0
+                self._restart_media(arrival)
                 self._cadence_samples.clear()
                 self._cadence_low = None
                 self._missed.clear()
@@ -903,8 +945,17 @@ class _RxPlayoutBuffer:
             self._last_duration = duration
             self._last_ident = datagram.packet.ident
             self._opus_plc = datagram.opus_plc
+            if self._fragment_pattern and self._guess_duration(seq) != duration:
+                # The layout changed. If datagrams before this one were lost,
+                # the length they were given was the old layout's.
+                self._gap_unknown |= seq != self._run_next
+                if self._block_start is None:
+                    self._fragment_pattern = ()
             if self._frame_bytes:
                 self._learn_fragments(seq, datagram.packet.ident, duration)
+            if self._block_start is None:
+                self._learn_repetition(seq, duration)
+            self._run_next = seq + 1
             self._silence_elapsed = 0.0
             if not expired:
                 self._resuming = False
@@ -915,12 +966,13 @@ class _RxPlayoutBuffer:
                 self.late_playout_count += 1
             if shrunk or past_cap:
                 return None
-            return datagram.packet
+            return self._stamp(datagram.packet, duration)
 
         self.gap_count += 1
         if datagram is not None:
             self.stale_count += 1
         else:
+            self._gap_unknown |= not self._fragment_pattern
             self._missed[seq] = missed_at
             if len(self._missed) > _RX_MAX_DATAGRAMS:
                 self._missed.pop(next(iter(self._missed)))
@@ -940,7 +992,56 @@ class _RxPlayoutBuffer:
             payload = self._silence_byte * (samples * self._frame_bytes)
         if not payload:
             return None
-        return AudioPacket(self._last_ident, seq & 0xFFFF, payload, concealed=True)
+        return self._stamp(
+            AudioPacket(self._last_ident, seq & 0xFFFF, payload, concealed=True),
+            duration,
+        )
+
+    def _stamp(self, packet: AudioPacket, duration: float) -> AudioPacket:
+        """Position the packet emitted for the slot that ``_media_at`` just passed."""
+        starts_at = self._media_at - duration
+        if not self._frame_bytes:
+            duration = _opus_timing(packet.data)[0]  # a PLC packet may differ
+        samples = round(duration * self._sample_rate)
+        if self._gap_unknown and not packet.concealed:
+            self._gap_unknown = False
+            self._covered = starts_at
+            self._positions.restart()
+        passed = round((starts_at - self._covered) * self._sample_rate)
+        if passed > 0:
+            self._positions.skip(passed)
+        elif packet.concealed:
+            # Silence comes in whole units, so the unit before this one can
+            # reach into its slot. Received audio is never shortened.
+            samples = max(0, samples + passed)
+        self._covered = max(self._covered, starts_at) + samples / self._sample_rate
+        return replace(packet, span=self._positions.take(samples))
+
+    def _move_to_clock(self, delay: float) -> None:
+        """Count part of the delay as lag; no media passes, no deadline moves."""
+        self._media_at += delay
+        self._lag += delay
+        self._covered += delay
+        self._moved += delay
+
+    def _repay(self, lag: float) -> None:
+        """Take lag back from the clock.
+
+        Lag from inserted silence already has positions, so the media dropped or
+        lost next is not a gap. Lag moved from the delay never had any.
+        """
+        moved = max(0.0, lag - max(0.0, self._lag - self._moved))
+        self._media_at -= lag
+        self._lag -= lag
+        self._covered -= moved
+        self._moved -= moved
+
+    def _restart_media(self, at: float) -> None:
+        """Re-anchor after a pause of unknown length."""
+        self._media_at = self._covered = at
+        self._lag = self._moved = 0.0
+        self._gap_unknown = False
+        self._positions.restart()
 
     def _shrink(self, now: float, datagram: _RxDatagram, next_seq: int) -> bool:
         """Spend calm-time budget on whole media units while the successor is ready."""
@@ -962,8 +1063,7 @@ class _RxPlayoutBuffer:
         if successor is None or budget + _CLOCK_EPSILON < min(duration, reduction):
             return False
         if reduction < duration:
-            self._media_at -= repayable_lag
-            self._lag -= repayable_lag
+            self._repay(repayable_lag)
             self.delay = needed
             return False
         if self._frame_bytes:
@@ -975,8 +1075,7 @@ class _RxPlayoutBuffer:
                 return False
         self._crossfade_successor(datagram.packet.data, next_seq)
         repaid = min(duration, repayable_lag)
-        self._media_at -= repaid
-        self._lag -= repaid
+        self._repay(repaid)
         self.delay -= duration - repaid
         self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
         return True
