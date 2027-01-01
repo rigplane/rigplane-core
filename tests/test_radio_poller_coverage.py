@@ -6229,7 +6229,10 @@ async def test_without_a_receive_answer_the_shutdown_writes_no_panorama_setting(
     with caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"):
         stop = asyncio.create_task(stop_web_server(server))  # type: ignore[arg-type]
         await virtual_clock.elapse(_SHUTDOWN_SCOPE_RESTORE_TIMEOUT_S)
-        await asyncio.wait_for(stop, 1)
+        ended = stop.done()
+        stop.cancel()
+        await asyncio.gather(stop, return_exceptions=True)
+        assert ended, "the stop took longer than its limit"
 
     radio.read_transmit_state.assert_awaited_once()
     radio.restore_scope_session_state.assert_not_awaited()
@@ -6238,16 +6241,22 @@ async def test_without_a_receive_answer_the_shutdown_writes_no_panorama_setting(
     assert "pending" in caplog.text
 
 
+@pytest.mark.parametrize("expires", ["before", "during"])
 @pytest.mark.asyncio
-async def test_a_transmit_reading_that_expires_during_the_stop_is_still_asked_about() -> (
-    None
-):
+async def test_a_transmit_reading_that_expired_is_still_asked_about(
+    expires: str,
+) -> None:
     async def silent(_answered) -> TxStateReading:
         return TxStateReading(value=None, failure="timeout")
 
     server, radio = await _stale_tx_scope_poller(silent)
-    # Runs between the start of the stop and the restore.
-    server._diagnostics.stop = AsyncMock(side_effect=radio.expire)
+    if expires == "before":
+        # The session was told of the transmission; its reading ran out since.
+        await server._radio_scope_session.set_tx(True)
+        radio.expire()
+    else:
+        # Runs between the start of the stop and the restore.
+        server._diagnostics.stop = AsyncMock(side_effect=radio.expire)
 
     await stop_web_server(server)  # type: ignore[arg-type]
 

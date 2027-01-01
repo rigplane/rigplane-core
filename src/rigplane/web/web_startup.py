@@ -1197,8 +1197,8 @@ async def _start_web_server(
 
 def _scope_tx_known(server: WebServer) -> bool:
     """Whether the panorama session still counts the radio as transmitting."""
-    probe = getattr(server._radio_scope_session, "tx_probe", None)
-    return probe is not None and bool(probe())
+    session = server._radio_scope_session
+    return session is not None and session.transmitting
 
 
 async def _restore_scope_after_release(

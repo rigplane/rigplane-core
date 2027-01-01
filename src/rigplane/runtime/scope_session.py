@@ -176,6 +176,15 @@ class ScopeSession:
         return self.observed is not None and self.observed.output_on
 
     @property
+    def transmitting(self) -> bool:
+        """Whether this session counts the radio as transmitting.
+
+        ``_tx`` keeps the last notice of a transmission; the reading behind
+        ``tx_probe`` can expire meanwhile.
+        """
+        return self._tx or (self.tx_probe is not None and self.tx_probe())
+
+    @property
     def restoring(self) -> bool:
         return self._restore_pending
 
