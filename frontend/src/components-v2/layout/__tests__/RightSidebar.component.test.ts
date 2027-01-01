@@ -72,11 +72,14 @@ afterEach(() => {
   localStorage.clear();
 });
 
-describe('the memory panel of a receive-only radio (MOR-7061)', () => {
+describe('the memory and DSP panels of a receive-only radio (MOR-7061)', () => {
   it.each([[null, true], [{}, true], [{ receiveOnly: true }, false]] as const)(
     'capabilities %j: panel drawn %s', (loaded, drawn) => {
       caps.current = loaded;
-      expect(panelIds(render()).includes('memory')).toBe(drawn);
+      const ids = panelIds(render());
+      expect(ids.includes('memory')).toBe(drawn);
+      expect(ids.includes('dsp')).toBe(drawn);
+      expect(ids).toContain('rx-audio');
     },
   );
 });

@@ -2962,6 +2962,14 @@ describe('MobileRadioLayout receive-only radio (MOR-7061)', () => {
     });
   });
 
+  it('offers no SETUP key: every row of that sheet writes to the radio', () => {
+    withReceiveOnly(() => {
+      const t = mountMobile();
+      expect(t.querySelector('.m-settings-btn')).toBeNull();
+      expect(t.querySelector('.m-vfo-freq')).not.toBeNull();
+    });
+  });
+
   it('keeps the SCOPE chip browser keys while the radio-held controls go', () => {
     vi.mocked(hasSpectrum).mockReturnValue(true);
     withReceiveOnly(() => {

@@ -320,7 +320,7 @@
 
   // MOR-7061: the sheets can be open while the page moves to a receive-only radio.
   $effect(() => {
-    if (!tunable) modeModalOpen = filterModalOpen = false;
+    if (!tunable) setupOpen = modeModalOpen = filterModalOpen = false;
   });
 
   // Reset to ESSENTIALS if the active chip disappears from the list
@@ -1047,10 +1047,13 @@
       <div class="m-vfo-freq" bind:this={vfoFreqElement}>
         <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
       </div>
-      <button class="m-settings-btn" onclick={(event) => void requestOpen('setup-entry', 'root', event.currentTarget)} aria-label={t('core.mobile.setupButton')}>
-        <Settings size={16} />
-        <span>{t('core.mobile.sheet.setup')}</span>
-      </button>
+      <!-- MOR-7061: the sheet holds radio settings only, all refused by a receive-only radio. -->
+      {#if tunable}
+        <button class="m-settings-btn" onclick={(event) => void requestOpen('setup-entry', 'root', event.currentTarget)} aria-label={t('core.mobile.setupButton')}>
+          <Settings size={16} />
+          <span>{t('core.mobile.sheet.setup')}</span>
+        </button>
+      {/if}
     </div>
   </header>
 

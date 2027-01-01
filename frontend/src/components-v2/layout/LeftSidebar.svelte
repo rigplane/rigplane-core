@@ -70,7 +70,9 @@
   class="left-sidebar" class:shared-drag-owner={dragOwner !== undefined}
   class:cross-drop-target={drag.isDropTarget}
 >
-  {#if drag.order.includes('rf-front-end') && !declared.has('rfFrontEnd')}
+  <!-- MOR-7061: every control of the RF, AGC, RIT/XIT and DSP panels writes, which a
+       receive-only radio refuses, so their empty frames are not drawn. -->
+  {#if drag.order.includes('rf-front-end') && !declared.has('rfFrontEnd') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="RF FRONT END" panelId="rf-front-end" dataPanel="rf-frontend"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('rf-front-end')}>
@@ -95,7 +97,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('agc') && !declared.has('dsp')}
+  {#if drag.order.includes('agc') && !declared.has('dsp') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="AGC" panelId="agc"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('agc')}>
@@ -103,7 +105,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('rit-xit') && !declared.has('ritXitScan')}
+  {#if drag.order.includes('rit-xit') && !declared.has('ritXitScan') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="RIT / XIT" panelId="rit-xit"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('rit-xit')}>
@@ -153,7 +155,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('dsp') && !declared.has('dsp')}
+  {#if drag.order.includes('dsp') && !declared.has('dsp') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="DSP" panelId="dsp" draggable onDragStart={drag.handleDragStart} style={drag.dragStyle('dsp')}>
       <DspPanel />
     </CollapsiblePanel>

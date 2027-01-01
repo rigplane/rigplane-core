@@ -2543,7 +2543,7 @@
         {#if sdrSource}<SdrTxFrozenIndicator active={sdrTxFrozen} />{/if}
       </div>
       {/key}
-      {#if !audioFft}<DxOverlay spots={dxSpots} startFreq={viewportStartFreq} endFreq={viewportEndFreq} onTune={handleTune} />{/if}
+      {#if !audioFft}<DxOverlay spots={dxSpots} startFreq={viewportStartFreq} endFreq={viewportEndFreq} onTune={radioWritable ? handleTune : undefined} />{/if}
       <!-- Tuning + passband indicator overlays the waterfall -->
       {#if tuneVisible && spanHz > 0}
         {#if pbWidthPct > 0}

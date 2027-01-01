@@ -62,7 +62,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if showRx && drag.order.includes('dsp') && !declared.has('dsp')}
+  {#if showRx && drag.order.includes('dsp') && !declared.has('dsp') && getCapabilities()?.receiveOnly !== true}
     <CollapsiblePanel title="DSP" panelId="dsp" draggable onDragStart={drag.handleDragStart} style={drag.dragStyle('dsp')}>
       <DspPanel />
     </CollapsiblePanel>

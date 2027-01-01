@@ -408,6 +408,11 @@
     runtime.caps?.receiveOnly !== true
       && (directFrequencyEntrySupported || receiverFrequencyEntrySupported),
   );
+  // MOR-7061: without a tune handler every frequency readout is a reading — no digit
+  // select, arrow or wheel step that Core would refuse.
+  let tuneFromReadout = $derived(
+    runtime.caps?.receiveOnly === true ? undefined : tuneFrequency,
+  );
 
   type FrequencyEntryCapture = Readonly<{
     target: VfoSelection;
@@ -2271,7 +2276,7 @@
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
       handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
     {pendingFrequencyHz}
-    onTuneFrequency={tuneFrequency}
+    onTuneFrequency={tuneFromReadout}
     vfoOperations={receiverVfoOperations}
     frequencyRenderer={externalPresentation?.record.appearances.frequency}
     signalRenderer={externalPresentation?.record.appearances.meter.signal}
@@ -2449,7 +2454,7 @@
               showRadioWideFacts={false}
               {groupLabel}
               onSelectVfo={selectVfo}
-              onTuneFrequency={tuneFrequency}
+              onTuneFrequency={tuneFromReadout}
               onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
               disabled={!operational}
               indicatorReceiver={receiverId}
@@ -2508,7 +2513,7 @@
         {operationControls}
         onSelectVfo={selectVfo}
         abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
-        onTuneFrequency={tuneFrequency}
+        onTuneFrequency={tuneFromReadout}
         onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
         {hasDualReceiver}
         {receiverInstruments}
