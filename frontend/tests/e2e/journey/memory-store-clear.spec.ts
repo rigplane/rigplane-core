@@ -47,9 +47,10 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  *   even with stored channels listed.
  */
 
-// MOR-6803: on CI runners the IC-705 rows take 20-37 s of the 60 s limit (2-3 s
-// on a Mac); the cause is not known. A slow test prints where its time went.
-const SLOW_TEST_MS = 15_000;
+// MOR-6803: on CI runners the IC-705 rows take 16-37 s of the 60 s limit (2-3 s
+// on a Mac); the cause is not known. A slow test prints where its time went,
+// including the page's setup before the first step and its close after the last.
+const SLOW_TEST_MS = 10_000;
 let trail: string[] = [];
 let trailStart = 0;
 
@@ -57,9 +58,14 @@ function lap(label: string): void {
   trail.push(`${label}@${Date.now() - trailStart}ms`);
 }
 
-test.beforeEach(({ page }) => {
+// No fixtures here, so the clock starts before the page exists.
+test.beforeEach(() => {
   trail = [];
   trailStart = Date.now();
+});
+
+test.beforeEach(({ page }) => {
+  lap('page ready');
   page.on('requestfinished', (request) => {
     const took = Math.round(request.timing().responseEnd);
     if (took > 1_000) lap(`slow ${new URL(request.url()).pathname} (${took}ms)`);
@@ -71,8 +77,10 @@ test.beforeEach(({ page }) => {
   });
 });
 
-test.afterEach(() => {
-  lap('end');
+test.afterEach(async ({ context }) => {
+  lap('steps done');
+  await context.close();
+  lap('page closed');
   if (Date.now() - trailStart > SLOW_TEST_MS) {
     console.log(`[memory-journey] slow test: ${trail.join(', ')}`);
   }
