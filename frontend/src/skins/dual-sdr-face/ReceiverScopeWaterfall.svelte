@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import { untrack } from 'svelte';
   import { CanvasSurface } from '$lib/canvas/canvas-surface.svelte';
@@ -95,7 +96,7 @@
 <div bind:this={surfaceElement} class="scope" data-scope-state="unknown">
   {#if waiting}
     <span class="scope-waiting-dot" role="status" aria-label={t('core.statusbar.indicator.scope', { state: 'waiting' })}
-      title={t('core.statusbar.indicator.scope', { state: 'waiting' })}></span>
+      title={controlTooltip('scopeWaiting')}></span>
   {/if}
   <canvas bind:this={canvas} use:scopeSubscriptionSurface={{ stream: scopeSource.subscriptionStream ?? null,
     receiver, view: { follow: 'vfo', spanHz: 100000 }, facts: surface.facts }}

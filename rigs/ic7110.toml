@@ -1,0 +1,1630 @@
+# Rig Configuration — IC-7110 (MOR-7138): full control, EXPERIMENTAL.
+#
+# No IC-7110 has ever been on the bench: every fact below comes from the
+# maker's paper, not from a measurement — the IC-7110 CI-V Reference Guide
+# A7897-9EX (cited "G", with its printed page numbers), the Basic Manual
+# ("B") and the Advanced Manual ("A"). It is driven by the same shared code
+# as the other Icoms; this file holds data only.
+#
+# Only an explicit model name selects this profile (`rigplane --model IC-7110`,
+# `rigplane probe IC-7110`); nothing selects it by CI-V address or discovery.
+
+[radio]
+id = "icom_ic7110"
+model = "IC-7110"
+# The default address (G p.4); the radio's CI-V address setting can change it.
+civ_addr = 0xBA
+# The USB serial port needs no baud setting of its own (G p.4, "Preparing":
+# only the [REMOTE] jack does); house convention for scope data.
+default_baud = 115200
+receiver_count = 2  # dual watch: MAIN and SUB receivers (G pp.5, 7, 07 D0/D1/D2, 16 59)
+experimental = true  # never tested on a real radio: full control from the maker's paper only
+has_lan = true  # Wi-Fi network control like the IC-705 (Basic Manual section 14)
+has_wifi = true
+
+[protocol]
+type = "civ"
+address = 0xBA
+
+[identity]
+# The guide lists the 19 00 request but gives no expected reply bytes
+# (G p.7), so the status stays UNVERIFIED until hardware answers.
+expected_ids = []
+
+[spectrum]
+seq_max = 11
+amp_max = 160
+data_len_max = 475
+
+# USB AF/IF Output (G p.10, 01 11-01 15: output select AF/IF, AF level, SQL,
+# beep/speech, IF level) and Wi-Fi AF/IF Output (G p.10, 01 22-01 23) document
+# the audio paths; transmit codec follows the other Wi-Fi/USB Icoms.
+[audio]
+# One channel to every listener: how many channels the radio's USB sound
+# device has, and what each carries with Dualwatch on, is unknown until a
+# radio is connected. The shared path mixes a two-channel device down.
+codec_preference = ["PCM_1CH_16BIT"]
+tx_codec = "PCM_1CH_16BIT"
+browser_rx_transport = "auto"
+browser_rx_transcode_to_opus = true
+
+[scope]
+span_presets_hz = [2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000]
+# G p.33, 27 15: the numbers are ±half-widths (center ± value), same family
+# convention as the IC-705/IC-9700.
+span_preset_semantics = "half_width"
+# G p.34, 27 1E: 17 fixed-edge ranges, FOUR edges each (01-04: 02 06-02 73);
+# entry of digits below 1 kHz is ignored. The shared scope builder validates
+# edge numbers 1-4, so all four are declared.
+fixed_edge_step_hz = 1000
+fixed_edge_ranges = [
+    { range_index = 1, start_hz = 30000, end_hz = 1600000 },
+    { range_index = 2, start_hz = 1600000, end_hz = 2000000 },
+    { range_index = 3, start_hz = 2000000, end_hz = 6000000 },
+    { range_index = 4, start_hz = 6000000, end_hz = 8000000 },
+    { range_index = 5, start_hz = 8000000, end_hz = 11000000 },
+    { range_index = 6, start_hz = 11000000, end_hz = 15000000 },
+    { range_index = 7, start_hz = 15000000, end_hz = 20000000 },
+    { range_index = 8, start_hz = 20000000, end_hz = 22000000 },
+    { range_index = 9, start_hz = 22000000, end_hz = 26000000 },
+    { range_index = 10, start_hz = 26000000, end_hz = 30000000 },
+    { range_index = 11, start_hz = 30000000, end_hz = 45000000 },
+    { range_index = 12, start_hz = 45000000, end_hz = 60000000 },
+    { range_index = 13, start_hz = 60000000, end_hz = 74800000 },
+    { range_index = 14, start_hz = 74800000, end_hz = 108000000 },
+    { range_index = 15, start_hz = 108000000, end_hz = 137000000 },
+    { range_index = 16, start_hz = 137000000, end_hz = 200000000 },
+    { range_index = 17, start_hz = 400000000, end_hz = 470000000 },
+]
+# Staging switch, same as the IC-705/IC-9700: the table is recorded but
+# runtime consumers see it only when true.
+fixed_edge_capture = false
+# G p.34, 27 19: adjustable range -20.0 ~ +20.0 dB in 0.5 dB steps, same
+# 3-byte BCD format and family range as the IC-705/IC-9700.
+ref_min_db = -20.0
+ref_max_db = 20.0
+ref_step_db = 0.5
+
+# ── Capabilities ─────────────────────────────────────────────────
+# Feature tags determine which UI panels and controls are rendered.
+# Dual-receiver set like the IC-9700 (MAIN/SUB, dual watch). Hardware the
+# guide has no row for stays out: no 0x12 antenna select (two fixed
+# SO-239, B p.88), no 0x16 0x65 IP+, no 0x16 0x4E DIGI-SEL.
+
+[capabilities]
+features = [
+    # Receiver
+    "audio",
+    "dual_rx",
+    "dual_watch",
+    "af_level",
+    "rf_gain",
+    "squelch",
+    # RF front end
+    "attenuator",
+    "preamp",
+    # NOTE: no digisel on IC-7110 -- G pp.6-7: 0x16 family has no 0x4E row
+    # DSP / Noise
+    "nb",
+    "nr",
+    "notch",
+    "apf",
+    "twin_peak",
+    # Filter
+    "pbt",
+    "filter_width",
+    "filter_shape",
+    # TX
+    "tx",
+    "split",
+    "vox",
+    "compressor",
+    "monitor",
+    # NOTE: no drive_gain on IC-7110 -- G pp.6-7: 0x14 family has no 0x14 row
+    "ssb_tx_bw",
+    # CW
+    "cw",
+    "break_in",
+    # RIT / XIT
+    "rit",
+    "xit",
+    # Tuner
+    "tuner",
+    # Metering
+    "meters",
+    # Scope
+    "scope",
+    # Tone
+    "repeater_tone",
+    "tsql",
+    # Simplex / DUP- / DUP+ over 0F (G p.5), the same code table as the
+    # IC-705. 0F 13 (RPS) is not a shift direction, so there is no
+    # "repeater_shift_ars". Tier B-: not hardware-verified.
+    "repeater_shift",
+    # Duplex offset magnitude over 0C/0D (G p.5, format p.21). Tier B-.
+    "repeater_offset",
+    # Tone squelch selector codes the shared ToneSquelchType has values for
+    # (G p.7, 16 5D). Tier B-.
+    "dtcs",
+    # DV digital code squelch: 1B 07 code + 16 5B function (G pp.7, 19).
+    # Tier B-.
+    "csql",
+    # Built-in CI-V 0x13 announcement write (G p.5, 13 00/01/02).
+    "speech",
+    # DATA mode over 1A 06 (G pp.19, 27); MOD sources include Wi-Fi
+    # (G p.11, 01 24-01 28: USB/ACC/Wi-Fi/DATA OFF/DATA MOD).
+    "data_mode",
+    "mod_input_routing",
+    # System
+    "power_control",
+    "dial_lock",
+    "scan",
+    "bsr",
+    # AGC
+    "agc",
+    "tuning_step",
+    "band_edge",
+    "memory_read",
+    "xfc",
+    # System
+    "system_settings",
+]
+
+# Periodic state acquisition over serial CI-V. Poll MAIN and the global
+# fields like the IC-9700 and IC-705 profiles do, inside the serial query
+# budget: plain reads (03, 04, 14, 15, 16) answer for the receiver selected
+# on the panel, while 25 00 / 26 00 always answer for MAIN, so no SUB field
+# that no command reads is claimed.
+[state_acquisition]
+provider = "icom_civ"
+default_cadence_seconds = 2.0
+default_freshness_ttl_seconds = 8.0
+default_reconciliation_priority = "poll"
+adaptive_decay = true
+adaptive_decay_idle_multiplier = 4.0
+adaptive_decay_max_cadence_seconds = 30.0
+external_cat_pause = "pause_polling"
+meter_coalescing_window_seconds = 0.2
+
+[state_acquisition.capabilities]
+polling_only = [
+    "receiver.main.operator_toggles.dcd",
+    # 0x07 0xD2 (get_main_sub_band): G p.5, "Sends/reads the selected band".
+    "global.slow_state.active",
+    "receiver.main.active.freq_mode.freq_hz",
+    "receiver.main.active.freq_mode.mode",
+    # 25 01 / 26 01 address MAIN's selected (A) / unselected (B) VFO (G p.32):
+    # the panel-selected VFO's own fields stay on the 03/04 reads below.
+    "receiver.main.unselected.freq_mode.freq_hz",
+    "receiver.main.unselected.freq_mode.mode",
+    "receiver.main.operator_controls.af_level",
+    "receiver.main.operator_controls.rf_gain",
+    "receiver.main.operator_controls.squelch",
+    "receiver.main.operator_controls.att",
+    "receiver.main.operator_controls.preamp",
+    "receiver.main.operator_controls.agc",
+    "receiver.main.operator_toggles.nb",
+    "receiver.main.operator_toggles.nr",
+    # The three tone-squelch paths ride one 16 5D selector read (G p.7),
+    # as on the IC-705.
+    "receiver.main.operator_toggles.repeater_tone",
+    "receiver.main.operator_toggles.repeater_tsql",
+    "receiver.main.operator_controls.tone_squelch_type",
+    "global.operator_controls.power_level",
+    "global.tx_state.compressor_on",
+    "global.operator_controls.compressor_level",
+    "global.tx_state.ptt",
+    "global.operator_controls.tuner_status",
+    "global.tx_state.split",
+    # The radio's own answer to 1C 03 (G p.19), as on the IC-7610: it holds
+    # with split, DUP and SUB selected.
+    "global.tx_state.tx_target",
+    # Read by the same 0F query as split (G p.5).
+    "receiver.main.operator_controls.repeater_shift",
+    "receiver.main.operator_controls.repeater_offset_hz",
+    # Panel-level reads (G p.6, 14 07-0D/0F/12/15-17): plain on-demand shape
+    # like the IC-705; no FM NAK is claimed (unverified), so no gating.
+    "global.operator_controls.mic_gain",
+    "global.operator_controls.monitor_gain",
+    "global.operator_controls.vox_gain",
+    "global.operator_controls.anti_vox_gain",
+    "receiver.main.active.freq_mode.filter_width",
+    "receiver.main.operator_controls.pbt_inner",
+    "receiver.main.operator_controls.pbt_outer",
+    "receiver.main.operator_controls.nr_level",
+    "receiver.main.operator_controls.nb_level",
+    "receiver.main.operator_controls.notch_filter",
+    "receiver.main.operator_controls.manual_notch_width",
+    "receiver.main.operator_toggles.auto_notch",
+    "receiver.main.operator_toggles.manual_notch",
+    "global.operator_controls.rit_freq",
+    "scope_controls.global.display.receiver",
+    "scope_controls.global.display.mode",
+    "scope_controls.global.display.span",
+    "scope_controls.global.display.edge",
+    "scope_controls.global.display.hold",
+    "scope_controls.global.display.ref_db",
+    "scope_controls.global.display.speed",
+    "scope_controls.global.display.during_tx",
+    "scope_controls.global.display.center_type",
+    "scope_controls.global.display.vbw_narrow",
+    "scope_controls.global.display.fixed_edge",
+]
+stream_like_meters = [
+    "receiver.main.meters.s_meter",
+    "global.meters.power",
+    "global.meters.swr",
+    "global.meters.alc",
+    "global.meters.comp",
+    "global.meters.vd",
+    "global.meters.id",
+]
+command_response_observable = [
+    "receiver.main.active.freq_mode.freq_hz",
+    "receiver.main.active.freq_mode.mode",
+    "receiver.main.unselected.freq_mode.freq_hz",
+    "receiver.main.unselected.freq_mode.mode",
+    "receiver.sub.active.freq_mode.freq_hz",
+    "receiver.sub.active.freq_mode.mode",
+    "receiver.main.operator_controls.af_level",
+    "receiver.main.operator_controls.rf_gain",
+    "receiver.main.operator_controls.squelch",
+    "receiver.main.operator_controls.att",
+    "receiver.main.operator_controls.preamp",
+    "receiver.main.operator_controls.agc",
+    "receiver.main.operator_toggles.nb",
+    "receiver.main.operator_toggles.nr",
+    "global.operator_controls.power_level",
+    "global.tx_state.compressor_on",
+    "global.operator_controls.compressor_level",
+    "global.tx_state.ptt",
+    "global.operator_controls.tuner_status",
+    "receiver.main.operator_controls.repeater_shift",
+    "global.tx_state.split",
+    "global.tx_state.tx_target",
+    "global.tx_state.vox_on",
+    "global.tx_state.monitor_on",
+    "global.operator_controls.vox_delay",
+    "receiver.main.active.freq_mode.filter_width",
+    "receiver.main.active.freq_mode.filter_num",
+    "receiver.main.active.freq_mode.data_mode",
+    "receiver.main.operator_controls.filter_shape",
+    "receiver.main.operator_controls.pbt_inner",
+    "receiver.main.operator_controls.pbt_outer",
+    "receiver.main.operator_controls.nr_level",
+    "receiver.main.operator_controls.nb_level",
+    "receiver.main.operator_toggles.auto_notch",
+    "receiver.main.operator_toggles.manual_notch",
+    "receiver.main.operator_controls.notch_filter",
+    "receiver.main.operator_controls.manual_notch_width",
+    "global.operator_controls.rit_freq",
+    "global.tx_state.rit_on",
+    "global.tx_state.rit_tx",
+    "global.operator_controls.break_in",
+    "global.operator_controls.break_in_delay",
+    "global.operator_controls.key_speed",
+    "global.operator_controls.cw_pitch",
+    "receiver.main.operator_toggles.twin_peak_filter",
+    "receiver.main.operator_controls.tone_freq",
+    "receiver.main.operator_controls.tsql_freq",
+    "global.vfo.last_commanded_source",
+    "global.vfo.last_recalled_group",
+    "global.vfo.last_recalled_channel",
+]
+supported_controls = [
+    "receiver.main.active.freq_mode.freq_hz",
+    "receiver.main.active.freq_mode.mode",
+    "receiver.main.unselected.freq_mode.freq_hz",
+    "receiver.main.unselected.freq_mode.mode",
+    "receiver.sub.active.freq_mode.freq_hz",
+    "receiver.sub.active.freq_mode.mode",
+    "global.tx_state.ptt",
+]
+
+[state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
+reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CI-V poll budget"
+rx_only = true
+cadence_seconds = 0.4
+freshness_ttl_seconds = 1.2
+adaptive_decay = false
+
+# Po/SWR/ALC/COMP are TX-only 0x15 meters (G p.6), gated exactly as on the
+# IC-705/IC-9700: `tx_only = true` keeps the scheduler from polling them
+# while PTT reads false, and the `available_when` clause lets the freshness
+# service discard the last TX values on dekey. Vd and Id carry no entry, as
+# on the IC-705: the shared fit spaces them, so the transmit polls stay
+# inside the USB serial budget. The S-meter stays the unconditional RX meter.
+[state_acquisition.field_policies."global.meters.power"]
+reason = "TX-only meter: poll while keyed so the TX panel tracks output power"
+cadence_seconds = 0.25
+freshness_ttl_seconds = 2.0
+adaptive_decay = false
+meter_coalescing_window_seconds = 0.2
+tx_only = true
+available_when = [
+    { field = "global.tx_state.ptt", equals = true },
+]
+
+[state_acquisition.field_policies."global.meters.swr"]
+reason = "TX-only meter: poll while keyed so the TX panel tracks SWR"
+cadence_seconds = 0.25
+freshness_ttl_seconds = 2.0
+adaptive_decay = false
+meter_coalescing_window_seconds = 0.2
+tx_only = true
+available_when = [
+    { field = "global.tx_state.ptt", equals = true },
+]
+
+[state_acquisition.field_policies."global.meters.alc"]
+reason = "TX-only meter: poll while keyed so the TX panel tracks ALC"
+cadence_seconds = 0.25
+freshness_ttl_seconds = 2.0
+adaptive_decay = false
+meter_coalescing_window_seconds = 0.2
+tx_only = true
+available_when = [
+    { field = "global.tx_state.ptt", equals = true },
+]
+
+[state_acquisition.field_policies."global.meters.comp"]
+reason = "TX-only meter: poll while keyed so the TX panel tracks compression"
+cadence_seconds = 0.25
+freshness_ttl_seconds = 2.0
+adaptive_decay = false
+meter_coalescing_window_seconds = 0.2
+tx_only = true
+available_when = [
+    { field = "global.tx_state.ptt", equals = true },
+]
+
+[state_acquisition.field_policies."global.tx_state.tx_target"]
+reason = "TUNE fails closed while tx_target is not FRESH, so the 1C 03 reading is renewed well inside its TTL (same numbers as the IC-7610)"
+cadence_seconds = 1.0
+freshness_ttl_seconds = 4.0
+adaptive_decay = false
+
+# On-demand (command-response) reads below keep the never TTL so the value
+# does not expire between reads; each carries the test's required reason.
+# Tier B-: none bench-verified on this radio, and no FM NAK is claimed, so
+# no available_when gating.
+[state_acquisition.field_policies."global.tx_state.vox_on"]
+reason = "16 46 VOX function (G p.6): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."global.tx_state.monitor_on"]
+reason = "16 45 monitor function (G p.6): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."global.tx_state.rit_on"]
+reason = "21 01 RIT status (G p.19): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."global.tx_state.rit_tx"]
+reason = "21 02 dTX status (G p.19): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."global.operator_controls.vox_delay"]
+reason = "1A 05 04 25 VOX DELAY 00-20 (G p.18): on-demand menu read; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."global.operator_controls.break_in"]
+reason = "16 47 break-in OFF/SEMI/FULL (G p.6): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."global.operator_controls.break_in_delay"]
+reason = "14 0F BK-IN delay 2.0-13.0 d (G p.6): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."global.operator_controls.key_speed"]
+reason = "14 0C key speed 6-48 wpm (G p.6): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."global.operator_controls.cw_pitch"]
+reason = "14 09 CW pitch 300-900 Hz (G p.6): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."receiver.main.active.freq_mode.data_mode"]
+reason = "1A 06 DATA mode (G p.27): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."receiver.main.active.freq_mode.filter_num"]
+reason = "26 00 readback filter number (G p.32): decoded from the mode reply, never polled"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."receiver.main.operator_controls.filter_shape"]
+reason = "16 56 SHARP/SOFT (G p.7): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."receiver.main.operator_controls.tone_freq"]
+reason = "1B 00 repeater tone (G p.19): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."receiver.main.operator_controls.tsql_freq"]
+reason = "1B 01 tone squelch frequency (G p.19): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+[state_acquisition.field_policies."receiver.main.operator_toggles.twin_peak_filter"]
+reason = "16 4F twin peak filter (G p.7): on-demand, never polled; no hardware verification"
+cadence_seconds = 25.0
+freshness_ttl_seconds = "never"
+reconciliation_priority = "command_response"
+adaptive_decay = false
+
+# ── Parameterized Capabilities ───────────────────────────────────
+
+[attenuator]
+# CI-V 0x11 (G p.5): 00 OFF, 10 = 10 dB in the VHF/UHF bands, 20 = 20 dB in
+# the HF/50/70 MHz bands. The 20 dB step is the declared one, as on the
+# IC-705: a second step would be offered in bands that do not have it.
+values = [0, 20]
+
+[preamp]
+# CI-V 0x16 0x02 (G p.6): 00 OFF, 01 P.AMP1, 02 P.AMP2; in the 144/430 MHz
+# bands the guide lists 00=OFF, 01=ON only. Both steps are declared; the
+# radio NAKs P.AMP2 outside HF/50/70 MHz (unverified).
+values = [0, 1, 2]
+labels = { "0" = "OFF", "1" = "P.AMP1", "2" = "P.AMP2" }
+# Numbers of the steps for Hamlib clients (l/L PREAMP, dump_state), same
+# step gains as the IC-705.
+hamlib_db = { "1" = 12, "2" = 20 }
+
+[agc]
+# CI-V 0x16 0x12 (G p.6): 1=FAST, 2=MID, 3=SLOW.
+modes = [1, 2, 3]
+labels = { "1" = "FAST", "2" = "MID", "3" = "SLOW" }
+
+[scan_types]
+# CI-V 0x0E (G p.5): 00 stops, 01 programmed/memory, 02 programmed, 03 dF,
+# 12 fine programmed, 13 fine dF, 22 memory, 23 select memory, 24 mode
+# select; Ax selects the dF span (x=1-7); D0/D3 set scan resume OFF/ON.
+values = [0x01, 0x02, 0x03, 0x12, 0x13, 0x22, 0x23, 0x24]
+labels = { "1" = "Programmed/memory scan", "2" = "Programmed scan", "3" = "dF scan", "18" = "Fine programmed scan", "19" = "Fine dF scan", "34" = "Memory scan", "35" = "Select memory scan", "36" = "Mode select scan" }
+
+[scan_resume]
+# CI-V 0x0E family (G p.5): D0 (Scan resume OFF) and D3 (Scan resume ON,
+# "Close&Delay") are the only documented resume rows.
+values = [0xD0, 0xD3]
+labels = { "208" = "Resume off", "211" = "Resume on" }
+
+[antenna]
+# Two fixed SO-239 (B p.88: one for HF/50/70 MHz, one for 144/430 MHz),
+# no software select (G: no 0x12 row) and no RX antenna.
+tx_count = 2
+has_rx_ant = false
+
+[apf]
+# CI-V 0x16 0x32 (G p.6): 0=OFF, 1=WIDE, 2=MID, 3=NAR
+# (320/160/80 Hz when the filter shape is SHARP).
+values = [0, 1, 2, 3]
+labels = { "0" = "OFF", "1" = "WIDE", "2" = "MID", "3" = "NAR" }
+
+[notch]
+# CI-V 0x16 0x57: Manual notch width (G p.7)
+# 0=WIDE, 1=MID, 2=NAR
+width_values = [0, 1, 2]
+width_labels = { "0" = "WIDE", "1" = "MID", "2" = "NAR" }
+
+[ssb_tx_bw]
+# CI-V 0x16 0x58: SSB TX bandwidth (G p.7; 0017/0018/0019 depend on 16 44
+# compressor ON, like the IC-705)
+# 0=WIDE, 1=MID, 2=NAR
+values = [0, 1, 2]
+labels = { "0" = "WIDE", "1" = "MID", "2" = "NAR" }
+
+[filter_shape]
+# CI-V 0x16 0x56: DSP IF filter type (G p.7). SHARP/SOFT = 0/1 is the same
+# domain the runtime's shared FilterShape enum assumes across the Icom set.
+values = [0, 1]
+labels = { "0" = "SHARP", "1" = "SOFT" }
+
+[break_in]
+# CI-V 0x16 0x47 (G p.6): 0=OFF, 1=Semi, 2=Full
+values = [0, 1, 2]
+labels = { "0" = "OFF", "1" = "SEMI", "2" = "FULL" }
+
+[rit]
+# CI-V 0x21 0x00 (G p.19, format p.31): sign + 1 kHz/100 Hz/10 Hz digits,
+# same family encoding as the IC-705's ±9999 Hz range.
+range_hz = 9999
+
+[cw]
+# CI-V 0x14 0x09: CW pitch 300-900 Hz (G p.6)
+# CI-V 0x14 0x0C: Key speed 6-48 WPM (G p.6)
+pitch_min_hz = 300
+pitch_max_hz = 900
+speed_min_wpm = 6
+speed_max_wpm = 48
+# dash ratio: 1A 05 02 94, 28-45 (G p.15)
+dash_ratio_min = 28
+dash_ratio_max = 45
+
+[nb]
+# NB level 0-255, depth 1-10, width 1-100: the SET pairs 04 19/04 20/04 21
+# (HF/50M) and 04 22/04 23 (VHF/UHF, level+depth; G p.18). No single
+# global NB depth/width control exists -- only the per-band pairs -- so
+# get_nb_depth/get_nb_width stay declared absent (like the IC-9700); these
+# domain values are display bounds only.
+depth_min = 1
+depth_max = 10
+width_min = 0
+width_max = 255
+
+[power]
+# Power-on by command: unsupported. G p.20 documents 18 01 turning the
+# radio back on only from standby (over USB), or from OFF only with "USB
+# Serial port (Power OFF)" = ON -- not the unconditional "the radio stays
+# reachable" from_standby contract -- and untested. B p.88: 100 W HF/50M
+# (AM 25 W), 50 W 70M, 50 W 144/430 MHz.
+power_on_by_command = { serial = "unsupported", lan = "unsupported" }
+max_watts = 100
+
+# ── Memory channels ────────────────────────────────────────────
+# CI-V 08 selects the memory channel, 08 A0 the group, bare 08 the Memory
+# mode (G p.5); groups 0-99 plus call group 01 00, channels 0-99
+# (call channels 0000-0003), name last (G p.22).
+[memory]
+addressing = "group_channel"
+first_group = 0
+last_group = 99
+first_channel = 0
+last_channel = 99
+recall = true  # 08 A0 selects the group, 08 + channel the channel, the bare 08 the Memory mode (G p.5); not bench-verified
+
+# The 1A 00 memory record, field by field from G p.22 "Memory content".
+# The guide's table prints the channel block's position labels (6~52) TWICE,
+# with the name (53~68) after them: the second block is the TX data used
+# when Split is ON, and even with Split OFF the same data should be
+# entered -- so the record is the select byte + the 47-byte block x copies
+# + the 16-byte name, the same shape the read reply carries. The field table
+# below declares ONE copy: offsets are relative to the record after the
+# address (guide bytes 1-2: memory group 2-byte BCD; 3-4: channel 2-byte
+# BCD); the guide's position labels map as: 5 -> 0 (select), 6-10 -> 1-5
+# (frequency), 11 -> 6 (mode), 12 -> 7 (filter), 13 -> 8 (data mode),
+# 14 -> 9 (duplex|tone), 15 -> 10 (digital squelch), 16-18 -> 11-13 (tone),
+# 19-21 -> 14-16 (tsql), 22-24 -> 17-19 (DTCS), 25 -> 20 (DV code),
+# 26-28 -> 21-23 (duplex offset), 29-52 -> 24-47 (UR/R1/R2); the name
+# (16 characters) is declared at 48-63 and lands after the last block copy.
+# The select byte's high nibble is fixed 0; no RPS duplex exists on this
+# radio (no DD mode). Tier B-: the record was never written on hardware.
+[memory.write_layout]
+clear = "1a00_ff"  # G p.22: 1A 00 + the address + FF
+record_length = 64  # one copy: select + 47-byte block + 16-byte name
+copies = 2  # G p.22 NOTE: the block is stored twice (TX copy = RX values when not split)
+default_tone_centihz = 8850  # an unset tone/tsql writes the family default (88.5 Hz); zeros are not a valid CTCSS value
+fields = [
+  { field = "select", offset = 0, length = 1, encoding = "select" },                              # 5
+  { field = "frequency", offset = 1, length = 5, encoding = "frequency", max_hz = 999_999_999 },  # 6-10: GHz digit 0
+  { field = "mode", offset = 6, length = 1, encoding = "mode" },                                  # 11
+  { field = "filter", offset = 7, length = 1, encoding = "filter" },                              # 12
+  { field = "data_mode", offset = 8, length = 1, encoding = "data_mode" },                        # 13
+  { field = "duplex_tone", offset = 9, length = 1, encoding = "duplex_tone" },                    # 14: duplex 0-2 + tone 0-9 (no DD/RPS on this radio)
+  { field = "digital_squelch", offset = 10, length = 1, encoding = "fixed", value = "00" },       # 15: 00 = off
+  { field = "tone", offset = 11, length = 3, encoding = "tone" },                                 # 16-18
+  { field = "tsql", offset = 14, length = 3, encoding = "tsql" },                                 # 19-21
+  { field = "dtcs", offset = 17, length = 3, encoding = "dtcs" },                                       # 22-24: polarity byte + caller's code
+  { field = "dv_code", offset = 20, length = 1, encoding = "fixed", value = "00" },                 # 25
+  { field = "duplex_offset", offset = 21, length = 3, encoding = "duplex_offset" },               # 26-28: caller's offset, 100 Hz units
+  { field = "callsigns", offset = 24, length = 24, encoding = "fixed", value = "202020202020202020202020202020202020202020202020" },  # 29-52: UR/R1/R2 blank
+  { field = "name", offset = 48, length = 16, encoding = "name" },                                # 53-68
+]
+
+[ctcss]
+table = "standard_50"
+
+# What each 16 5D tone squelch selector code means (G p.7): 00=OFF, 01=TONE,
+# 02=TSQL, 03=DTCS, 04=TSQL-R, 05=DTCS-R, 06=DTCS (T), 07=TONE (T)/DTCS (R),
+# 08=DTCS (T)/TSQL (R), 09=TONE (T)/TSQL (R). The shared ToneSquelchType has
+# no values for 04 TSQL-R and 05 DTCS-R, so those two stay out of the map.
+# Tier B-: not hardware-verified.
+[tone_squelch_types]
+0 = "off"
+1 = "tone"
+2 = "tsql"
+3 = "dtcs"
+6 = "dtcs_t"
+7 = "tone_t_dtcs_r"
+8 = "dtcs_t_tsql_r"
+9 = "tone_t_tsql_r"
+
+# G p.21: the same ten CI-V mode codes as the IC-705 (00 LSB, 01 USB, 02 AM,
+# 03 CW, 04 RTTY, 05 FM, 06 WFM, 07 CW-R, 08 RTTY-R, 17 DV), minus the
+# 705's LSB-D/USB-D data sub-modes (DATA rides the 1A 06 flag instead).
+# WFM is receive-only (B specs: no WFM transmitter; guide modes note).
+[modes]
+list = ["LSB", "USB", "AM", "CW", "RTTY", "FM", "WFM", "CW-R", "RTTY-R", "DV"]
+families = { cw = ["CW", "CW-R"] }
+entries = { "CW-R" = { hamlib = "CWR" }, "RTTY-R" = { hamlib = "RTTYR" } }
+
+[data_mode]
+# CI-V 0x1A 0x06 (G p.27): 00=DATA OFF, 01=DATA ON (filter FIL1/FIL2).
+count = 1
+labels = { "0" = "OFF", "1" = "DATA" }
+
+# The modes that can carry DATA (G p.27 DATA mode; B p.26: LSB-D/USB-D,
+# AM-D, FM-D) with the MOD source (G p.32, 26-format DATA column; SET
+# 01 27/01 28 values, G p.11). Wi-Fi carries the network role like the
+# IC-705's WLAN input.
+modes = ["USB", "LSB", "AM", "FM"]
+inputs = [
+    { value = 0, name = "MIC" },
+    { value = 1, name = "USB" },
+    { value = 2, name = "ACC" },
+    { value = 3, name = "MIC+USB" },
+    { value = 4, name = "MIC+ACC" },
+    { value = 5, name = "Wi-Fi", role = "network" },
+]
+
+[filters]
+list = ["FIL1", "FIL2", "FIL3"]
+# CI-V 0x1A 0x03: width is a 1-byte BCD index, not raw Hz (G p.24,
+# "IF filter width settings"):
+#   SSB/CW: 0..9 → 50..500 Hz step 50; 10..40 → 600..3600 Hz step 100
+#   RTTY:   0..9 → 50..500 Hz step 50; 10..31 → 600..2700 Hz step 100
+#   AM:     0..49 → 200..10000 Hz step 200
+encoding = "segmented_bcd_index"
+width_min_hz = 50
+width_max_hz = 10000
+
+# Twin PBT step, per mode. Carried across from the IC-705 (same 14 07/08
+# commands, same family): 50 Hz in SSB/CW/RTTY, 200 Hz in AM; a mode with
+# no twin PBT declares no pbt_step_hz. Tier B-: unmeasured on this radio.
+[filters.width.USB]
+pbt_step_hz = 50
+min_hz = 50
+max_hz = 3600
+defaults = [3000, 2400, 1800]
+segments = [
+    { hz_min = 50, hz_max = 500, step_hz = 50, index_min = 0 },
+    { hz_min = 600, hz_max = 3600, step_hz = 100, index_min = 10 },
+]
+
+[filters.width.LSB]
+pbt_step_hz = 50
+min_hz = 50
+max_hz = 3600
+defaults = [3000, 2400, 1800]
+segments = [
+    { hz_min = 50, hz_max = 500, step_hz = 50, index_min = 0 },
+    { hz_min = 600, hz_max = 3600, step_hz = 100, index_min = 10 },
+]
+
+[filters.width.CW]
+pbt_step_hz = 50
+min_hz = 50
+max_hz = 3600
+defaults = [1200, 500, 250]
+segments = [
+    { hz_min = 50, hz_max = 500, step_hz = 50, index_min = 0 },
+    { hz_min = 600, hz_max = 3600, step_hz = 100, index_min = 10 },
+]
+
+[filters.width.CW-R]
+pbt_step_hz = 50
+min_hz = 50
+max_hz = 3600
+defaults = [1200, 500, 250]
+segments = [
+    { hz_min = 50, hz_max = 500, step_hz = 50, index_min = 0 },
+    { hz_min = 600, hz_max = 3600, step_hz = 100, index_min = 10 },
+]
+
+[filters.width.RTTY]
+pbt_step_hz = 50
+min_hz = 50
+max_hz = 2700
+defaults = [2400, 500, 250]
+segments = [
+    { hz_min = 50, hz_max = 500, step_hz = 50, index_min = 0 },
+    { hz_min = 600, hz_max = 2700, step_hz = 100, index_min = 10 },
+]
+
+[filters.width.RTTY-R]
+pbt_step_hz = 50
+min_hz = 50
+max_hz = 2700
+defaults = [2400, 500, 250]
+segments = [
+    { hz_min = 50, hz_max = 500, step_hz = 50, index_min = 0 },
+    { hz_min = 600, hz_max = 2700, step_hz = 100, index_min = 10 },
+]
+
+[filters.width.AM]
+pbt_step_hz = 200
+min_hz = 200
+max_hz = 10000
+step_hz = 200
+defaults = [9000, 6000, 3000]
+segments = [
+    { hz_min = 200, hz_max = 10000, step_hz = 200, index_min = 0 },
+]
+
+[filters.width.FM]
+fixed = true
+defaults = [15000, 10000, 7000]
+
+[filters.width.WFM]
+fixed = true
+defaults = [200000, 200000, 200000]
+
+[filters.width.DV]
+fixed = true
+defaults = [7000, 7000, 7000]
+
+[vfo]
+# Dual-receiver MAIN/SUB (G p.5, 07 D0/D1 select, 07 D2 read, 07 B0 swap),
+# like the IC-9700: MAIN holds the selected (A) / unselected (B) VFO pair
+# (G p.32, 25/26 00/01 read and write MAIN only, never SUB).
+scheme = "main_sub"
+readback = "selected_unselected"
+split_tx_target = "main_unselected"
+main_select = [0xD0]
+sub_select = [0xD1]
+swap_main_sub = [0xB0]
+# 07 A0 equalizes VFO A and B (G p.5). There is no 07 B1 row, so no
+# equal_main_sub.
+equal_ab = [0xA0]
+
+# ── Frequency Ranges ─────────────────────────────────────────────
+# bsr_code: the band code of CI-V 1A 01 (G p.23): 01..09 = 1.8..28 MHz,
+# 10 = 50, 11 = WFM, 12 = Air, 13 = 144, 14 = 430, 15 = GENE
+# ("other than above"), written as its number (6m = 0x0A = 10). 60m and 4m
+# have no code of their own, so they carry none and their band button tunes
+# default_hz directly.
+#
+# Transmit bands follow the Basic Manual section 11 Specifications /
+# Transmitter (USA version, B p.88): 1.8-2.0, 3.5-4.0, 5.255-5.405 (60m),
+# 7.0-7.3, 10.1-10.15, 14.0-14.35, 18.068-18.168, 21.0-21.45, 24.89-24.99,
+# 28.0-29.7, 50-54, 144-148, 430-450 MHz. Maximum power per band from the
+# same table: 100 W HF/50M (AM 25 W), 50 W 70M, 50 W 144/430 MHz.
+# Receive-only stays only what the maker says cannot transmit: 2200m/630m
+# (below every transmitter range), WFM broadcast, Air band, and the
+# general-coverage receiver interval. 4m transmits on the EUR version
+# (70.0-70.5 MHz, B p.88).
+
+[[freq_ranges.ranges]]
+label = "HF"
+start_hz = 30_000
+end_hz = 60_000_000
+
+[[freq_ranges.ranges.bands]]
+name = "2200m"
+start_hz = 135_000
+end_hz = 138_000
+default_hz = 136_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "630m"
+start_hz = 472_000
+end_hz = 479_000
+default_hz = 475_000
+rx_only = true
+
+[[freq_ranges.ranges.bands]]
+name = "160m"
+start_hz = 1_800_000
+end_hz = 2_000_000
+default_hz = 1_825_000
+bsr_code = 0x01
+
+[[freq_ranges.ranges.bands]]
+name = "80m"
+start_hz = 3_500_000
+end_hz = 4_000_000
+default_hz = 3_700_000
+bsr_code = 0x02
+
+[[freq_ranges.ranges.bands]]
+name = "60m"
+start_hz = 5_255_000
+end_hz = 5_405_000
+default_hz = 5_357_000
+
+[[freq_ranges.ranges.bands]]
+name = "40m"
+start_hz = 7_000_000
+end_hz = 7_300_000
+default_hz = 7_100_000
+bsr_code = 0x03
+
+[[freq_ranges.ranges.bands]]
+name = "30m"
+start_hz = 10_100_000
+end_hz = 10_150_000
+default_hz = 10_130_000
+bsr_code = 0x04
+
+[[freq_ranges.ranges.bands]]
+name = "20m"
+start_hz = 14_000_000
+end_hz = 14_350_000
+default_hz = 14_200_000
+bsr_code = 0x05
+
+[[freq_ranges.ranges.bands]]
+name = "17m"
+start_hz = 18_068_000
+end_hz = 18_168_000
+default_hz = 18_120_000
+bsr_code = 0x06
+
+[[freq_ranges.ranges.bands]]
+name = "15m"
+start_hz = 21_000_000
+end_hz = 21_450_000
+default_hz = 21_200_000
+bsr_code = 0x07
+
+[[freq_ranges.ranges.bands]]
+name = "12m"
+start_hz = 24_890_000
+end_hz = 24_990_000
+default_hz = 24_940_000
+bsr_code = 0x08
+
+[[freq_ranges.ranges.bands]]
+name = "10m"
+start_hz = 28_000_000
+end_hz = 29_700_000
+default_hz = 28_500_000
+bsr_code = 0x09
+
+[[freq_ranges.ranges]]
+label = "6m"
+start_hz = 50_000_000
+end_hz = 54_000_000
+
+[[freq_ranges.ranges.bands]]
+name = "6m"
+start_hz = 50_000_000
+end_hz = 54_000_000
+default_hz = 50_125_000
+bsr_code = 0x0A
+default_mode = "USB"
+
+[[freq_ranges.ranges]]
+label = "WFM RX"
+start_hz = 74_800_000
+end_hz = 108_000_000
+
+[[freq_ranges.ranges.bands]]
+name = "WFM"
+start_hz = 74_800_000
+end_hz = 108_000_000
+default_hz = 100_000_000
+bsr_code = 0x0B
+rx_only = true
+
+[[freq_ranges.ranges]]
+label = "Air RX"
+start_hz = 108_000_000
+end_hz = 137_000_000
+
+[[freq_ranges.ranges.bands]]
+name = "Air"
+start_hz = 108_000_000
+end_hz = 137_000_000
+default_hz = 121_500_000
+bsr_code = 0x0C
+rx_only = true
+
+[[freq_ranges.ranges]]
+label = "4m"
+start_hz = 70_000_000
+end_hz = 70_500_000
+
+[[freq_ranges.ranges.bands]]
+name = "4m"
+start_hz = 70_000_000
+end_hz = 70_500_000
+default_hz = 70_200_000
+# EUR version only (B p.88); a USA radio refuses to transmit here itself.
+max_power_w = 50
+
+[[freq_ranges.ranges]]
+label = "2m"
+start_hz = 144_000_000
+end_hz = 148_000_000
+repeater = true
+# 3-byte BCD offset without the 10 MHz digit (no 1.2 GHz band on this radio).
+max_repeater_offset_hz = 9_999_900
+
+[[freq_ranges.ranges.bands]]
+name = "2m"
+start_hz = 144_000_000
+end_hz = 148_000_000
+default_hz = 146_520_000
+bsr_code = 0x0D
+default_mode = "FM"
+max_power_w = 50
+
+[[freq_ranges.ranges]]
+label = "70cm"
+start_hz = 430_000_000
+end_hz = 450_000_000
+repeater = true
+max_repeater_offset_hz = 9_999_900
+
+[[freq_ranges.ranges.bands]]
+name = "70cm"
+start_hz = 430_000_000
+end_hz = 450_000_000
+default_hz = 446_000_000
+bsr_code = 0x0E
+default_mode = "FM"
+max_power_w = 50
+
+# Receiver coverage per B section 11 Specifications / General (USA):
+# 0.030000 ~ 199.999999 and 400.000000 ~ 470.000000 MHz. The general-coverage
+# range below keeps its name, default_hz and bsr_code (0x0F GENE); it must
+# not grant TX -- overlapping amateur rows above keep their own permission.
+[[freq_ranges.ranges]]
+label = "General coverage RX"
+start_hz = 30_000
+end_hz = 199_999_999
+
+[[freq_ranges.ranges.bands]]
+name = "Gen"
+start_hz = 30_000
+end_hz = 199_999_999
+default_hz = 14_200_000
+bsr_code = 0x0F
+rx_only = true
+
+# The published UHF receive segment (400.000000 ~ 470.000000 MHz) as its own
+# range. It carries no `bands` table on purpose: tune/receive only, and
+# transmit permission comes from `bands` -- 70 cm transmit stays governed by
+# the 70cm range's own band above.
+
+[[freq_ranges.ranges]]
+label = "UHF RX"
+start_hz = 400_000_000
+end_hz = 470_000_000
+
+# MAIN/SUB receiver selection rides plain 07 D0/D1 (like the IC-9700): no
+# cmd29 wrapping exists on this radio.
+[cmd29]
+routes = []
+
+# ── CI-V Commands ────────────────────────────────────────────────
+# Every opcode below is a row of the IC-7110 CI-V Reference Guide's command
+# table (G pp.5-20), never a code copied from another radio: the 1A 05 codes
+# in particular all differ from the IC-705/IC-9700 ones. Absent rows name
+# the missing guide row explicitly.
+
+[commands]
+
+# ── Frequency / Mode ──
+get_band_edge_freq = [0x02]
+get_freq = [0x03]
+get_mode = [0x04]
+set_freq = [0x05]
+set_mode = [0x06]
+
+# ── VFO ──
+get_vfo = [0x07]
+set_vfo = [0x07]
+# G p.5: 07 00/01 select VFO A/B, 07 A0 equalizes A and B, 07 B0 swaps MAIN
+# and SUB, 07 D0/D1 select MAIN/SUB, 07 D2 reads the selection.
+get_dual_watch = [0x16, 0x59]
+# set_dual_watch_on/set_dual_watch_off (not the bare set_dual_watch the
+# pre-migration fallback resolved): 16 59 takes the data byte, so the bare
+# key stays undeclared and resolves through the split pair.
+set_dual_watch_on = [0x16, 0x59, 0x01]
+set_dual_watch_off = [0x16, 0x59, 0x00]
+get_main_sub_band = [0x07, 0xD2]
+# quick_dual_watch (bare key): G has no Quick Dual Watch row -- doc-wide
+# "Quick" search returns only Quick SPLIT (00 45, G p.8).
+quick_dual_watch = { absent = "IC-7110 CI-V Reference Guide: doc-wide 'Quick' search returns only Quick SPLIT (1A 05 00 45, p.8); no Quick Dual Watch row" }
+
+# ── Memory (08: select channel, A0: select group, bare 08: Memory mode) ──
+# get_memory_mode: G p.5's own 08 row reads "Selects the Memory channel"
+# (imperative, always with channel data), never a bare read -- like the
+# IC-705, no probe has settled whether the radio answers one, and there is
+# no documented form to declare, so it stays explicitly absent rather than
+# an allowlisted gap.
+get_memory_mode = { absent = "IC-7110 CI-V Reference Guide p.5: the 08 row reads 'Selects the Memory channel' (imperative, always with channel data); no bare-read form is documented" }
+set_memory_mode = [0x08]                  # source: IC-7110 CI-V Reference Guide p.5
+set_memory_group = [0x08, 0xA0]
+memory_write = [0x09]                     # source: IC-7110 CI-V Reference Guide p.5 -- stores the displayed contents into the selected channel
+memory_to_vfo = [0x0A]                    # source: IC-7110 CI-V Reference Guide p.5
+memory_clear = [0x1A, 0x00]               # the declared 1a00_ff clear form (G p.22: 1A 00 + the address + FF); the guide's bare clear row is not the form this package sends
+
+# ── Offset / Scan / Split ──
+# Duplex offset: G p.5 reads 0C = "Read frequency offset" and
+# 0D = "Send frequency offset" (format p.21).
+get_freq_offset = [0x0C]
+set_freq_offset = [0x0D]
+get_scan = [0x0E]
+set_scan = [0x0E]
+get_split = [0x0F]
+set_split = [0x0F]
+# The repeater shift direction rides the same command (G p.5: 0F 10 =
+# simplex, 11 = DUP-, 12 = DUP+; 0F 13 RPS is not a shift direction).
+get_repeater_shift = [0x0F]
+set_repeater_shift = [0x0F]
+
+# ── Tuning ──
+get_tuning_step = [0x10]
+set_tuning_step = [0x10]
+
+# ── RF front end ──
+get_attenuator = [0x11]
+set_attenuator = [0x11]
+get_digisel_shift = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x14 family has no 0x13; the guide has no DIGI-SEL" }
+set_digisel_shift = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x14 family has no 0x13; the guide has no DIGI-SEL" }
+get_digisel = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x16 family has no 0x4E" }
+set_digisel = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x16 family has no 0x4E" }
+get_speech = [0x13]
+set_speech = [0x13]
+
+# ── Levels ──
+get_af_level = [0x14, 0x01]
+set_af_level = [0x14, 0x01]
+get_rf_gain = [0x14, 0x02]
+set_rf_gain = [0x14, 0x02]
+get_squelch = [0x14, 0x03]
+set_squelch = [0x14, 0x03]
+get_af_mute = { absent = "IC-7110 CI-V Reference Guide: no 'mute' occurrence anywhere in the guide (no 1A 09 row)" }
+set_af_mute = { absent = "IC-7110 CI-V Reference Guide: no 'mute' occurrence anywhere in the guide (no 1A 09 row)" }
+get_apf_type_level = [0x14, 0x05]
+set_apf_type_level = [0x14, 0x05]
+get_nr_level = [0x14, 0x06]
+set_nr_level = [0x14, 0x06]
+get_pbt_inner = [0x14, 0x07]
+set_pbt_inner = [0x14, 0x07]
+get_pbt_outer = [0x14, 0x08]
+set_pbt_outer = [0x14, 0x08]
+get_cw_pitch = [0x14, 0x09]
+set_cw_pitch = [0x14, 0x09]
+get_rf_power = [0x14, 0x0A]
+set_rf_power = [0x14, 0x0A]
+get_mic_gain = [0x14, 0x0B]
+set_mic_gain = [0x14, 0x0B]
+get_key_speed = [0x14, 0x0C]
+set_key_speed = [0x14, 0x0C]
+get_notch_filter = [0x14, 0x0D]
+set_notch_filter = [0x14, 0x0D]
+get_compressor_level = [0x14, 0x0E]
+set_compressor_level = [0x14, 0x0E]
+get_break_in_delay = [0x14, 0x0F]
+set_break_in_delay = [0x14, 0x0F]
+get_nb_level = [0x14, 0x12]
+set_nb_level = [0x14, 0x12]
+get_drive_gain = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x14 family has no 0x14" }
+set_drive_gain = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x14 family has no 0x14" }
+get_monitor_gain = [0x14, 0x15]
+set_monitor_gain = [0x14, 0x15]
+get_vox_gain = [0x14, 0x16]
+set_vox_gain = [0x14, 0x16]
+get_anti_vox_gain = [0x14, 0x17]
+set_anti_vox_gain = [0x14, 0x17]
+
+# ── Meters ──
+get_s_meter_sql_status = [0x15, 0x01]
+set_s_meter_sql_status = [0x15, 0x01]
+get_s_meter = [0x15, 0x02]
+set_s_meter = [0x15, 0x02]
+get_various_squelch = [0x15, 0x05]
+set_various_squelch = [0x15, 0x05]
+get_overflow_status = [0x15, 0x07]
+set_overflow_status = [0x15, 0x07]
+get_power_meter = [0x15, 0x11]
+set_power_meter = [0x15, 0x11]
+get_swr = [0x15, 0x12]
+set_swr = [0x15, 0x12]
+get_alc = [0x15, 0x13]
+set_alc = [0x15, 0x13]
+get_comp_meter = [0x15, 0x14]
+set_comp_meter = [0x15, 0x14]
+get_vd_meter = [0x15, 0x15]
+set_vd_meter = [0x15, 0x15]
+get_id_meter = [0x15, 0x16]
+set_id_meter = [0x15, 0x16]
+
+# ── Features 0x16 ──
+get_preamp = [0x16, 0x02]
+set_preamp = [0x16, 0x02]
+get_agc = [0x16, 0x12]
+set_agc = [0x16, 0x12]
+get_nb = [0x16, 0x22]
+set_nb = [0x16, 0x22]
+get_audio_peak_filter = [0x16, 0x32]
+set_audio_peak_filter = [0x16, 0x32]
+get_nr = [0x16, 0x40]
+set_nr = [0x16, 0x40]
+get_auto_notch = [0x16, 0x41]
+set_auto_notch = [0x16, 0x41]
+get_repeater_tone = [0x16, 0x42]
+set_repeater_tone = [0x16, 0x42]
+get_repeater_tsql = [0x16, 0x43]
+set_repeater_tsql = [0x16, 0x43]
+get_compressor = [0x16, 0x44]
+set_compressor = [0x16, 0x44]
+get_monitor = [0x16, 0x45]
+set_monitor = [0x16, 0x45]
+get_vox = [0x16, 0x46]
+set_vox = [0x16, 0x46]
+get_break_in = [0x16, 0x47]
+set_break_in = [0x16, 0x47]
+get_manual_notch = [0x16, 0x48]
+set_manual_notch = [0x16, 0x48]
+get_twin_peak_filter = [0x16, 0x4F]
+set_twin_peak_filter = [0x16, 0x4F]
+get_dial_lock = [0x16, 0x50]
+set_dial_lock = [0x16, 0x50]
+get_rx_antenna = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x16 family has no 0x53 row; two fixed antenna connectors (B p.88)" }
+set_rx_antenna = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x16 family has no 0x53 row; two fixed antenna connectors (B p.88)" }
+get_rx_antenna_ant2 = { absent = "IC-7110 CI-V Reference Guide: no 0x12 sub-function row for a second RX antenna" }
+set_rx_antenna_ant2 = { absent = "IC-7110 CI-V Reference Guide: no 0x12 sub-function row for a second RX antenna" }
+get_filter_shape = [0x16, 0x56]
+set_filter_shape = [0x16, 0x56]
+get_manual_notch_width = [0x16, 0x57]
+set_manual_notch_width = [0x16, 0x57]
+get_ssb_tx_bandwidth = [0x16, 0x58]
+set_ssb_tx_bandwidth = [0x16, 0x58]
+get_tone_squelch_type = [0x16, 0x5D]
+set_tone_squelch_type = [0x16, 0x5D]
+get_ip_plus = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x16 family has no 0x65" }
+set_ip_plus = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x16 family has no 0x65" }
+get_main_sub_tracking = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x16 family list ends at 0x5D, no 0x5E; dual watch is 16 59" }
+set_main_sub_tracking = { absent = "IC-7110 CI-V Reference Guide pp.6-7: 0x16 family list ends at 0x5D, no 0x5E; dual watch is 16 59" }
+
+# ── CW / power / ID ──
+send_cw = [0x17]
+stop_cw = [0x17]
+power_on = [0x18]
+power_off = [0x18]
+# get_powerstat (bare 0x18 query): G p.7 prints only the 18 00/01 SET rows
+# (standby/ON), no read row -- explicitly absent rather than an allowlisted
+# gap, like the IC-705's open question but with the no-read-row evidence.
+get_powerstat = { absent = "IC-7110 CI-V Reference Guide p.7: 18 has only 00 (standby) / 01 (ON) SET rows; no power-status read is documented" }
+get_transceiver_id = [0x19, 0x00]
+set_transceiver_id = [0x19, 0x00]
+
+# ── 0x1A ──
+get_memory_contents = [0x1A, 0x00]
+set_memory_contents = [0x1A, 0x00]
+get_bsr = [0x1A, 0x01]
+set_bsr = [0x1A, 0x01]
+get_filter_width = [0x1A, 0x03]
+set_filter_width = [0x1A, 0x03]
+get_agc_time_constant = [0x1A, 0x04]
+set_agc_time_constant = [0x1A, 0x04]
+get_data_mode = [0x1A, 0x06]
+# G p.27: two data bytes, DATA and the filter (00 with DATA off).
+set_data_mode = { bytes = [0x1A, 0x06], value_variants = { "0" = [0x1A, 0x06, 0x00, 0x00], "1" = [0x1A, 0x06, 0x01, 0x01] } }
+
+# ── Tone / DTCS / CSQL ──
+get_tone_freq = [0x1B, 0x00]
+set_tone_freq = [0x1B, 0x00]
+get_tsql_freq = [0x1B, 0x01]
+set_tsql_freq = [0x1B, 0x01]
+get_dtcs = [0x1B, 0x02]
+set_dtcs = [0x1B, 0x02]
+get_csql = [0x1B, 0x07]
+set_csql = [0x1B, 0x07]
+
+# ── Status / TX / CI-V output ──
+ptt_on = [0x1C, 0x00, 0x01]
+ptt_off = [0x1C, 0x00, 0x00]
+get_transceiver_status = [0x1C, 0x00]
+set_transceiver_status = [0x1C, 0x00]
+get_tuner_status = [0x1C, 0x01]
+set_tuner_status = [0x1C, 0x01]
+get_xfc_status = [0x1C, 0x02]
+set_xfc_status = [0x1C, 0x02]
+get_tx_target = [0x1C, 0x03]  # the transmit frequency (G p.19, format p.21)
+get_civ_output_ant = [0x1C, 0x04]
+set_civ_output_ant = [0x1C, 0x04]
+
+# ── RIT / XIT ──
+get_rit_frequency = [0x21, 0x00]
+set_rit_frequency = [0x21, 0x00]
+get_rit_status = [0x21, 0x01]
+set_rit_status = [0x21, 0x01]
+get_rit_tx_status = [0x21, 0x02]
+set_rit_tx_status = [0x21, 0x02]
+
+# ── Selected / unselected VFO (MAIN's A/B pair, never SUB) ──
+get_selected_freq = [0x25, 0x00]
+set_selected_freq = [0x25, 0x00]
+get_unselected_freq = [0x25, 0x01]
+set_unselected_freq = [0x25, 0x01]
+get_selected_mode = [0x26, 0x00]
+# set_selected_mode stays undeclared, as on the IC-9700: 26 00 writes MAIN
+# whichever receiver is selected, while a mode or filter change belongs to
+# the selected one and goes out as 06.
+get_unselected_mode = [0x26, 0x01]
+set_unselected_mode = [0x26, 0x01]
+
+# ── TX Band Edge ──
+get_tx_band_count = [0x1E, 0x00]
+get_tx_band_edge = [0x1E, 0x01]
+
+# ── Scope ──
+get_scope_wave = [0x27, 0x00]
+set_scope_wave = [0x27, 0x00]
+scope_on = [0x27, 0x10]
+scope_off = [0x27, 0x10]
+scope_data_output = [0x27, 0x11]
+get_scope_main_sub = [0x27, 0x12]
+set_scope_main_sub = [0x27, 0x12]
+get_scope_single_dual = { absent = "IC-7110 CI-V Reference Guide p.20: 27 13 has one setting, 00 Single, so there is no dual scope to read or set" }
+set_scope_single_dual = { absent = "IC-7110 CI-V Reference Guide p.20: 27 13 has one setting, 00 Single, so there is no dual scope to read or set" }
+get_scope_mode = [0x27, 0x14]
+set_scope_mode = [0x27, 0x14]
+get_scope_span = [0x27, 0x15]
+set_scope_span = [0x27, 0x15]
+get_scope_edge = [0x27, 0x16]
+set_scope_edge = [0x27, 0x16]
+get_scope_hold = [0x27, 0x17]
+set_scope_hold = [0x27, 0x17]
+get_scope_ref = [0x27, 0x19]
+set_scope_ref = [0x27, 0x19]
+get_scope_speed = [0x27, 0x1A]
+set_scope_speed = [0x27, 0x1A]
+get_scope_during_tx = [0x27, 0x1B]
+set_scope_during_tx = [0x27, 0x1B]
+get_scope_center_type = [0x27, 0x1C]
+set_scope_center_type = [0x27, 0x1C]
+get_scope_vbw = [0x27, 0x1D]
+set_scope_vbw = [0x27, 0x1D]
+get_scope_fixed_edge = [0x27, 0x1E]
+set_scope_fixed_edge = [0x27, 0x1E]
+get_scope_rbw = { absent = "IC-7110 CI-V Reference Guide p.20: the 0x27 scope table has 1E and 20, no 1F RBW command" }
+set_scope_rbw = { absent = "IC-7110 CI-V Reference Guide p.20: the 0x27 scope table has 1E and 20, no 1F RBW command" }
+
+# ── Protocol ack ──
+get_command_error_fa = [0xFA]
+set_command_error_fa = [0xFA]
+get_command_ok_fb = [0xFB]
+set_command_ok_fb = [0xFB]
+
+# ── Antenna (0x12) ──
+get_antenna = { absent = "IC-7110 CI-V Reference Guide p.5: no 0x12 row; two fixed antenna connectors (B p.88)" }
+set_antenna = { absent = "IC-7110 CI-V Reference Guide p.5: no 0x12 row; two fixed antenna connectors (B p.88)" }
+
+# ── Scan alias (same opcode as get_scan) ──
+scan_start = [0x0E]
+scan_stop = [0x0E]
+scan_set_df_span = [0x0E]  # source: G p.5, 0x0E Ax (x=1-7) dF span
+scan_start_type = [0x0E]
+scan_set_resume = [0x0E]   # source: G p.5; domain resolved above ([scan_resume])
+
+# ── Menu / misc (0x1A 0x05 …) ──
+# Every sub-address below is a row of the guide's SET table (G pp.7-19),
+# never a code copied from another radio.
+
+[commands.overrides]
+# SPLIT > Quick SPLIT (G p.8, 00 45, 00=OFF/01=ON).
+get_quick_split = [0x1A, 0x05, 0x00, 0x45]
+set_quick_split = [0x1A, 0x05, 0x00, 0x45]
+# Quick Dual Watch: no row (see the bare quick_dual_watch marker above).
+get_quick_dual_watch = { absent = "IC-7110 CI-V Reference Guide: doc-wide 'Quick' search returns only Quick SPLIT (1A 05 00 45, p.8); no Quick Dual Watch row" }
+set_quick_dual_watch = { absent = "IC-7110 CI-V Reference Guide: doc-wide 'Quick' search returns only Quick SPLIT (1A 05 00 45, p.8); no Quick Dual Watch row" }
+# REF Adjust (G p.9, 00 88, 00 00 ~ 02 55). 00 89 is REF Adjust FINE; the
+# shared builder carries one REF address, and 00 88 is the coarse control.
+get_ref_adjust = [0x1A, 0x05, 0x00, 0x88]
+set_ref_adjust = [0x1A, 0x05, 0x00, 0x88]
+# USB/MIC/ACC/Wi-Fi MOD Level, DATA OFF MOD, DATA MOD (G p.11,
+# 01 24/01 25/01 26/01 27/01 28, 0-100%). The Wi-Fi entry keeps the shared
+# lan_mod_level key name (the IC-705's WLAN precedent), with the Wi-Fi
+# meaning recorded here.
+get_usb_mod_level = [0x1A, 0x05, 0x01, 0x24]
+set_usb_mod_level = [0x1A, 0x05, 0x01, 0x24]
+get_acc1_mod_level = [0x1A, 0x05, 0x01, 0x25]
+set_acc1_mod_level = [0x1A, 0x05, 0x01, 0x25]
+get_lan_mod_level = [0x1A, 0x05, 0x01, 0x26]
+set_lan_mod_level = [0x1A, 0x05, 0x01, 0x26]
+get_data_off_mod_input = [0x1A, 0x05, 0x01, 0x27]
+set_data_off_mod_input = [0x1A, 0x05, 0x01, 0x27]
+get_data1_mod_input = [0x1A, 0x05, 0x01, 0x28]
+set_data1_mod_input = [0x1A, 0x05, 0x01, 0x28]
+# One DATA path only (G: no DATA2/DATA3 rows anywhere).
+get_data2_mod_input = { absent = "IC-7110 CI-V Reference Guide: no DATA2/DATA 2 row anywhere; one DATA path only (control 0128)" }
+set_data2_mod_input = { absent = "IC-7110 CI-V Reference Guide: no DATA2/DATA 2 row anywhere; one DATA path only (control 0128)" }
+get_data3_mod_input = { absent = "IC-7110 CI-V Reference Guide: no DATA3/DATA 3 row anywhere; one DATA path only (control 0128)" }
+set_data3_mod_input = { absent = "IC-7110 CI-V Reference Guide: no DATA3/DATA 3 row anywhere; one DATA path only (control 0128)" }
+# CI-V Transceive (G p.11, 01 36).
+get_civ_transceive = [0x1A, 0x05, 0x01, 0x36]
+set_civ_transceive = [0x1A, 0x05, 0x01, 0x36]
+# Date/Time (G p.12, 01 81 date, 01 82 time), UTC offset (G p.11/26,
+# 01 86, 3-byte format), Time Set NTP/GPS (01 83-01 85, no shared command).
+get_system_date = [0x1A, 0x05, 0x01, 0x81]
+set_system_date = [0x1A, 0x05, 0x01, 0x81]
+get_system_time = [0x1A, 0x05, 0x01, 0x82]
+set_system_time = [0x1A, 0x05, 0x01, 0x82]
+get_utc_offset = [0x1A, 0x05, 0x01, 0x86]
+set_utc_offset = [0x1A, 0x05, 0x01, 0x86]
+# CW-KEY SET Dot/Dash Ratio 28-45 (G p.15, 02 94).
+get_dash_ratio = [0x1A, 0x05, 0x02, 0x94]
+set_dash_ratio = [0x1A, 0x05, 0x02, 0x94]
+# No single global NB depth/width control exists -- only the per-band pairs
+# 04 19/04 20/04 21 (HF/50M) and 04 22/04 23 (VHF/UHF, G p.18),
+# unreachable by this single-key command (like the IC-9700).
+get_nb_depth = { absent = "IC-7110 CI-V Reference Guide p.18: no single global NB depth/width; per-band SET pairs only (0419/0420/0421 resp. 0422/0423), unreachable by this single-key command" }
+set_nb_depth = { absent = "IC-7110 CI-V Reference Guide p.18: no single global NB depth/width; per-band SET pairs only (0419/0420/0421 resp. 0422/0423), unreachable by this single-key command" }
+get_nb_width = { absent = "IC-7110 CI-V Reference Guide p.18: no single global NB depth/width; per-band SET pairs only (0419/0420/0421 resp. 0422/0423), unreachable by this single-key command" }
+set_nb_width = { absent = "IC-7110 CI-V Reference Guide p.18: no single global NB depth/width; per-band SET pairs only (0419/0420/0421 resp. 0422/0423), unreachable by this single-key command" }
+# VOX DELAY 00-20 (G p.18, 04 25).
+get_vox_delay = [0x1A, 0x05, 0x04, 0x25]
+set_vox_delay = [0x1A, 0x05, 0x04, 0x25]
+
+# Level control ranges -- raw CI-V values and display mapping. Dual
+# receiver (MAIN/SUB), no cmd29: receiver targeting rides the plain 07
+# D0/D1 select, like the IC-9700. Tier B-: unmeasured on this radio.
+[controls.attenuator]
+style = "toggle"
+
+[controls.nb]
+style = "toggle_and_level"
+
+[controls.nr]
+style = "toggle_and_level"
+
+[controls.pbt_inner]
+raw_min = 0
+raw_max = 255
+raw_center = 128
+display_min = -1200
+display_max = 1200
+display_unit = "Hz"
+
+[controls.pbt_outer]
+raw_min = 0
+raw_max = 255
+raw_center = 128
+display_min = -1200
+display_max = 1200
+display_unit = "Hz"
+
+[controls.af_level]
+raw_min = 0
+raw_max = 255
+
+[controls.rf_gain]
+raw_min = 0
+raw_max = 255
+
+[controls.squelch]
+raw_min = 0
+raw_max = 255
+
+[controls.nr_level]
+raw_min = 0
+raw_max = 255
+
+[controls.nb_level]
+raw_min = 0
+raw_max = 255
+
+[controls.mic_gain]
+raw_min = 0
+raw_max = 255
+
+[controls.rf_power]
+raw_min = 0
+raw_max = 255
+
+[controls.monitor_gain]
+raw_min = 0
+raw_max = 255
+
+[controls.compressor_level]
+raw_min = 0
+raw_max = 255
+
+[controls.cw_pitch]
+raw_min = 0
+raw_max = 255
+display_min = 300
+display_max = 900
+display_unit = "Hz"
+decode_quantum = 5  # reproduces the pre-existing CW-pitch decode for every raw level (pinned by tests/test_control_domain_math.py::test_ci_v_cw_pitch_decode_matches_the_deleted_formula_vectors)
+encode_rounding = "ceil"  # reproduces the pre-existing CW-pitch encode for every Hz in 300-900 (pinned by tests/test_control_domain_math.py::test_ci_v_cw_pitch_encode_matches_the_deleted_formula_vectors)
+
+[controls.key_speed]
+raw_min = 0
+raw_max = 255
+display_min = 6
+display_max = 48
+display_unit = "WPM"
+decode_quantum = 1  # reproduces the pre-existing key-speed decode for every raw level (pinned by tests/test_control_domain_math.py::test_ci_v_key_speed_decode_matches_the_deleted_formula_vectors)
+encode_rounding = "nearest_half_down"  # reproduces the pre-existing key-speed encode for every WPM in 6-48 (pinned by tests/test_control_domain_math.py::test_ci_v_key_speed_encode_matches_the_deleted_formula_vectors)
+
+[controls.rit]
+# MOR-1883: exact-form translation of the previously declared range;
+# step 1 from the shared CI-V builder (+/-9999 Hz, 1 Hz BCD).
+mapping = "identity"
+raw_min = -9999
+raw_max = 9999
+raw_step = 1
+raw_origin = 0
+display_min = -9999
+display_max = 9999
+display_step = 1
+display_origin = 0
+display_unit = "Hz"
+quantization = "reject"
+restoration = "exact"
+
+# SWR meter calibration — piecewise-linear lookup from raw 0–255 to SWR ratio.
+# First four points (0=1.0, 48=1.5, 80=2.0, 120=3.0) match the firmware-anchored
+# Icom curve documented for sibling models. Fifth point (240, 6.0) follows
+# wfview IC-705.rig. See P3-01 (issue #1173) and the R1 research note.
+# Meter scales: the rows of the guide's 15 xx table (G p.6).
+[meters.swr]
+redline_raw = 120
+
+[[meters.swr.calibration]]
+raw = 0
+actual = 1.0
+label = "1.0"
+
+[[meters.swr.calibration]]
+raw = 48
+actual = 1.5
+label = "1.5"
+
+[[meters.swr.calibration]]
+raw = 80
+actual = 2.0
+label = "2.0"
+
+[[meters.swr.calibration]]
+raw = 120
+actual = 3.0
+label = "3.0"
+
+# 15 02 S-meter: 0000=S0, 0120=S9, 0241=S9+60 dB, stated in dB relative to
+# S9 as in rigs/ic705.toml (S0 = -54).
+[meters.s_meter]
+redline_raw = 120
+
+[[meters.s_meter.calibration]]
+raw = 0
+actual = -54.0
+label = "S0"
+
+[[meters.s_meter.calibration]]
+raw = 120
+actual = 0.0
+label = "S9"
+
+[[meters.s_meter.calibration]]
+raw = 241
+actual = 60.0
+label = "S9+60"
+
+# 15 11 Po: 0000=0%, 0143=50%, 0213=100%, stated in watts of the 100 W
+# rating ([power].max_watts). On the 50 W bands the same percentages are
+# half as many watts: unverified on a radio.
+[[meters.power.calibration]]
+raw = 0
+actual = 0.0
+label = "0"
+
+[[meters.power.calibration]]
+raw = 143
+actual = 50.0
+label = "50"
+
+[[meters.power.calibration]]
+raw = 213
+actual = 100.0
+label = "100"
+
+# 15 13 ALC: 0000=Minimum, 0120=Maximum, in the 0-100 convention of the
+# other Icoms.
+[[meters.alc.calibration]]
+raw = 0
+actual = 0.0
+label = "0"
+
+[[meters.alc.calibration]]
+raw = 120
+actual = 100.0
+label = "100"
+
+# 15 14 COMP: 0000=0 dB, 0130=15 dB, 0210=30 dB.
+[[meters.comp.calibration]]
+raw = 0
+actual = 0.0
+label = "0"
+
+[[meters.comp.calibration]]
+raw = 130
+actual = 15.0
+label = "15"
+
+[[meters.comp.calibration]]
+raw = 210
+actual = 30.0
+label = "30"
+
+# 15 15 Vd: 0000=0 V, 0013=10 V, 0241=16 V.
+[[meters.vd.calibration]]
+raw = 0
+actual = 0.0
+label = "0"
+
+[[meters.vd.calibration]]
+raw = 13
+actual = 10.0
+label = "10"
+
+[[meters.vd.calibration]]
+raw = 241
+actual = 16.0
+label = "16"
+
+# 15 16 Id: 0000=0 A, 0096=10 A, 0241=25 A.
+[[meters.id.calibration]]
+raw = 0
+actual = 0.0
+label = "0"
+
+[[meters.id.calibration]]
+raw = 96
+actual = 10.0
+label = "10"
+
+[[meters.id.calibration]]
+raw = 241
+actual = 25.0
+label = "25"
+
+[tx_policy]
+# Same ruling as the other Icoms: only the receiving byte is mapped
+# (G p.19, 1C 00: 00 = RX, 01 = TX). No write-during-transmit battery was
+# run on this radio, so no radio-side refusal is claimed: empty means
+# "nothing measured", not "nothing refuses".
+refused_during_tx = []
+# Positive-RX rule: the receiving byte only. This wire carries no keying
+# attribution, so nothing else is mapped and the transmitting byte is
+# not-receiving without an invented source.
+tx_state_map = { "0" = "rx" }

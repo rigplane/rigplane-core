@@ -12,7 +12,9 @@
  *      channel number but a new epoch and a nameless entry: the old name
  *      must not appear on the glass;
  *   3. a read-only screen mounted over published names never publishes, so
- *      the names survive it (no empty-list overwrite).
+ *      the names survive it (no empty-list overwrite);
+ *   4. a name read by the Memory window reaches an already open read-only
+ *      glass, with no remount and no new radio snapshot.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
@@ -177,6 +179,7 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
 }));
 
 import SemanticRadioSurfaces from '../SemanticRadioSurfaces.svelte';
+import ReadonlyMemoryTagGlassFixture from './fixtures/ReadonlyMemoryTagGlassFixture.svelte';
 import {
   closeMemoryWindow, openMemoryWindow,
 } from '$lib/runtime/memory-window-state.svelte';
@@ -333,6 +336,44 @@ describe('memory names follow the control session (MOR-6666)', () => {
       'station B shows the channel without station A’s name',
     );
     expect(target.textContent).not.toContain('Harbour Net');
+  });
+
+  it('a name read by the Memory window reaches an already open read-only display', async () => {
+    // The read-only glass opens over the recalled-but-unnamed MEM 4, before
+    // the book read completes. The Memory window (interactive mount) then
+    // reads the named entry and publishes it. The open glass must gain the
+    // name with no remount and no new radio snapshot — a glass that froze
+    // at mount (or only follows state deliveries) keeps showing bare MEM 4.
+    connect(EPOCH_A);
+    const glassTarget = document.createElement('div');
+    document.body.appendChild(glassTarget);
+    components.push(mount(ReadonlyMemoryTagGlassFixture, { target: glassTarget }));
+    flushSync();
+    const glassText = () =>
+      glassTarget.querySelector('[data-testid="readonly-memory-tag"]')?.textContent ?? '';
+    const glassNode = () => glassTarget.querySelector('[data-testid="readonly-memory-tag"]');
+    await untilSettled(
+      () => glassText().includes('MEM 4'),
+      'the open read-only glass shows recalled MEM 4',
+    );
+    expect(glassText()).not.toContain('Harbour Net');
+    const opened = glassNode();
+    expect(opened).not.toBeNull();
+
+    const stateBefore = h.state;
+    const capsBefore = h.caps;
+    renderSurfaces();
+    flushSync(openMemoryWindow);
+    await untilSettled(
+      () => glassText().includes('Harbour Net'),
+      'the already open glass gains the name from the Memory window read',
+    );
+    expect(glassText()).toContain('MEM 4');
+    // The same node, updated — not a remount — and the radio never
+    // delivered a new snapshot in between.
+    expect(glassNode()).toBe(opened);
+    expect(h.state).toBe(stateBefore);
+    expect(h.caps).toBe(capsBefore);
   });
 
   it('a read-only screen never publishes, so it cannot wipe the names with an empty list', async () => {

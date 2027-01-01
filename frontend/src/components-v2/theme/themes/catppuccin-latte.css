@@ -33,7 +33,7 @@
 
   /* ── Colors: Text ────────────────────────────────────── */
   --v2-text-primary: #4c4f69;
-  --v2-text-secondary: #5c5f77;
+  --v2-text-secondary: #54576e;
   --v2-text-muted: #8c8fa1;
   --v2-text-header: #1e66f5;
   --v2-text-bright: #2c2d3f;
@@ -45,6 +45,15 @@
   --v2-text-disabled: #bcc0cc;
   --v2-text-subdued: #6c6f85;
   --v2-text-subtle: #7c7f93;
+  --v2-text-amber: var(--v2-meter-source-power-text);
+  --v2-text-violet: #6a26c4;
+  --v2-text-danger: var(--v2-meter-tx-text);
+  --v2-text-lcd-amber: var(--v2-meter-source-power-text);
+  --v2-text-popover: var(--v2-text-primary);
+  --v2-text-popover-muted: var(--v2-text-secondary);
+  /* "By schedule" mark (MOR-6436): dim is 2.56:1 on the input surface here,
+   * so the mark reads the secondary text instead (4.59:1). */
+  --v2-text-schedule: var(--v2-text-secondary);
 
   /* ── Typography ──────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;
@@ -197,6 +206,20 @@
   --v2-control-button-gradient-top: rgba(230, 233, 239, 0.98);
   --v2-control-button-gradient-bottom: rgba(220, 224, 232, 0.98);
   --v2-control-button-highlight: rgba(255, 255, 255, 0.50);
+  /* Words on a button filled with the accent colour (MOR-6436). */
+  --btn-on-accent-text: #ffffff;
+  /* Disabled buttons: quiet, but the words stay at 3:1 or better (MOR-6436).
+   * Dark themes leave both unset and keep the defaults of control-button.css. */
+  --btn-disabled-text: var(--v2-text-primary);
+  --btn-disabled-opacity: 0.75;
+  /* Selected option words on the scope popovers (MOR-6436 follow-up): a
+   * darkened blue, 5.0:1 on --v2-bg-darkest with the selection wash. */
+  --v2-text-selected: #1748b5;
+  /* Disabled primary keys (MOR-6436 follow-up): the disabled key reads as
+   * an opaque quiet key (5.2:1) instead of a faded accent one. Dark themes
+   * leave both unset and keep the faded accent look. */
+  --btn-primary-disabled-bg: var(--v2-bg-input);
+  --btn-primary-disabled-opacity: 1;
   --v2-bipolar-gradient-edge: rgba(76, 79, 105, 0.06);
   --v2-bipolar-gradient-center: rgba(76, 79, 105, 0.03);
   --v2-bipolar-border: rgba(76, 79, 105, 0.08);

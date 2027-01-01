@@ -57,6 +57,35 @@ def _vfo_readback_for_transport(
     return profile.vfo_readback_for_transport(transport)
 
 
+def main_has_own_read(
+    profile: RadioProfile, transport: RadioTransport | None = None
+) -> bool:
+    """Whether 25 00 / 26 00 are MAIN's own reads, whatever the panel selects.
+
+    A profile with two receivers whose readback is ``selected_unselected``:
+    both selectors name MAIN's VFOs, never the panel-selected receiver. There
+    a plain 00/01/03/04 frame says nothing about MAIN.
+    """
+    return (
+        profile.receiver_count > 1
+        and _vfo_readback_for_transport(profile, transport) == "selected_unselected"
+    )
+
+
+def selector_zero_is_main(
+    profile: RadioProfile, transport: RadioTransport | None = None
+) -> bool:
+    """Whether 25 00 / 26 00 address MAIN, whatever the panel selects.
+
+    So on every profile with two receivers, unless its registers are A/B
+    slots. Wider than :func:`main_has_own_read`, which also says that a plain
+    frame is never filed as MAIN's.
+    """
+    return profile.receiver_count > 1 and _vfo_readback_for_transport(
+        profile, transport
+    ) not in ("absolute", "unlabeled")
+
+
 def _absolute_vfo_frequency_readback(
     profile: RadioProfile, transport: RadioTransport | None = None
 ) -> bool:

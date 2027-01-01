@@ -2307,11 +2307,16 @@ function deriveRadioViewModel(
   const modInputSource = projectModInputSource(state);
   const facts = deriveTxCapabilities(caps, { txTarget: observedTarget, modInputSource });
   const target = facts.txTarget;
+  const split = boolFact(state, 'split', state?.split);
   const txTarget = target.status === 'known'
     ? {
       status: 'known' as const, receiver: target.receiver, frequencyHz: target.frequencyHz,
-      slot: (target.slot === null
-        ? { kind: 'unslotted' } : { kind: 'slotted', id: target.slot }) as Slot,
+      slot: (target.slot !== null ? { kind: 'slotted', id: target.slot }
+        : caps.vfoScheme !== 'ab' || caps.vfoReadback !== 'selected_unselected'
+          ? { kind: 'unslotted' }
+          : split.status === 'known'
+            ? { kind: 'relative', role: split.value ? 'unselected' : 'selected' }
+            : { kind: 'unknown' }) as Slot,
     }
     : { status: 'unknown' as const, reason: target.reason };
   const txPermit = facts.frequencyPermit;
@@ -2431,7 +2436,6 @@ function deriveRadioViewModel(
     });
   });
 
-  const split = boolFact(state, 'split', state?.split);
   const dualWatch = boolFact(state, 'dualWatch', state?.dualWatch);
   // Structural = the model has it. Operational = usable right now: the
   // hardware scope needs an observed scope-control block, the audio FFT needs
@@ -2483,7 +2487,6 @@ function deriveRadioViewModel(
       disabledReasons.push({ field: `receiver.${receiverId}`, code: 'capability-unavailable' });
     }
   }
-
   // Conditional spread, not a plain `txAux: deriveTxAux(...)` property: an
   // object literal assigning a key to `undefined` still shows up in
   // `Object.keys()`, which would make "no TX capability" indistinguishable

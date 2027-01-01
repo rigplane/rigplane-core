@@ -8,11 +8,13 @@ from ...runtime.controller_authority import (
 )
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import math
+import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
@@ -35,6 +37,9 @@ from rigplane.audio.backend import (
 from rigplane.audio._transcoder import PcmOpusTranscoder, create_pcm_opus_transcoder
 from ...audio import route as audio_route
 from ...audio.bus import STAGE_RX_POST_DSP
+from ...audio.lan_stream import _opus_timing
+from ...audio.media_clock import MediaSpan
+from ...audio.media_wire import encode_timed_rx_frame
 from ...audio.session import AudioSession, RxSubscription
 from ...audio._usb_pairing import AudioCandidate, AudioCandidateList
 from ...audio.usb_driver import (
@@ -55,7 +60,7 @@ from ...dsp.tap_registry import TapHandle, TapRegistry
 from ...env_config import (
     get_audio_broadcaster_high_watermark,
 )
-from ...profiles import RadioProfile
+from ...profiles import RadioProfile, is_digital_mode_name
 from ...runtime.managed_tx_state import ManagedTxIntentKind
 from ..channel_attach import AudioStartHook  # noqa: TID251
 from ...types import AudioCodec
@@ -68,8 +73,9 @@ from ..api_contract import (  # noqa: TID251
     AudioDeviceCandidateRecord,
     AudioReceiveFailureRecord,
     AudioReceiveRecord,
+    parse_audio_tx_source,
 )
-from ..mod_input_warning import VOICE_MODES  # noqa: TID251
+from ...runtime.computer_sound_data import VOICE_MODES
 from ..protocol import (  # noqa: TID251
     AUDIO_CODEC_OPUS,
     AUDIO_CODEC_PCM16,
@@ -84,7 +90,7 @@ from ..runtime_helpers import (  # noqa: TID251
     primary_receiver_snapshot_ids,
     runtime_capabilities,
 )
-from ..transport import Connection  # noqa: TID251
+from ..transport import Connection, MediaBudget  # noqa: TID251
 from ...ws import WS_OP_BINARY, WS_OP_TEXT  # noqa: TID251
 
 if TYPE_CHECKING:
@@ -110,8 +116,12 @@ __all__ = [
     "RxNoiseSuppressionRequest",
     "RxNoiseSuppressionStatus",
     "RxPcmTapSource",
+    "VoiceDemodStatus",
+    "VoiceDemodulator",
+    "VoiceDemodulatorFactory",
     "audio_tx_format_message",
     "parse_rx_noise_suppression_request",
+    "parse_rx_digital_voice_request",
     "parse_tx_input_facts",
     "rx_noise_suppression_status",
 ]
@@ -180,6 +190,10 @@ TX_DROP_NOTIFY_AFTER = 10
 # The plain no-frames toast text (MOR-4602). The catalog's
 # ``core.toast.txAudioNoFrames`` is its localized form.
 _TX_NO_FRAMES_MESSAGE = "TX stopped with no audio frames received from the browser"
+
+# Digital-voice status sampling floor (MOR-3139): the ``digitalVoice``
+# state object is pushed when it changes, at most twice a second.
+_DIGITAL_VOICE_STATUS_INTERVAL_S = 0.5
 
 
 class AudioTxFormat(TypedDict):
@@ -508,6 +522,9 @@ DEGRADE_QUEUE_DROP_THRESHOLD = 5
 # ``PcmOpusTranscoder`` accepts exactly one fixed frame per encode call —
 # per-client PCM is therefore reframed into exact 20 ms frames before encode.
 OPUS_EGRESS_FRAME_MS = 20
+
+# Tells a client that the station process restarted (MOR-6858).
+_RX_TIMELINE_INCARNATION = secrets.randbits(32)
 
 
 @dataclass
@@ -875,6 +892,26 @@ def tx_device_refusal(exc: BaseException) -> dict[str, str] | None:
     }
 
 
+RxOpusProfile = Literal["auto", "digital"]
+
+
+def _rx_opus_profile(msg: dict[str, Any]) -> RxOpusProfile | None:
+    # Older servers only see the explicitly requested PCM fallback.
+    if msg.get("preferred_rx_codec") != "pcm16":
+        return None
+    profile = msg.get("rx_opus_profile")
+    if profile == "auto":
+        return "auto"
+    if profile == "digital":
+        return "digital"
+    return None
+
+
+def _rx_timeline_enabled(msg: dict[str, Any]) -> bool:
+    """Whether the client asks for positions (MOR-6858): exactly the integer 1."""
+    return type(msg.get("rx_timeline")) is int and msg.get("rx_timeline") == 1
+
+
 def _parse_preferred_rx_codec(msg: dict[str, Any]) -> int | None:
     value = msg.get("preferred_rx_codec")
     if value in ("pcm16", "pcm", "raw"):
@@ -900,6 +937,8 @@ def _parse_client_identity(msg: dict[str, Any]) -> str | None:
 
 class _AudioPacketLike(Protocol):
     data: bytes
+    concealed: bool
+    span: MediaSpan | None
 
 
 class _AudioSubscription(Protocol):
@@ -952,6 +991,50 @@ def listening_settings_factory(
     return None
 
 
+class VoiceDemodStatus(TypedDict):
+    """What a voice demodulator reports about the decoded signal (MOR-3139).
+
+    ``sync`` says a signal is being decoded now; ``snr_db`` carries the
+    signal quality only while in sync; ``tune_hint`` is +1 when the signal
+    sits above the dial, -1 when below, 0 when there is none;
+    ``overloaded`` says this computer cannot decode in real time.
+    """
+
+    sync: bool
+    snr_db: int | None
+    tune_hint: int
+    overloaded: bool
+
+
+class VoiceDemodulator(Protocol):
+    """One channel of radio sound in, the same number of decoded speech
+    samples out (MOR-3139). Core owns the contract; the modem lives
+    outside Core and matches it structurally."""
+
+    # One channel of normalized float PCM. Return one sample per input
+    # sample: decoded speech where there is signal, silence where not.
+    def process(self, samples: np.ndarray, sample_rate: int) -> np.ndarray: ...
+
+    def status(self) -> VoiceDemodStatus: ...
+
+    def reset(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+VoiceDemodulatorFactory = Callable[[], VoiceDemodulator]
+
+
+def parse_rx_digital_voice_request(msg: dict[str, Any]) -> bool:
+    """Whether an ``audio_start`` asks for decoded speech (MOR-3139).
+
+    Strictly opt-in: only a boolean ``true`` in ``rx_digital_voice``
+    requests it. Unknown or non-boolean values are ignored, so an older
+    client (or a newer field) keeps today's radio sound.
+    """
+    return msg.get("rx_digital_voice") is True
+
+
 @dataclass
 class _ClientListeningState:
     requested: bool = False
@@ -981,6 +1064,9 @@ class AudioBroadcaster:
         on_rx_start_status_change: Callable[[], None] | None = None,
         adaptive_egress: bool = False,
         listening_pipeline_factory: ListeningPipelineFactory | None = None,
+        voice_demodulator_factory: VoiceDemodulatorFactory | None = None,
+        on_digital_voice_change: Callable[[], None] | None = None,
+        on_digital_voice_notice: Callable[[str], None] | None = None,
     ) -> None:
         self.HIGH_WATERMARK = get_audio_broadcaster_high_watermark()
         self._radio = radio
@@ -994,8 +1080,45 @@ class AudioBroadcaster:
         self._clients: dict[int, asyncio.Queue[bytes]] = {}
         self._client_ws: dict[int, Connection] = {}
         self._client_rx_codec: dict[int, int] = {}
+        self._rx_profiles: dict[int, RxOpusProfile] = {}
+        # Clients that asked for positions (MOR-6858): the generation and the
+        # position where the sound given to their encoder ends.
+        self._rx_timeline: dict[int, tuple[int, int]] = {}
+        # A radio packet can yield zero or several 20 ms Opus packets.
+        self._rx_wire_seq: dict[int, int] = {}
         self._listening_pipeline_factory = listening_pipeline_factory
         self._client_listening: dict[int, _ClientListeningState] = {}
+        # Digital-voice (FreeDV) seam (MOR-3139): one demodulator per
+        # station, created when switched on and fed the enabled receiver's
+        # channel while the relay runs. Only listeners whose
+        # ``audio_start`` carried ``rx_digital_voice: true`` hear the
+        # speech; everyone else keeps today's bytes.
+        self._voice_demodulator_factory = voice_demodulator_factory
+        self._on_digital_voice_change = on_digital_voice_change
+        self._on_digital_voice_notice = on_digital_voice_notice
+        self._digital_voice_enabled = False
+        self._digital_voice_receiver = 0
+        self._voice_demodulator: VoiceDemodulator | None = None
+        # What the demodulator is currently decoding: the audio source
+        # format, the decoded receiver, and the source generation of the
+        # packet it last decoded. A change in any of the three resets the
+        # decoder and the published status (MAIN to SUB with the same
+        # format, a reconnect with a kept subscription); the first packet
+        # after enabling only records the key.
+        self._voice_decode_key: tuple[tuple[object, int], int, int | None] | None = None
+        self._voice_status_last: VoiceDemodStatus = {
+            "sync": False,
+            "snr_db": None,
+            "tune_hint": 0,
+            "overloaded": False,
+        }
+        self._voice_status_at = 0.0
+        self._voice_failure_logged = False
+        # The operator notice already delivered for this enable episode
+        # (provider failure, receiver not in the stream): status polls and
+        # later packets must not re-toast it.
+        self._voice_notice_sent: str | None = None
+        self._client_digital_voice: dict[int, bool] = {}
         # Stable per-browser identity supplied by the client on audio_start
         # (MOR-924 reconnect coalescing). When a browser's audio WS drops on
         # a soft_reconnect / audio re-arm and the client reconnects, the new
@@ -1033,8 +1156,9 @@ class AudioBroadcaster:
         ] = {}
         # Per-client PCM reframing accumulators for Opus egress (MOR-596):
         # s16le bytes buffered until a full 20 ms frame is available.
-        # Cleared on unsubscribe/reap, adaptive switch to PCM16, and any
-        # codec-state refresh (sample rate / channel changes).
+        # Cleared on unsubscribe/reap, adaptive switch to PCM16, and a
+        # real format change (sample rate / channel moves); a refresh
+        # that finds the format unchanged keeps every buffer.
         self._client_opus_pcm_buffers: dict[int, bytearray] = {}
         # Per-client link-quality state (MOR-585, ADR §3.6): the latest
         # client-reported ``audio_stats`` snapshot plus the server-side
@@ -1105,11 +1229,14 @@ class AudioBroadcaster:
         ws: Connection | None = None,
         *,
         preferred_rx_codec: int | None = None,
+        rx_opus_profile: RxOpusProfile | None = None,
+        rx_timeline: bool = False,
         identity: str | None = None,
         retry_start: bool = False,
         rx_noise_suppression: bool = False,
         listening_settings: ListeningSettings = ListeningSettings(),
         listening_focus: ListeningFocus = "both",
+        rx_digital_voice: bool = False,
     ) -> asyncio.Queue[bytes]:
         """Register a new WebSocket client and start relaying if first.
 
@@ -1137,12 +1264,20 @@ class AudioBroadcaster:
                     and self._rx_start_failure[2].reason == "audio_library_missing"
                 ):
                     self.invalidate_rx_start_status()
+            wire_seq = self._seq
+            if ws is not None:
+                # Wire frame numbers go on over a repeated request on one socket.
+                for old_id, old in self._client_ws.items():
+                    if old is ws:
+                        wire_seq = self._rx_wire_seq.get(old_id, wire_seq)
             if identity is not None:
                 for old_id in [
                     cid
                     for cid, ident in self._client_identity.items()
                     if ident == identity
                 ]:
+                    # Wire frame numbers go on where the client left them.
+                    wire_seq = self._rx_wire_seq.get(old_id, wire_seq)
                     # Same-socket re-arm (MOR-4676: RX re-arm subscribes the
                     # new queue BEFORE unsubscribing the old one) is not a
                     # reconnect: never close our own socket here — the old
@@ -1154,13 +1289,24 @@ class AudioBroadcaster:
                         stale_ws.append(old_ws)
             self._clients[client_id] = queue
             self._client_listening[client_id] = _ClientListeningState()
+            self._client_digital_voice[client_id] = rx_digital_voice is True
             if ws is not None:
                 self._client_ws[client_id] = ws
             if identity is not None:
                 self._client_identity[client_id] = identity
-            if preferred_rx_codec is not None:
+            if rx_opus_profile is not None:
+                self._rx_profiles[client_id] = rx_opus_profile
+                self._rx_wire_seq[client_id] = wire_seq
+                self._client_rx_codec[client_id] = AUDIO_CODEC_OPUS
+            elif preferred_rx_codec is not None:
                 self._client_rx_codec[client_id] = preferred_rx_codec
-            if self._adaptive_egress and preferred_rx_codec == AUDIO_CODEC_OPUS:
+            if rx_timeline:
+                self._rx_timeline[client_id] = (0, 0)
+            if (
+                rx_opus_profile is None
+                and self._adaptive_egress
+                and preferred_rx_codec == AUDIO_CODEC_OPUS
+            ):
                 # Adaptive eligibility (MOR-588): only clients that
                 # DECLARED Opus decode capability adapt; explicit-PCM16
                 # and no-preference clients keep the static MOR-584
@@ -1233,9 +1379,13 @@ class AudioBroadcaster:
         self._clients.pop(client_id, None)
         self._client_identity.pop(client_id, None)
         self._client_rx_codec.pop(client_id, None)
+        self._rx_profiles.pop(client_id, None)
+        self._rx_timeline.pop(client_id, None)
+        self._rx_wire_seq.pop(client_id, None)
         listening = self._client_listening.pop(client_id, None)
         if listening is not None:
             self._close_listening_pipelines(listening)
+        self._client_digital_voice.pop(client_id, None)
         self._client_opus_transcoders.pop(client_id, None)
         self._client_opus_pcm_buffers.pop(client_id, None)
         self._client_link_quality.pop(client_id, None)
@@ -1611,6 +1761,12 @@ class AudioBroadcaster:
         """
         # Resolve browser transport from the radio-native codec plus profile
         # consumer policy; this must not feed back into the radio conninfo codec.
+        old_format = (
+            self._listening_source_codec,
+            self._radio_codec,
+            self._sample_rate,
+            self._channels,
+        )
         _codec = getattr(self._radio, "audio_codec", None)
         if isinstance(_codec, AudioCodec):
             self._radio_codec = _codec
@@ -1649,18 +1805,39 @@ class AudioBroadcaster:
             self._sample_rate,
             self._channels,
         )
-        # Format may have changed — drop partial reframing buffers so no
+        # A real format change drops partial reframing buffers so no
         # stale PCM concatenates across a codec/format switch (MOR-596).
-        self._client_opus_pcm_buffers.clear()
-        if not first:
-            self._refresh_listening_clients()
+        # Anything else — e.g. one subscriber's listening or focus change
+        # that only invalidated the cache — keeps every subscriber's
+        # partial input, encoder and noise reduction; the changed
+        # subscriber alone is reset through its own listening path. The one
+        # exception is noise reduction that failed to START: it never ran,
+        # so retrying it touches nothing that hears audio.
+        if old_format != (
+            self._listening_source_codec,
+            self._radio_codec,
+            self._sample_rate,
+            self._channels,
+        ):
+            self._client_opus_pcm_buffers.clear()
+            if not first:
+                self._refresh_listening_clients()
+        elif not first:
+            self._refresh_listening_clients(only_failed=True)
         # Re-check DSP-on-Opus after the codec may have just flipped.
         # Issue #762.
         self._maybe_warn_dsp_opus_gate()
 
-    def _refresh_listening_clients(self, *, first: bool = False) -> None:
+    def _refresh_listening_clients(
+        self, *, first: bool = False, only_failed: bool = False
+    ) -> None:
+        """Set up noise reduction again; ``only_failed``: where it did not start."""
         for client_id, listening in self._client_listening.items():
             previous_error = listening.error
+            if only_failed and not (
+                listening.requested and previous_error == "provider_error"
+            ):
+                continue
             self._configure_listening(listening)
             if listening.requested:
                 self._clear_listening_egress(client_id)
@@ -1931,6 +2108,311 @@ class AudioBroadcaster:
             )
             return pcm_data
 
+    @property
+    def digital_voice_enabled(self) -> bool:
+        """Whether FreeDV routing is on AND its demodulator is still alive."""
+        return self._digital_voice_enabled and self._voice_demodulator is not None
+
+    def set_digital_voice(self, enabled: bool, receiver: int) -> None:
+        """Switch FreeDV routing on or off for one receiver (MOR-3139).
+
+        Enabling creates the station demodulator at once (so a missing or
+        broken provider fails the command, not the first packet); disabling
+        closes and drops it. With no factory an enable is refused.
+        """
+        if enabled:
+            if self._voice_demodulator_factory is None:
+                raise ValueError(
+                    "set_digital_voice is not available: "
+                    "this station has no voice demodulator"
+                )
+            if self._voice_demodulator is None:
+                try:
+                    self._voice_demodulator = self._voice_demodulator_factory()
+                except Exception as exc:
+                    logger.warning(
+                        "audio: digital voice demodulator factory failed",
+                        exc_info=exc,
+                    )
+                    raise
+                self._voice_decode_key = None
+                self._voice_failure_logged = False
+                self._voice_notice_sent = None
+                self._voice_status_at = 0.0
+                self._voice_status_last = {
+                    "sync": False,
+                    "snr_db": None,
+                    "tune_hint": 0,
+                    "overloaded": False,
+                }
+            self._digital_voice_receiver = receiver
+            self._digital_voice_enabled = True
+            # Speech must never share a 20 ms egress frame with the radio
+            # audio it replaces: drop every client's half-filled Opus/PCM
+            # accumulator when the switch toggles (queues keep flowing).
+            self._clear_digital_voice_egress()
+        else:
+            self.shutdown_digital_voice()
+            self._clear_digital_voice_egress()
+
+    def shutdown_digital_voice(self) -> None:
+        """Final FreeDV switch-off for server shutdown (MOR-3139).
+
+        Idempotent: closes and drops the demodulator, clears the flag and
+        the published status. A temporary relay stop stays restartable —
+        it only resets — so the shutdown path calls this even when
+        stopping the relay already failed.
+        """
+        demodulator, self._voice_demodulator = self._voice_demodulator, None
+        was_on = self._digital_voice_enabled
+        self._digital_voice_enabled = False
+        if demodulator is not None:
+            try:
+                demodulator.close()
+            except Exception as exc:
+                logger.warning(
+                    "audio: digital voice demodulator close failed",
+                    exc_info=exc,
+                )
+        self._voice_decode_key = None
+        self._voice_status_last = self._voice_status_off()
+        if was_on or demodulator is not None:
+            self._notify_digital_voice_change()
+
+    def _clear_digital_voice_egress(self) -> None:
+        """Drop half-filled Opus/PCM accumulators of opted-in listeners only.
+
+        A listener that never asked for digital voice keeps its own
+        accumulator: the toggle must not disturb the radio sound it
+        hears.
+        """
+        for client_id, opted_in in self._client_digital_voice.items():
+            if opted_in:
+                self._client_opus_pcm_buffers.pop(client_id, None)
+
+    def _digital_voice_stream_channel(self) -> int | None:
+        """Which stream channel carries the decoded receiver, if any.
+
+        Reuses the dual-RX routing rules (``CAP_LAN_DUAL_RX_AUDIO_ROUTING``
+        with stereo: channel per receiver, MAIN on 0 and SUB on 1). Any
+        other stream carries one receiver — MAIN on a single-receiver
+        profile, otherwise the observed selected receiver — on channel 0;
+        stereo without dual routing is never assumed MAIN/SUB. ``None``
+        when the requested receiver is not in the stream, and also when
+        dual watch mixes both receivers into one mono stream (the
+        selection is not isolated there).
+        """
+        channels = max(1, self._channels)
+        if (
+            channels == 2
+            and self._radio is not None
+            and CAP_LAN_DUAL_RX_AUDIO_ROUTING in self._radio.capabilities
+        ):
+            if 0 <= self._digital_voice_receiver < channels:
+                return self._digital_voice_receiver
+            return None
+        profile = getattr(self._radio, "profile", None)
+        if isinstance(profile, RadioProfile) and profile.receiver_count == 1:
+            carried: int | None = 0
+        elif isinstance(profile, RadioProfile):
+            if self._dual_watch_mixes_mono_stream():
+                # Dual watch mixes both receivers into the one mono
+                # stream: the selected receiver is not isolated, so keep
+                # ordinary audio with the same notice.
+                return None
+            active = (
+                derive_active_receiver_value(self._state_store)
+                if self._state_store is not None
+                else None
+            )
+            carried = 0 if active == "MAIN" else (1 if active == "SUB" else None)
+        else:
+            carried = 0
+        if carried is None or self._digital_voice_receiver != carried:
+            return None
+        return 0
+
+    def _dual_watch_mixes_mono_stream(self) -> bool:
+        """Whether dual watch is freshly on under a mono stream (MOR-7150).
+
+        Only a fresh ``True`` counts: off, stale or unobserved leaves
+        today's routing — an unobserved flag must not silence decoding
+        where the stream is really isolated.
+        """
+        if self._state_store is None or max(1, self._channels) != 1:
+            return False
+        return self._fresh_monitor_value(_DUAL_WATCH_PATH) is True
+
+    def digital_voice_status(self) -> VoiceDemodStatus:
+        """The current demodulator status, or the off-state record."""
+        if not self.digital_voice_enabled:
+            return self._voice_status_off()
+        assert self._voice_demodulator is not None
+        try:
+            return self._read_voice_status(self._voice_demodulator)
+        except Exception as exc:
+            self._voice_provider_failed("status read", exc)
+            return self._voice_status_off()
+
+    @staticmethod
+    def _voice_status_off() -> VoiceDemodStatus:
+        return {"sync": False, "snr_db": None, "tune_hint": 0, "overloaded": False}
+
+    @staticmethod
+    def _read_voice_status(demodulator: VoiceDemodulator) -> VoiceDemodStatus:
+        status = demodulator.status()
+        return VoiceDemodStatus(
+            sync=bool(status.get("sync", False)),
+            snr_db=status.get("snr_db"),
+            tune_hint=int(status.get("tune_hint", 0)),
+            overloaded=bool(status.get("overloaded", False)),
+        )
+
+    def _voice_provider_failed(self, where: str, exc: Exception | None = None) -> None:
+        """Drop FreeDV after a demodulator failure; the relay goes on.
+
+        The relay never stops for a provider exception: FreeDV switches
+        off, the failure is logged once per episode (at warning level,
+        with the exception), the operator is told once through the
+        notice callback, the state is published, and every client hears
+        radio sound again.
+        """
+        demodulator, self._voice_demodulator = self._voice_demodulator, None
+        if demodulator is not None:
+            try:
+                demodulator.close()
+            except Exception as close_exc:
+                logger.warning(
+                    "audio: digital voice demodulator close failed",
+                    exc_info=close_exc,
+                )
+        self._digital_voice_enabled = False
+        self._voice_decode_key = None
+        self._voice_status_last = self._voice_status_off()
+        if not self._voice_failure_logged:
+            self._voice_failure_logged = True
+            logger.warning(
+                "audio: digital voice provider failed (%s); "
+                "FreeDV switched off, clients hear radio sound again",
+                where,
+                exc_info=exc,
+            )
+        self._notify_digital_voice_notice("provider_error")
+        self._notify_digital_voice_change()
+
+    def _notify_digital_voice_change(self) -> None:
+        if self._on_digital_voice_change is None:
+            return
+        try:
+            self._on_digital_voice_change()
+        except Exception:
+            logger.debug("audio: digital voice change callback failed", exc_info=True)
+
+    def _notify_digital_voice_notice(self, key: str) -> None:
+        """Tell the operator once per enable episode (MOR-3139).
+
+        ``key`` names the episode (``provider_error``,
+        ``receiver_not_in_stream``); repeats while the same instance
+        stays switched on are silent.
+        """
+        if self._on_digital_voice_notice is None:
+            return
+        if self._voice_notice_sent == key:
+            return
+        self._voice_notice_sent = key
+        try:
+            self._on_digital_voice_notice(key)
+        except Exception:
+            logger.debug("audio: digital voice notice callback failed", exc_info=True)
+
+    def _sample_voice_status(self) -> None:
+        """Poll the demodulator status at most twice a second (MOR-3139).
+
+        Called from the relay loop; a changed status publishes through the
+        server callback, whose own broadcast throttle carries it to pages.
+        """
+        demodulator = self._voice_demodulator
+        if demodulator is None:
+            return
+        now = time.monotonic()
+        if now - self._voice_status_at < _DIGITAL_VOICE_STATUS_INTERVAL_S:
+            return
+        self._voice_status_at = now
+        try:
+            status = self._read_voice_status(demodulator)
+        except Exception as exc:
+            self._voice_provider_failed("status poll", exc)
+            return
+        if status != self._voice_status_last:
+            self._voice_status_last = status
+            self._notify_digital_voice_change()
+
+    def _run_voice_demodulator(
+        self, pcm_data: bytes, *, source_generation: int | None = None
+    ) -> bytes | None:
+        """Decode one relay packet's channel to speech (MOR-3139).
+
+        Runs the enabled receiver's channel through the demodulator once
+        per packet and returns the full interleaved frame with only that
+        channel replaced. ``None`` when there is nothing to decode
+        (switched off, Opus-native radio, or the requested receiver is
+        not in the stream) — the caller then serves today's bytes. A
+        format, decoded-receiver or source-generation change resets the
+        decoder and the published status first.
+        """
+        demodulator = self._voice_demodulator
+        if demodulator is None or not self._digital_voice_enabled:
+            return None
+        if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
+            return None
+        channel = self._digital_voice_stream_channel()
+        if channel is None:
+            # The wrong receiver must never be decoded: keep ordinary
+            # audio and say so once per enable episode.
+            self._notify_digital_voice_notice("receiver_not_in_stream")
+            return None
+
+        import numpy as np
+
+        try:
+            decode_key = (
+                (self._radio_codec, self._sample_rate),
+                self._digital_voice_receiver,
+                source_generation,
+            )
+            if self._voice_decode_key != decode_key:
+                # A fresh demodulator has nothing to reset.
+                if self._voice_decode_key is not None:
+                    demodulator.reset()
+                    self._voice_status_last = self._voice_status_off()
+                    self._notify_digital_voice_change()
+                    if (
+                        self._voice_demodulator is not demodulator
+                        or not self._digital_voice_enabled
+                    ):
+                        # The synchronous state publish above re-read the
+                        # demodulator: a status failure there already
+                        # closed this instance, so there is nothing left
+                        # to process.
+                        return None
+                self._voice_decode_key = decode_key
+            channels = max(1, self._channels)
+            source: np.ndarray[Any, np.dtype[np.int16]] = np.frombuffer(
+                pcm_data, dtype="<i2"
+            ).reshape(-1, channels)
+            samples = source[:, channel].astype(np.float32) / 32768.0
+            processed = demodulator.process(samples, self._sample_rate)
+            if processed.shape != samples.shape or not np.isfinite(processed).all():
+                raise ValueError("invalid digital voice PCM output")
+            frame = source.copy()
+            frame[:, channel] = np.clip(processed * 32768.0, -32768, 32767).astype(
+                np.int16
+            )
+            return bytes(frame.tobytes())
+        except Exception as exc:
+            self._voice_provider_failed("PCM processing", exc)
+            return None
+
     def record_client_stats(
         self,
         queue: asyncio.Queue[bytes],
@@ -2040,6 +2522,17 @@ class AudioBroadcaster:
             "omittedClients": min(max(reported - len(clients), 0), 0xFFFFFFFF),
             "clients": clients,
         }
+
+    def count_send_skip(self, queue: asyncio.Queue[bytes]) -> None:
+        """Count a frame its sender skipped because the link is congested.
+
+        The same congestion signal as an eviction from the client queue.
+        """
+        client_id = id(queue)
+        if client_id in self._clients:
+            self._client_queue_drops[client_id] = (
+                self._client_queue_drops.get(client_id, 0) + 1
+            )
 
     def _adaptive_evaluate(self, client_id: int) -> None:
         """Run one adaptive controller step for one client (MOR-588).
@@ -2200,6 +2693,46 @@ class AudioBroadcaster:
         self._ack_tasks.add(task)
         task.add_done_callback(self._ack_tasks.discard)
 
+    def _digital_rx(self) -> bool:
+        """Whether the listened receiver currently carries digital audio.
+
+        Receiver routing mirrors ``_listening_voice_channels``: both
+        receivers only on dual-RX routing, the single receiver alone on
+        single-receiver profiles, otherwise the observed selected
+        receiver — never an assumed one. A numeric data indication
+        counts only as a real int above 0.
+        """
+        store = self._state_store
+        if store is None:
+            return False
+        profile = getattr(self._radio, "profile", None)
+        if (
+            self._channels == 2
+            and self._radio is not None
+            and CAP_LAN_DUAL_RX_AUDIO_ROUTING in self._radio.capabilities
+        ):
+            receivers: tuple[str, ...] = ("MAIN", "SUB")
+        elif isinstance(profile, RadioProfile) and profile.receiver_count == 1:
+            receivers = ("MAIN",)
+        else:
+            active = derive_active_receiver_value(store)
+            if active not in _LISTENING_RECEIVER_IDS:
+                return False
+            receivers = (active,)
+        for receiver in receivers:
+            for key in _LISTENING_RECEIVER_IDS.get(receiver, ()):
+                mode = self._fresh_monitor_value(
+                    FieldPath.active(key, "freq_mode", "mode")
+                )
+                data = self._fresh_monitor_value(
+                    FieldPath.active(key, "freq_mode", "data_mode")
+                )
+                if type(data) is int and data > 0:
+                    return True
+                if isinstance(mode, str) and is_digital_mode_name(mode):
+                    return True
+        return False
+
     def _encode_client_rx_frame(
         self,
         client_id: int,
@@ -2209,9 +2742,8 @@ class AudioBroadcaster:
         """Apply ONE client's RX transport encoding after PCM consumers run.
 
         Sits downstream of the PCM spine (decode → DSP → tap fan-out):
-        only browser WS clients reach here.  The AudioBridge, FFT scope
-        and other taps consume PCM upstream and never touch these
-        encoders (T1a digital-path invariant).
+        only network subscribers reach here. Local bus subscribers and
+        taps consume PCM upstream and never touch these encoders.
 
         Returns 0..N ``(codec, frame_ms, payload)`` frames.  PCM16 and
         Opus-native pass-through stay strictly 1:1; Opus egress on PCM
@@ -2223,12 +2755,27 @@ class AudioBroadcaster:
         if self._client_egress_codec(client_id) != AUDIO_CODEC_OPUS:
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
         if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
+            # Opus-native passthrough: the radio's own packets go out
+            # unchanged. ``frame_ms`` comes from a PCM length and is wrong for
+            # them; only clients that use a profile or positions get the real
+            # duration, so the bytes stay the same for all others.
+            if client_id in self._rx_profiles or client_id in self._rx_timeline:
+                duration_s, _ = _opus_timing(pcm_data) if pcm_data else (0.0, b"")
+                header_ms = (
+                    max(1, min(round(duration_s * 1000), 255))
+                    if duration_s > 0
+                    else frame_ms
+                )
+                return [(AUDIO_CODEC_OPUS, header_ms, pcm_data)]
             return [(AUDIO_CODEC_OPUS, frame_ms, pcm_data)]
 
         key = (self._sample_rate, self._channels, OPUS_EGRESS_FRAME_MS)
         frame_bytes = (
             self._sample_rate * OPUS_EGRESS_FRAME_MS // 1000 * self._channels * 2
         )
+        pending = self._client_opus_pcm_buffers.setdefault(client_id, bytearray())
+        # Keep uncommitted input until the entire batch succeeds. A failed
+        # bitrate change must not discard a partial frame from the previous call.
         try:
             entry = self._client_opus_transcoders.get(client_id)
             if entry is None or entry[1] != key:
@@ -2241,14 +2788,20 @@ class AudioBroadcaster:
                     key,
                 )
                 self._client_opus_transcoders[client_id] = entry
-            buf = self._client_opus_pcm_buffers.setdefault(client_id, bytearray())
-            buf.extend(pcm_data)
+            profile = self._rx_profiles.get(client_id)
+            if profile is not None:
+                # Opus-native radios never reach here — their packets
+                # pass through unchanged above. The profile only picks
+                # the PCM→Opus encoder bitrate below.
+                digital = profile == "digital" or self._digital_rx()
+                entry[0].set_opus_bitrate(128000 if digital else 64000)
+            data = bytes(pending) + pcm_data
+            complete = len(data) - len(data) % frame_bytes
             frames: list[tuple[int, int, bytes]] = []
-            while len(buf) >= frame_bytes:
-                chunk = bytes(buf[:frame_bytes])
-                del buf[:frame_bytes]
-                opus = entry[0].pcm_to_opus(chunk)
+            for start in range(0, complete, frame_bytes):
+                opus = entry[0].pcm_to_opus(data[start : start + frame_bytes])
                 frames.append((AUDIO_CODEC_OPUS, OPUS_EGRESS_FRAME_MS, opus))
+            pending[:] = data[complete:]
             return frames
         except Exception as exc:
             if not self._browser_opus_warned:
@@ -2259,7 +2812,80 @@ class AudioBroadcaster:
                 self._browser_opus_warned = True
             self._client_opus_transcoders.pop(client_id, None)
             self._client_opus_pcm_buffers.pop(client_id, None)
+            if self._rx_profiles.pop(client_id, None) is not None:
+                self._client_rx_codec[client_id] = AUDIO_CODEC_PCM16
+                self._send_format_ack(client_id)
+                if pending:
+                    duration = max(
+                        1,
+                        len(pending) * 1000 // (2 * self._sample_rate * self._channels),
+                    )
+                    return [
+                        (AUDIO_CODEC_PCM16, duration, bytes(pending)),
+                        (AUDIO_CODEC_PCM16, frame_ms, pcm_data),
+                    ]
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
+
+    def _position_of(self, packet: _AudioPacketLike, sound: bytes) -> MediaSpan | None:
+        """Where ``sound`` belongs, or ``None`` when that is not certain.
+
+        It must still be the samples that the source stamped. Processing can
+        return another number of them, and 8 bit codecs are counted wrongly
+        here. The header holds the sample rate in hundreds of Hz.
+        """
+        span = packet.span
+        if span is None or self._sample_rate % 100:
+            return None
+        if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
+            return span
+        if self._radio_codec in (AudioCodec.PCM_1CH_8BIT, AudioCodec.PCM_2CH_8BIT):
+            return None
+        spare = len(sound) - span.samples * 2 * self._channels
+        # Only silence comes in units that can be longer than their place.
+        return span if spare == 0 or (packet.concealed and spare > 0) else None
+
+    def _encode_timed_rx_frames(
+        self,
+        client_id: int,
+        pcm_data: bytes,
+        frame_ms: int,
+        span: MediaSpan,
+    ) -> list[tuple[int, int, bytes, int]]:
+        """:meth:`_encode_client_rx_frame`, with the position of each frame.
+
+        A partial Opus input that the packet does not continue is dropped, so
+        no frame holds sound from both sides of a gap.
+        """
+        if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
+            return [
+                (*frame, span.start)
+                for frame in self._encode_client_rx_frame(client_id, pcm_data, frame_ms)
+            ]
+        sample_bytes = 2 * self._channels
+        # A concealed unit can reach into the next one.
+        pcm_data = pcm_data[: span.samples * sample_bytes]
+        pending = self._client_opus_pcm_buffers.get(client_id)
+        if self._rx_timeline[client_id] != (span.generation, span.start):
+            # The encoder holds a few milliseconds of the old side as well.
+            self._client_opus_transcoders.pop(client_id, None)
+            if pending:
+                pending.clear()
+        start = span.start - len(pending or b"") // sample_bytes
+        self._rx_timeline[client_id] = (span.generation, span.start + span.samples)
+        frames = self._encode_client_rx_frame(client_id, pcm_data, frame_ms)
+        if frames and frames[0][0] == AUDIO_CODEC_PCM16:
+            # After a failure of the encoder the partial input may be gone.
+            held = sum(len(frame[2]) for frame in frames) - len(pcm_data)
+            start = span.start - held // sample_bytes
+        timed: list[tuple[int, int, bytes, int]] = []
+        for codec, header_ms, payload in frames:
+            timed.append((codec, header_ms, payload, start))
+            start += (
+                self._sample_rate * header_ms // 1000
+                if codec == AUDIO_CODEC_OPUS
+                else len(payload) // sample_bytes
+            )
+        return timed
 
     async def _apply_phones_mix_off(self) -> None:
         """Force Phones L/R Mix = OFF so the LAN stream is separated stereo.
@@ -2562,6 +3188,28 @@ class AudioBroadcaster:
                     # frequency.
                     self._tap_registry.feed(audio_data, self._channels)
 
+                # Digital voice (MOR-3139): decode the enabled receiver's
+                # channel once per packet, on the shared PCM after DSP and
+                # tap fan-out and BEFORE the monitor squelch (an SSB squelch
+                # would cut a weak digital signal). The demodulator is fed
+                # whenever FreeDV is on and the relay runs — even with no
+                # flagged listener yet — so the panel keeps showing live
+                # state ("Hear radio" clears ``rx_digital_voice`` while
+                # FreeDV stays on). Only listeners whose ``audio_start``
+                # carried ``rx_digital_voice: true`` hear the speech;
+                # everyone else keeps today's bytes.
+                voice_frame: bytes | None = None
+                if self.digital_voice_enabled:
+                    span = pkt.span
+                    voice_frame = self._run_voice_demodulator(
+                        audio_data,
+                        source_generation=(
+                            getattr(span, "generation", None)
+                            if span is not None
+                            else None
+                        ),
+                    )
+
                 if (
                     self._clients
                     and self._radio_codec
@@ -2584,11 +3232,11 @@ class AudioBroadcaster:
                 # (decode → DSP → taps) is shared; from here each browser
                 # WS client gets its own negotiated wire codec.  Pass-
                 # through payloads (PCM16, Opus-native) reuse one cached
-                # frame per codec and stay strictly 1:1; Opus transcodes
+                # frame per codec and header duration and stay strictly 1:1; Opus transcodes
                 # are per-client and N:M — the reframing accumulator may
                 # emit 0..N exact 20 ms frames per radio packet (MOR-596),
-                # all carrying this packet's seq.
-                shared_frames: dict[int, bytes] = {}
+                # legacy clients use the source seq, profiled clients count wire frames.
+                shared_frames: dict[tuple[int, int], bytes] = {}
                 dead_ids: list[int] = []
                 for client_id, q in list(self._clients.items()):
                     ws = self._client_ws.get(client_id)
@@ -2601,26 +3249,79 @@ class AudioBroadcaster:
                         self._adaptive_evaluate(client_id)
                     # Listening providers preserve sample count, so frame
                     # duration still describes the processed PCM payload.
-                    out_frames = self._encode_client_rx_frame(
-                        client_id,
-                        self._process_client_listening(client_id, audio_data),
-                        _frame_ms,
+                    if voice_frame is not None and self._client_digital_voice.get(
+                        client_id, False
+                    ):
+                        # A digital-voice listener hears the speech with no
+                        # listening noise suppression on top, and the monitor
+                        # squelch (applied to ``audio_data`` above) does not
+                        # mute it.
+                        processed = voice_frame
+                    else:
+                        processed = self._process_client_listening(
+                            client_id, audio_data
+                        )
+                    span = None
+                    if client_id in self._rx_timeline:
+                        span = self._position_of(pkt, processed)
+                        if span is None:  # nothing with a position continues this
+                            self._rx_timeline[client_id] = (0, 0)
+                        elif pkt.concealed and self._radio_codec in (
+                            AudioCodec.OPUS_1CH,
+                            AudioCodec.OPUS_2CH,
+                        ):
+                            # An Opus packet put in for a lost one decodes to its
+                            # own length, not to that of the gap. The positions
+                            # show the gap.
+                            continue
+                    out_frames: Sequence[tuple[int, int, bytes, int | None]] = (
+                        [
+                            (*plain, None)
+                            for plain in self._encode_client_rx_frame(
+                                client_id, processed, _frame_ms
+                            )
+                        ]
+                        if span is None
+                        else self._encode_timed_rx_frames(
+                            client_id, processed, _frame_ms, span
+                        )
                     )
-                    for codec, hdr_frame_ms, payload in out_frames:
-                        shared = payload is audio_data
-                        frame = shared_frames.get(codec) if shared else None
-                        if frame is None:
+                    for codec, hdr_frame_ms, payload, start in out_frames:
+                        sequence = self._rx_wire_seq.get(client_id)
+                        shared = (
+                            sequence is None and start is None and payload is audio_data
+                        )
+                        if sequence is None:
+                            sequence = self._seq
+                        else:
+                            self._rx_wire_seq[client_id] = (sequence + 1) & 0xFFFF
+                        frame = (
+                            shared_frames.get((codec, hdr_frame_ms)) if shared else None
+                        )
+                        if span is not None and start is not None:
+                            frame = encode_timed_rx_frame(
+                                codec,
+                                sequence,
+                                self._sample_rate,
+                                self._channels,
+                                hdr_frame_ms,
+                                payload,
+                                incarnation=_RX_TIMELINE_INCARNATION,
+                                generation=span.generation,
+                                start=start,
+                            )
+                        elif frame is None:
                             frame = encode_audio_frame(
                                 MSG_TYPE_AUDIO_RX,
                                 codec,
-                                self._seq,
+                                sequence,
                                 self._sample_rate // 100,
                                 self._channels,
                                 hdr_frame_ms,
                                 payload,
                             )
                             if shared:
-                                shared_frames[codec] = frame
+                                shared_frames[codec, hdr_frame_ms] = frame
                         try:
                             q.put_nowait(frame)
                         except asyncio.QueueFull:
@@ -2640,6 +3341,8 @@ class AudioBroadcaster:
                             except asyncio.QueueFull:
                                 pass
                 self._seq = (self._seq + 1) & 0xFFFF
+                if self.digital_voice_enabled:
+                    self._sample_voice_status()
                 for client_id in dead_ids:
                     self._drop_client(client_id)
                     logger.info("audio-broadcaster: removed dead client during relay")
@@ -2685,6 +3388,21 @@ class AudioBroadcaster:
                 pass
             self._relay_task = None
         await self._release_subscription()
+        # Digital voice (MOR-3139): the relay fed the demodulator, so a
+        # stopped relay leaves stale decoder state behind and the published
+        # status would keep its last values (for example sync true). Reset
+        # the demodulator and publish the off-signal status; the FreeDV
+        # switch itself stays as the operator left it, so a temporary
+        # stop stays restartable. A demodulator whose reset fails is
+        # faulty: switch that instance off instead of keeping it.
+        if self._voice_demodulator is not None:
+            try:
+                self._voice_demodulator.reset()
+            except Exception as exc:
+                self._voice_provider_failed("relay stop reset", exc)
+            else:
+                self._voice_status_last = self._voice_status_off()
+                self._notify_digital_voice_change()
         logger.info("audio-broadcaster: relay stopped")
 
 
@@ -2746,6 +3464,8 @@ class AudioHandler:
         self._controller_claimed = False
         self._rx_active = False
         self._tx_active = False
+        # Page microphone stream (MOR-7091): False is the legacy stream.
+        self._tx_from_mic: bool = False
         # TX lease on the radio-owned AudioSession singleton (MOR-580,
         # ADR §3.3). None when the radio lacks a session (legacy direct
         # path) or when TX is not active.
@@ -2898,10 +3618,13 @@ class AudioHandler:
                     await self._on_audio_start("rx", identity)
                 await self._start_rx(
                     preferred_rx_codec=_parse_preferred_rx_codec(msg),
+                    rx_opus_profile=_rx_opus_profile(msg),
+                    rx_timeline=_rx_timeline_enabled(msg),
                     identity=identity,
                     rx_noise_suppression=suppression["rx_noise_suppression"],
                     listening_settings=suppression.get("settings", ListeningSettings()),
                     listening_focus=_parse_listening_focus(msg) or "both",
+                    rx_digital_voice=parse_rx_digital_voice_request(msg),
                 )
             elif direction == "tx":
                 if self._on_audio_start is not None:
@@ -2919,6 +3642,7 @@ class AudioHandler:
                         return
                 was_active = self._tx_active or self._tx_lease is not None
                 previous_facts = self._tx_facts
+                from_mic = parse_audio_tx_source(msg) is not None
                 try:
                     facts = browser_tx_audio_facts(self._radio)
                     transcoder_ready = facts.codec != AudioCodec.PCM_1CH_16BIT or (
@@ -2994,6 +3718,7 @@ class AudioHandler:
                     # same transmission, not a new one.
                     self._reset_tx_frame_accounting()
                 self._tx_active = True
+                self._tx_from_mic = from_mic
                 logger.info("audio: TX active")
                 await self._send_tx_format(transcoder_ready)
         elif msg_type == "audio_stop":
@@ -3487,6 +4212,27 @@ class AudioHandler:
         except Exception:
             return None
 
+    def _mic_may_feed(self) -> bool:
+        """Whether the page microphone may feed the held station transmission."""
+        if not self._tx_from_mic:
+            return True
+        authority = self._managed_tx_authority
+        if authority is None:
+            return True
+        return authority.microphone_may_feed_nowait() is True
+
+    def _mic_drop_is_cat_tx(self) -> bool:
+        """Whether a withheld mic frame fell under a CAT transmission."""
+        authority = self._managed_tx_authority
+        if authority is None:
+            return False
+        try:
+            return (
+                authority.snapshot_nowait().state.intent.kind is ManagedTxIntentKind.PTT
+            )
+        except Exception:
+            return False
+
     async def _push_tx(
         self,
         data: bytes,
@@ -3506,6 +4252,19 @@ class AudioHandler:
         remote = ticket is not None and ticket.remote
 
         async def submission_guard() -> bool:
+            if not self._mic_may_feed():
+                if self._mic_drop_is_cat_tx():
+                    self._warn_tx_throttled(
+                        "mic_may_not_feed",
+                        "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                        len(data),
+                    )
+                else:
+                    logger.debug(
+                        "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                        len(data),
+                    )
+                return False
             if self._tx_gate is None:
                 return not remote
             if await self._tx_gate() is not True:
@@ -3544,10 +4303,13 @@ class AudioHandler:
         self,
         *,
         preferred_rx_codec: int | None = None,
+        rx_opus_profile: RxOpusProfile | None = None,
+        rx_timeline: bool = False,
         identity: str | None = None,
         rx_noise_suppression: bool = False,
         listening_settings: ListeningSettings = ListeningSettings(),
         listening_focus: ListeningFocus = "both",
+        rx_digital_voice: bool = False,
     ) -> None:
         """Subscribe to audio broadcaster for RX frames (idempotent re-arm).
 
@@ -3562,19 +4324,29 @@ class AudioHandler:
         """
         if not self._broadcaster:
             return
-        old_queue = self._frame_queue if self._rx_active else None
+        previous_queue = self._frame_queue
+        was_active = self._rx_active
         self._rx_active = True
         self._frame_queue = await self._broadcaster.subscribe(
             ws=self._ws,
             preferred_rx_codec=preferred_rx_codec,
+            rx_opus_profile=rx_opus_profile,
+            rx_timeline=rx_timeline,
             identity=identity,
             retry_start=True,
             rx_noise_suppression=rx_noise_suppression,
             listening_settings=listening_settings,
             listening_focus=listening_focus,
+            rx_digital_voice=rx_digital_voice,
         )
-        if old_queue is not None:
-            await self._broadcaster.unsubscribe(old_queue)
+        if self._frame_queue is not previous_queue:
+            # Wake a sender parked in get() on the replaced queue: it drops
+            # whatever that queue holds and takes from the new one at once.
+            # A full queue needs no wakeup — its get() returns at once.
+            with contextlib.suppress(asyncio.QueueFull):
+                previous_queue.put_nowait(b"")
+        if was_active:
+            await self._broadcaster.unsubscribe(previous_queue)
         # Per-connection negotiation ack (MOR-584): tell the client which
         # wire codec/format it will receive.  Advisory and fire-and-forget
         # — legacy clients ignore text frames on the audio WS and keep
@@ -3605,7 +4377,12 @@ class AudioHandler:
         self._rx_active = False
         queue, self._frame_queue = self._frame_queue, asyncio.Queue()
         # Suppress pending listening acks before the shielded unsubscribe runs.
+        # With noise reduction on this empties the queue, so the wake-up follows.
         self._broadcaster.configure_client_listening(queue, requested=False)
+        # Wake a sender parked in get() on the stopped queue, as in _start_rx.
+        # A full queue needs no wakeup — its get() returns at once.
+        with contextlib.suppress(asyncio.QueueFull):
+            queue.put_nowait(b"")
         await asyncio.shield(self._broadcaster.unsubscribe(queue))
         logger.info("audio: unsubscribed from RX broadcast")
 
@@ -3895,6 +4672,19 @@ class AudioHandler:
             tx_currency = self._remote_tx_currency()
             if tx_currency is None:
                 return
+        if not self._mic_may_feed():
+            if self._mic_drop_is_cat_tx():
+                self._warn_tx_throttled(
+                    "mic_may_not_feed",
+                    "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                    len(payload),
+                )
+            else:
+                logger.debug(
+                    "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                    len(payload),
+                )
+            return
         # MOR-2870: the web path gets the bridge's fail-closed rule — a
         # frame reaches the rig only while the managed intent is keyed or a
         # fresh ObservedPtt.ON says the radio transmits, whoever keyed it
@@ -4042,11 +4832,34 @@ class AudioHandler:
     async def _sender_loop(self) -> None:
         """Send queued audio frames to the WebSocket client."""
         sent = 0
+        skipped = 0
+        budget = self._ws if isinstance(self._ws, MediaBudget) else None
         try:
             while not self._done.is_set():
                 try:
                     async with asyncio.timeout(0.5):
-                        frame = await self._frame_queue.get()
+                        queue = self._frame_queue
+                        frame = await queue.get()
+                    if queue is not self._frame_queue:
+                        # Re-armed (or stopped) while parked in get(): the
+                        # replaced queue's leftovers belong to the old
+                        # attachment and are never sent.
+                        continue
+                    # A data channel takes every frame at once, so the bounded
+                    # client queue never fills and a slow link would queue audio
+                    # without limit in the SCTP association it shares with the
+                    # control channel (MOR-6858). Skip fresh audio instead.
+                    if budget is not None and not budget.admits_media(len(frame)):
+                        skipped += 1
+                        if self._broadcaster is not None:
+                            self._broadcaster.count_send_skip(queue)
+                        if skipped == 1 or skipped % 500 == 0:
+                            logger.warning(
+                                "audio: slow link, skipped frame #%d instead of "
+                                "queueing it",
+                                skipped,
+                            )
+                        continue
                     # Wrap send in timeout to detect dead WebSocket connections
                     # If send blocks >5s, connection is likely dead (half-open TCP)
                     try:

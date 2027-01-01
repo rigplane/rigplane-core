@@ -16,6 +16,7 @@ public_metadata_fields = [
   "server.connection", "server.radioDetail", "server.radioHealth",
   "server.sdr",
   "server.audioReceive",
+  "server.digitalVoice",
   "server.wsClients", "server.fieldStatus", "server.publicStateSeq",
 ]
 
@@ -46,6 +47,11 @@ required_proof = "MOR-1410 real FTX-1"
 path = "rigs/ic705.toml"
 provider = "icom_civ"
 required_proof = "generic fixture plus profile conformance"
+
+[[profiles]]
+path = "rigs/ic7110.toml"
+provider = "icom_civ"
+required_proof = "MOR-7003 documented profile conformance; MOR-7138 full-control panorama; real IC-7110 proof pending"
 
 [[profiles]]
 path = "rigs/ic7300.toml"
@@ -128,7 +134,7 @@ gap_owner = "MOR-1407,MOR-1408,MOR-1409"
 [[families]]
 id = "receiver_audio_levels"
 capabilities = ["af_gain", "rf_gain", "squelch", "af_mute"]
-intents = ["set_af_level", "set_rf_gain", "set_sql", "set_squelch", "get_af_mute", "set_af_mute", "set_monitor_mute"]
+intents = ["set_af_level", "set_rf_gain", "set_sql", "set_squelch", "get_af_mute", "set_af_mute", "set_monitor_mute", "set_digital_voice"]
 command_route = "existing normalized level command/ACK/readback route"
 observation_route = "existing provider level observation or shared acquisition family"
 field_paths = ["receiver.main.operator_controls.af_level", "receiver.main.operator_controls.rf_gain", "receiver.main.operator_controls.squelch", "receiver.main.operator_toggles.af_mute", "receiver.sub.operator_controls.af_level", "receiver.sub.operator_controls.rf_gain", "receiver.sub.operator_controls.squelch", "receiver.sub.operator_toggles.af_mute"]

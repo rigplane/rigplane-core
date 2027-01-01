@@ -147,6 +147,8 @@ class ScopeRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 ready=self._connected,
                 validate=self._scope_setting_frame,
                 read_dual=self.get_scope_dual,
+                # The name the 27 13 write is built from (scope_single_dual).
+                has_dual=self._profile.supports_command("get_scope_single_dual"),
             )
             self._control_scope_session = session
         return session

@@ -245,6 +245,7 @@ Every client may read state, scope and audio, and any client may command the rad
 - The session owns the TX it keys: `ptt_on` from any of its control channels, and `transmit_on` on `POST /api/v1/managed-transmit/command` sent with its header. While one owner holds TX, `ptt_on` and `transmit_on` from any other owner are rejected (`transmit_on` answers `409`), and `send_cw_text`, `set_vox` with `on` not `false`, and `set_tuner_status` with `value` 2 and `set_break_in` with `mode` not 0 are refused with `controller_tx_unsupported`, and refused again if another owner keys before they run. `force_off` is accepted from anyone.
 - While no owner holds or owes TX, a TX the radio's PTT readback reports is never keyed over, whoever keyed the radio. `ptt_on` and `transmit_on` from anyone are refused with `radio_tx_unowned` (`transmit_on` answers `409`); so are `send_cw_text`, `set_vox` with `on` not `false`, `set_tuner_status` with `value` 2 and `set_break_in` with `mode` not 0, when received and again when they run. Over rigctld, `T 1` and `U VOX 1` answer `RPRT -9`. `force_off` is never refused: it unkeys whoever keyed, the operator's own TX included. `stop_cw_text` is not refused. Core's own CW text still being sent while no owner holds TX reads the same way, so further CW text is refused until the radio reports RX. Keying works again once the radio reports RX.
 - A session ends when its primary channel closes or when its primary sends no heartbeat for 6 s. Closing an auxiliary `/api/v1/ws` channel releases the session's TX only when that channel's own last PTT request was a key (`ptt_on`, or `ptt` with `state` true).
+- More than 3.5 s without a heartbeat means the session's link was cut (one lost heartbeat is resent within 3 s). What waited on the control channel arrives in one burst when the link returns, so `transmit_on`, `send_cw_text` and `set_tuner_status` with `value` 2 received in such a gap, or after it until a heartbeat at least 1.5 s later than the one that ended it, are refused with `controller_not_ready` (HTTP `503`). They are judged when received and are not run later. An HTTP request has its own connection and its own resend timer, so one sent during the cut can arrive after the link is proved again, and is then accepted. `ptt_on`, every release and stop, the `/api/v1/rigctl` channel, other commands, and clients without a session or before their first heartbeat are not affected.
 - While a session holds TX, TX audio on the WebSocket route `/api/v1/audio` is admitted only from that session's own channel; frames from any other `/api/v1/audio` channel, sessionless ones included, are dropped (logged as `action=dropped_tx_gate_closed`). TX audio over the optional WebRTC `audio` DataChannel is not pinned to the holder.
 - The per-client WebSocket limit (9 per channel path) counts a session's channels against that session and sessionless channels against their IP, so clients behind one gateway IP do not evict each other. Channels of the TX holder's session, and the control channel of a sessionless socket that keyed PTT, are never evicted.
 - Clients without a session keep the earlier behaviour. Each sessionless control socket is its own TX owner, and the rule above applies to it. Their TX audio is not pinned to their own keying: while a sessionless socket holds TX, any sessionless audio channel may feed it. The bundled web frontend currently connects without a session in local mode. A sessionless `transmit_on` has no owner: a later sessionless `transmit_on` is accepted, a session's is rejected, and no disconnect releases it (`force_off` and the TOT do).
@@ -273,7 +274,7 @@ A remote CAT client (WSJT-X, a logger) can run the Hamlib rigctld protocol over 
 
 - Attach with the session subprotocol `rigplane-controller-v1.<controller_key>` (an auxiliary channel: the session needs its primary). A request without a session is refused before the upgrade with `403 {"error": "controller_session_required"}`; so is any request in the exclusive remote mode. A sessionless rigctld client uses the TCP port instead.
 - Each text message carries one or more rigctld command lines; a missing final newline is implied and a line never spans two messages. Each reply comes back as one text message, in command order. A binary message closes the channel (`1003`).
-- Commands use the same parser, handler and managed PTT path as a TCP client. `T 1` (or `\set_ptt 1`) keys as the session, so the session's `/api/v1/audio` channel feeds that TX. While a rigctl channel's key is pending or held, another channel in the same session gets `RPRT -9` for keying and `RPRT 0` for unkeying, with no change to TX. The keying channel can release its key with `T 0` or by closing. The window's PTT release, Stop, and session end can also release it.
+- Commands use the same parser, handler and managed PTT path as a TCP client. `T 1` (or `\set_ptt 1`) keys as the session, so the session's `/api/v1/audio` channel feeds that TX. While a rigctl channel's key is pending or held, another channel in the same session gets `RPRT -9` for keying. Its `T 0` cancels a key of this session that is still waiting (`RPRT 0`); a transmission another rigctl channel keyed goes on, and the `T 0` gets `RPRT -9`. The keying channel can release its key with `T 0` or by closing. The window's PTT release, Stop, and session end can also release it.
 - A session can open up to four rigctl channels across WebSocket and WebRTC. Each counts against `max_clients` (10 by default, shared with TCP clients). Exceeding either limit closes the WebSocket with `1013` or returns `rigctl_busy` on the data channel. Lines over 1024 bytes and 300 s of silence close the channel, a configured command rate limit applies, and the WebSocket cap above still applies.
 - Available only when the bundled rigctld runs with managed TX (`web` and `station`); otherwise the channel closes with `1008`.
 
@@ -292,7 +293,7 @@ its own attach and framing contract.
 
 | DataChannel | Reliability | Carries | Handler contract |
 |-------------|-------------|---------|------------------|
-| `control` | ordered, reliable | text and binary | Same JSON control frames as `/api/v1/ws` |
+| `control` | ordered, reliable | text; binary only for `text_deflate` clients | Same JSON control frames as `/api/v1/ws` |
 | `api` | ordered, reliable | text attach, then binary | REST requests over the `api` channel framing |
 | `scope` | unordered, `maxRetransmits=0` | binary only | Binary scope frames of `/api/v1/scope` |
 | `scope-text` | ordered, reliable | text only | Attach frame, ack and JSON frames of `/api/v1/scope` |
@@ -314,6 +315,21 @@ is served, at most 64 unread frames are queued; more closes it. On the
 four generic attach channels — `control`, `api`, `scope-text` and
 `audio-text` — the attach frame is the first text frame, in the generic
 format of `ClientChannelParams.to_attach_frame()`, and it is never resent.
+A client that adds `"text_deflate": true` to its `control` attach frame may get
+a text of 1024 characters or more as a binary message instead: read it with
+`rigplane.decode_deflated_text()` (zlib over the UTF-8 text). A station that
+does not know the field ignores it, and a client that does not send it only
+ever gets text.
+A client that adds `"sent_clock": true` to its `control` attach frame sends,
+before each of its text messages, one binary message of 8 bytes: its
+monotonic milliseconds, unsigned big-endian (see `rigplane.encode_sent_mark`
+— it marks the NEXT text message only). Marks sent
+before the station's `hello` may be ignored. Use a clock that runs on while the
+computer sleeps: after one that stops, fresh commands look old for a minute. The station answers commands the
+network cut delayed with `controller_not_ready` instead of running them; see
+[stale commands](#stale-commands) below. A station that does not know the
+field ignores it, and a client that does not send it keeps today's behaviour
+(including the heartbeat gap rule).
 `rigctl` attaches differently: its first text frame is the versioned CAT
 attach decoded by `ClientChannelParams.from_rigctl_attach_frame()`, shown
 under [WebRTC CAT offerer](#webrtc-cat-offerer).
@@ -322,11 +338,11 @@ under [WebRTC CAT offerer](#webrtc-cat-offerer).
 
 1. Parse the `webrtc` block from `GET /api/v1/capabilities` with
    `WebRtcTransportStatus.from_json()` and call `select_rigctl_version()`.
-   Proceed only if it returns a version. RigPlane 3.5.1 advertises version
-   `1` when WebRTC CAT is available and omits `rigctl_versions` when CAT is
-   unavailable, including on a read-only server with WebRTC enabled. The
-   offerer also needs a live primary control channel for the same controller
-   session on this peer connection.
+   Proceed only if it returns a version. The station advertises versions
+   `1` and `2` when WebRTC CAT is available and omits `rigctl_versions`
+   when CAT is unavailable, including on a read-only server with WebRTC
+   enabled. The offerer also needs a live primary control channel for the
+   same controller session on this peer connection.
 2. Open the ordered, reliable `rigctl` DataChannel and send its first text
    frame using `ClientChannelParams.to_attach_frame()` with
    the selected version, the auxiliary role and `state_delta=2`. With
@@ -339,7 +355,12 @@ under [WebRTC CAT offerer](#webrtc-cat-offerer).
    `{"type":"attach_error","v":1,"channel":"rigctl","code":"..."}`.
 4. Send one or more complete rigctld command lines per text message, with a
    final newline. Replies arrive as text in command order. Binary commands
-   and text without a final newline are rejected.
+   and text without a final newline are rejected. With version `2`,
+   send one 8-byte binary message carrying the client's monotonic
+   milliseconds (unsigned big-endian, see `rigplane.encode_sent_mark`)
+   before each text message; commands the network cut delayed then answer
+   `RPRT -9` instead of running (see [stale commands](#stale-commands)).
+   Version `1` behaves exactly as before.
 
 The codecs are in `rigplane.web.channel_attach`. The tagged
 `tests/test_webrtc_attach_path.py` and `tests/test_api_channel_wire_json.py`
@@ -375,6 +396,41 @@ radio has audio); it does not show whether the routes are enabled.
 importable) and `enabled` (`WebConfig.webrtc_enabled`) fields are the two
 conditions the `/api/v1/transport/webrtc/*` routes check.
 
+#### Stale commands
+
+After a network cut of 1-5 s, everything that waited in the data channels
+arrives in one burst. Frequency, mode and PTT commands up to seconds old
+must not run; a fresh command must never be refused on a healthy, lossy or
+quiet link. The rule is per peer connection. It is a break when nothing was
+received for 0.5 s from a peer that is being sent audio or spectrum, or for
+2.0 s from any peer; the break ends when something is received again. (A station
+that itself stands still for 2 s sees a break too: what waited is just as old.) A command is
+stale when its send time is before the end of the latest break, it was
+received at or after that end, and its age is 0.3 s or more. Age is
+`(arrival - stamp) - offset`, where `stamp` is the client's own monotonic
+milliseconds and `offset` the smallest `(arrival - stamp)` seen from the
+peer in the last 60 s (a window, because clocks drift). No clock comparison
+between machines happens.
+
+A first stamp has no earlier one to compare with. The message then counts as one
+without a stamp, but within 2 s after a break it is stale: it may have waited in it.
+This is the one case in which a fresh command can be refused: a lossy link can be
+silent for over 2 s while a session is being set up, and the first commands after
+that are refused although nothing was cut.
+
+A stamped command is judged when it arrives (an `api` request when its `HEAD` and
+again when its `END` arrives: stale once is stale): `control` commands (except
+reads, transmission ends and stops) are refused with `controller_not_ready`
+(a stale `ptt_on` registers no waiting key, cancels nothing and ends
+nothing); `api` POST commands are refused with HTTP 503
+`controller_not_ready`, except `POST /api/v1/controller` and reads, and
+except a body that only ends a transmission or stops one; `rigctl` v2
+writes (including `T 1`) answer `RPRT -9`. Releases and stops are never
+refused, delayed or dropped, and a held PTT that survives a break stays
+held. Each refusal is logged once as a warning with the command name and
+its age in ms. For a stamped message this rule replaces the heartbeat gap rule;
+messages without a stamp and HTTP over TCP keep the heartbeat gap rule.
+
 #### Optional session-ended observation
 
 An offer may include `correlation_id`: an opaque string of at most 128 ASCII
@@ -387,6 +443,8 @@ ID produces no event;
 offer response keeps its existing fields.
 
 On `/api/v1/ws`, subscribe with `{"type":"subscribe","streams":["events"]}`.
+This subscription sends no state: the full state goes out once when the socket
+opens. Name `"state"` in `streams` to get a full state again.
 After completed peer teardown, a correlated offer emits one event:
 
 ```json
@@ -1755,10 +1813,12 @@ Notable fields:
 |------|------|-------|
 | `receivers` | `int` | Receiver count of the state the server serves: from the active profile. For a provider-owned backend (an external rigctld) it is the provider's own — `2` when it reports `dual_rx`, else `1` — whatever model is configured |
 | `modeFamilies` | `object` | Profile `[modes] families`: family name -> mode names, e.g. `{"cw": ["CW-U", "CW-L"]}`. `{}` when the profile declares none. Also in `/api/v1/info` `capabilities`. Use it instead of guessing a radio's CW mode names. |
+| `computerVoiceNeedsData` | `true` (optional) | This control link puts the computer's voice on the air only with DATA on (`[data_mode].computer_voice_by_transport`; the Xiegu G7250 over USB). RigPlane turns DATA on before a key that carries the sound and puts it back after the release. A client that sends its own sound waits for `audio_tx_format` before it keys, so the key is known to carry it. Absent on every other radio and link, and on older servers |
 | `vfoScheme` | `"ab"` \| `"main_sub"` \| `"ab_shared"` \| `"single"` | VFO label scheme of the state: from the active profile. For a provider-owned backend it is the shape of the state the provider reports (`single` for an external rigctld: one receiver-level readout), also when the configured model resolves to a profile (`--model FT-991A`): the profile then lends its catalogs only, and `vfoReadback` is absent. The A/B selection the daemon still accepts is a separate fact: the `vfo` entry of `capabilities` (present exactly when the daemon answered its VFO and accepts `set_vfo`); a `single` readout with that entry keeps the A/B selector, one without it has none |
 | `powerOnByCommand` | `"from_standby"` \| `"unsupported"` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1 (which has only the separate `powerOnCommand` field saying the profile binds a power-on command, not that it brings a powered-off radio back). Whether a power-on command turns the radio back on over the active connection's transport (profile `[power].power_on_by_command`; `unsupported` for a rigctld or unknown backend). `from_standby`: it does, but only from standby: the radio must still be powered and its control link (USB serial port, LAN server) still up after power-off; on radios with a "Power OFF Setting (for Remote Control)" menu (IC-7610, IC-9700) power-on by command, over USB as well as LAN, also needs that menu set to Standby. `unsupported`: the radio cannot be turned back on by command reliably, or it is not proven (IC-7300 over USB: two bench power cycles passed, but after a later power-off Windows lost USB enumeration of the radio until the cable was replugged). The `from_standby` values (IC-7610, IC-905, IC-9700) are from Icom documentation, not bench-proven. More values may be added: a client must treat a value it does not know as `unsupported` and must not fail on it |
 | `powerOnByCommandByTransport` | `{"serial": string, "lan": string}` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1. The same value for each transport (`unsupported` for a transport the radio does not have), so a client can tell what another connection would allow. Same values and the same rule for unknown values as `powerOnByCommand` |
 | `unappliedWrites` | `{command_name: reason}` | Optional map of write command names to human-readable reasons, for the active control transport. Entries identify writes known not to apply; reads remain independent. Absence of an entry does not prove a write works. Clients must tolerate unknown fields and command names. |
+| `frontPanelVfoChangeUnreported` | `true` (optional) | **Added in 3.6.10 (not yet released)**. Present, and `true`, only when the active profile declares `[vfo].front_panel_vfo_change_by_transport` `"unreported"` for the active control transport (the Xiegu G7250 over LAN): a VFO change made on the radio's own front panel does not reach Core over that link, so the served VFO readings can be those of a VFO the radio has since left. Absent when the profile claims nothing for the link, which does not mean the radio reports it. |
 | `freqRanges[].bands[].bsrCode` | `int` (optional) | Band Stack Register code for `set_band` |
 | `maxPowerW` | `int` (optional) | The profile's flat rated maximum TX power in watts (`[power].max_watts`): the base the per-band `txBands[].maxPowerW` rows are compared with. Absent when the profile declares none. Also in `/api/v1/info` `capabilities` |
 | `txBands[].maxPowerW` | `int` (optional) | Rated maximum TX power of that band in watts (profile band row `max_power_w`), never above `maxPowerW`. The RF power slider follows the band the active receiver is on, by `powerUnit`: `raw_255` keeps the full range and labels the level in watts (level x band maximum); `watts` scales the range to the band maximum over the flat `maxPowerW`. Full range and a percent label when no band declares a maximum, `powerUnit` is absent or the frequency is unknown. It is display data only: a power value that is sent is never clamped or rescaled by it |
@@ -1925,6 +1985,16 @@ The socket stays open and this client's receive goes on; the client ends
 only the transmit attempt. Every other transmit start failure keeps its
 earlier handling (the socket closes).
 
+An `audio_start` with `direction: "tx"` may carry `source: "microphone"`
+(MOR-7091): the page's microphone stream. It feeds the radio only while
+the station itself holds a transmission no CAT channel started; receive
+never feeds, and an observed ON without an intent never opens it. Dropped
+frames die in the audio path and in the push submission guard, with a
+throttled log line only under a CAT transmission.
+Absent or any other value keeps the legacy stream, which serves whatever
+transmission is keyed while it is armed. Local and remote tickets follow
+the same rule.
+
 ### `/api/v1/ws` command envelope
 
 ```json
@@ -2047,6 +2117,25 @@ The shared golden `tests/fixtures/managed-tx-refusal-wire.json` is replayed by
 `frontend/src/lib/transport/__tests__/managed-tx-refusal.isolated.test.ts`
 through the browser WS consumer.
 
+### Managed-transmit notices
+
+`managedTransmit.notice` carries notice-only codes, never a failed state: the
+key went out (or the release ended) and the operator is told what the radio
+answered. A notice survives the release that follows and the next accepted key
+clears it; it never refuses, unkeys or blocks anything.
+
+| Code | Meaning |
+|------|---------|
+| `radio_not_transmitting` | An accepted key the readback kept reporting receive for (MOR-5433). |
+| `tx_state_unknown` | An accepted key with an unreadable TX state (MOR-5433 round 2). |
+| `release_unconfirmed` | An owed release whose repeats ended unconfirmed (MOR-6189). |
+| `computer_sound_needs_data_on` | An accepted key whose DATA switch for the computer's sound failed (MOR-4822). |
+
+The vocabulary is `runtime/managed_tx_state.py: NOTICE_LAST_ERRORS`. The SDK body
+record is `web/api_contract.py: ManagedTransmitBlockRecord`. Receivers must
+tolerate unknown codes, show a generic notice and retain the original code for
+support reports.
+
 ### Pushed fact records (`/api/v1/ws`, MOR-4279)
 
 Three fact groups that `GET /api/v1/managed-transmit` and `GET /api/v1/info`
@@ -2085,6 +2174,40 @@ types live in `rigplane.web.api_contract` (`ManagedTransmitDocument`,
   `audioReceive` object of `GET /api/v1/info`
   (`web/handlers/audio.py: AudioBroadcaster.rx_start_status`): schema
   version 1 with the latest RX-start `failure`, or `null`.
+- The public state payload carries `digitalVoice` — the same record as the
+  `digitalVoice` object of `GET /api/v1/info`
+  (`web/server.py: WebServer._digital_voice_payload`): `enabled`/`receiver`
+  say whether the FreeDV station decoder is switched on and for which
+  receiver; `sync`, `snr_db`, `tune_hint` and `overloaded` are its live
+  status (the off-state record — no sync, no SNR, no hint, not overloaded —
+  while switched off). The `set_digital_voice` command (`enabled: bool`,
+  `receiver?: int=0`) switches it; it never touches the radio — set the
+  receiver to USB with the ordinary `set_mode` command first. A failing
+  decoder switches it back off with a `digitalVoiceSwitchedOff`
+  notification. The `digital_voice` capability tag in
+  `GET /api/v1/capabilities` says the station offers it (decoder configured
+  and PCM RX audio). Refused without a decoder or on Opus-native radios.
+  Without a decoder the state and info documents omit the leaf entirely;
+  a missing `digitalVoice` reads as off. The panel shows
+  "radio is not in USB" from the observed mode instead of the server
+  guarding it.
+  A listener asks for the decoded speech with `rx_digital_voice: true` on
+  its RX `audio_start`:
+
+  ```json
+  {"type":"audio_start","direction":"rx","rx_digital_voice":true}
+  ```
+
+  The default is `false`, and the flag is strictly opt-in: only a boolean
+  `true` requests speech — an unknown or non-boolean value keeps today's
+  radio sound, as does `false`. When the station decoder is switched off
+  (or the station offers no digital voice at all) a flagged listener also
+  keeps today's bytes; nothing is refused and no error is sent. Only
+  flagged listeners hear the speech while FreeDV is on; everyone else —
+  and the taps — keep the radio audio. When the requested receiver is not
+  in the current RX stream the relay keeps the radio sound for that
+  listener and the operator gets a `digitalVoiceSwitchedOff` notification
+  with reason `receiver_not_in_stream`.
 
 ### `set_band` workflow (`/api/v1/ws`)
 

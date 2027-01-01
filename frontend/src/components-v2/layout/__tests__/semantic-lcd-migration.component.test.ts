@@ -266,7 +266,7 @@ import { readWorkspace } from '../../../presentation/workspace/contract';
 import { resolveSurfacePlan, SURFACE_PLAN_CONTEXT_KEY } from '../../../presentation/workspace/resolution';
 
 type Variant = 'cockpit' | 'scope';
-type LcdVariant = Variant | 'peer-split' | 'unified-instrument' | 'panadapter-first';
+type LcdVariant = Variant | 'peer-split' | 'panadapter-first';
 const VARIANTS: readonly Variant[] = ['cockpit', 'scope'];
 
 // main_sub carries ONE unslotted receiver-level VFO per receiver.
@@ -420,12 +420,48 @@ describe('the migrated LCD entrypoints own VFO/TX through the semantic surfaces'
     const t = render();
     const panel = t.querySelector('.vfo-ctrl-panel')!;
     const labels = [...panel.querySelectorAll('button')].map((b) => b.textContent?.trim());
-    // Retained: no semantic equivalent exists for these yet (MOR-1084 parity).
+    // Retained under these caps: no transfer tags, so the surface renders no
+    // swap/equalize keys, and XIT/CLR/TUNE have no semantic equivalent yet
+    // (MOR-1084 parity).
     expect(labels).toEqual(['A↔B', 'A=B', 'XIT', 'CLR', 'TUNE']);
     // ...and the surface really is the one presenting the two dropped facts.
     expect(t.querySelector('[data-vfo-split]')).not.toBeNull();
     expect(t.querySelector('[data-vfo-dual-watch]')).not.toBeNull();
   });
+
+  // MUTATION KILLED: VfoControlPanel's A↔B/A=B twins beside the semantic
+  // VfoOperationGroup's swap/equalize keys — `hideVfoFacts` only dropped
+  // SPLIT and DW. The panel stands its twins down exactly where the surface
+  // renders its own (`semanticOwnsSwap/Equalize`), so every LCD variant
+  // keeps one key per command (MOR-6666 P1-2).
+  const swapKeys = (t: HTMLElement): number =>
+    [...t.querySelectorAll('.vfo-ctrl-panel button')]
+      .filter((b) => b.textContent?.trim() === 'A↔B').length
+    + t.querySelectorAll('[data-vfo-swap]').length;
+  const equalizeKeys = (t: HTMLElement): number =>
+    [...t.querySelectorAll('.vfo-ctrl-panel button')]
+      .filter((b) => b.textContent?.trim() === 'A=B').length
+    + t.querySelectorAll('[data-vfo-equalize]').length;
+
+  it.each(['cockpit', 'scope', 'peer-split', 'panadapter-first'] as const)(
+    'the %s variant keeps exactly one swap and one equalize key on a VFO pair', (variant) => {
+      h.caps = capsFor('2/main_sub', ['split', 'dual_watch', 'vfo_swap', 'vfo_equalize']);
+      const t = render(variant);
+      expect(swapKeys(t)).toBe(1);
+      expect(equalizeKeys(t)).toBe(1);
+    },
+  );
+
+  it.each(['cockpit', 'scope', 'peer-split', 'panadapter-first'] as const)(
+    'the %s variant keeps the panel twins where the surface owns no transfer key', (variant) => {
+      // No VFO pair, no tags: the surface renders nothing, so the panel's
+      // own A↔B/A=B are the one key per command.
+      h.caps = capsFor('1/single');
+      const t = render(variant);
+      expect(swapKeys(t)).toBe(1);
+      expect(equalizeKeys(t)).toBe(1);
+    },
+  );
 
   // MUTATION KILLED: widening the TX suppression to the sidebar's whole
   // `showTx` branch, which also guards CW.
@@ -636,7 +672,7 @@ describe('TX authority: the LCD consumes one App-root managed controller', () =>
     expect(txHarness.trace()).toEqual([]);
   });
 
-  it.each(['unified-instrument', 'panadapter-first'] as const)(
+  it.each(['peer-split', 'panadapter-first'] as const)(
     'mounts one status-bar TOT consumer for %s through the same facade',
     (variant) => {
       const t = render(variant);

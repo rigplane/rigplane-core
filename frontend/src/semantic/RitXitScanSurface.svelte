@@ -128,6 +128,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import { t } from '$lib/i18n';
@@ -278,7 +279,7 @@
     <span>Offset</span>
     <ValueControl
       binding={offsetBinding} label="Offset" renderer="bipolar"
-      title={disabledFieldReasonText(offset)}
+      title={controlTooltip('ritXitOffset', disabledFieldReasonText(offset))}
       accessibility={{ description: disabledFieldReasonText(offset) ?? null }}
       showLabel={false} showValue={false} compact={true}
       variant={fader ? 'hardware-illuminated' : 'modern'}
@@ -314,7 +315,7 @@
           <span class="row-label">SCAN</span>
           {#if part === 'all'}<span class="scan-readout" data-testid="scan-status" data-observed={usable(sc.scanning)}>{readingText(sc.scanning)}</span>{/if}
           <button
-            type="button" data-testid="scan-toggle" title={disabledFieldReasonText(sc.scanning)} aria-pressed={pressedOf(sc.scanning)}
+            type="button" data-testid="scan-toggle" title={controlTooltip('scanToggle', disabledFieldReasonText(sc.scanning))} aria-pressed={pressedOf(sc.scanning)}
             disabled={!scanToggle.available || (!scanningOn && availableScanTypes.length === 0)}
             onclick={() => scanToggle.invoke()}
           >{readingValue(sc.scanning) === true ? 'STOP' : 'START'}</button>
@@ -324,7 +325,7 @@
               <div class="scan-choice-buttons scan-type-buttons">
                 {#each availableScanTypes as [value, label] (value)}
                   <button
-                    type="button" class="scan-choice" data-testid={`scan-type-0x${hex(value)}`}
+                    type="button" class="scan-choice" data-testid={`scan-type-0x${hex(value)}`} title={controlTooltip('scanType')}
                     aria-pressed={effectiveSelectedType === value}
                     onclick={() => selectScanType(value)}
                   >{label}</button>
@@ -335,7 +336,7 @@
               <div class="scan-choice-group" data-testid="scan-span-group">
                 {#each DF_SPANS as [value, label] (value)}
                   <button
-                    type="button" class="scan-choice" data-testid={`scan-span-0x${hex(value)}`}
+                    type="button" class="scan-choice" data-testid={`scan-span-0x${hex(value)}`} title={controlTooltip('scanSpan')}
                     onclick={() => onDfSpanChange?.(value)}
                   >{label}</button>
                 {/each}
@@ -356,7 +357,7 @@
               <div class="scan-choice-buttons scan-resume-buttons">
                 {#each availableResumeModes as [value, label] (value)}
                   <button
-                    type="button" class="scan-choice" data-testid={`scan-resume-0x${hex(value)}`}
+                    type="button" class="scan-choice" data-testid={`scan-resume-0x${hex(value)}`} title={controlTooltip('scanResume')}
                     aria-pressed={resumeSelected(value)}
                     onclick={() => onResumeModeChange?.(value)}
                   >{label}</button>

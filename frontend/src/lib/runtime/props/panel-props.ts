@@ -116,11 +116,10 @@ export function relativeVfoIdentityUnknown(
   if (!state || !caps || caps.receivers !== 1 || caps.vfoScheme !== 'ab') return false;
   // MOR-5291: slots that report only a frequency name no VFO's mode or filter,
   // so a confirmed slot letter does not make the selected readout slotted.
-  if (hasFrequencyOnlySlots(state, caps, receiverKey)) return true;
+  if (caps.vfoReadback === 'selected_unselected' || hasFrequencyOnlySlots(state, caps, receiverKey)) return true;
   // MOR-5388: on a `none` provider a slot letter alone (the absolute A/B
   // marker) names no mode or filter either; only slot readings below do.
   if (caps.vfoReadback !== 'none' && fieldObserved(state, `${receiverKey}.activeSlot`)) return false;
-  if (caps.vfoReadback === 'selected_unselected') return true;
   // `none` (a provider with no A/B readback, e.g. the Xiegu G7250/X6100/X6200
   // over CI-V) names no slot either: it takes the same evidence rule as an
   // older payload, so the selected VFO's readout is not blanked (MOR-4562).
@@ -1713,6 +1712,14 @@ export interface VfoControlProps {
   hasTuner: boolean;
   hasCw: boolean;
   hasBreakIn: boolean;
+  /** MOR-6666 P1-2: the semantic VFO surface renders its own swap key
+   *  exactly then — the same structural gate the adapter uses for the dual
+   *  action block (`caps.vfoScheme !== 'single' && hasCap(caps, ...)` in
+   *  `radio-view-model-adapter.ts`). While set, the panel's own A↔B key
+   *  stands down, so every LCD variant keeps exactly one key per command. */
+  semanticOwnsSwap: boolean;
+  /** MOR-6666 P1-2: the A=B counterpart of `semanticOwnsSwap`. */
+  semanticOwnsEqualize: boolean;
 }
 
 export function toVfoControlProps(
@@ -1735,5 +1742,9 @@ export function toVfoControlProps(
     hasBreakIn: hasCap(caps, 'break_in'),
     // MOR-2729: same absent === empty rule as the CW panel.
     breakInChoices: caps?.breakInChoices ?? [],
+    // MOR-6666 P1-2: mirrors the adapter's structural gate — the panel key
+    // stands down exactly where the semantic surface renders its own.
+    semanticOwnsSwap: caps?.vfoScheme !== 'single' && hasCap(caps, 'vfo_swap'),
+    semanticOwnsEqualize: caps?.vfoScheme !== 'single' && hasCap(caps, 'vfo_equalize'),
   };
 }

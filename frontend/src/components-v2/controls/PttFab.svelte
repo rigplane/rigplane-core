@@ -43,9 +43,11 @@
     hold: PttHold;
     /** MOR-5433: the same readback claim the landscape layout reads. */
     claim?: ManagedTxClaim;
+    /** Tooltip; the parent knows whether a double tap may latch. */
+    title?: string;
   }
 
-  let { mode, hold, claim = 'none' }: Props = $props();
+  let { mode, hold, claim = 'none', title }: Props = $props();
 
   // Latched mode skips the guard so a tap unlatches at once.
   // MOR-6429: the text is the shared `pttKeyLabel` rule — the same mode
@@ -64,6 +66,7 @@
   class:ptt-fab-latched={mode === 'latched'}
   use:holdButton
   aria-label={mode === 'latched' ? 'Release TX lock' : 'Push to talk'}
+  {title}
 >
   {#if mode === 'latched'}
     <MicOff size={28} />

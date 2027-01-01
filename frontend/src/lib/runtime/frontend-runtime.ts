@@ -38,7 +38,9 @@ import * as transport from '$lib/transport/ws-client';
 import { fetchInfo, fetchMemoryPage } from '$lib/transport/http-client';
 import { controllerClient, CONTROLLER_TOAST_CODES, type PttStyle } from '$lib/transport/controller-client';
 import { audioManager } from '$lib/audio/audio-manager';
-import { makeAudioRoutingHandlers, readRememberedMonitorChoice, selectLiveMonitor } from './commands/panel-commands';
+import {
+  currentMonitorKey, makeAudioRoutingHandlers, readRememberedMonitorChoice, selectLiveMonitor,
+} from './commands/panel-commands';
 import { clearLegacyPendingModInputRestore } from './adapters/mod-input-auto.svelte';
 import { derivePresentationCapabilities } from './adapters/presentation-capabilities';
 import { systemController } from './system-controller';
@@ -103,11 +105,12 @@ class FrontendRuntime {
   /** MOR-6695: a station that never published radio state cannot say when it is ready. */
   private _rxRadioStateSeen = false;
   private _rxStartDeferred = false;
-  /** MOR-6872: the remembered listening choices applied in this tab, one
-   *  entry per remembered radio key. A single per-tab flag would let the
-   *  first radio consume the restore for every radio the server switches to
-   *  afterwards in the same tab. */
-  private _monitorChoiceRestoredKeys = new Set<string>();
+  /** MOR-6872: the radio (and its station, MOR-7056) the remembered listening
+   *  choice was last applied for. Each radio the server switches to in the same
+   *  tab is looked at once when it comes, also when it comes back. */
+  private _monitorChoiceKey: string | null = null;
+  /** MOR-7056: LIVE runs because nobody chose otherwise, not by a choice. */
+  private _defaultLive = false;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -174,7 +177,9 @@ class FrontendRuntime {
           return audioManager;
         },
         stop: () => {
-          audioManager.stopRx({ automatic: true });
+          // MOR-7168: keep while LIVE is still wanted (lease held); close
+          // once LIVE is off (the lease is null when the release drives this).
+          audioManager.stopRx({ automatic: true, keepContext: this._rxAudioLease !== null });
         },
       },
     });
@@ -456,6 +461,9 @@ class FrontendRuntime {
         // registration can exist.
         this._bootstrapCleanup = null;
         this._rxAudioLease = null;
+        // MOR-7168: receive already stopped means teardown runs no driver
+        // stop — close a kept context here. A live one closes via teardown.
+        if (!audioManager.rxEnabled) audioManager.stopRx({ automatic: true });
         this._dxSubscribers.clear();
         const unsubscribeDx = this._dxControlUnsubscribe;
         this._dxControlUnsubscribe = null;
@@ -498,7 +506,7 @@ class FrontendRuntime {
 
       // Re-arm a remounted App only after controller admission succeeds.
       this._ended = false;
-      this._monitorChoiceRestoredKeys.clear();
+      this._monitorChoiceKey = null;
       clearLegacyPendingModInputRestore();
       this._capabilitiesUnsubscribe = subscribeCapabilities((caps) => {
         this._configurePresentationResources(caps);
@@ -625,23 +633,38 @@ class FrontendRuntime {
 
   /**
    * MOR-6872: the listening choice remembered for this radio on this computer
-   * (`rememberMonitorChoice`, panel-commands.ts) is applied once per
-   * remembered radio in this tab, when the session is ready: the radio
+   * (`rememberMonitorChoice`, panel-commands.ts) is applied once each time
+   * this tab is served a radio, when the session is ready: the radio
    * answers, and its capabilities — which name the radio — belong to the same
    * provider generation. Only LIVE needs restoring (RADIO is the default),
    * and it is the LIVE choice itself (`selectLiveMonitor`): nothing reaches
    * the radio beyond what choosing LIVE sends, and the microphone and PTT are
    * never touched. A demand already held is the operator's own LIVE press and
    * is left alone.
+   *
+   * MOR-7056: a remote station nobody has chosen a listening mode for starts on
+   * LIVE: its own speaker is at the station, not where the operator sits. Such a
+   * LIVE ends when somebody mutes the station, and when this page is served another
+   * radio or the same model at another station; that one is then looked at anew,
+   * its server mute included.
    */
   private _restoreRememberedMonitor(): void {
     if (this._bootstrapCleanup === null
       || !this._rxRadioReady(radio.current)) return;
-    const model = getCapabilities()?.model;
-    if (!model) return;
-    if (this._monitorChoiceRestoredKeys.has(model)) return;
-    this._monitorChoiceRestoredKeys.add(model);
-    if (readRememberedMonitorChoice(model) !== 'live' || this._rxAudioLease !== null) return;
+    const caps = getCapabilities();
+    const choiceKey = currentMonitorKey();
+    if (choiceKey === null) return;
+    const key = `${choiceKey}@${caps?.remoteStation ?? ''}`;
+    if (this._monitorChoiceKey === key) {
+      // Somebody muted the station since, perhaps while the link was lost.
+      if (this._defaultLive && radio.current?.monitorMute?.on === true) this.setRxLive(false);
+      return;
+    }
+    this._monitorChoiceKey = key;
+    if (this._defaultLive) this.setRxLive(false);
+    const remembered = readRememberedMonitorChoice();
+    const byDefault = remembered === null && caps?.remoteStation !== undefined && caps.audio;
+    if ((remembered !== 'live' && !byDefault) || this._rxAudioLease !== null) return;
     // Somebody muted the server monitor since — another browser, or a page
     // that never wrote here: restoring LIVE would send the unmute over them
     // (MOR-2583). Leave the monitor as it is; choosing LIVE by hand still
@@ -652,7 +675,10 @@ class FrontendRuntime {
     // would still see the previous radioReady and refuse the LIVE unmute that
     // choosing LIVE by hand sends. A microtask runs after the commit has fully
     // landed, keeping the restore exactly that LIVE choice.
-    queueMicrotask(() => selectLiveMonitor(true));
+    queueMicrotask(() => {
+      selectLiveMonitor(true);
+      this._defaultLive = byDefault && this._rxAudioLease !== null;
+    });
   }
 
   /**
@@ -662,6 +688,7 @@ class FrontendRuntime {
    * it is (MOR-6695), and no refusal is reported for a press nobody made.
    */
   setRxLive(live: boolean, options?: { automatic?: boolean }): void {
+    this._defaultLive = false;
     if (live) {
       if (!this._ended && this._rxAudioLease === null) {
         this._rxResourceStarted = options?.automatic === true;
@@ -679,7 +706,13 @@ class FrontendRuntime {
     setRxError(false);
     const lease = this._rxAudioLease;
     this._rxAudioLease = null;
-    if (lease) presentationResources.release(lease);
+    if (lease) {
+      // MOR-7168: with receive already stopped no driver stop follows the
+      // release — close a kept context. A live one closes via the release.
+      const running = audioManager.rxEnabled;
+      presentationResources.release(lease);
+      if (!running) audioManager.stopRx({ automatic: true });
+    }
   }
 
   get rxEnabled(): boolean {

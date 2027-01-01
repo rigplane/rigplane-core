@@ -1364,8 +1364,8 @@ describe('MOR-5172 read-only width passband overlay', () => {
 
 describe.each([
   { model: 'G7250', caps: goldenFile.G7250.connectedLanCapabilities as unknown as Capabilities, slot: 'single' },
-  { model: 'IC-7300', caps: IC7300_CAPABILITIES, slot: 'A' },
-  { model: 'IC-705', caps: goldenFile['IC-705'].slottedAbBandsCapabilities as unknown as Capabilities, slot: 'A' },
+  { model: 'IC-7300', caps: IC7300_CAPABILITIES, slot: 'single' },
+  { model: 'IC-705', caps: goldenFile['IC-705'].slottedAbBandsCapabilities as unknown as Capabilities, slot: 'single' },
 ] as const)('MOR-5750 $model passband projection', ({ caps, slot }) => {
   const frequencyHz = 14_074_000;
   const spans = [50_000, 100_000];

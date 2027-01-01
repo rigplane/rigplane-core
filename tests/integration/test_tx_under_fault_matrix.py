@@ -54,6 +54,7 @@ pytestmark = pytest.mark.mock_integration
 
 from rigplane.core.state_pipeline_contracts import FieldPath  # noqa: E402
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH  # noqa: E402
+from rigplane.profiles import get_radio_profile  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
 from rigplane.rigctld.contract import RigctldConfig  # noqa: E402
 from rigplane.rigctld.server import RigctldServer  # noqa: E402
@@ -383,6 +384,8 @@ async def _stand_up_stack(
     unsolicited: bool,
     sim_options: dict[str, Any] | None = None,
     web_max_clients: int | None = None,
+    watchdog_timeout: float = _WATCHDOG_TIMEOUT_S,
+    model: str = "IC-7610",
 ) -> _Stack:
     """Build the production stack over the simulator, in the CLI's order."""
     config_path = tmp_path / "managed-tx.json"
@@ -391,6 +394,7 @@ async def _stand_up_stack(
     ManagedTxTotConfigStore(config_path).set_timeout_seconds(tot_seconds)
 
     sim = MockIcomRadio(
+        radio_addr=get_radio_profile(model).civ_addr,
         single_owner=True,
         stateful_ptt=True,
         ptt_on_session_loss=loss,
@@ -405,11 +409,11 @@ async def _stand_up_stack(
             username="testuser",
             password="testpass",
             timeout=5.0,
-            model="IC-7610",
+            model=model,
             auto_reconnect=True,
             reconnect_delay=_RECONNECT_DELAY_S,
             reconnect_max_delay=_RECONNECT_MAX_DELAY_S,
-            watchdog_timeout=_WATCHDOG_TIMEOUT_S,
+            watchdog_timeout=watchdog_timeout,
         )
         return await _serve_radio(
             sim, radio, config_path, web_max_clients=web_max_clients

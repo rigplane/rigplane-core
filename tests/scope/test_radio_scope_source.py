@@ -4,6 +4,7 @@ import pytest
 
 from rigplane.testing.timing import await_until
 from rigplane.profiles.rig_loader import load_rig
+
 from rigplane.runtime.radio_scope_source import RadioScopeSource, RadioScopeWriter
 from rigplane.scope import ScopeFrame
 from rigplane.scope.models import Coverage, FollowView, ScopeSourcePlugin, View

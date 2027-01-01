@@ -70,6 +70,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import logging
 import os
 import socket
 import sys
@@ -541,7 +542,12 @@ async def test_ps_output_kills_and_reaps_its_child_when_cancelled(
     assert proc.calls == ["kill", "wait"]
 
 
-async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
+async def test_soak_smoke_report_shape_and_incomplete_verdict(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # MOR-7081: a red run must show how the forced reconnect spent its budget.
+    caplog.set_level(logging.INFO, logger="rigplane.runtime._control_phase")
+    caplog.set_level(logging.INFO, logger="soak")
     report = await soak_driver.run_soak(_smoke_config())
 
     # 20 s cannot fit the RSS slope (below), so the other three criteria
@@ -557,6 +563,7 @@ async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
                 }
                 for name, criterion in report["criteria"].items()
             },
+            "reconnects": report["reconnects"],
         },
         default=str,
     )

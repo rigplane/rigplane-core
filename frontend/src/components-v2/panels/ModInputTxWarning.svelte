@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   /**
    * MOD-input TX preflight warning (MOR-617).
@@ -31,6 +32,7 @@
         class="set-lan"
         data-testid="mod-input-set-lan"
         {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}
+        title={controlTooltip('setLan')}
         onclick={handlers.onSetLan}
       >
         {t('core.txGuard.setLan')}

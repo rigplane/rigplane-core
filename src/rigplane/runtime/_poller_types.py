@@ -11,7 +11,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 from rigplane.core.command_dispatch import DispatchRadio, prepare_command_intent
 from rigplane.core.exceptions import CommandError
@@ -22,14 +22,13 @@ from rigplane.core.state_pipeline_contracts import (
     FieldPath,
 )
 from rigplane.runtime.controller_authority import ControllerAuthority, ControllerTicket
+from rigplane.runtime.local_tx_work import received_work_is_current
 from rigplane.runtime.managed_tx_state import (
+    ActuationOperation,
     ActuationResult,
     ManagedTxActuationRefused,
     ManagedTxRefusalReason,
 )
-
-if TYPE_CHECKING:
-    from rigplane.runtime.managed_tx_authority import ManagedTxSubmission
 
 __all__ = [
     "Command",
@@ -180,12 +179,12 @@ class SetFreq:
 
 @dataclass(frozen=True, slots=True)
 class SetVfoFreq:
-    """Fixed slot write, guarded by the identity captured when editing began."""
+    """Write by role or by a fixed slot with an observed active letter."""
 
     freq: int
     receiver: int
-    slot: str
-    expected_active_slot: str
+    slot: Literal["A", "B", "selected", "unselected"]
+    expected_active_slot: Literal["A", "B", "selected"]
     provider_generation: int
 
     def __post_init__(self) -> None:
@@ -194,6 +193,10 @@ class SetVfoFreq:
                 raise ValueError(f"{name} must be an integer")
         if not 0 <= self.freq <= 9_999_999_999 or self.provider_generation < 0:
             raise ValueError("frequency or provider generation out of range")
+        if self.receiver == 0 and self.expected_active_slot == "selected":
+            if self.slot not in ("selected", "unselected"):
+                raise ValueError("direct frequency requires a selected/unselected role")
+            return
         if self.receiver != 0 or self.slot not in ("A", "B"):
             raise ValueError("direct frequency requires receiver 0 and slot A/B")
         if self.expected_active_slot not in ("A", "B"):
@@ -1160,6 +1163,7 @@ class CommandQueueEntry:
     positive_tx_submission: asyncio.Task[Any] | None = None
     controller_ticket: ControllerTicket | None = None
     _channel_closed: asyncio.Event | None = None
+    _work_is_current: Callable[[], bool] | None = None
 
 
 def validate_command_queue_entry_currency(
@@ -1178,6 +1182,8 @@ def validate_command_queue_entry_currency(
         raise CommandError("queued command session is no longer active")
     if entry._channel_closed is not None and entry._channel_closed.is_set():
         raise CommandError("queued command rigctl channel is no longer active")
+    if entry._work_is_current is not None and not entry._work_is_current():
+        raise CommandError("queued command was cancelled by a forced release")
     if (
         entry.provider_generation is not None
         and entry.provider_generation != provider_generation
@@ -1218,6 +1224,12 @@ async def execute_positive_tx_queue_entry(entry: CommandQueueEntry) -> None:
     if getattr(outcome, "value", outcome) != "accepted":
         raise CommandError(POSITIVE_TX_ADMISSION_REJECTED)
     settlement = await receipt.wait_settlement()
+    if settlement is None and any(
+        effect.operation in (ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON)
+        for effect in receipt.transition.effects
+    ):
+        # A release displaced this key before its write: nothing was keyed.
+        raise CommandError(POSITIVE_TX_ADMISSION_REJECTED)
     if settlement is not None and settlement.result is ActuationResult.REJECTED:
         raise ManagedTxActuationRefused(settlement.rejection_reason)
     if (
@@ -1250,6 +1262,7 @@ async def execute_command_queue_entry(
             else ModeWriteCorrelation(entry.command_id, entry.source, entry.session_id)
         )
         token = mode_write_correlation.set(correlation)
+        received_work_is_current.set(entry._work_is_current)
         try:
             return await execute(entry)
         finally:
@@ -1348,10 +1361,9 @@ def is_tuner_stop(name: object, value: object) -> bool:
 
 @dataclass(slots=True)
 class ControlReleases:
-    """Latest release of each kind, shared by one TX owner's live channels."""
+    """Latest CW and tune stops, shared by one TX owner's live channels."""
 
     owner: str
-    ptt: asyncio.Task[ManagedTxSubmission] | None = None
     stops: dict[str, asyncio.Task[dict[str, Any]]] = field(default_factory=dict)
 
 
@@ -1497,6 +1509,7 @@ class CommandQueue:
             connection_generation=connection_generation,
             controller_ticket=controller_ticket,
             _channel_closed=_rigctl_channel_closed.get(),
+            _work_is_current=self._received_work(cmd),
         )
         if isinstance(cmd, SetFreq):
             # A tuning segment ends at a command that can change the target.
@@ -1570,11 +1583,21 @@ class CommandQueue:
             positive_tx_submission=positive_tx_submission,
             controller_ticket=controller_ticket,
             _channel_closed=_rigctl_channel_closed.get(),
+            _work_is_current=self._received_work(cmd),
         )
         self._segments.append(_CommandQueueSegment.ordered_entry(entry))
         self._notify.set()
         self._watch_pending_reply(entry)
         return entry
+
+    @staticmethod
+    def _received_work(cmd: Command | None) -> Callable[[], bool] | None:
+        """A forced release cancels a waiting tune, never an ordinary command."""
+        if isinstance(cmd, CommandIntent):  # the form a managed radio gets
+            tunes = cmd.name == "set_tuner_status" and cmd.params.get("value") == 2
+        else:
+            tunes = isinstance(cmd, SetTunerStatus) and cmd.value == 2
+        return received_work_is_current.get() if tunes else None
 
     def _watch_pending_reply(self, entry: CommandQueueEntry) -> None:
         future = entry.future

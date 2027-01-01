@@ -17,6 +17,9 @@ const props = vi.hoisted(() => ({
   vfo: {
     hasDualRx: true, hasSplit: true, hasRit: true, hasTuner: true, isCwMode: true,
     hasCw: true, hasBreakIn: true, breakInMode: 0 as number | null,
+    // MOR-6666 P1-2: the semantic surface owns neither transfer key here,
+    // so the panel keeps its own A↔B/A=B twins.
+    semanticOwnsSwap: false, semanticOwnsEqualize: false,
     breakInChoices: [
       { value: 0, label: 'OFF' }, { value: 1, label: 'SEMI' }, { value: 2, label: 'FULL' },
     ] as { value: number; label: string }[],

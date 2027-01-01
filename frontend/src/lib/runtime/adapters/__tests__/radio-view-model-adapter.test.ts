@@ -1075,28 +1075,23 @@ describe('unobserved facts survive as the explicit unknown branch', () => {
     expect(view.vfos.filter((v) => v.isActive).map((v) => v.label)).toEqual(['MAIN']);
   });
 
-  it('projects each newer coherent bound alias revision without client arbitration', () => {
-    const capabilities = caps({
-      vfoScheme: 'ab', receivers: 1, capabilities: SINGLE,
-      vfoReadback: 'selected_unselected',
-    });
-    for (const frequencyHz of [14_164_000, 14_130_000, 14_123_000]) {
-      const base = observedState();
-      const view = model({
-        ...base,
-        main: {
-          ...base.main,
-          freqHz: frequencyHz,
-          vfoA: slot(frequencyHz),
-          vfoB: slot(14_076_000),
-          activeSlot: 'A',
-        },
-      } as ServerState, capabilities);
-      expect(view.vfos.map((vfo) => [vfo.label, vfo.frequencyHz])).toEqual([
-        ['MAIN A', frequencyHz],
-        ['MAIN B', 14_076_000],
-      ]);
-    }
+  it.each([false, true])('targets the relative role despite legacy letters and equal frequencies (split=%s)', (split) => {
+    const base = observedState();
+    const frequencyHz = 14_250_000;
+    const view = model({
+      ...base, split,
+      fieldStatus: { ...base.fieldStatus, 'main.unselectedVfo.freqHz': fresh },
+      main: {
+        ...base.main, activeSlot: 'A', vfoA: slot(7_100_000),
+        freqHz: frequencyHz, unselectedVfo: slot(frequencyHz),
+      },
+      txTarget: { status: 'known', receiver: 'MAIN', slot: null, frequencyHz },
+    } as ServerState, caps({
+      vfoScheme: 'ab', receivers: 1, capabilities: SINGLE, vfoReadback: 'selected_unselected',
+    }));
+    expect(view.vfos.map((vfo) => vfo.label)).toEqual(['Selected VFO', 'Unselected VFO']);
+    expect(view.vfos.map((vfo) => vfo.frequencyHz)).toEqual([frequencyHz, frequencyHz]);
+    expect(view.vfos.map((vfo) => vfo.isTxTarget)).toEqual([!split, split]);
   });
 
   // ── MOR-1335 (G4): the per-receiver active slot ─────────────────────────

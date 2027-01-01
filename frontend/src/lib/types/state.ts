@@ -101,6 +101,7 @@ export interface ServerStatePublic {
   monitorMute?: MonitorMutePublic | null;
   sdr?: SdrStatusPublic | null;
   audioReceive?: AudioReceivePublic | null;
+  digitalVoice?: DigitalVoicePublic | null;
   fieldStatus?: {
     [k: string]: FieldStatusPublic;
   };
@@ -567,6 +568,23 @@ export interface AudioBusyHolderPublic {
   holderClass: string;
   exe?: string;
   pid?: number;
+}
+/**
+ * FreeDV receive state, served by ``GET /api/v1/info`` and pushed on
+ * the control WS as a state-payload leaf (MOR-3139).
+ *
+ * Produced from the one station demodulator: ``enabled``/``receiver``
+ * say whether the station decoder is switched on and for which
+ * receiver, the rest is its status (the off-state record while off).
+ * Optional on :class:`ServerStatePublic`: only the web server injects it.
+ */
+export interface DigitalVoicePublic {
+  enabled: boolean;
+  receiver: number;
+  sync: boolean;
+  snr_db: number | null;
+  tune_hint: number;
+  overloaded: boolean;
 }
 /**
  * Per-field freshness / availability entry (snapshot path only).

@@ -10,6 +10,7 @@
     swrLevel,
     type MeterSource,
   } from './meter-utils';
+  import { t } from '$lib/i18n';
   import { finiteValue, valueText } from '../../primitives/reading-text';
 
   interface Props {
@@ -116,18 +117,21 @@
       type="button"
       class="meter-source-btn"
       class:active={meterSource === 'S'}
+      title={t('core.tooltips.phone.meterSignal')}
       onclick={() => onMeterSourceChange('S')}
     >S</button>
     <button
       type="button"
       class="meter-source-btn"
       class:active={meterSource === 'SWR'}
+      title={t('core.tooltips.phone.meterSwr')}
       onclick={() => onMeterSourceChange('SWR')}
     >SWR</button>
     <button
       type="button"
       class="meter-source-btn"
       class:active={meterSource === 'POWER'}
+      title={t('core.tooltips.phone.meterPower')}
       onclick={() => onMeterSourceChange('POWER')}
     >Po</button>
   </div>

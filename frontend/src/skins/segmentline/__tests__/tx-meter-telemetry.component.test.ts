@@ -6,12 +6,11 @@ import type { DisplayObservation, MeterRfState } from '../../../semantic/radio-v
 import { projectPeerSplitDisplay, type PeerSplitDisplayModel } from '../../../semantic/radio-display-model';
 import { topologyFixtures, withMeters } from '../../../semantic/fixtures/topologies';
 import PeerSplitDisplay from '../PeerSplitDisplay.svelte';
-import DominantUnifiedDisplay from '../DominantUnifiedDisplay.svelte';
 import CenterstageDisplay from '../CenterstageDisplay.svelte';
 import PanadapterDisplay from '../PanadapterDisplay.svelte';
 
-const variants = [PeerSplitDisplay, DominantUnifiedDisplay, CenterstageDisplay, PanadapterDisplay];
-const names = ['peer-split', 'dominant-unified', 'centerstage', 'panadapter'];
+const variants = [PeerSplitDisplay, CenterstageDisplay, PanadapterDisplay];
+const names = ['peer-split', 'centerstage', 'panadapter'];
 const targets = ['PWR', 'SWR', 'ALC'];
 function model(rf: MeterRfState, relevant: boolean, observation: DisplayObservation<number>, structural = true) {
   const view = withMeters(topologyFixtures['2/main_sub'], rf);

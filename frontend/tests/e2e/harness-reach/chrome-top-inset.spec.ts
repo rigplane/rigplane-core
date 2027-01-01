@@ -176,7 +176,12 @@ for (const inset of [0, 48]) {
       await route.fulfill({ response, body: `${await response.text()}\nexport function provideManagedAppTxHost() { return { refreshAuthority() {}, dispose() {} }; }` });
     });
     await open(page, '/fixtures/spectrum-witness.html', inset);
-    await page.evaluate(async () => {
+    // MOR-6616: do not await App's import graph inside an evaluate. Chromium can
+    // drop the promise such a long evaluate waits on ("Promise was collected" on
+    // the protocol), which Playwright reports as "Execution context was
+    // destroyed" although nothing navigated. The mount is only started here and
+    // the overlay assertion below waits for it.
+    await page.evaluate(() => { void (async () => {
       const sveltePath = '/node_modules/.vite/deps/svelte.js';
       const runtimePath = '/src/lib/runtime/frontend-runtime.ts';
       const appPath = '/src/App.svelte';
@@ -187,9 +192,10 @@ for (const inset of [0, 48]) {
       // The hosted lifecycle leaves the intentionally failed App mounted
       // while Playwright measures the overlay.
       mount(App, { target: document.body, props: { onRemoteTeardown: () => {} } });
-    });
+    })(); });
     const overlay = page.locator('.error-overlay').filter({ hasText: 'Geometry bootstrap failure' });
-    await expect(overlay).toBeVisible();
+    // The wait for the mount keeps the bound it had inside the evaluate: the test's.
+    await expect(overlay).toBeVisible({ timeout: 0 });
     await fits(overlay, inset, 800);
   });
 
@@ -210,8 +216,10 @@ for (const inset of [0, 48]) {
     await fits(page.locator('.keyboard-leader-pill'), inset, 800);
     await page.keyboard.press('Escape');
     await page.getByRole('button', { name: 'Radio Controls', exact: true }).click();
-    await fits(page.locator('.settings-backdrop'), inset, 800);
-    await fits(page.locator('.settings-modal'), inset, 800);
+    // MOR-6325 rebuilt the desktop Settings dialog on the shared UiDialog:
+    // the backdrop and the dialog keep what this clears (the chrome inset).
+    await fits(page.getByTestId('ui-dialog-backdrop'), inset, 800);
+    await fits(page.getByTestId('settings-dialog'), inset, 800);
   });
 
   for (const landscape of [false, true]) {
@@ -445,7 +453,7 @@ for (const inset of [0, 48]) {
     await page.setViewportSize({ width: 375, height: 500 });
     await open(page, '/fixtures/mobile-witness.html?fixture=topology-2-main-sub--phone', inset);
     await page.locator('[aria-controls="m-chip-panel-dsp"]').click();
-    const nr = page.getByTitle('NR — click to toggle; long-press for settings', { exact: true });
+    const nr = page.getByTitle(/^Reduces steady hiss using the radio itself\./);
     await nr.dispatchEvent('pointerdown');
     const dialog = page.getByRole('dialog', { name: 'Noise reduction settings', exact: true });
     await expect(dialog).toBeVisible();

@@ -85,6 +85,10 @@ class ScopeSession:
         ready: bool = False,
         read_dual: Callable[[], Awaitable[bool]] | None = None,
         validate: Callable[[ScopeSetting, ScopeValue, int], object] | None = None,
+        # False for a radio that shows one receiver's scope at a time (its
+        # profile has no 27 13 command): no dual write, the operator's
+        # MAIN/SUB scope selection (27 12) decides what is streamed.
+        has_dual: bool = True,
         clock: Callable[[], float] = time.monotonic,
         # Web viewers vanish transiently (phone rotation, quick
         # reconnect): the last web demand waits this long before the
@@ -97,6 +101,7 @@ class ScopeSession:
     ) -> None:
         self._validate = validate
         self._read_dual = read_dual
+        self._has_dual = has_dual
         self._read = read
         self._write = write
         self._read_fixed = read_fixed
@@ -174,6 +179,15 @@ class ScopeSession:
     @property
     def enabled(self) -> bool:
         return self.observed is not None and self.observed.output_on
+
+    @property
+    def transmitting(self) -> bool:
+        """Whether this session counts the radio as transmitting.
+
+        ``_tx`` keeps the last notice of a transmission; the reading behind
+        ``tx_probe`` can expire meanwhile.
+        """
+        return self._tx or (self.tx_probe is not None and self.tx_probe())
 
     @property
     def restoring(self) -> bool:
@@ -1069,6 +1083,8 @@ class ScopeSession:
         ``resume_span`` runs it so its last checks and the write share
         one hold of the lock.
         """
+        if not self._has_dual:
+            settings.pop("dual", None)
         for name, value in settings.items():
             if name not in (
                 "scope_on",

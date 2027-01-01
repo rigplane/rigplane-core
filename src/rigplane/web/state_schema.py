@@ -64,6 +64,7 @@ __all__ = [
     "AudioStartFailureDetailPublic",
     "AudioReceiveFailurePublic",
     "AudioReceivePublic",
+    "DigitalVoicePublic",
     "AudioBusyEndpointPublic",
     "AudioBusyModePublic",
     "AudioBusyOsErrorPublic",
@@ -597,6 +598,24 @@ class AudioReceivePublic(_Strict):
     failure: AudioReceiveFailurePublic | None
 
 
+class DigitalVoicePublic(_Strict):
+    """FreeDV receive state, served by ``GET /api/v1/info`` and pushed on
+    the control WS as a state-payload leaf (MOR-3139).
+
+    Produced from the one station demodulator: ``enabled``/``receiver``
+    say whether the station decoder is switched on and for which
+    receiver, the rest is its status (the off-state record while off).
+    Optional on :class:`ServerStatePublic`: only the web server injects it.
+    """
+
+    enabled: bool
+    receiver: int
+    sync: bool
+    snr_db: int | None
+    tune_hint: int
+    overloaded: bool
+
+
 class ManagedTxIntentPublic(_Strict):
     """``managedTransmit.intent`` of the managed-transmit document record."""
 
@@ -893,6 +912,10 @@ class ServerStatePublic(_Strict):
     # (MOR-4279); the same record ``GET /api/v1/info`` serves as its
     # ``audioReceive`` object.
     audioReceive: AudioReceivePublic | None = None
+    # FreeDV receive state, likewise server-injected only (MOR-3139); the
+    # same record ``GET /api/v1/info`` serves as its ``digitalVoice``
+    # object.
+    digitalVoice: DigitalVoicePublic | None = None
 
     # Snapshot path only — absent on the dataclass path, never null when
     # present (generated TS: ``fieldStatus?: Record<string, FieldStatusPublic>``).

@@ -1195,6 +1195,26 @@ async def _start_web_server(
         await server._discovery.start()
 
 
+def _scope_tx_known(server: WebServer) -> bool:
+    """Whether the panorama session still counts the radio as transmitting."""
+    session = server._radio_scope_session
+    return session is not None and session.transmitting
+
+
+async def _restore_scope_after_release(
+    server: WebServer, radio_poller: RadioPoller, *, transmit_known: bool
+) -> None:
+    """Restore the panorama; after a transmission, ask the radio first.
+
+    The session is suspended since the start of the stop, so nothing is
+    written before the answer.
+    """
+    if transmit_known or _scope_tx_known(server):
+        await radio_poller.require_receive_for_scope_restore()
+        await server.reread_managed_tx_keyed()
+    await radio_poller.restore_scope_after_shutdown()
+
+
 async def stop_web_server(server: WebServer) -> None:
     await _stop_web_server(server)
 
@@ -1205,6 +1225,9 @@ async def _stop_web_server(server: WebServer) -> None:
     Mirrors the original :meth:`WebServer.stop` body verbatim — the method
     now delegates here so the public API is preserved.
     """
+    # Taken now: an old reading can expire before step 10 asks (MOR-7062).
+    transmit_known = _scope_tx_known(server)
+
     # 1. Stop poller first (no more CI-V queries). The reference outlives the
     #    call deliberately (MOR-1181): a session's teardown PttOff is enqueued
     #    only when its client task is cancelled at step 6, so the poller is
@@ -1240,6 +1263,17 @@ async def _stop_web_server(server: WebServer) -> None:
         )
     except (TimeoutError, Exception) as exc:
         logger.warning("audio relay stop: %s", exc)
+    finally:
+        # A temporary relay stop only resets the FreeDV decoder (it stays
+        # restartable); shutdown closes it. This runs even when stopping
+        # the relay itself failed (MOR-3139). Guarded like the other
+        # optional shutdown steps: stand-ins without a decoder expose no
+        # such attribute, and the existing unkey/panorama order is untouched.
+        shutdown_voice = getattr(
+            server._audio_broadcaster, "shutdown_digital_voice", None
+        )
+        if callable(shutdown_voice):
+            shutdown_voice()
 
     # 2a. Tear down any live WebRTC transport sessions (A2.3 / MOR-307).
     if server._webrtc_sessions is not None:
@@ -1368,7 +1402,9 @@ async def _stop_web_server(server: WebServer) -> None:
         else:
             try:
                 await asyncio.wait_for(
-                    radio_poller.restore_scope_after_shutdown(),
+                    _restore_scope_after_release(
+                        server, radio_poller, transmit_known=transmit_known
+                    ),
                     timeout=_SHUTDOWN_SCOPE_RESTORE_TIMEOUT_S,
                 )
             except TimeoutError:

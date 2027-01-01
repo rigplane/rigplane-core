@@ -11,6 +11,7 @@
   colors. Idle receiving and unknown states do not reserve an indicator row.
 -->
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import '../components-v2/controls/control-button.css';
@@ -46,12 +47,14 @@
     tx: TxAuthoritySnapshot;
     standard?: boolean;
     momentary?: boolean;
+    /** The radio's `tx` capability; `null` while it is not known yet. */
+    hasTx?: boolean | null;
     onPttDown?: () => void;
     onPttUp?: (options?: { automatic?: boolean }) => void;
     onRequestKey: () => void;
     onRequestUnkey: () => void;
   }
-  let { view, tx, standard = false, momentary = false, onPttDown = () => {}, onPttUp = () => {}, onRequestKey, onRequestUnkey }: Props = $props();
+  let { view, tx, standard = false, momentary = false, hasTx = null, onPttDown = () => {}, onPttUp = () => {}, onRequestKey, onRequestUnkey }: Props = $props();
 
   const blockedId = nextSurfaceId();
   let rf = $derived(rfState(tx));
@@ -122,6 +125,9 @@
   const unkeyButton = unkeyPress.attach;
   onDestroy(() => { alive = false; pttHold.destroy(); unkeyPress.destroy(); });
   let pressed = $derived(tx.phase !== 'idle' && tx.phase !== 'failed');
+  /** MOR-7061: no key button for a radio known to have no `tx`. A hold that
+      is still down keeps its button until it ends. */
+  let showKey = $derived(hasTx !== false || held);
   let showTxState = $derived(
     tx.phase !== 'idle' || rf === 'transmitting' || rf === 'uncertain' || tx.fault !== null || tx.notice != null,
   );
@@ -210,6 +216,7 @@
          the shared `control-button.css` vocabulary, applied to this existing
          button; they add no gate and change no handler. `data-active` restates
          `pressed`, the same value `aria-pressed` already carries. -->
+    {#if showKey}
     {#if momentary}
     {@const holdLabel = t('core.rxTx.holdToTalk')}
     <!-- The momentary hold button is marked unconditionally. The separate
@@ -220,7 +227,7 @@
       data-surface="hardware" data-indicator-style="dot" data-indicator-color="red" data-active={pressed}
       disabled={keyUnavailable && !held} aria-pressed={pressed}
       aria-describedby={blockedDescription ? blockedId : undefined}
-      aria-label={holdLabel} title={holdLabel}
+      aria-label={holdLabel} title={controlTooltip('pttHold', blockedDescription)}
       use:pttButton
     ><span class="rx-tx-hold-label">{holdLabel}</span></button>
     {:else}
@@ -231,8 +238,9 @@
       disabled={keyUnavailable} aria-pressed={pressed}
       aria-describedby={blockedDescription ? blockedId : undefined}
       onclick={onRequestKey}
-      aria-label="Key transmitter"
+      aria-label="Key transmitter" title={controlTooltip('ptt', blockedDescription)}
     >{standard ? 'PTT' : 'Key transmitter'}</button>
+    {/if}
     {/if}
     <!-- Unkey is never gated (NEVER_GUARDED.unkey): no capability attribute,
          no `disabled`, no conditional rendering, no guard in the handler. -->
@@ -240,7 +248,7 @@
       {...{ [UNKEY_ATTRIBUTE]: '' }}
       type="button" class="rx-tx-unkey v2-control-button v2-control-button--pill" data-testid="rx-tx-unkey"
       data-surface="hardware"
-      aria-label="Unkey transmitter"
+      aria-label="Unkey transmitter" title={controlTooltip('unkey')}
       use:unkeyButton
     >{standard ? 'UNKEY' : 'Unkey transmitter'}</button>
   </div>

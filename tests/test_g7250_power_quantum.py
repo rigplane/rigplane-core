@@ -16,15 +16,19 @@ without the field behave exactly as before.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from rigplane.core.command_service import (
     command_intent_from_request,
+    power_scale_for_radio,
     resolve_power_level_target,
 )
-from rigplane.profiles import PowerWriteQuantum, get_radio_profile
+from rigplane.core.radio_transport import RadioTransport
+from rigplane.profiles import PowerWriteQuantum, RfPowerScale, get_radio_profile
 from rigplane.rig_loader import RigLoadError, load_rig
 
 _RIGS_DIR = Path(__file__).parents[1] / "rigs"
@@ -32,6 +36,12 @@ _G7250_TOML = _RIGS_DIR / "g7250.toml"
 
 # The G7250's declared whole-watt quantum over the measured raw band.
 _G7250_QUANTUM = PowerWriteQuantum(quantum_w=1, raw_min=12, raw_max=255)
+
+# The G7250's LAN storage map (MOR-6506, LIVE G7250 LAN 2026-12-31):
+# raw r stores floor(5 + r * 95 / 255) whole watts, topping at the shared
+# 100 W. The loader composes it from the declared LAN raw-0 floor and
+# [power].max_watts.
+_G7250_LAN_SCALE = RfPowerScale(min_watts=5, max_watts=100)
 
 
 def _g7250_resolver_kwargs() -> dict[str, object]:
@@ -225,4 +235,239 @@ def test_loader_refuses_the_quantum_without_the_raw_band(tmp_path: Path) -> None
         ("raw_min = 12", "# raw band removed"),
     )
     with pytest.raises(RigLoadError, match=r"write_quantum_w requires"):
+        load_rig(broken)
+
+
+# ---------------------------------------------------------------------------
+# MOR-6506: the LAN storage map — one radio, two wire scales, one public scale
+# ---------------------------------------------------------------------------
+# Every public power value keeps the profile-level (USB) meaning on every
+# transport: an int 13 is the standing 5 W write value and a normalized
+# level admits the USB readback. Only the wire byte differs per link, and
+# it is converted at the CI-V edge (``IcomRadio.set_rf_power`` /
+# ``get_rf_power``), never in the resolver below.
+
+
+def test_g7250_profile_declares_the_lan_scale() -> None:
+    profile = get_radio_profile("G7250")
+    assert profile.power_scale_by_transport.lan == _G7250_LAN_SCALE
+    assert profile.power_scale_by_transport.serial is None
+    # Consumers read normalized levels only: the published control entry
+    # carries no scale.
+    assert profile.controls is not None
+    assert "scale_by_transport" not in profile.controls["rf_power"]
+
+
+def test_no_shipped_scale_radio_declares_a_scale() -> None:
+    for model in ("IC-705", "IC-7300", "X6200"):
+        profile = get_radio_profile(model)
+        assert profile.power_scale_by_transport.serial is None, model
+        assert profile.power_scale_by_transport.lan is None, model
+
+
+@pytest.mark.parametrize(
+    ("raw", "watts", "usb_read"),
+    [
+        # LIVE G7250 LAN 2026-12-31 (two passes, same): a LAN write of raw
+        # stores watts, read back over USB as usb_read.
+        (0, 5, 12),
+        (13, 9, 22),
+        (26, 14, 35),
+        (51, 24, 61),
+        (102, 43, 109),
+        (153, 62, 158),
+        (204, 81, 206),
+        (255, 100, 255),
+    ],
+)
+def test_lan_scale_matches_the_measured_write_read_pairs(
+    raw: int, watts: int, usb_read: int
+) -> None:
+    assert _G7250_LAN_SCALE.stored_watts(raw) == watts
+    # The published level means the same watts on both links: the LAN
+    # decode lands on the USB readback byte for the stored watts.
+    assert _G7250_LAN_SCALE.readback_level(raw) == usb_read / 255
+
+
+@pytest.mark.parametrize(
+    ("public", "expected_wire", "expected_readback_raw"),
+    [
+        # A public int 13 is the standing 5 W write value on USB; over LAN
+        # the same 5 W goes out as raw 0 and reads back the USB number 12.
+        (13, 0, 12),
+        (23, 11, 22),
+        (36, 25, 35),
+        (62, 51, 61),
+        (110, 102, 109),
+        (159, 153, 158),
+        (207, 204, 206),
+        (255, 255, 255),
+    ],
+)
+def test_lan_edge_converts_between_wire_and_public_bytes(
+    public: int, expected_wire: int, expected_readback_raw: int
+) -> None:
+    assert _G7250_LAN_SCALE.wire_raw_for_public(public) == expected_wire
+    assert _G7250_LAN_SCALE.public_raw_for_wire(expected_wire) == (
+        expected_readback_raw
+    )
+
+
+def test_lan_edge_sends_public_int_13_as_wire_raw_0() -> None:
+    # Finding 1: the web command, typed batch and SDK seats pass the
+    # public int through (the USB write byte); the CI-V edge sends the
+    # resolved LAN byte. A public byte below the LAN floor clamps to 0.
+    native, _ = resolve_power_level_target(
+        13,
+        **_g7250_resolver_kwargs(),  # type: ignore[arg-type]
+    )
+    assert native == 13
+    assert _G7250_LAN_SCALE.wire_raw_for_public(native) == 0
+    assert _G7250_LAN_SCALE.wire_raw_for_public(0) == 0
+
+
+def test_every_whole_watt_5_to_100_round_trips_through_the_lan_edge() -> None:
+    for watts in range(5, 101):
+        public = math.ceil(watts * 255 / 100)
+        wire = _G7250_LAN_SCALE.wire_raw_for_public(public)
+        assert _G7250_LAN_SCALE.stored_watts(wire) == watts
+        assert _G7250_LAN_SCALE.public_raw_for_wire(wire) == math.floor(
+            watts * 255 / 100
+        )
+
+
+@pytest.mark.parametrize("model", ["IC-705", "IC-7300"])
+def test_radio_without_the_scale_behaves_as_today_on_lan(model: str) -> None:
+    profile = get_radio_profile(model)
+    assert profile.power_scale_for_transport(RadioTransport.LAN) is None
+    assert profile.power_scale_for_transport(RadioTransport.SERIAL) is None
+    radio = SimpleNamespace(profile=profile, backend_id="rigplane")
+    assert power_scale_for_radio(radio) is None
+    assert resolve_power_level_target(
+        12 / 255, power_native_unit="raw_255", power_max_watts=profile.max_watts
+    ) == (12, 12 / 255)
+
+
+def test_power_scale_for_radio_resolution() -> None:
+    g7250 = get_radio_profile("G7250")
+    lan = SimpleNamespace(profile=g7250, backend_id="rigplane")
+    assert power_scale_for_radio(lan) == _G7250_LAN_SCALE
+    serial = SimpleNamespace(profile=g7250, backend_id="icom_serial")
+    assert power_scale_for_radio(serial) is None
+    unknown = SimpleNamespace(profile=g7250, backend_id="no-such-backend")
+    assert power_scale_for_radio(unknown) is None
+    assert power_scale_for_radio(SimpleNamespace()) is None
+    assert power_scale_for_radio(None) is None
+    # A hand-rolled double whose resolver returns junk never becomes a scale.
+    junk = SimpleNamespace(
+        profile=SimpleNamespace(power_scale_for_transport=lambda transport: "lan"),
+        backend_id="rigplane",
+    )
+    assert power_scale_for_radio(junk) is None
+
+
+@pytest.mark.parametrize(
+    "scale",
+    [
+        RfPowerScale(min_watts=100, max_watts=100),
+        RfPowerScale(min_watts=-5, max_watts=100),
+        RfPowerScale(min_watts=50, max_watts=40),
+    ],
+)
+def test_degenerate_hand_built_scale_resolves_to_no_scale(
+    scale: RfPowerScale,
+) -> None:
+    # The loader refuses these; the edge treats a hand-built one as no
+    # table, so it converts nothing instead of dividing by a bad span.
+    radio = SimpleNamespace(
+        profile=SimpleNamespace(power_scale_for_transport=lambda transport: scale),
+        backend_id="rigplane",
+    )
+    assert power_scale_for_radio(radio) is None
+
+
+def test_loader_refuses_the_scale_on_another_control(tmp_path: Path) -> None:
+    broken = _patched_g7250(
+        tmp_path,
+        (
+            "[controls.af_level]\nraw_min = 0",
+            "[controls.af_level]\nraw_min = 0\nscale_by_transport = { lan = 5 }",
+        ),
+    )
+    with pytest.raises(RigLoadError, match=r"only valid on \[controls\.rf_power\]"):
+        load_rig(broken)
+
+
+def test_loader_refuses_the_scale_without_the_quantum(tmp_path: Path) -> None:
+    broken = _patched_g7250(tmp_path, ("write_quantum_w = 1\n", ""))
+    with pytest.raises(RigLoadError, match=r"requires write_quantum_w"):
+        load_rig(broken)
+
+
+@pytest.mark.parametrize("bad", ["100", "101", "-1", '"high"'])
+def test_loader_refuses_a_bad_lan_floor(tmp_path: Path, bad: str) -> None:
+    broken = _patched_g7250(tmp_path, ("min_watts = 5", f"min_watts = {bad}"))
+    with pytest.raises(RigLoadError, match=r"min_watts"):
+        load_rig(broken)
+
+
+def test_loader_refuses_an_unknown_scale_transport(tmp_path: Path) -> None:
+    broken = _patched_g7250(
+        tmp_path,
+        (
+            "[controls.rf_power.scale_by_transport.lan]",
+            "[controls.rf_power.scale_by_transport.usb]",
+        ),
+    )
+    with pytest.raises(RigLoadError, match=r"scale_by_transport"):
+        load_rig(broken)
+
+
+def test_loader_refuses_a_non_table_scale_entry(tmp_path: Path) -> None:
+    broken = _patched_g7250(
+        tmp_path,
+        (
+            "[controls.rf_power.scale_by_transport.lan]\nmin_watts = 5",
+            "scale_by_transport = 5",
+        ),
+    )
+    with pytest.raises(RigLoadError, match=r"must be a table"):
+        load_rig(broken)
+
+
+def test_loader_refuses_a_scale_entry_without_min_watts(tmp_path: Path) -> None:
+    broken = _patched_g7250(tmp_path, ("min_watts = 5\n", ""))
+    with pytest.raises(RigLoadError, match=r"requires min_watts"):
+        load_rig(broken)
+
+
+def test_loader_refuses_an_unknown_scale_entry_key(tmp_path: Path) -> None:
+    broken = _patched_g7250(
+        tmp_path, ("min_watts = 5", "min_watts = 5\nmax_watts = 100")
+    )
+    with pytest.raises(RigLoadError, match=r"unknown key"):
+        load_rig(broken)
+
+
+def test_loader_refuses_a_lan_scale_without_lan(tmp_path: Path) -> None:
+    # The sibling transport tables would refuse first, so they are stripped
+    # here to pin the scale's own has_lan gate.
+    broken = _patched_g7250(
+        tmp_path,
+        (
+            'encoding_by_transport = { lan = "segmented_binary_index" }\n',
+            "",
+        ),
+        (
+            'readback_by_transport = { lan = "unlabeled", '
+            'serial = "selected_unselected" }',
+            'readback_by_transport = { serial = "selected_unselected" }',
+        ),
+        ('front_panel_vfo_change_by_transport = { lan = "unreported" }\n', ""),
+        ("has_lan = true", "has_lan = false"),
+    )
+    with pytest.raises(
+        RigLoadError,
+        match=r"scale_by_transport\.lan requires \[radio\]\.has_lan",
+    ):
         load_rig(broken)

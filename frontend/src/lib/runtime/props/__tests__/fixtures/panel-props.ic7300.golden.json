@@ -334,6 +334,8 @@
     "hasTuner": true,
     "hasCw": true,
     "hasBreakIn": true,
-    "breakInChoices": []
+    "breakInChoices": [],
+    "semanticOwnsSwap": false,
+    "semanticOwnsEqualize": false
   }
 }

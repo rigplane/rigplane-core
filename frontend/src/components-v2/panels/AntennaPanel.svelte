@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { HardwareButton } from '$lib/Button';
   import { deriveAntennaProps, getAntennaHandlers } from '$lib/runtime/adapters/panel-adapters';
@@ -44,7 +45,7 @@
           active={txAntenna === 1}
           pressed={txAntenna === null ? undefined : txAntenna === 1}
           disabled={!txKnown || switchClosed}
-          title={blockedReason}
+          title={controlTooltip('txAntenna', blockedReason)}
           indicator="edge-left"
           color="cyan"
           onclick={onSelectAnt1}
@@ -56,7 +57,7 @@
           active={txAntenna === 2}
           pressed={txAntenna === null ? undefined : txAntenna === 2}
           disabled={!txKnown || switchClosed}
-          title={blockedReason}
+          title={controlTooltip('txAntenna', blockedReason)}
           indicator="edge-left"
           color="cyan"
           onclick={onSelectAnt2}
@@ -75,7 +76,7 @@
             active={rxAnt ?? false}
             pressed={rxAnt ?? undefined}
             disabled={!rxKnown || switchClosed}
-            title={blockedReason}
+            title={controlTooltip('rxAntenna', blockedReason)}
             indicator="edge-left"
             color="green"
             onclick={onToggleRxAnt}

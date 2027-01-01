@@ -1,13 +1,16 @@
 /**
- * MOR-6666 — Peer Split / Panadapter First (and Unified Instrument) keep
- * exactly one set of band / filter / DSP / RX-audio controls.
+ * MOR-6666 — Peer Split / Panadapter First keep one set of band / DSP /
+ * RX-audio controls.
  *
  * The shared right column presents the semantic surfaces bare whenever the
  * radio's view model carries them, so the LCD shell retires their legacy
  * twins in both sidebars through the same `declared` channel `RadioLayout`
  * uses. The left BANDS panel keeps its broadcast presets (no semantic
  * vocabulary owns them) but must not show a second HAM tab beside the
- * right column's `BandSurface`.
+ * right column's `BandSurface`. The left FILTER/MODE panels stay: the
+ * right column's `FilterSurface` only drives the current filter, and the
+ * preset editor (inactive-preset widths, restore-defaults) lives in the
+ * legacy panel (P1-1).
  *
  * Each test names the mutation it kills: dropping the `declared` wiring in
  * `LcdLayout` revives the legacy panel while the semantic surface stays,
@@ -221,7 +224,7 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
 import LcdLayout from '../LcdLayout.svelte';
 import { hasCapability } from '$lib/stores/capabilities.svelte';
 
-type SegmentlineVariant = 'peer-split' | 'unified-instrument' | 'panadapter-first';
+type SegmentlineVariant = 'peer-split' | 'panadapter-first';
 
 const receiver = (freqHz: number): ReceiverState => ({
   freqHz, mode: 'USB', filter: 1, dataMode: 0,
@@ -306,7 +309,6 @@ afterEach(() => {
 describe('MOR-6666 segmentline single set', () => {
   it.each([
     ['peer-split'],
-    ['unified-instrument'],
     ['panadapter-first'],
   ] as const)('the %s right column owns the one HAM control set', (variant) => {
     // MUTATION KILLED: dropping the `declared` wiring in `LcdLayout` — the
@@ -323,23 +325,25 @@ describe('MOR-6666 segmentline single set', () => {
 
   it.each([
     ['peer-split'],
-    ['unified-instrument'],
     ['panadapter-first'],
-  ] as const)('the %s sidebars retire their filter and DSP twins', (variant) => {
-    // MUTATION KILLED: the same dropped wiring — the legacy FILTER/MODE and
-    // DSP/AGC panels render next to the semantic surfaces that already own
-    // those controls on a radio that has them.
+  ] as const)('the %s sidebars keep the filter preset editor but retire their DSP twins', (variant) => {
+    // MUTATION KILLED: re-adding `filter` to SEGMENTLINE_DECLARED — the
+    // legacy FILTER panel (with the preset editor) vanishes while the right
+    // column's FilterSurface only drives the current filter, so the
+    // operator loses inactive-preset widths and restore-defaults (P1-1).
     const t = render(variant);
     expect(t.querySelectorAll('[data-testid="filter-surface"]')).toHaveLength(1);
     expect(t.querySelectorAll('[data-testid="dsp-surface"]')).toHaveLength(1);
-    for (const panel of ['filter', 'mode', 'dsp', 'agc']) {
+    for (const panel of ['filter', 'mode']) {
+      expect(t.querySelector(`[data-panel-id="${panel}"]`), `legacy ${panel}`).not.toBeNull();
+    }
+    for (const panel of ['dsp', 'agc']) {
       expect(t.querySelector(`[data-panel-id="${panel}"]`), `legacy ${panel}`).toBeNull();
     }
   });
 
   it.each([
     ['peer-split'],
-    ['unified-instrument'],
     ['panadapter-first'],
   ] as const)('the %s sidebars retire their RX-audio, front-end and scan twins', (variant) => {
     // MUTATION KILLED: retiring only band/filter/DSP — the same bare
@@ -354,7 +358,6 @@ describe('MOR-6666 segmentline single set', () => {
 
   it.each([
     ['peer-split'],
-    ['unified-instrument'],
     ['panadapter-first'],
   ] as const)('the %s keeps one Key control and the shared Memory opener', (variant) => {
     // The TX suppression (`hideTxPanel`) and the shared Memory window are

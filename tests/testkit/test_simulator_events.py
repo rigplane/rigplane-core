@@ -656,3 +656,34 @@ async def test_reboot_busy_window_longer_than_reconnect_rounds_recovers(
             assert await radio.get_freq() == 14_074_000
         finally:
             await radio.disconnect()
+
+
+@pytest.mark.realtime(reason="real UDP: what arrives at a port the client has left")
+async def test_unsolicited_civ_stops_when_the_client_disconnects() -> None:
+    """MOR-7078: a radio stops sending once the client has disconnected.
+
+    The simulator went on streaming to the closed client's port, which another
+    session on the host may be given next; its reader then saw a sequence jump
+    and dropped its own answers.
+    """
+    mock = MockIcomRadio(unsolicited_civ=True, unsolicited_interval_s=0.02)
+    await mock.start()
+    radio = IcomRadio(
+        host="127.0.0.1",
+        port=mock.control_port,
+        username="testuser",
+        password="testpass",
+        model="IC-7610",
+    )
+    try:
+        with fast_connect():
+            await radio.connect()
+        await await_until(
+            lambda: mock.unsolicited_sent > 0, description="the stream is running"
+        )
+        await radio.disconnect()
+        sent = mock.unsolicited_sent
+        await asyncio.sleep(0.2)  # ten cadences
+        assert mock.unsolicited_sent == sent
+    finally:
+        await mock.stop()

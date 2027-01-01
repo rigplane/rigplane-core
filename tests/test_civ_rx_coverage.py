@@ -6542,6 +6542,34 @@ def test_tx_target_receiver_follows_fresh_split_not_selected_band(
     )
 
 
+@pytest.mark.parametrize("selected_sub", [False, True])
+@pytest.mark.parametrize("split_reply", ["00", "01", "11", "12"])
+def test_ic7110_tx_target_is_the_radios_answer_on_main(
+    selected_sub: bool, split_reply: str
+) -> None:
+    """MOR-7138: both transmit VFOs of the IC-7110 are MAIN's, so its 1C 03
+    answer names MAIN with split, DUP-/DUP+ and SUB selected, and the web
+    poller never replaces that answer with MAIN's receive frequency."""
+
+    radio = IcomRadio("192.168.1.100", model="IC-7110")
+    radio._radio_state = RadioState()
+    store = radio._state_store
+    for body in (
+        "25 00 00 00 50 45 01",  # MAIN receives on 145.500 MHz
+        f"07 D2 0{int(selected_sub)}",
+        f"0F {split_reply}",
+        "1C 03 00 00 90 44 01",  # and transmits on 144.900 MHz
+    ):
+        radio._civ_runtime._update_state_cache_from_frame(
+            parse_civ_frame(bytes.fromhex(f"FE FE E0 BA {body} FD"))
+        )
+    RadioPoller(radio, CommandQueue(), state_store=store)._publish_tx_target()
+
+    assert store.snapshot().field("global.tx_state.tx_target").value == KnownTxTarget(
+        receiver="MAIN", slot=None, frequency_hz=144_900_000
+    )
+
+
 def test_tx_target_fails_closed_immediately_when_split_is_unknown(
     radio_with_state: IcomRadio,
 ) -> None:

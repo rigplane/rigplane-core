@@ -22,7 +22,7 @@ import rxTxSurfaceSource from '../RxTxSurface.svelte?raw';
 import { topologyFixtures, withAudioOnlyScope, type TopologyFixtureId } from '../fixtures/topologies';
 import type { DisabledReason, RadioViewModel } from '../radio-view-model';
 import {
-  FAULT_REASON_CODES, UNKNOWN_TX_STATE_FAULT, blockedLabel, faultMessage, faultReasonLabel, keyBlockedReasons,
+  COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE, FAULT_REASON_CODES, UNKNOWN_TX_STATE_FAULT, blockedLabel, faultMessage, faultReasonLabel, keyBlockedReasons,
   targetUnknownMessage, txClaim, unconfirmedTxLabel, viewBlockedLabel,
   type KeyBlockedReason, type TxAuthoritySnapshot,
 } from '../rx-tx-surface';
@@ -41,13 +41,13 @@ let target: HTMLDivElement;
 beforeEach(() => { target = document.createElement('div'); document.body.appendChild(target); });
 afterEach(() => { target.remove(); });
 
-type Handlers = { onRequestKey: () => void; onRequestUnkey: () => void };
+type Handlers = { onRequestKey: () => void; onRequestUnkey: () => void; momentary?: boolean };
 const inertHandlers = (): Handlers => ({ onRequestKey: vi.fn(), onRequestUnkey: vi.fn() });
 function render(
   view: RadioViewModel, tx: TxAuthoritySnapshot, handlers: Handlers = inertHandlers(),
-  standard = false,
+  standard = false, hasTx: boolean | null = null,
 ) {
-  const component = mount(RxTxSurface, { target, props: { view, tx, standard, ...handlers } });
+  const component = mount(RxTxSurface, { target, props: { view, tx, standard, hasTx, ...handlers } });
   flushSync();
   const q = (sel: string) => target.querySelector(sel);
   return {
@@ -63,8 +63,9 @@ function render(
 function withSurface(
   view: RadioViewModel, tx: TxAuthoritySnapshot,
   fn: (s: ReturnType<typeof render>) => void, handlers: Handlers = inertHandlers(),
+  standard = false, hasTx: boolean | null = null,
 ): void {
-  const s = render(view, tx, handlers);
+  const s = render(view, tx, handlers, standard, hasTx);
   try { fn(s); } finally { s.dispose(); }
 }
 
@@ -294,6 +295,33 @@ describe('MOR-5433 round 2 — the indicator follows the readback, not the comma
     } finally { setLocale(previous); }
   });
 
+  it.each([
+    ['en-US', 'DATA is off — your voice from the computer will not go out. Turn DATA on.'],
+    ['ru-RU', 'DATA выключен — голос с компьютера не выйдет в эфир. Включите DATA.'],
+    ['ja-JP', 'DATA がオフのためコンピューターからの音声は送信されません。DATA をオンにしてください。'],
+  ] as const)('the computer-sound DATA notice reads as its sentence in %s — never as a transmit failure', (locale, message) => {
+    // Kill-mutation: drop the `computer_sound_needs_data_on` branch so the
+    // notice falls through to the generic fault/refusal wording. It is
+    // notice-only: the fault line carries it, nothing refuses, nothing
+    // disables, nothing claims the air.
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      const tx = snap({ phase: 'failed', intent: null, radioTx: 'unknown', notice: COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE });
+      expect(faultMessage(tx)).toBe(message);
+      expect(faultMessage(tx)).not.toBe(t('core.toast.txRadioRefused'));
+      expect(keyBlockedReasons(topologyFixtures['1/single'], tx)).not.toContain('tx-fault');
+      withSurface(topologyFixtures['1/single'], tx, (s) => {
+        const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;
+        expect(fault.textContent).toBe(message);
+        expect(fault.dataset.fault).toBe('computer_sound_needs_data_on');
+        // The notice never lights the badge and never disables the key.
+        expect(s.state().querySelector('[data-testid="rx-tx-rf-label"]')?.textContent).toBe('');
+        expect(s.key().disabled).toBe(false);
+      });
+    } finally { setLocale(previous); }
+  });
+
   // MOR-5777. `rejected` reaches the line only from a refused release; the
   // sentence promises a repeat, so it needs the release to be still owed.
   const refusedStop = {
@@ -513,12 +541,12 @@ describe('key intent gating', () => {
       const momentary = { ...inertHandlers(), momentary: true };
       withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
         expect(s.key().textContent?.trim()).toBe(label);
-        expect(s.key().title).toBe(label);
+        expect(s.key().title).toBe(t('core.tooltips.desktop.pttHold'));
         expect(s.key().getAttribute('aria-label')).toBe(label);
       }, momentary);
       withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
         expect(s.key().textContent?.trim()).toBe('Key transmitter');
-        expect(s.key().hasAttribute('title')).toBe(false);
+        expect(s.key().title).toBe(t('core.tooltips.desktop.ptt'));
         expect(s.key().getAttribute('aria-label')).toBe('Key transmitter');
       });
     } finally { setLocale(previous); }
@@ -851,6 +879,57 @@ describe('key intent gating', () => {
     withSurface(topologyFixtures['2/main_sub'], IDLE_RX, (s) => {
       expect(s.reasons()).not.toContain('capability-unavailable');
     });
+  });
+});
+
+describe('MOR-7061 — no key button for a radio without transmit', () => {
+  // `hasTx: false` is the loaded capabilities carrying no `tx` (the
+  // SemanticRadioSurfaces seam passes `runtime.caps?.tx ?? null`). The
+  // click key and the hold-to-talk key both go; UNKEY stays unconditional.
+  it('draws no click key without tx, but keeps UNKEY', () => {
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      expect(s.key()).toBeNull();
+      expect(target.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
+      expect(s.unkey()).not.toBeNull();
+      expect(s.unkey().disabled).toBe(false);
+    }, inertHandlers(), false, false);
+  });
+
+  it('draws no hold-to-talk key without tx, but keeps UNKEY', () => {
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      expect(s.key()).toBeNull();
+      expect(target.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
+      expect(s.unkey()).not.toBeNull();
+      expect(s.unkey().disabled).toBe(false);
+    }, { ...inertHandlers(), momentary: true }, false, false);
+  });
+
+  it('draws no PTT key without tx in the standard layout, but keeps UNKEY', () => {
+    const s = render(topologyFixtures['2/main_sub'], IDLE_RX, inertHandlers(), true, false);
+    try {
+      expect(s.key()).toBeNull();
+      expect(s.unkey()).not.toBeNull();
+      expect(s.unkey().textContent?.trim()).toBe('UNKEY');
+    } finally { s.dispose(); }
+  });
+
+  // Pressing UNKEY puts the authority into `releasing`; that is not a press
+  // of ours on the key, so it must not bring the button back.
+  it.each(['active', 'releasing'] as const)('phase %s does not bring the key back', (phase) => {
+    const busy = snap({ phase, intent: 'latched', radioTx: 'on', txRisk: 'confirmed-on' });
+    withSurface(topologyFixtures['1/single'], busy, (s) => {
+      expect(s.key()).toBeNull();
+      expect(s.unkey()).not.toBeNull();
+    }, inertHandlers(), false, false);
+  });
+
+  // `null` is the capabilities still loading, `true` every radio with
+  // `tx`: both render exactly as today.
+  it.each([null, true] as const)('hasTx %s renders exactly as today: key and UNKEY', (hasTx) => {
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      expect(s.key()).not.toBeNull();
+      expect(s.unkey()).not.toBeNull();
+    }, inertHandlers(), false, hasTx);
   });
 });
 

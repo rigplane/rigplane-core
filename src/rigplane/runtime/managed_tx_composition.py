@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from rigplane.core.radio_protocol import ManagedTxSupervisor, TransmitStateReadable
+from rigplane.core.radio_protocol import (
+    ManagedTxSupervisor,
+    Radio,
+    TransmitStateReadable,
+)
 from rigplane.core.state_store import StateStore
 from rigplane.core.tx_safety import (
     RadioTx,
@@ -21,6 +25,7 @@ from rigplane.core.tx_safety import (
     TxSafetySnapshot,
     TxTransition,
 )
+from rigplane.runtime.computer_sound_data import ComputerSoundDataMode
 from rigplane.runtime.local_tx_work import LocalTxWorkRunner
 from rigplane.runtime.managed_tx_authority import (
     ManagedTxAuthority,
@@ -181,6 +186,11 @@ class ManagedTxComposition:
         self._effect_lane = ManagedTxEffectLane(
             actuator, poison_generation=self._poison_tx_generation
         )
+        computer_sound = (
+            ComputerSoundDataMode(actuator, lambda: self._state_store)
+            if isinstance(actuator, Radio)
+            else None
+        )
         self._authority = ManagedTxAuthority(
             self._effect_lane,
             self._tot_config_store,
@@ -189,6 +199,7 @@ class ManagedTxComposition:
             radio_tx=self,
             release_readback_is_current=self._release_readback_is_current,
             control_rf_state_since=self._control_rf_state_since,
+            computer_sound=computer_sound,
         )
         self._local_tx_work_runner = LocalTxWorkRunner(
             self._abort_fence, on_key_start=self._authority.note_local_tx_start

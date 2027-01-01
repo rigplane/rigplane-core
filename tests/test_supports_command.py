@@ -69,6 +69,10 @@ _EXPECTED_COUNTS = {
     # MOR-3678: send_cw_text is unsupported while [cw_text].supported = false.
     "FTX-1": (13, 23),
     "IC-705": (29, 7),
+    # IC-7110 (MOR-7138): full control from the maker's paper;
+    # get_scope_dual is the seventh unsupported one:
+    # the radio has no dual scope (27 13 knows only Single).
+    "IC-7110": (29, 7),
     "IC-7300": (26, 10),
     # MK2 = the IC-7300's 26 plus the four shared ANT1/RX-ANT relations:
     # get/set_antenna [0x12] is declared, and get_antenna_1/set_antenna_1/
@@ -251,7 +255,7 @@ class TestProfileDerivedSupport:
 
     def test_core_instances_delegate_for_all_civ_profiles(self, profiles):
         civ_profiles = [p for p in profiles.values() if p.protocol_type == "civ"]
-        assert len(civ_profiles) == 9
+        assert len(civ_profiles) == 10
         for profile in civ_profiles:
             radio = CoreRadio("127.0.0.1", profile=profile)
             assert all(

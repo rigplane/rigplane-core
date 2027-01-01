@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from support.key_registry import KeyRegistry
 from test_managed_tx_authority import FakeConfigStore, FakeFence, FakeLane
 
 from rigplane.core.exceptions import CommandError, CommandRejectedError
@@ -493,9 +494,15 @@ async def test_queue_exception_translates_only_the_admission_rejection(
 
     receipt = ManagedTxSubmission(transition, asyncio.create_task(completion()))
 
-    class _Authority:
+    class _Authority(KeyRegistry):
         def start_ptt_submission(
-            self, on: bool, owner: str, *, ready: Any, expires_at_monotonic: Any
+            self,
+            on: bool,
+            owner: str,
+            *,
+            ready: Any,
+            expires_at_monotonic: Any,
+            key: Any,
         ) -> Any:
             async def deliver() -> ManagedTxSubmission:
                 return receipt

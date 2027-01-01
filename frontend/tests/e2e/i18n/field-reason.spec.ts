@@ -10,11 +10,13 @@ const golden = goldens['FTX-1'];
 const refusal = golden.refusedMicGainFieldStatus.message;
 const refusedDocument = golden.micGainRefused as StateUpdateEnvelope;
 const recoveredDocument = golden.micGainRecovered as StateUpdateEnvelope;
+// MOR-6159: the row explains the control and adds the refusal on a second line.
+const micGainTip = 'Microphone level; too much distorts your signal.';
 const layouts = [...CANONICAL_LAYOUT_MODES].filter(layout => layout !== 'auto' && layout !== 'sdr-test');
 // The LCD skins share the semantic TX composition in their right column.
 // Dual SDR Face surfaces refusals through the StatusBar radio indicator.
 const rowLayouts = layouts.filter(layout => [
-  'lcd-cockpit', 'lcd-scope', 'standard', 'peer-split', 'unified-instrument', 'panadapter-first',
+  'lcd-cockpit', 'lcd-scope', 'standard', 'peer-split', 'panadapter-first',
 ].includes(layout));
 const glassLayouts = layouts.filter(layout => layout === 'dual-sdr-face');
 
@@ -91,12 +93,12 @@ for (const layout of [...rowLayouts, 'phone']) {
     if (!phone) await expect(page.locator('.skin-select')).toHaveValue(layout);
     const { row, slider } = await openMicGain(page, phone);
     await expect(slider).toHaveAttribute('aria-disabled', 'true');
-    await expect(row).toHaveAttribute('title', refusal);
+    await expect(row).toHaveAttribute('title', `${micGainTip}\n${refusal}`);
     await expect(slider).toHaveAccessibleDescription(refusal);
 
     replay(recoveredDocument);
     await expect(slider).toHaveAttribute('aria-disabled', 'false');
-    await expect(row).not.toHaveAttribute('title', refusal);
+    await expect(row).toHaveAttribute('title', micGainTip);
     await expect(slider).not.toHaveAccessibleDescription(refusal);
 
     const unobserved = structuredClone(recoveredDocument);
@@ -105,7 +107,7 @@ for (const layout of [...rowLayouts, 'phone']) {
       availability: 'missing', message: undefined };
     replay(unobserved);
     await expect(slider).toHaveAttribute('aria-disabled', 'true');
-    await expect(row).toHaveAttribute('title', 'Not yet observed');
+    await expect(row).toHaveAttribute('title', `${micGainTip}\nNot yet observed`);
     await expect(slider).toHaveAccessibleDescription('Not yet observed');
   });
 }

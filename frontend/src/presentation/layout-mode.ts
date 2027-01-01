@@ -16,7 +16,7 @@
  * 'peer-split'  = force the segmentline peer-split skin (MOR-2151/MOR-2155;
  *                 two-column FTX-1 dual-receiver symmetry, see
  *                 `skins/segmentline/PeerSplitLayout.svelte`)
- * 'unified-instrument' = force the segmentline dominant unified instrument
+ * 'unified-instrument' = retired layout, accepted as an alias for 'lcd-cockpit'
  * 'panadapter-first' = force the segmentline hardware-scope panadapter
  * 'dual-receiver-cockpit' = QA-ONLY (MOR-1257): reachable solely via the
  *                 exact `?layout=dual-receiver-cockpit` query param (see
@@ -34,7 +34,7 @@ export type LayoutMode =
   | 'peer-split' | 'unified-instrument' | 'panadapter-first'
   | 'dual-sdr-face' | 'dual-receiver-cockpit' | 'flagship-probe';
 export type CanonicalLayoutMode =
-  Exclude<LayoutMode, 'lcd' | 'dual-receiver-cockpit' | 'flagship-probe'>;
+  Exclude<LayoutMode, 'lcd' | 'unified-instrument' | 'dual-receiver-cockpit' | 'flagship-probe'>;
 
 export const CANONICAL_LAYOUT_MODES = new Set<CanonicalLayoutMode>([
   'auto',
@@ -43,7 +43,6 @@ export const CANONICAL_LAYOUT_MODES = new Set<CanonicalLayoutMode>([
   'standard',
   'sdr-test',
   'peer-split',
-  'unified-instrument',
   'panadapter-first',
   'dual-sdr-face',
 ]);
@@ -51,11 +50,12 @@ export const CANONICAL_LAYOUT_MODES = new Set<CanonicalLayoutMode>([
 export const LEGACY_LAYOUT_ALIASES: Record<string, CanonicalLayoutMode> = {
   lcd: 'lcd-cockpit',
   'amber-lcd': 'lcd-cockpit',
+  'unified-instrument': 'lcd-cockpit',
   spectrum: 'standard',
   'desktop-v2': 'standard',
 };
 
-export function normalizeLayoutMode(value: 'lcd' | 'amber-lcd'): 'lcd-cockpit';
+export function normalizeLayoutMode(value: 'lcd' | 'amber-lcd' | 'unified-instrument'): 'lcd-cockpit';
 export function normalizeLayoutMode(value: 'spectrum' | 'desktop-v2'): 'standard';
 export function normalizeLayoutMode(value: unknown): CanonicalLayoutMode;
 export function normalizeLayoutMode(value: unknown): CanonicalLayoutMode {

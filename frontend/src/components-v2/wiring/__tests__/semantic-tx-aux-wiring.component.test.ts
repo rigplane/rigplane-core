@@ -483,7 +483,7 @@ describe('L1 hosted desktop TX auxiliary composition', () => {
     expect(slider.getAttribute('aria-disabled')).toBe('true');
     expect(slider.getAttribute('data-command-phase')).toBe('unavailable');
     expect(row.querySelector('[data-canonical-value]')?.textContent).toBe('');
-    expect(row.title).toBe(stateGoldens['FTX-1'].refusedMicGainFieldStatus.message);
+    expect(row.title.split('\n')[1]).toBe(stateGoldens['FTX-1'].refusedMicGainFieldStatus.message);
     const description = slider.getAttribute('aria-describedby')!;
     expect(description).toBeTruthy();
     expect(description.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' '))
@@ -1837,7 +1837,7 @@ describe('MOR-2509 bridge radio-function keys share state with the TX panel', ()
     expect(txTuner.getAttribute('aria-pressed')).toBe('true');
     // MOR-2647: the key text stays the bare label; the tuning fact moves to the title.
     expect(txTuner.textContent?.trim()).toBe('ATU');
-    expect(txTuner.getAttribute('title')).toBe('ATU: tuning');
+    expect(txTuner.getAttribute('title')?.split('\n')[1]).toBe('ATU: tuning');
   });
 
   it('clicking the bridge keys dispatches the TX panel handlers, not a fork', () => {

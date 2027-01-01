@@ -9,7 +9,7 @@
  * each. A skin that renders but is wired to nothing fails on the frame.
  * This is not exhaustive per-skin coverage: each row pins the families
  * its probes name, nothing more. PR A covered desktop-v2, sdr-test,
- * flagship-probe and dual-receiver-cockpit; this PR adds the five LCD
+ * flagship-probe and dual-receiver-cockpit; this PR adds the four LCD
  * variants, the mobile skin and dual-sdr-face — the last as a negative
  * row: that skin defines itself display-only and must emit no command.
  *
@@ -67,9 +67,9 @@ async function pressModeKey(page: Page, key: Locator): Promise<void> {
 }
 
 /**
- * The five LCD skins are thin wrappers over `LcdLayout.svelte` (its
- * `variant` prop: cockpit | scope | peer-split | unified-instrument |
- * panadapter-first). These probes touch the shared sidebars it mounts
+ * The four LCD skins are thin wrappers over `LcdLayout.svelte` (its
+ * `variant` prop: cockpit | scope | peer-split | panadapter-first).
+ * These probes touch the shared sidebars it mounts
  * (`LeftSidebar.svelte`, `RightSidebar.svelte`). The LCD TUNE key
  * (`VfoControlPanel.svelte`'s `requestAtuTune`, transmitter ATU) and every
  * TX/PTT/VOX/keyer control are excluded like the other rows' TX paths.
@@ -121,7 +121,6 @@ const LCD_VARIANTS = [
   { skin: 'lcd-cockpit', variant: 'cockpit' },
   { skin: 'lcd-scope', variant: 'scope' },
   { skin: 'peer-split', variant: 'peer-split' },
-  { skin: 'unified-instrument', variant: 'unified-instrument' },
   { skin: 'panadapter-first', variant: 'panadapter-first' },
 ] as const;
 

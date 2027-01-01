@@ -144,7 +144,7 @@ describe('TxAuxScalarHost independent composition', () => {
     const r = render({ view, levelFeedback: undefined });
     const input = () => r.row('micGain').querySelector<HTMLElement>('[role="slider"]')!;
     const expected = message ?? 'Not yet observed';
-    expect(r.row('micGain').title).toBe(expected);
+    expect(r.row('micGain').title.split('\n')[1]).toBe(expected);
     const description = input().getAttribute('aria-describedby')!;
     expect(description).toBeTruthy();
     expect(description.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' ')).toContain(expected);

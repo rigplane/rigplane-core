@@ -1000,12 +1000,16 @@ class TestConnectSessionRejection:
         # audio socket from the timed-out attempt IS closed exactly once.
         assert first_civ_sock.close_count == 0
         assert first_audio_sock.close_count == 1
-        # The successful attempt's sockets are not closed (still in use).
+        # The fake lacks setblocking(). Local audio attach fails soft.
+        assert radio._audio_sock_pending is None
+        assert second_audio_sock.close_count == 1
+        assert radio._audio_standby is None
+        assert radio._audio_transport is None
+        assert radio._audio_stream is None
+        # The successful attempt's CI-V socket is not closed (still in use).
         assert second_civ_sock.close_count == 0
-        assert second_audio_sock.close_count == 0
         assert radio._civ_transport is success_civ_transport
         assert radio._civ_sock_pending is None
-        assert radio._audio_sock_pending is second_audio_sock
 
         await radio.disconnect()
 
@@ -1693,6 +1697,32 @@ class TestConnectSessionRejection:
         ]
         assert radio._audio_codec == AudioCodec.PCM_1CH_16BIT
         assert radio.audio_stream_contract.rx_codec_source == AudioConfigSource.FALLBACK
+
+
+class TestConnectAudioStandby:
+    @pytest.mark.parametrize("teardown", ["disconnect", "release"])
+    async def test_cancel_standby_close_still_retires_civ_and_token(
+        self, teardown: str
+    ) -> None:
+        radio = IcomRadio("127.0.0.1", model="IC-7610")
+        radio._conn_state = RadioConnectionState.CONNECTED
+        radio._token = 42
+        ctrl = radio._ctrl_transport = ConnectMockTransport()
+        civ = radio._civ_transport = ConnectMockTransport()
+        standby = radio._audio_standby = ConnectMockTransport()
+        phase = radio._control_phase
+        with (
+            patch.object(standby, "disconnect", side_effect=asyncio.CancelledError),
+            patch.object(phase, "_send_token", new_callable=AsyncMock) as token,
+            patch.object(phase, "_send_open_close", new_callable=AsyncMock),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await getattr(phase, teardown)()
+
+        token.assert_awaited_once_with(0x01)
+        assert civ.disconnect_count == ctrl.disconnect_count == 1
+        assert radio._civ_transport is radio._audio_standby is None
+        assert radio._conn_state == RadioConnectionState.DISCONNECTED
 
 
 class TestStartupBusyHoldBudget:
@@ -3137,6 +3167,22 @@ class _FakeSocket:
 
 
 class TestWifiBindBehavior:
+    def test_audio_standby_resolves_missing_bind_host(self) -> None:
+        radio = IcomRadio("192.168.2.1", model="IC-7610")
+        radio._audio_port = 50003
+        radio._audio_local_port = 40003
+        local = ("192.168.2.194", 40003)
+        sock = _FakeSocket(local)
+        with (
+            patch("rigplane._control_phase._socket.socket", return_value=sock),
+            patch.object(
+                radio._control_phase, "_resolve_local_bind_host", return_value=local[0]
+            ),
+            patch("rigplane._control_phase.IcomTransport"),
+        ):
+            radio._control_phase._establish_audio_standby()
+        assert sock.bound == local
+
     @pytest.mark.asyncio
     async def test_connect_uses_routed_local_bind_host_for_control_and_civ(
         self,

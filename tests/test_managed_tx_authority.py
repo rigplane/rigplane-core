@@ -14,10 +14,10 @@ from rigplane.runtime.managed_tx_authority import (
     TOT_EXPIRED_LAST_ERROR,
     ManagedTxAuthority,
     ShutdownResult,
+    TxChannel,
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfig
 from rigplane.runtime.managed_tx_effect_lane import (
-    ATTEMPT_EXPIRED_ERROR,
     ManagedTxEffectLane,
 )
 from rigplane.runtime.managed_tx_fence import TxAbortFence
@@ -32,6 +32,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxIntent,
     ManagedTxIntentKind,
     ManagedTxOutcome,
+    ReleaseGivenUp,
     ReleasePlan,
 )
 from rigplane.testing.timing import VirtualClock
@@ -123,6 +124,8 @@ class FakeLane:
         self.log: FenceOrderLog = log if log is not None else []
         #: The settlement error of the next attempts, when not the result's.
         self.error: str | None = None
+        #: Whether the next attempts are sent at all.
+        self.delivered = True
 
     def block_next(self) -> asyncio.Event:
         gate = asyncio.Event()
@@ -155,6 +158,7 @@ class FakeLane:
             effect.operation,
             result,
             None if result is ActuationResult.ACCEPTED else self.error or result.value,
+            delivered=self.delivered,
         )
 
     async def settle_abort(
@@ -250,13 +254,12 @@ def _force_receives(lane: FakeLane) -> int:
 
 
 async def _owed_release(
-    probe: _Answering,
-    error: str | None = None,
+    probe: _Answering, *, delivered: bool = True
 ) -> tuple[ManagedTxAuthority, FakeClock, FakeWakeup, FakeLane]:
     """A key and its release, no attempt of which is ever confirmed."""
     managed, clock, wakeup, _, _, lane = authority(seconds=None, radio_tx=probe)
     probe.clock = clock
-    lane.error = error
+    lane.delivered = delivered
     lane.results.append(ActuationResult.ACCEPTED)
     lane.results.extend([ActuationResult.UNCERTAIN] * 60)
     # Silent until the over has ended: a radio reporting TX before the key
@@ -333,16 +336,48 @@ async def test_giving_up_does_not_admit_a_key_over_a_reported_transmission() -> 
 
 @pytest.mark.asyncio
 async def test_the_bound_starts_only_once_a_release_reached_the_radio() -> None:
-    """An attempt that expired in the lane may never have been written."""
     managed, clock, wakeup, lane = await _owed_release(
-        _Answering(True), error=ATTEMPT_EXPIRED_ERROR
+        _Answering(True), delivered=False
     )
     await _retry_ticks(clock, wakeup, 10)
     assert (await managed.snapshot()).state.release_required
-    lane.error = None
+    lane.delivered = True
     await _retry_ticks(clock, wakeup, 2)
     assert (await managed.snapshot()).state.release_required
     await _retry_ticks(clock, wakeup, 4)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_repeats_do_not_end_on_releases_that_were_not_sent() -> None:
+    """One release was sent; the link then takes none of the next ones."""
+    managed, clock, wakeup, lane = await _owed_release(_Answering(True))
+    await _retry_ticks(clock, wakeup, 1)
+    lane.delivered = False
+    await _retry_ticks(clock, wakeup, 10)
+    assert (await managed.snapshot()).state.release_required
+    lane.delivered = True
+    await _retry_ticks(clock, wakeup, 6)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_key_does_not_start_the_release_bound() -> None:
+    """No release was attempted yet, and none of the attempts gets through."""
+    probe = _Answering(False)
+    managed, clock, wakeup, _, _, lane = authority(seconds=None, radio_tx=probe)
+    probe.clock = clock
+    lane.results.append(ActuationResult.REJECTED)
+    lane.results.extend([ActuationResult.UNCERTAIN] * 60)
+    await managed.ptt_down("owner")
+    assert (await managed.snapshot()).state.release_required
+    probe.answers, lane.delivered = True, False
+    await _retry_ticks(clock, wakeup, 10)
+    assert (await managed.snapshot()).state.release_required
+    lane.delivered = True
+    await _retry_ticks(clock, wakeup, 6)
     assert not (await managed.snapshot()).state.release_required
     await managed.close()
 
@@ -413,13 +448,19 @@ async def test_ptt_owner_idempotency_and_disconnect_force_off() -> None:
     assert await managed.ptt_down("owner-b") is ManagedTxOutcome.REJECTED
     assert await managed.ptt_up("owner-b") is ManagedTxOutcome.REJECTED
     assert (await managed.snapshot()).state == first.state
-    since = len(fence.log)
-    assert await managed.owner_disconnect("owner-a") is ManagedTxOutcome.ACCEPTED
-    _assert_force_off_precedes_provider_io(fence.log, since)
+    # One owner's end stops the unowned CW work and keeps another owner's key.
+    cw, waiting = fence.issue(), fence.issue()
+    fence.register(cw, lambda: None)
+    fence.register(waiting, lambda: None, scope="owner-b")
+    disconnect = managed.start_owner_disconnect("owner-a")
+    assert not fence.is_registered(cw) and fence.is_registered(waiting)
+    assert len(lane.effects) == 1
+    assert await disconnect is ManagedTxOutcome.ACCEPTED
+    fence.remove(waiting)
     released = await managed.snapshot()
     assert released.state.intent.kind is ManagedTxIntentKind.RX
     assert not released.state.release_required
-    assert fence.calls == 1
+    assert fence.calls == 0
     assert [item.operation for item in lane.effects] == [
         ActuationOperation.PTT_ON,
         ActuationOperation.FORCE_RECEIVE,
@@ -1021,6 +1062,105 @@ async def test_rekey_while_release_pending_keeps_the_new_over(
         ActuationOperation.PTT_ON,
         ActuationOperation.FORCE_RECEIVE,
     ]
+    await managed.close()
+
+
+async def _cat_key(managed: ManagedTxAuthority, owner: str) -> None:
+    submission = await managed.start_ptt_submission(
+        True, owner, channel=TxChannel(owner, cat=True)
+    )
+    await submission.wait_settlement()
+    assert submission.outcome is ManagedTxOutcome.ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_page_key_is_true() -> None:
+    """A page key may feed; receive before and after may not."""
+    managed, *_ = authority()
+    assert managed.microphone_may_feed_nowait() is False
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is True
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_cat_key_is_false() -> None:
+    """A CAT key may not feed; the settled receive after it may not either."""
+    managed, *_ = authority()
+    assert managed.microphone_may_feed_nowait() is False
+    await _cat_key(managed, "a")
+    assert managed.microphone_may_feed_nowait() is False
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_owed_cat_release_is_false() -> None:
+    """Owed and settled receive after a CAT key may not feed."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    gate = managed._lane.block_next()
+    release = await managed.submit_ptt(False, "a")
+    assert release.outcome is ManagedTxOutcome.ACCEPTED
+    assert (await managed.snapshot()).state.release_required
+    assert managed.microphone_may_feed_nowait() is False
+    gate.set()
+    await release.wait_settlement()
+    assert not (await managed.snapshot()).state.release_required
+    assert managed.microphone_may_feed_nowait() is False
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is True
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_given_up_cat_release_is_false() -> None:
+    """A given-up CAT release leaves receive, so nothing may feed."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    managed._lane.results.append(ActuationResult.UNCERTAIN)
+    release = await managed.submit_ptt(False, "a")
+    assert release.outcome is ManagedTxOutcome.ACCEPTED
+    await release.wait_settlement()
+    assert (await managed.snapshot()).state.release_required
+    async with managed._lock:
+        given_up = managed._reduce_locked(ReleaseGivenUp())  # noqa: SL001
+    assert given_up.outcome is not ManagedTxOutcome.REJECTED
+    assert not (await managed.snapshot()).state.release_required
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_latched_transmit_is_true() -> None:
+    """A latched transmit may feed; the force-off receive after it may not."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert await managed.transmit_on() is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is True
+    await managed.force_off()
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_force_off_is_false_until_page_key() -> None:
+    """A force off after a CAT key may not feed, until the page's own key."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
+    assert not (await managed.snapshot()).state.release_required
+    assert managed.microphone_may_feed_nowait() is False
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is True
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is False
     await managed.close()
 
 
@@ -2052,16 +2192,6 @@ async def test_holders_unkey_is_admitted_after_ingress_closes_for_shutdown() -> 
     try:
         assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
         managed.close_ingress_for_shutdown()
-        before = await managed.snapshot()
-        written = list(lane.effects)
-        stale = await managed.start_ptt_submission(
-            False, "owner", _if_held=lambda: False
-        )
-        assert stale.outcome is ManagedTxOutcome.ACCEPTED
-        assert await stale.wait_settlement() is None
-        assert await managed.snapshot() == before
-        assert lane.effects == written
-
         release = await managed.submit_ptt(False, "owner")
         assert release.outcome is ManagedTxOutcome.ACCEPTED
         await release.wait_settlement()

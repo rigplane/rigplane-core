@@ -30,7 +30,7 @@ vi.mock('$lib/audio/audio-manager', () => ({
   audioManager: {
     onChange: () => () => {}, onTxAudioDied: () => () => {}, rxEnabled: false,
     getAppliedAudioConfig: () => null,
-    setOperatorNotifier: vi.fn(), setControllerBinding: vi.fn(), destroy: vi.fn(),
+    setOperatorNotifier: vi.fn(), setControllerBinding: vi.fn(), destroy: vi.fn(), stopRx: vi.fn(),
   },
 }));
 
@@ -57,7 +57,7 @@ function startApp() {
   flushSync();
 }
 function response(status: number, body: unknown = {}) {
-  return { status, ok: status === 200, json: async () => body };
+  return { status, ok: status === 200, headers: new Headers(), json: async () => body };
 }
 
 beforeEach(() => {

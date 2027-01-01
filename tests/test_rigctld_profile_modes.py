@@ -235,6 +235,7 @@ async def test_advertised_modes_round_trip(rig: RigConfig) -> None:
         # mode table, so it is advertised and round-trips like any other mode
         # (FTX-1 code 0, MOR-5170).
         "IC-705": EXPECTED_MODES | {"WFM"},
+        "IC-7110": EXPECTED_MODES | {"WFM"},
         "FTX-1": EXPECTED_MODES | {"WFM"},
         "G7250": {"USB", "LSB", "CW", "AM", "FM", "PKTUSB", "PKTLSB"},
         "X6200": {"USB", "LSB", "CW", "CWR", "AM", "FM", "RTTY", "PKTUSB", "PKTLSB"},

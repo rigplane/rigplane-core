@@ -179,7 +179,19 @@ def test_all_profile_probe_census_returns_exact_viable_names() -> None:
 def test_all_strict_prefix_overlaps_preserve_shorter_candidates() -> None:
     """Every strict-prefix pair must keep the shorter candidate viable.
 
-    The total is 27 since the G7250 profile landed (MOR-4352): it adds the
+    The total is 33 since the IC-7110 profile declared its full command
+    set (MOR-7138): six overlaps on that profile, replacing the one it
+    carried before (``get_transceiver_status`` ``1C 00`` as
+    a strict prefix of ``ptt_off`` ``1C 00 00``). The five new shapes are
+    the dual-watch split (``get_dual_watch`` ``16 59`` under
+    ``set_dual_watch_on``/``set_dual_watch_off`` ``16 59 01``/``00``), the
+    VFO select (bare ``07`` ``get_vfo``/``set_vfo`` under
+    ``get_main_sub_band`` ``07 D2``), the memory select (``set_memory_mode``
+    ``08`` under ``set_memory_group`` ``08 A0``), the status read under
+    ``ptt_on`` (``get_transceiver_status``/``set_transceiver_status``
+    ``1C 00`` under ``1C 00 01``), and the kept one under ``ptt_off``.
+    The total was 28 since the IC-7110 profile landed (MOR-7003): one more
+    than the 27 the G7250 profile landed with (MOR-4352), which adds the
     same two ``get_transceiver_status`` ``1C 00`` under ``ptt_on``/
     ``ptt_off`` overlaps the IC-7300MK2 carries. The total was 25 since
     the IC-905 profile landed: it adds the same three
@@ -216,7 +228,7 @@ def test_all_strict_prefix_overlaps_preserve_shorter_candidates() -> None:
                         f"shorter={shorter!r} longer={longer!r}"
                     )
                     assert frozenset(prefix_groups[shorter]) <= expected
-    assert overlaps == 27
+    assert overlaps == 33
 
 
 class TestKnownCollisionShapes:

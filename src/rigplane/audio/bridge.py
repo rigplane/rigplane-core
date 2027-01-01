@@ -946,14 +946,21 @@ class AudioBridge:
         self._tx_task = None
 
         # Release the RX demand with the TX lease still held: the session
-        # sequences stop_tx → RX drop (MOR-574); the lease release after
-        # that is a no-op state-wise.
-        if self._rx_sub is not None:
-            await self._rx_sub.release()
-            self._rx_sub = None
-        if self._tx_lease is not None:
-            await self._tx_lease.release()
-            self._tx_lease = None
+        # sequences the legs in the transport's order (MOR-574), and the
+        # lease release closes a transmit leg that stayed up (MOR-7119).
+        # The lease goes also when the receive side fails to settle, and with
+        # it the mark that this bridge keys the radio's TX leg: stop() reads
+        # a mark without a lease as the legacy path and would stop the TX leg
+        # of another owner.
+        rx_sub, self._rx_sub = self._rx_sub, None
+        tx_lease, self._tx_lease = self._tx_lease, None
+        try:
+            if rx_sub is not None:
+                await rx_sub.release()
+        finally:
+            if tx_lease is not None:
+                self._tx_started = False
+                await tx_lease.release()
 
         # A real ``stream.stop()`` is a synchronous Pa_StopStream +
         # Pa_CloseStream pair — run every stop on the shared bounded pool
@@ -1057,6 +1064,19 @@ class AudioBridge:
                     self._reconnect_attempt,
                     exc,
                 )
+                # A failed attempt keeps nothing (MOR-7119): a transmit lease
+                # left behind, above all after the last attempt, would hold
+                # the radio's sound device open for nobody.
+                try:
+                    await self._teardown_streams()
+                except Exception:
+                    logger.warning(
+                        "%s: cleanup after a failed reconnect attempt failed",
+                        self._label,
+                        exc_info=True,
+                    )
+                if self._bridge_state is BridgeState.IDLE:
+                    return  # stop() came during the cleanup
                 self._set_state(
                     BridgeState.RECONNECTING, "retry_failed", self._reconnect_attempt
                 )

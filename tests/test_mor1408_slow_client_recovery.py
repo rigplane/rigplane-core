@@ -304,7 +304,7 @@ def test_registration_encode_failure_is_transactional() -> None:
     server = WebServer(None, WebConfig(radio_model="IC-7610"))
     queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=3)
 
-    def fail() -> tuple[object, dict[str, Any]]:
+    def fail(**_: object) -> tuple[object, dict[str, Any]]:
         raise RuntimeError("generation churn")
 
     server._build_public_state_for_delivery = fail  # type: ignore[method-assign]

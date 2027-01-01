@@ -52,7 +52,6 @@ const model: PeerSplitDisplayModel = {
   top: {
     vox: indicator(), compressor: indicator('active'), split: indicator('active'),
     rit: indicator('active'), tx: indicator(), tune: indicator(), atu: indicator(),
-    antenna: known(1),
   },
   offsets: {
     rit: { state: 'active', offsetHz: 250 },

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { HardwareButton } from '$lib/Button';
 
   import { deriveScanProps, getScanHandlers } from '$lib/runtime/adapters/panel-adapters';
@@ -72,6 +73,7 @@
         disabled={!scanningKnown}
         indicator="edge-left"
         color="red"
+        title={controlTooltip('scanToggle')}
         onclick={onScanStop}
       >
         STOP
@@ -88,6 +90,7 @@
           active={scanning && scanType === st.value}
           indicator="edge-left"
           color="cyan"
+          title={controlTooltip('scanType')}
           onclick={() => handleTypeClick(st.value)}
         >
           {st.label}
@@ -105,6 +108,7 @@
           <HardwareButton
             indicator="edge-left"
             color="amber"
+            title={controlTooltip('scanSpan')}
             onclick={() => onDfSpanChange(span.value)}
           >
             {span.label}
@@ -123,6 +127,7 @@
           active={scanResumeMode === (rm.value & 0x0F)}
           indicator="edge-left"
           color="green"
+          title={controlTooltip('scanResume')}
           onclick={() => onResumeChange(rm.value)}
         >
           {rm.label}

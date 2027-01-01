@@ -80,12 +80,15 @@ vi.mock('$lib/transport/ws-client', () => ({
   onControlSessionTransition: vi.fn(() => () => {}),
   getControlSession: vi.fn(() => ({ epoch: 0 })),
 }));
+// rxEnabled follows start and stop, as on the real manager: the App cleanup
+// asks for a direct stop only while receive is already stopped (MOR-7168).
+const rxAudio = vi.hoisted(() => ({ live: false }));
 vi.mock('$lib/audio/audio-manager', () => ({
   audioManager: {
     onTxAudioDied: () => () => {},
-    rxEnabled: false,
-    startRx: vi.fn(),
-    stopRx: vi.fn(),
+    get rxEnabled() { return rxAudio.live; },
+    startRx: vi.fn(() => { rxAudio.live = true; }),
+    stopRx: vi.fn(() => { rxAudio.live = false; }),
     startTx: vi.fn(),
     stopTx: vi.fn(),
     setRxVolume: vi.fn(),
@@ -229,7 +232,6 @@ const SKIN_PLAN: Record<SkinId, readonly AppResource[]> = {
   // `RightSidebar`'s `AudioSpectrumPanel` — the same `audio-fft` producer
   // `lcd-cockpit`/`lcd-scope` already demand it for.
   'peer-split': ['audio-fft'],
-  'unified-instrument': ['audio-fft'],
   'panadapter-first': ['hardware-scope', 'audio-fft'],
   'sdr-test': ['hardware-scope', 'audio-fft'],
   'dual-sdr-face': ['hardware-scope'],
@@ -246,7 +248,6 @@ const WIDTH_FOR: Record<SkinId, number> = {
   'sdr-test': 1400,
   'mobile': 390,
   'peer-split': 1600,
-  'unified-instrument': 1280,
   'panadapter-first': 1281,
   'dual-sdr-face': 1700,
   // T160 PR-1: `flagship-probe` is reached only through the QA
@@ -414,6 +415,7 @@ async function mountApp(): Promise<void> {
 describe('MOR-1086 — resource identity across a presentation switch', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    rxAudio.live = false;
     vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
       expect(url).toBe('/api/v1/controller');
       expect(init.method ?? 'GET').toBe('GET');
@@ -480,10 +482,9 @@ describe('MOR-1086 — resource identity across a presentation switch', () => {
     const globalHost = document.querySelector('.spectrum-panel-stub');
     expect(globalHost).not.toBeNull();
 
-    // Every presentation family: desktop → LCD (legacy and selected B/D
-    // variants) → SDR → mobile → desktop.
+    // Every presentation family: desktop → LCD (cockpit, scope and segmentline) → SDR → mobile → desktop.
     for (const id of [
-      'lcd-cockpit', 'lcd-scope', 'unified-instrument', 'panadapter-first',
+      'lcd-cockpit', 'lcd-scope', 'peer-split', 'panadapter-first',
       'sdr-test', 'mobile', 'desktop-v2',
     ] as const) {
       await switchTo(id);

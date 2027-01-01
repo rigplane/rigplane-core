@@ -36,7 +36,6 @@
   import {
     panadapterFirstLayout,
     peerSplitLayout,
-    unifiedInstrumentLayout,
   } from '../../presentation/layouts/segmentline-declarations';
   import { getGroup } from '../../presentation/groups/contract';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
@@ -49,7 +48,7 @@
     peerSplitDisplay = 'peer',
     showManagedTotControl = true,
   }: {
-    variant?: 'cockpit' | 'scope' | 'peer-split' | 'unified-instrument' | 'panadapter-first';
+    variant?: 'cockpit' | 'scope' | 'peer-split' | 'panadapter-first';
     peerSplitDisplay?: LcdDisplayVariantId;
     showManagedTotControl?: boolean;
   } = $props();
@@ -58,9 +57,8 @@
   // manifest's group reference. Renderer code owns no parallel size table.
   let segmentlineManifest = $derived(
     variant === 'peer-split' ? peerSplitLayout
-      : variant === 'unified-instrument' ? unifiedInstrumentLayout
-        : variant === 'panadapter-first' ? panadapterFirstLayout
-          : undefined,
+      : variant === 'panadapter-first' ? panadapterFirstLayout
+        : undefined,
   );
   let segmentlineGroup = $derived.by(() => {
     const groupId = segmentlineManifest?.zones.find((zone) => zone.group !== undefined)?.group;
@@ -75,33 +73,36 @@
       : undefined,
   );
   let segmentlineDisplay: LcdDisplayVariantId = $derived(
-    variant === 'unified-instrument' ? 'dominant'
-      : variant === 'panadapter-first' ? 'panadapter'
-        : peerSplitDisplay,
+    variant === 'panadapter-first' ? 'panadapter' : peerSplitDisplay,
   );
 
-  // MOR-6666: the shared right column presents the semantic band / filter /
+  // MOR-6666: the shared right column presents the semantic band /
   // DSP / RX-audio surfaces (and their neighbors below) bare whenever the
   // radio's view model carries them — the same bare path every plan-less
   // mount takes. The segmentline glass stays VFO/RX-TX-only: its manifest
   // declares exactly those two and its dual composition never renders bare
   // optionals, so the glass needs no twin suppression. The sidebars do:
   // without it the left BANDS panel repeats the right column's HAM buttons,
-  // and filter / DSP / RX AUDIO render twice where the radio has them.
+  // and DSP / RX AUDIO render twice where the radio has them.
   //
   // Deliberately NOT `declaredSurfaces(getLayout(...))`: the
-  // peer-split/unified-instrument/panadapter-first manifests must keep
-  // declaring exactly `vfo`+`rxTx` — declaring these zones would make
-  // `zoneOwning()` answer non-null for them inside the glass's dual
-  // composition, which renders zone-owned optionals and would grow band /
-  // filter / DSP controls on the read-only glass. The shell knows what its
-  // right column presents, so it retires the legacy twins itself through the
-  // same `declared` channel `RadioLayout` uses.
+  // peer-split/panadapter-first manifests must keep declaring exactly
+  // `vfo`+`rxTx` — declaring these zones would make `zoneOwning()` answer
+  // non-null for them inside the glass's dual composition, which renders
+  // zone-owned optionals and would grow band / DSP controls on the
+  // read-only glass. The shell knows what its right column presents, so it
+  // retires the legacy twins itself through the same `declared` channel
+  // `RadioLayout` uses.
   //
-  // Cockpit/scope keep the empty set (today's shape): their sidebar
-  // duplication predates this slice and stays out of scope.
+  // `filter` stays out of the set on purpose (MOR-6666 P1-1): the right
+  // column's `FilterSurface` only drives the CURRENT filter, while the left
+  // FILTER panel owns the preset editor — per-preset widths, including
+  // inactive presets such as FIL2, and restore-defaults. Retiring it would
+  // lose the editor with no replacement, so filter (and the MODE panel on
+  // the same gate) stays duplicated, exactly as on cockpit/scope, whose
+  // empty set keeps today's shape.
   const SEGMENTLINE_DECLARED: ReadonlySet<SemanticSurfaceName> = new Set([
-    'rfFrontEnd', 'filter', 'band', 'antenna', 'ritXitScan', 'rxAudio', 'dsp', 'cwKeyer',
+    'rfFrontEnd', 'band', 'antenna', 'ritXitScan', 'rxAudio', 'dsp', 'cwKeyer',
   ]);
   let sidebarDeclared = $derived(
     segmentlineStage !== undefined ? SEGMENTLINE_DECLARED : new Set<SemanticSurfaceName>(),

@@ -1,8 +1,7 @@
 /**
  * MOR-6575 — a saved display-only segmentline layout (`peer-split`,
- * `unified-instrument`, `panadapter-first`) must not open AUTO in the
- * shipped build: `getLayoutMode(false)` opens the declared manifest
- * fallback (`lcd-cockpit`, via `unified/panadapter -> peer-split`), the
+ * `panadapter-first`) opens its declared manifest fallback (`lcd-cockpit`)
+ * in the shipped build via `getLayoutMode(false)`. The
  * stored workspace value is untouched, and the skin production actually
  * mounts for that mode still keys the transmitter.
  *
@@ -272,7 +271,7 @@ afterEach(() => {
 });
 
 describe('MOR-6575 — hidden segmentline layouts fall back with TX intact', () => {
-  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+  it.each(['peer-split', 'panadapter-first'] as const)(
     'stored %s in the release build resolves to the lcd-cockpit skin and stays stored',
     (stored) => {
       seedWorkspace(stored);
@@ -291,8 +290,8 @@ describe('MOR-6575 — hidden segmentline layouts fall back with TX intact', () 
     },
   );
 
-  it('the release menu offers none of the three; the development one keeps them', () => {
-    const hidden = ['peer-split', 'unified-instrument', 'panadapter-first'];
+  it('the development menu still offers the hidden layouts', () => {
+    const hidden = ['peer-split', 'panadapter-first'];
     const release = getLayoutOptions(false).map((option) => option.value as string);
     const development = getLayoutOptions(true).map((option) => option.value as string);
 
@@ -300,7 +299,7 @@ describe('MOR-6575 — hidden segmentline layouts fall back with TX intact', () 
     expect(development).toEqual(expect.arrayContaining(hidden));
   });
 
-  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+  it.each(['peer-split', 'panadapter-first'] as const)(
     'the fallback skin mounted for a stored %s keys the transmitter on click',
     (stored) => {
       seedWorkspace(stored);
@@ -328,10 +327,10 @@ describe('MOR-6575 — hidden segmentline layouts fall back with TX intact', () 
   );
 
   it('a one-receiver radio with a stored hidden segmentline layout still opens lcd-cockpit', () => {
-    seedWorkspace('unified-instrument');
+    seedWorkspace('peer-split');
 
     expect(getLayoutMode(false)).toBe('lcd-cockpit');
-    expect(getWorkspace().layout).toBe('unified-instrument');
+    expect(getWorkspace().layout).toBe('peer-split');
 
     const skin = resolveSkinId({
       capabilities: capsFor('1/ab'),

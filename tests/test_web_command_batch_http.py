@@ -450,9 +450,8 @@ async def test_http_single_set_vfo_freq_reports_readback_body(
 
     The command already awaits its own completion on the enqueue path, so the
     single command keeps that path instead of the batch proxy collector
-    (which cannot capture the connection generation): bound generation, fresh
-    active slot A, write slot B answers 200 with main's readback body and
-    executes SetVfoFreq.
+    (which cannot capture the connection generation). The unselected write
+    returns its own readback without publishing a letter.
     """
     from rigplane.commands import parse_civ_frame
     from rigplane.core.state_pipeline_contracts import (
@@ -488,16 +487,6 @@ async def test_http_single_set_vfo_freq_reports_readback_body(
     )
     srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))  # type: ignore[arg-type]
     store = srv.command_state_store
-    store.apply(
-        Observation(
-            path=FieldPath.active_slot("0"),
-            value="A",
-            source=SourceMetadata(source="command_response", provider="vfo_binding"),
-            timestamp_monotonic=virtual_clock(),
-            max_age=5,
-            provider_generation=store.provider_generation,
-        )
-    )
     generation = store.provider_generation
     poller = RadioPoller(  # type: ignore[arg-type]
         radio, srv.command_queue, state_store=store, clock=virtual_clock
@@ -521,8 +510,8 @@ async def test_http_single_set_vfo_freq_reports_readback_body(
     params = {
         "freq": freq,
         "receiver": 0,
-        "slot": "B",
-        "expected_active_slot": "A",
+        "slot": "unselected",
+        "expected_active_slot": "selected",
         "provider_generation": generation,
     }
     request = asyncio.create_task(
@@ -562,8 +551,8 @@ async def test_http_single_set_vfo_freq_reports_readback_body(
         "result": {
             "freq": freq,
             "receiver": 0,
-            "slot": "B",
-            "expected_active_slot": "A",
+            "slot": "unselected",
+            "expected_active_slot": "selected",
             "provider_generation": generation,
         },
     }
@@ -578,7 +567,7 @@ async def test_http_single_set_vfo_freq_reports_readback_body(
     assert state_writer.response_status == 200
     state = state_writer.response_body
     assert state["main"]["unselectedVfo"]["freqHz"] == freq
-    assert state["main"]["activeSlot"] == "A"
+    assert state["main"]["activeSlot"] is None
     assert state["main"]["freqHz"] == 7_074_000
 
 
@@ -636,18 +625,6 @@ async def test_http_set_vfo_freq_ic7300_4m_receive_envelope(
             radio, WebConfig(host="127.0.0.1", port=0)
         )
         store = srv.command_state_store
-        store.apply(
-            Observation(
-                path=FieldPath.active_slot("0"),
-                value="A",
-                source=SourceMetadata(
-                    source="command_response", provider="vfo_binding"
-                ),
-                timestamp_monotonic=virtual_clock(),
-                max_age=5,
-                provider_generation=store.provider_generation,
-            )
-        )
         generation = store.provider_generation
         poller = RadioPoller(  # type: ignore[arg-type]
             radio, srv.command_queue, state_store=store, clock=virtual_clock
@@ -678,8 +655,8 @@ async def test_http_set_vfo_freq_ic7300_4m_receive_envelope(
                     "params": {
                         "freq": freq,
                         "receiver": 0,
-                        "slot": "B",
-                        "expected_active_slot": "A",
+                        "slot": "unselected",
+                        "expected_active_slot": "selected",
                         "provider_generation": generation,
                     },
                 },

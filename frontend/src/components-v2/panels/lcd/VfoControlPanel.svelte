@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   /**
    * VfoControlPanel — sidebar soft-button panel for the LCD skin.
@@ -26,8 +27,11 @@
    * MOR-1092: in the migrated LCD entrypoints the semantic VFO surface owns
    * the split and dual-watch facts (as tri-state switches that can render
    * "unknown"), so this panel suppresses its own copies — one fact, one
-   * affordance, the same scoping as `hideTxPanel` (MOR-1065). The remaining
-   * buttons have no semantic equivalent yet and are retained unchanged.
+   * affordance, the same scoping as `hideTxPanel` (MOR-1065). MOR-6666 P1-2:
+   * the A↔B/A=B twins stand down the same way while the surface renders its
+   * own swap/equalize keys (`semanticOwnsSwap/Equalize`, the adapter's
+   * structural gate) — one key per command. The remaining buttons have no
+   * semantic equivalent yet and are retained unchanged.
    */
   let { hideVfoFacts = false }: { hideVfoFacts?: boolean } = $props();
 
@@ -49,21 +53,25 @@
 </script>
 
 <div class="vfo-ctrl-panel">
-  <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }} onclick={vfoHandlers.onSwap}>A↔B</button>
-  <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }} onclick={vfoHandlers.onEqual}>A=B</button>
+  {#if !p.semanticOwnsSwap}
+  <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }} title={controlTooltip('vfoSwap')} onclick={vfoHandlers.onSwap}>A↔B</button>
+  {/if}
+  {#if !p.semanticOwnsEqualize}
+  <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }} title={controlTooltip('vfoEqualize')} onclick={vfoHandlers.onEqual}>A=B</button>
+  {/if}
   {#if p.hasDualRx && !hideVfoFacts}
-    <button class="lcd-btn" class:active={vfoOps.dualWatch} onclick={() => vfoHandlers.onDualWatchToggle(!vfoOps.dualWatch)}>DW</button>
+    <button class="lcd-btn" class:active={vfoOps.dualWatch} title={controlTooltip('dualWatch')} onclick={() => vfoHandlers.onDualWatchToggle(!vfoOps.dualWatch)}>DW</button>
   {/if}
   {#if p.hasSplit && !hideVfoFacts}
-    <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.split.id }} class:active={vfoOps.splitActive} onclick={vfoHandlers.onSplitToggle}>SPLIT</button>
+    <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.split.id }} class:active={vfoOps.splitActive} title={controlTooltip('split')} onclick={vfoHandlers.onSplitToggle}>SPLIT</button>
   {/if}
   {#if p.hasRit}
     <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.ritXit.id }} class:active={ritXit.xitActive}
-      disabled={ritXit.xitUnavailableReason !== undefined} title={ritXit.xitUnavailableReason} onclick={ritXitHandlers.onXitToggle}>XIT</button>
-    <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.ritXit.id }} onclick={ritXitHandlers.onClear}>CLR</button>
+      disabled={ritXit.xitUnavailableReason !== undefined} title={controlTooltip('xitToggle', ritXit.xitUnavailableReason)} onclick={ritXitHandlers.onXitToggle}>XIT</button>
+    <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.ritXit.id }} title={controlTooltip('ritXitClear')} onclick={ritXitHandlers.onClear}>CLR</button>
   {/if}
   {#if p.hasTuner}
-    <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.tune.id }} onclick={requestAtuTune}>TUNE</button>
+    <button class="lcd-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.tune.id }} title={controlTooltip('atuTune')} onclick={requestAtuTune}>TUNE</button>
   {/if}
   <!-- MOR-2729: the break-in key cycles to the NEXT published value from
        the current one; `[]` (X6100, X6200) renders no key at all — the
@@ -91,6 +99,7 @@
       class="lcd-btn lcd-btn-bk" class:active={current !== null && current > 0}
       {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.cwBreakIn.id }}
       disabled={current === null}
+      title={controlTooltip('breakIn')}
       onclick={() => { if (next !== null) cwHandlers.onBreakInModeChange(next.value); }}
     >
       <span class="lcd-btn-bk-sizer" aria-hidden="true">

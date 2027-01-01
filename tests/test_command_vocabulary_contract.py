@@ -62,7 +62,7 @@ _PROBES: dict[str, tuple[Any, ...]] = {
     "receiver": (0, 1),
     "string": ("", "USB", "x"),
     "vfo": ("A", "B", "MAIN", "SUB"),
-    "vfo-slot": ("A", "B"),
+    "vfo-slot": ("A", "B", "selected", "unselected"),
     "tuning-source": ("vfo", "memory"),
 }
 # Values of the wrong JSON type a client may still send; the server coerces

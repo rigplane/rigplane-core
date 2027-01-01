@@ -97,11 +97,10 @@ describe('LCD display helpers', () => {
     expect(styleOf('PanadapterDisplay.svelte')).toContain('min-width: 10ch;');
     expect(styleOf('LcdOffsetRail.svelte')).toMatch(/\.offset-value\s*\{[^}]*min-width:\s*7ch/);
     expect(styleOf('LcdFlagRail.svelte')).toMatch(/\.status-flag\s*\{[^}]*min-width:\s*10ch/);
-    // Peer/Dominant pills and facts reserve their box by structure (min-width
-    // over the widest pill/fact text) — an empty string keeps the box, so
+    // Peer Split pills reserve their box by structure (min-width
+    // over the widest pill text) — an empty string keeps the box, so
     // unread === read width without layout.
     expect(styleOf('PeerSplitDisplay.svelte')).toMatch(/\.vfo-tag,\s*\.lcd-pill\s*\{[^}]*min-width/);
-    expect(styleOf('DominantUnifiedDisplay.svelte')).toMatch(/\.fact\s*\{[^}]*min-width:\s*max\(58px,\s*10ch\)/);
   });
 
   it('keeps unknown meters at empty geometry and clamps calibrated fill', () => {

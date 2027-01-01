@@ -134,7 +134,7 @@ vi.mock('$lib/api/api-fetch', async (importOriginal) => {
     apiFetch: vi.fn(async (path: string) => {
       if (path === '/api/v1/capabilities') {
         return {
-          ok: true, status: 200,
+          ok: true, status: 200, headers: new Headers(),
           json: async () => structuredClone(fixture.capabilities),
         } as unknown as Response;
       }
