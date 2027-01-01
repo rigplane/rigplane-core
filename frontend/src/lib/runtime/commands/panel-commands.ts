@@ -22,7 +22,6 @@ import {
 } from '$lib/stores/capabilities.svelte';
 import { getFieldStatus, isFieldAvailable, isFieldFreshlyObserved } from '$lib/state/field-status';
 import { runtime } from '../frontend-runtime';
-import { readHostDeclaration } from '$lib/local-extensions/host-declaration';
 import { consumePendingFocus, setPendingFocus } from '$lib/radio/pending-focus';
 import { getModeFilter } from '$lib/radio/mode-filter-memory';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
@@ -1620,27 +1619,29 @@ function unmuteServerMonitor(): void {
  *  not start LIVE over it (MOR-7056). */
 export type RememberedMonitorChoice = 'live' | 'radio' | 'mute';
 
-/** MOR-7056: the same model on this computer and behind a remote station are
- *  two places to listen, each with its own entry. */
-function monitorKey(model: string): string {
-  return LS_MONITOR + (readHostDeclaration().remoteStation ? 'remote:' : 'local:') + model;
+/** Where the choice for the current radio is kept. MOR-7056: the same model on
+ *  this computer and behind a remote station are two places to listen, each
+ *  with its own entry. Null while no radio is known. */
+export function currentMonitorKey(): string | null {
+  const caps = getCapabilities();
+  return caps?.model ? `${LS_MONITOR}${caps.remoteStation ? 'remote' : 'local'}:${caps.model}` : null;
 }
 
 const parseMonitorChoice = (raw: string): RememberedMonitorChoice | null =>
   raw === 'live' || raw === 'radio' || raw === 'mute' ? raw : null;
 
-/** The choice remembered for `model`, or null for a radio never listened to on
- *  this computer. Without an entry of its own either place follows the one
- *  written before the two were told apart. */
-export function readRememberedMonitorChoice(model: string | null | undefined): RememberedMonitorChoice | null {
-  if (!model) return null;
-  return _ls(monitorKey(model), parseMonitorChoice) ?? _ls(LS_MONITOR + model, parseMonitorChoice);
+/** The choice remembered for the current radio, or null for one never listened
+ *  to on this computer. Without an entry of its own either place follows the
+ *  one written before the two were told apart. */
+export function readRememberedMonitorChoice(): RememberedMonitorChoice | null {
+  const key = currentMonitorKey();
+  if (key === null) return null;
+  return _ls(key, parseMonitorChoice) ?? _ls(LS_MONITOR + getCapabilities()!.model, parseMonitorChoice);
 }
 
 function rememberMonitorChoice(mode: string): void {
-  const model = getCapabilities()?.model;
-  if (!model) return;
-  _lsSet(monitorKey(model), mode === 'live' || mode === 'mute' ? mode : 'radio');
+  const key = currentMonitorKey();
+  if (key !== null) _lsSet(key, mode === 'live' || mode === 'mute' ? mode : 'radio');
 }
 
 /** The LIVE listening choice: the page unmuted, the server's monitor mute off

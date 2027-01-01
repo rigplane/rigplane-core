@@ -441,16 +441,15 @@ describe('installed host API v3 with production UI handlers', () => {
   }, 30000);
 
   it('reads only the typed versioned supervisor declaration', () => {
-    expect(parseHostDeclaration(null)).toEqual({ version: 1, report: false, language: false, health: false, remoteStation: false });
+    expect(parseHostDeclaration(null)).toEqual({ version: 1, report: false, language: false, health: false });
     expect(parseHostDeclaration({ version: 2, report: true }).report).toBe(false);
     expect(parseHostDeclaration({ version: 1, report: 'true' }).report).toBe(false);
-    const declaration: LocalExtensionHostDeclaration = { version: 1, report: true, language: true, health: true, remoteStation: true };
-    expect(parseHostDeclaration({ version: 1, report: true, language: true })).toEqual({ ...declaration, health: false, remoteStation: false });
+    const declaration: LocalExtensionHostDeclaration = { version: 1, report: true, language: true, health: true };
+    expect(parseHostDeclaration({ version: 1, report: true, language: true })).toEqual({ ...declaration, health: false });
     for (const health of [false, 'true', 1, null, {}, []]) {
       expect(parseHostDeclaration({ ...declaration, health })).toEqual({ ...declaration, health: false });
-      expect(parseHostDeclaration({ ...declaration, remoteStation: health })).toEqual({ ...declaration, remoteStation: false });
     }
-    expect(parseHostDeclaration({ ...declaration, version: 2 })).toMatchObject({ health: false, remoteStation: false });
+    expect(parseHostDeclaration({ ...declaration, version: 2 }).health).toBe(false);
     expect(parseHostDeclaration({ ...declaration, language: 'true' }).health).toBe(false);
     const meta = document.createElement('meta'); meta.name = LOCAL_SUPERVISOR_META_NAME;
     meta.content = JSON.stringify(declaration); document.head.append(meta);

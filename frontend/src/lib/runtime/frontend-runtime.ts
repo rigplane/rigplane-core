@@ -38,8 +38,9 @@ import * as transport from '$lib/transport/ws-client';
 import { fetchInfo, fetchMemoryPage } from '$lib/transport/http-client';
 import { controllerClient, CONTROLLER_TOAST_CODES, type PttStyle } from '$lib/transport/controller-client';
 import { audioManager } from '$lib/audio/audio-manager';
-import { makeAudioRoutingHandlers, readRememberedMonitorChoice, selectLiveMonitor } from './commands/panel-commands';
-import { readHostDeclaration } from '$lib/local-extensions/host-declaration';
+import {
+  currentMonitorKey, makeAudioRoutingHandlers, readRememberedMonitorChoice, selectLiveMonitor,
+} from './commands/panel-commands';
 import { clearLegacyPendingModInputRestore } from './adapters/mod-input-auto.svelte';
 import { derivePresentationCapabilities } from './adapters/presentation-capabilities';
 import { systemController } from './system-controller';
@@ -109,11 +110,9 @@ class FrontendRuntime {
    *  first radio consume the restore for every radio the server switches to
    *  afterwards in the same tab. */
   private _monitorChoiceRestoredKeys = new Set<string>();
-  /** MOR-7056: the control session the page was opened on. The host's
-   *  declaration was written for it and says nothing about a later one. */
-  private _openedSessionEpoch: number | null = null;
-  /** MOR-7056: LIVE runs because nobody chose otherwise, not by a choice. */
-  private _rxLiveByDefault = false;
+  /** MOR-7056: the radio LIVE runs for because nobody chose otherwise; null for
+   *  a LIVE the operator chose. */
+  private _defaultLiveKey: string | null = null;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -619,10 +618,7 @@ class FrontendRuntime {
    * ready also applies the remembered listening choice, once (MOR-6872).
    */
   private _resumeRxAfterRadioReturn(state: ServerState | null): void {
-    if (state) {
-      this._rxRadioStateSeen = true;
-      this._openedSessionEpoch ??= this.controlSession.epoch;
-    }
+    if (state) this._rxRadioStateSeen = true;
     if (!this._rxRadioReady(state)) {
       this._rxRadioWasAway = true;
       return;
@@ -644,24 +640,20 @@ class FrontendRuntime {
    * is left alone.
    *
    * MOR-7056: a remote station nobody has chosen a listening mode for starts on
-   * LIVE: its own speaker is at the station, not where the operator sits. That
-   * holds for the radio the page was opened on; on one the companion switches to
-   * under an open page such a LIVE ends.
+   * LIVE: its own speaker is at the station, not where the operator sits. Such a
+   * LIVE ends when this page is served another radio.
    */
   private _restoreRememberedMonitor(): void {
     if (this._bootstrapCleanup === null
       || !this._rxRadioReady(radio.current)) return;
-    const model = getCapabilities()?.model;
-    if (!model) return;
-    if (this._monitorChoiceRestoredKeys.has(model)) return;
-    if (this._rxLiveByDefault) this.setRxLive(false);
-    const opened = this._monitorChoiceRestoredKeys.size === 0
-      && this._openedSessionEpoch === this.controlSession.epoch;
-    this._monitorChoiceRestoredKeys.add(model);
-    const remembered = readRememberedMonitorChoice(model);
-    const byDefault = remembered === null && opened
-      && readHostDeclaration().remoteStation === true
-      && getCapabilities()?.capabilities.includes('audio') === true;
+    const key = currentMonitorKey();
+    if (key === null) return;
+    if (this._defaultLiveKey !== null && this._defaultLiveKey !== key) this.setRxLive(false);
+    if (this._monitorChoiceRestoredKeys.has(key)) return;
+    this._monitorChoiceRestoredKeys.add(key);
+    const caps = getCapabilities();
+    const remembered = readRememberedMonitorChoice();
+    const byDefault = remembered === null && caps?.remoteStation === true && caps.audio;
     if ((remembered !== 'live' && !byDefault) || this._rxAudioLease !== null) return;
     // Somebody muted the server monitor since — another browser, or a page
     // that never wrote here: restoring LIVE would send the unmute over them
@@ -675,7 +667,7 @@ class FrontendRuntime {
     // landed, keeping the restore exactly that LIVE choice.
     queueMicrotask(() => {
       selectLiveMonitor(true);
-      this._rxLiveByDefault = byDefault && this._rxAudioLease !== null;
+      if (byDefault && this._rxAudioLease !== null) this._defaultLiveKey = key;
     });
   }
 
@@ -686,7 +678,7 @@ class FrontendRuntime {
    * it is (MOR-6695), and no refusal is reported for a press nobody made.
    */
   setRxLive(live: boolean, options?: { automatic?: boolean }): void {
-    this._rxLiveByDefault = false;
+    this._defaultLiveKey = null;
     if (live) {
       if (!this._ended && this._rxAudioLease === null) {
         this._rxResourceStarted = options?.automatic === true;

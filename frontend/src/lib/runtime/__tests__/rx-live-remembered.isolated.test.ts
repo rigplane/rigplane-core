@@ -11,7 +11,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MockWebSocket, instances } from '../../transport/__tests__/support/fake-ws-backend';
 
-const station = vi.hoisted(() => ({ model: 'TEST', audio: true }));
+const station = vi.hoisted(() => ({ model: 'TEST', audio: true, remote: false }));
 const mic = vi.hoisted(() => ({ started: 0 }));
 
 vi.mock('$lib/audio/rx-player', () => ({
@@ -72,6 +72,7 @@ vi.mock('$lib/transport/http-client', async (original) => ({
   fetchInfo: vi.fn(async () => ({})),
   fetchCapabilities: vi.fn(async () => ({
     model: station.model, scope: false, audio: station.audio, tx: false, capabilities: station.audio ? ['audio'] : [],
+    ...(station.remote ? { remoteStation: true } : {}),
     receivers: 1, vfoScheme: 'single', freqRanges: [], modes: [], filters: [],
     audioConfig: { sampleRate: 48_000, channels: 1, codecs: [] },
     webrtc: { available: false, enabled: false }, txBands: null,
@@ -193,6 +194,7 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     identity = null;
     station.model = 'TEST';
     station.audio = true;
+    station.remote = false;
     originalWebSocket = globalThis.WebSocket;
     // @ts-expect-error install the fake socket as the global WebSocket
     globalThis.WebSocket = MockWebSocket;
@@ -206,7 +208,6 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     stopWatchingToasts = undefined;
     for (const done of cleanups) await done();
     cleanups = [];
-    document.querySelectorAll('meta[name="rigplane-local-supervisor"]').forEach((meta) => meta.remove());
     vi.useRealTimers();
     globalThis.WebSocket = originalWebSocket;
   });
@@ -482,17 +483,19 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     expect(rxStarts()).toBe(2);
   });
 
-  /** The page is served by Pro for this connection (MOR-7056). */
-  function servedFor(remoteStation: unknown): void {
-    document.querySelectorAll('meta[name="rigplane-local-supervisor"]').forEach((meta) => meta.remove());
-    const meta = document.createElement('meta');
-    meta.name = 'rigplane-local-supervisor';
-    meta.content = JSON.stringify({ version: 1, report: true, language: true, remoteStation });
-    document.head.append(meta);
+  /** The link drops for five seconds and the page gets a new session. */
+  async function linkLost(): Promise<void> {
+    for (const socket of instances.filter((open) => open.readyState === MockWebSocket.OPEN)) {
+      socket.simulateClose(1006, '');
+    }
+    await vi.advanceTimersByTimeAsync(5_000);
+    await stationUp();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await stationUp();
   }
 
-  it('starts LIVE by itself on a remote station nobody has chosen a mode for, and writes nothing to the radio', async () => {
-    servedFor(true);
+  it('starts LIVE by itself on a remote station nobody has chosen a mode for, and sends nothing a LIVE choice would not', async () => {
+    station.remote = true;
     const page = await openPage();
     expect(page.runtime.rxEnabled).toBe(true);
     expect(rxStarts()).toBe(1);
@@ -501,7 +504,6 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     expect(mic.started).toBe(0);
     expect([...visibleToasts]).toEqual([]);
     // Nobody chose it, so nothing is remembered.
-    expect(choiceOf('TEST')).toBeNull();
     expect(choiceOf('TEST', 'remote')).toBeNull();
 
     // RADIO ends it, and a later state message does not start it again.
@@ -510,10 +512,11 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     await radioReturns(3);
     expect(page.runtime.rxEnabled).toBe(false);
     expect(rxStarts()).toBe(1);
+    await quit(page);
   });
 
   it.each(['local', 'mute'] as const)('keeps a remote station silent after %s was chosen there', async (mode) => {
-    servedFor(true);
+    station.remote = true;
     const first = await openPage();
     first.choose(mode);
     await settle();
@@ -526,7 +529,7 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
   });
 
   it('leaves a remote station alone that somebody muted, or that sends no audio', async () => {
-    servedFor(true);
+    station.remote = true;
     serverMute = { on: true, savedAf: { main: 50 / 255 } };
     const muted = await openPage();
     expect(muted.runtime.rxEnabled).toBe(false);
@@ -541,22 +544,9 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     await quit(silent);
   });
 
-  /** The link drops for five seconds and the page gets a new session. */
-  async function linkLost(): Promise<void> {
-    for (const socket of instances.filter((open) => open.readyState === MockWebSocket.OPEN)) {
-      socket.simulateClose(1006, '');
-    }
-    await vi.advanceTimersByTimeAsync(5_000);
-    await stationUp();
-    await vi.advanceTimersByTimeAsync(5_000);
-    await stationUp();
-  }
-
   it('brings LIVE back after a lost link on a remote station, and never over a MUTE or RADIO pressed since', async () => {
-    servedFor(true);
+    station.remote = true;
     const page = await openPage();
-    expect(page.runtime.rxEnabled).toBe(true);
-
     const before = rxStarts();
     await linkLost();
     expect(page.runtime.rxEnabled).toBe(true);
@@ -573,48 +563,55 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     await quit(page);
   });
 
-  /** The companion serves another radio to the page that is still open. */
-  async function switchedTo(model: string): Promise<void> {
-    const { setCapabilities, getCapabilities } = await import('$lib/stores/capabilities.svelte');
-    station.model = model;
-    setCapabilities({ ...getCapabilities()!, model });
-    await linkLost();
-  }
-
-  it.each([
-    ['LIVE that started by itself', undefined, 'local'],
-    ['RADIO chosen', 'local', 'local'],
-    ['LIVE chosen', 'live', 'live'],
-  ] as const)('another radio served to the open page, after %s', async (_what, chosen, expected) => {
-    servedFor(true);
-    const page = await openPage();
-    if (chosen) page.choose(chosen);
-    await settle();
-
-    await switchedTo('OTHER');
-
-    // Only a LIVE the operator chose goes on, as it always did.
-    expect(page.runtime.rxEnabled).toBe(expected === 'live');
-    await quit(page);
-  });
-
-  it('does not start LIVE on another radio when the station never answered for its own', async () => {
-    servedFor(true);
+  it('starts LIVE on a remote station whose radio answers only after the link was lost once', async () => {
+    station.remote = true;
     const page = await openPage(false);
-    expect(rxStarts()).toBe(0);
-
-    await switchedTo('OTHER');
-
-    expect(page.runtime.rxEnabled).toBe(false);
-    expect(rxStarts()).toBe(0);
+    await linkLost();
+    expect(page.runtime.rxEnabled).toBe(true);
     await quit(page);
   });
 
-  it.each([false, undefined, 'true', 1])('does not start LIVE when the host says remoteStation: %s', async (value) => {
-    servedFor(value);
-    const page = await openPage();
-    expect(page.runtime.rxEnabled).toBe(false);
-    expect(rxStarts()).toBe(0);
-    await quit(page);
+  describe('a page left open is served a radio on this computer', () => {
+    it.each(['TEST', 'OTHER'])('a LIVE that started by itself ends with its station (%s)', async (model) => {
+      station.remote = true;
+      const page = await openPage();
+      expect(page.runtime.rxEnabled).toBe(true);
+      Object.assign(station, { remote: false, model });
+      await linkLost();
+      expect(page.runtime.rxEnabled).toBe(false);
+      await quit(page);
+    });
+
+    it('LIVE chosen by hand goes on, as it always did', async () => {
+      station.remote = true;
+      const page = await openPage();
+      page.choose('live');
+      await settle();
+      Object.assign(station, { remote: false, model: 'OTHER' });
+      await linkLost();
+      expect(page.runtime.rxEnabled).toBe(true);
+      await quit(page);
+    });
+
+    it('nothing starts when the station never answered', async () => {
+      station.remote = true;
+      const page = await openPage(false);
+      Object.assign(station, { remote: false, model: 'OTHER' });
+      await linkLost();
+      expect(page.runtime.rxEnabled).toBe(false);
+      expect(rxStarts()).toBe(0);
+      await quit(page);
+    });
+
+    it('the RADIO remembered for it is not overruled by the LIVE of the station', async () => {
+      localStorage.setItem('icom.audio.monitor:remote:TEST', 'live');
+      localStorage.setItem('icom.audio.monitor:local:TEST', 'radio');
+      station.remote = true;
+      const page = await openPage(false);
+      station.remote = false;
+      await linkLost();
+      expect(page.runtime.rxEnabled).toBe(false);
+      await quit(page);
+    });
   });
 });

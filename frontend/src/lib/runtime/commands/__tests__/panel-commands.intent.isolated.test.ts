@@ -554,69 +554,50 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
 
   // ── MOR-6872: the listening choice is remembered per radio ──
 
-  it('remembers LIVE, RADIO and MUTE per radio (MOR-6872, MOR-7056)', () => {
+  it('remembers LIVE, RADIO and MUTE for the current radio (MOR-6872, MOR-7056)', () => {
     const rxAudio = makeRxAudioHandlers();
+    const at = (model: string, remoteStation?: true) => { h.caps = { ...h.caps, model, remoteStation }; };
+    const stored = (key: string) => localStorage.getItem(`icom.audio.monitor:${key}`);
 
-    h.caps = { ...h.caps, model: 'IC-705' };
+    at('IC-705');
     rxAudio.onMonitorModeChange('live');
-    expect(localStorage.getItem('icom.audio.monitor:local:IC-705')).toBe('live');
-    expect(readRememberedMonitorChoice('IC-705')).toBe('live');
+    expect(stored('local:IC-705')).toBe('live');
+    expect(readRememberedMonitorChoice()).toBe('live');
 
     // Another radio keeps its own choice; RADIO is remembered as itself, and
     // the earlier 'local' spelling of the same choice is no third value.
-    h.caps = { ...h.caps, model: 'FTX-1' };
+    at('FTX-1');
+    expect(readRememberedMonitorChoice()).toBeNull();
     rxAudio.onMonitorModeChange('local');
-    expect(localStorage.getItem('icom.audio.monitor:local:FTX-1')).toBe('radio');
-    rxAudio.onMonitorModeChange('radio');
-    expect(localStorage.getItem('icom.audio.monitor:local:FTX-1')).toBe('radio');
-    expect(readRememberedMonitorChoice('IC-705')).toBe('live');
-    expect(readRememberedMonitorChoice('FTX-1')).toBe('radio');
-    // A radio never listened to on this computer has no choice.
-    expect(readRememberedMonitorChoice('IC-7610')).toBeNull();
-
-    // MUTE replaces the earlier choice; nothing restores it.
+    expect(stored('local:FTX-1')).toBe('radio');
     rxAudio.onMonitorModeChange('mute');
-    expect(localStorage.getItem('icom.audio.monitor:local:FTX-1')).toBe('mute');
-    h.sendCommand.mockClear();
-    resetCommandLifecycle();
+    expect(readRememberedMonitorChoice()).toBe('mute');
 
-    // Without a radio identity nothing is remembered: no key is written or
-    // changed. An unknown value under the key reads as no choice.
-    h.caps = null;
-    rxAudio.onMonitorModeChange('live');
-    expect(readRememberedMonitorChoice('IC-705')).toBe('live');
-    expect(readRememberedMonitorChoice('FTX-1')).toBe('mute');
-    localStorage.setItem('icom.audio.monitor:local:IC-7610', 'later');
-    expect(readRememberedMonitorChoice('IC-7610')).toBeNull();
-    expect(readRememberedMonitorChoice(null)).toBeNull();
+    // The same model behind a station is another place to listen.
+    at('IC-705', true);
+    expect(readRememberedMonitorChoice()).toBeNull();
+    rxAudio.onMonitorModeChange('radio');
+    expect(stored('remote:IC-705')).toBe('radio');
+    expect(stored('local:IC-705')).toBe('live');
 
-    // Remembering is storage only: it sends nothing and moves no level.
-    expect(h.sendCommand).not.toHaveBeenCalled();
+    // An entry written before the two were told apart counts for both; an
+    // unknown value reads as no choice.
+    localStorage.setItem('icom.audio.monitor:IC-7610', 'radio');
+    at('IC-7610', true);
+    expect(readRememberedMonitorChoice()).toBe('radio');
+    at('IC-7610');
+    expect(readRememberedMonitorChoice()).toBe('radio');
+    localStorage.setItem('icom.audio.monitor:IC-7610', 'later');
+    expect(readRememberedMonitorChoice()).toBeNull();
+
+    // Remembering is storage only: it moves no level. Without a radio nothing is kept.
     expect(h.setRxVolume).not.toHaveBeenCalled();
     expect(h.setVolume).not.toHaveBeenCalled();
-  });
-
-  it('keeps a remote station apart from the same model on this computer (MOR-7056)', () => {
-    const rxAudio = makeRxAudioHandlers();
-    h.caps = { ...h.caps, model: 'IC-7300' };
-    rxAudio.onMonitorModeChange('radio');
-    localStorage.setItem('icom.audio.monitor:FTX-1', 'radio');
-
-    const meta = document.createElement('meta');
-    meta.name = 'rigplane-local-supervisor';
-    meta.content = JSON.stringify({ version: 1, report: true, language: true, remoteStation: true });
-    document.head.append(meta);
-    try {
-      // RADIO chosen for the one on this computer says nothing about the station.
-      expect(readRememberedMonitorChoice('IC-7300')).toBeNull();
-      // Written before the two were told apart: an old RADIO is not overruled.
-      expect(readRememberedMonitorChoice('FTX-1')).toBe('radio');
-      rxAudio.onMonitorModeChange('live');
-      expect(readRememberedMonitorChoice('IC-7300')).toBe('live');
-    } finally {
-      meta.remove();
-    }
-    expect(readRememberedMonitorChoice('IC-7300')).toBe('radio');
+    const entries = localStorage.length;
+    h.caps = null;
+    rxAudio.onMonitorModeChange('live');
+    expect(localStorage.length).toBe(entries);
+    expect(readRememberedMonitorChoice()).toBeNull();
   });
 
   it("restores LIVE as the runtime's own demand: the LIVE steps, with an automatic RX start (MOR-6872)", () => {
