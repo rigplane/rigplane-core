@@ -56,7 +56,7 @@ function bareState(): ServerState {
       'main.freqHz': fresh, 'main.mode': fresh, 'main.filter': fresh,
       'sub.freqHz': fresh, 'sub.mode': fresh, 'sub.filter': fresh,
     },
-  } as ServerState;
+  } as unknown as ServerState;
 }
 
 function model(state: ServerState | null, capabilities: Capabilities | null): RadioViewModel {

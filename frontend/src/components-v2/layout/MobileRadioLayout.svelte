@@ -892,7 +892,7 @@
         <span class="m-vfo-memory"><MemoryTag tag={memoryTag} /></span>
       {/if}
     </div>
-    <!-- MOR-7061: no mode choice is offered on a receive-only radio. -->
+    <!-- MOR-7061: a receive-only radio offers no mode choice; the mode stays a reading. -->
     {#if tunable}
     <div class="m-ls-quick-modes">
       {#each QUICK_MODES as m}
@@ -903,6 +903,8 @@
         >{m}</button>
       {/each}
     </div>
+    {:else}
+    <span class="m-ls-mode">{activeVfo.mode}</span>
     {/if}
     <!-- MOR-2705 part 4a: calibration is a profile fact — an uncalibrated
          radio draws no S-unit number and no dBm readout at all for the
@@ -928,8 +930,8 @@
       <button class="m-ls-tune-btn" onclick={() => tuneBy(1)}>
         <ChevronRight size={20} />
       </button>
-      <span class="m-ls-filter">{activeVfo.filter}</span>
       {/if}
+      <span class="m-ls-filter">{activeVfo.filter}</span>
       {#if txCapable || pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
         <!-- Unkey is never gated (NEVER_GUARDED.unkey). MOR-5457: the
              retained claim offers it even while a real socket close has
@@ -1827,6 +1829,7 @@
     border-color: #00d4ff;
   }
 
+  .m-ls-mode,
   .m-ls-filter {
     font-family: 'Roboto Mono', monospace;
     font-size: 10px;

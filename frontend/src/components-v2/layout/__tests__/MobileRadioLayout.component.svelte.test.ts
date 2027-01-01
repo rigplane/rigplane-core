@@ -2967,7 +2967,7 @@ describe('MobileRadioLayout receive-only radio (MOR-7061)', () => {
     withReceiveOnly(() => {
       const t = mountMobile();
       expect(chipLabels(t)).toContain('SCOPE');
-      t.querySelectorAll<HTMLButtonElement>('.m-chip-bar .m-chip').find(
+      Array.from(t.querySelectorAll<HTMLButtonElement>('.m-chip-bar .m-chip')).find(
         (b) => b.textContent?.trim() === 'SCOPE',
       )!.click();
       flushSync();
@@ -3032,14 +3032,15 @@ describe('MobileRadioLayout receive-only radio (MOR-7061)', () => {
     });
   });
 
-  it('landscape hides mode/step/tune/filter, keeps PTT as today', () => {
+  it('landscape hides the mode, step and tune keys, keeps the readings and PTT', () => {
     vi.mocked(hasTx).mockReturnValue(true);
     withReceiveOnly(() => {
       const t = mountLandscape();
       expect(t.querySelector('.m-ls-quick-modes')).toBeNull();
       expect(t.querySelectorAll('.m-ls-tune-btn')).toHaveLength(0);
       expect(t.querySelector('.m-ls-step-btn')).toBeNull();
-      expect(t.querySelector('.m-ls-filter')).toBeNull();
+      expect(t.querySelector('.m-ls-mode')).not.toBeNull();
+      expect(t.querySelector('.m-ls-filter')).not.toBeNull();
       expect(t.querySelector('.m-ls-ptt')).not.toBeNull();
     });
   });

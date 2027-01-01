@@ -404,7 +404,9 @@
     runtime.caps?.vfoScheme === 'main_sub' || runtime.caps?.vfoScheme === 'single',
   );
   let frequencyEntrySupported = $derived(
-    directFrequencyEntrySupported || receiverFrequencyEntrySupported,
+    // MOR-7061: a receive-only radio is tuned at the radio, so the readout opens no entry.
+    runtime.caps?.receiveOnly !== true
+      && (directFrequencyEntrySupported || receiverFrequencyEntrySupported),
   );
 
   type FrequencyEntryCapture = Readonly<{
