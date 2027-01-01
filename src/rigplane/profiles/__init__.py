@@ -84,6 +84,9 @@ __all__ = [
     "FilterWidthRule",
     "IqLanSpec",
     "MeterCalibrationPoint",
+    "is_data_mode_name",
+    "is_digital_mode_name",
+    "RTTY_MODE_NAMES",
     "ModeEntry",
     "PowerScaleByTransport",
     "PowerWriteQuantum",
@@ -109,6 +112,40 @@ class ModeEntry:
 
     hamlib: str | None = None
     data_partner: str | None = None
+
+
+#: RTTY mode names, as the profiles spell them.
+RTTY_MODE_NAMES = frozenset({"RTTY", "RTTY-R", "RTTY-L", "RTTY-U"})
+
+#: Mode names whose RX audio is a digital stream but carry no DATA marker.
+#: Kept here, next to the profile mode vocabulary, so every consumer
+#: shares one list instead of its own copy.
+_DIGITAL_RX_MODE_NAMES = (
+    frozenset(
+        {
+            "DIGU",
+            "DIGL",
+            "PKTUSB",
+            "PKTLSB",
+            "PSK",
+            "PSK-R",
+            "FT8",
+            "FT4",
+        }
+    )
+    | RTTY_MODE_NAMES
+)
+
+
+def is_data_mode_name(mode: str) -> bool:
+    """Whether a mode name denotes a DATA partner of its base mode."""
+    return mode.endswith("-D") or "DATA" in mode.upper()
+
+
+def is_digital_mode_name(mode: str) -> bool:
+    """Whether a mode name carries digital RX audio (DATA or weak-signal)."""
+    upper = mode.upper().replace("_", "-")
+    return is_data_mode_name(mode) or upper in _DIGITAL_RX_MODE_NAMES
 
 
 class ControlLookupPoint(TypedDict):

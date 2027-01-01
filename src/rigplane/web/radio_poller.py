@@ -107,6 +107,7 @@ from ..core.radio_protocol import (
     ManagedTxApi,
     RelativeVfoFrequencyWritable,
     RelativeVfoReadbackCapable,
+    TransmitStateReadable,
 )
 from ..core.radio_transport import RadioTransport, control_transport_of
 from ..core.state_diagnostics import StateDiagnosticsRecorder
@@ -2050,13 +2051,34 @@ class RadioPoller:
 
         A web grace may still be pending (MOR-5420): it is flushed at
         once here, before the radio link goes away with the caller.
+        The grace task is ended first, so it cannot take the restore out of
+        the caller's time limit once the session is ready again.
         """
         session = self._radio.scope_session()
         await session.set_demand(ScopeDemand(0, 0))
-        await session.set_inputs(ready=True, tx=False)
         await session.flush_pending_restore()
+        await session.set_inputs(ready=True, tx=False)
         if session.restoring:
             raise CommandError("scope restore did not settle")
+
+    async def require_receive_for_scope_restore(self) -> None:
+        """Raise unless the radio itself answers now that it receives.
+
+        For a shutdown that began while transmit was known (MOR-7062). The
+        poll loop has stopped, so the last reading is from before the release;
+        that it expires meanwhile does not say that the radio receives.
+        """
+        if getattr(self._radio, "external_cat_session_active", False) is True:
+            raise CommandError(
+                "scope restore deferred while an external CAT session owns the wire"
+            )
+        if not isinstance(self._radio, TransmitStateReadable):
+            raise CommandError("scope restore deferred: transmit state is not readable")
+        reading = await self._radio.read_transmit_state()
+        if reading.value is not False:
+            raise CommandError(
+                "scope restore deferred: the radio did not answer that it receives"
+            )
 
     def _managed_tx(
         self, source: CommandSource, session_id: str | None

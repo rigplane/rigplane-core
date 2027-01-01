@@ -301,6 +301,11 @@ export interface Capabilities {
    *  the capability for the RF-power level only. Absent on older servers
    *  (treated as unknown, not false). */
   powerOnCommand?: boolean;
+  /** Present only when the radio's profile forbids transmit (a
+   *  `[receive_only]` table): the page offers no band/mode/filter
+   *  choice and sends no tuning command. Absent on every other
+   *  radio — treat absence as false, never as unknown. */
+  receiveOnly?: boolean;
   /** Absent on older servers. */
   cwText?: CwTextCapability;
   /** The profile's `[memory]` section. Present only when the active
@@ -375,6 +380,11 @@ export interface Capabilities {
   keyboard?: KeyboardConfig | null;
   antennas?: number;      // Number of antenna ports
   hasRxAntenna?: boolean;
+  /** MOR-7056: the radio is reached through a station on another computer; the
+   *  value is opaque and tells one station from another. Not from the backend:
+   *  the host that serves this page says it with the
+   *  `X-RigPlane-Remote-Station` header of this very answer. */
+  remoteStation?: string;
   /** Full view widths in Hz (end - start), NOT radio presets: on CENTER a
    *  half-width (Icom CI-V) preset appears as twice its number
    *  (server: `profile.scope_span_view_widths_hz`, since #4565). The native
@@ -747,6 +757,9 @@ export function validateCapabilities(value: unknown): Capabilities {
   requireInteger(raw.receivers, '$.receivers', true);
   if (Object.prototype.hasOwnProperty.call(raw, 'hasRxAntenna')) {
     requireBoolean(raw.hasRxAntenna, '$.hasRxAntenna');
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'receiveOnly')) {
+    requireBoolean(raw.receiveOnly, '$.receiveOnly');
   }
   for (const field of ['scanTypeValues', 'scanResumeValues'] as const) {
     if (Object.prototype.hasOwnProperty.call(raw, field)) {

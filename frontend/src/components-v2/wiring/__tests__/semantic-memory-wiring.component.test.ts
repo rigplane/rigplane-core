@@ -579,6 +579,21 @@ describe('the button unmounts on a layout that declares no memory zone, and remo
   });
 });
 
+/* ── MOR-7061: no Memory surface on a receive-only radio ── */
+
+describe('no Memory surface on a receive-only radio', () => {
+  it('mounts no opener and keeps no empty zone frame', () => {
+    useState(liveState(), { ...liveCaps(), receiveOnly: true });
+    renderHosted();
+    // The declared-zone surface stays unmounted (a stored channel exists
+    // to be tuned to, which Core refuses), and the sidebars' own MEMORY
+    // panels are gated the same way — no opener anywhere, no empty frame.
+    expect(qAll('[data-testid="memory-open"]')).toHaveLength(0);
+    expect(q('.surface-zone[data-zone-id="memory"]')).toBeNull();
+    expect(qAll('[data-panel-id="memory"]')).toHaveLength(0);
+  });
+});
+
 /* ── (f) MOR-4220: the memory list opens in a dialog ────────────── */
 
 describe('the Memory button opens the window in the shared dialog', () => {

@@ -274,6 +274,7 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    ReceiveOnlyCapable,
     attenuator_steps,
     provider_meter_calibrations,
     provider_mode_catalog,
@@ -2703,6 +2704,18 @@ class WebServer:
         except RuntimeError:
             return
         self._spawn(self._read_managed_tx_keyed(authority))
+
+    async def reread_managed_tx_keyed(self) -> None:
+        """Take ``tx_active_hint`` from the authority now.
+
+        For the end of :meth:`stop`, which detaches the change listener before
+        the last release: without this the hint keeps the old key (MOR-7062).
+        """
+        authority = self._managed_tx_authority()
+        if authority is None:
+            self._managed_tx_keyed = False
+            return
+        await self._read_managed_tx_keyed(authority)
 
     async def _read_managed_tx_keyed(self, authority: object) -> None:
         try:
@@ -6202,6 +6215,14 @@ class WebServer:
                     "hasRxAntenna": profile.antenna_has_rx_ant,
                 }
             )
+            # MOR-7061: a receive-only profile refuses every write -- the
+            # page offers no choice or tuning control for it. The key is
+            # present only then, so any other radio's payload is unchanged.
+            if (
+                isinstance(self._radio, ReceiveOnlyCapable)
+                and self._radio.is_receive_only
+            ):
+                payload["receiveOnly"] = True
             payload.update(_serialize_scope_ref_range(profile))
             if profile.controls:
                 payload["controls"] = profile.controls

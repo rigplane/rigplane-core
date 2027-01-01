@@ -28,9 +28,11 @@ from rigplane.discovery import (
     CivProbeResult,
     RadioDiscoveryResult,
     SerialPortCandidate,
+    _LAN_SENDER_PORT,
     _are_you_there_packet,
     _disconnect_packet,
     _is_candidate,
+    _lan_sender_id,
     _parse_xiegu_model_id_reply,
     _local_ipv4_addresses,
     _parse_probe_response,
@@ -2631,9 +2633,9 @@ def _patched_lan_socket(fake: _FakeUdpSocket, *, step: float | None = 0.05):
     with (
         patch.object(_socket, "socket", return_value=fake),
         clock,
-        # The fake has no connect()/getsockname(); without this patch the
-        # single-socket tests would rely on the address probe raising
-        # AttributeError and pre-setting fake.closed via its finally-close.
+        # The fake has no connect()/getsockname(), and no address to report:
+        # the OS does not say where it sends from, so one unbound socket asks.
+        patch("rigplane.discovery._source_address", return_value=None),
         patch("rigplane.discovery._local_ipv4_addresses", return_value=[]),
     ):
         yield
@@ -2641,14 +2643,19 @@ def _patched_lan_socket(fake: _FakeUdpSocket, *, step: float | None = 0.05):
 
 @contextmanager
 def _patched_lan_sockets(
-    fakes: list[_FakeUdpSocket], local_addresses: list[str], *, step: float = 0.05
+    fakes: list[_FakeUdpSocket],
+    local_addresses: list[str],
+    *,
+    step: float = 0.05,
+    broadcast_from: str | None = None,
 ):
     """Multi-socket variant of ``_patched_lan_socket``.
 
     Every ``socket.socket()`` call returns the next fake from ``fakes`` (the
     first call is the unbound socket, then one per local address in order),
     and the address-enumeration helper is patched to return
-    ``local_addresses``.
+    ``local_addresses``. ``broadcast_from`` is the address the OS says it
+    broadcasts from; the first socket is then bound to it.
     """
     import socket as _socket
     import time as _time
@@ -2656,6 +2663,7 @@ def _patched_lan_sockets(
     with (
         patch.object(_socket, "socket", side_effect=list(fakes)),
         patch.object(_time, "monotonic", _FakeClock(step=step)),
+        patch("rigplane.discovery._source_address", return_value=broadcast_from),
         patch("rigplane.discovery._local_ipv4_addresses", return_value=local_addresses),
     ):
         yield
@@ -2748,17 +2756,17 @@ class TestDiscoverLanRadios:
         assert result == []
 
     async def test_probe_leaves_through_every_local_adapter(self) -> None:
-        # One unbound socket plus one bound to each local address; every
-        # socket sends the limited broadcast (on Windows an unbound socket
+        # One unbound socket (the OS did not say where it broadcasts from)
+        # plus one bound to each local address; every socket sends the limited broadcast (on Windows an unbound socket
         # emits it through a single adapter only).
         fakes = [_FakeUdpSocket({}) for _ in range(3)]
         with _patched_lan_sockets(fakes, ["192.168.1.5", "10.8.0.2"]):
             result = await discover_lan_radios(timeout=3.0)
 
         assert result == []
-        assert fakes[0].bound_to is None
-        assert fakes[1].bound_to == ("192.168.1.5", 0)
-        assert fakes[2].bound_to == ("10.8.0.2", 0)
+        assert fakes[0].bound_to == ("", _LAN_SENDER_PORT)
+        assert fakes[1].bound_to == ("192.168.1.5", _LAN_SENDER_PORT)
+        assert fakes[2].bound_to == ("10.8.0.2", _LAN_SENDER_PORT)
         for fake in fakes:
             assert fake.send_count >= 1  # every socket retransmits
             assert all(dest == ("255.255.255.255", 50001) for dest in fake.sent_to)
@@ -2824,6 +2832,108 @@ class TestDiscoverLanRadios:
         assert fakes[1].send_count == 0  # and never used to probe
         assert fakes[0].send_count >= 1
         assert fakes[2].send_count >= 1
+
+
+class TestOneLanSender:
+    """MOR-6463, MOR-7093: after questions of two senders an Icom radio stops
+    answering questions and connects until the first has expired, about 90 s.
+    A sender is a port and an id, so every LAN question of this computer
+    leaves from one address and port with one id."""
+
+    async def test_scans_and_probes_are_one_sender(self) -> None:
+        senders = set()
+        for ask in (
+            lambda: discover_lan_radios(timeout=3.0),
+            lambda: discover_lan_radios(timeout=3.0),
+            lambda: probe_lan_radio("192.168.1.50", timeout=3.0),
+        ):
+            fake = _FakeUdpSocket({})
+            with _patched_lan_socket(fake):
+                await ask()
+            assert len(fake.probes) >= 2
+            senders |= {(fake.bound_to, _sender_id(data)) for data, _to in fake.probes}
+        assert len(senders) == 1
+        [(bound_to, _)] = senders
+        assert bound_to == ("", _LAN_SENDER_PORT)
+
+    @pytest.mark.parametrize(
+        ("broadcast_from", "expected"),
+        [
+            # The usual computer: one way out, one sender.
+            ("192.168.1.5", ["192.168.1.5", "10.8.0.2"]),
+            # Broadcasts leave by another adapter than everything else.
+            ("172.16.0.3", ["172.16.0.3", "192.168.1.5", "10.8.0.2"]),
+        ],
+    )
+    async def test_every_address_asks_once(
+        self, broadcast_from: str, expected: list[str]
+    ) -> None:
+        fakes = [_FakeUdpSocket({}) for _ in expected]
+        with _patched_lan_sockets(
+            fakes, ["192.168.1.5", "10.8.0.2"], broadcast_from=broadcast_from
+        ):
+            await discover_lan_radios(timeout=3.0)
+        assert [fake.bound_to for fake in fakes] == [
+            (address, _LAN_SENDER_PORT) for address in expected
+        ]
+        assert all(fake.probes for fake in fakes)
+
+    async def test_an_address_that_cannot_be_bound_leaves_the_unbound_socket(
+        self,
+    ) -> None:
+        radio = ("192.168.1.50", 50001)
+        fakes = [
+            _FakeUdpSocket({}, bind_error=OSError("cannot assign requested address")),
+            _FakeUdpSocket({1: [(_i_am_here(0x1), radio)]}),
+        ]
+        with _patched_lan_sockets(fakes, [], broadcast_from="192.168.1.5"):
+            result = await discover_lan_radios(timeout=3.0)
+        assert result == [{"host": "192.168.1.50", "remote_id": 0x1}]
+        assert fakes[1].bound_to == ("", _LAN_SENDER_PORT)
+
+    @pytest.mark.parametrize("address", [None, "192.168.1.5"])
+    async def test_a_taken_port_does_not_stop_the_question(
+        self, address: str | None
+    ) -> None:
+        tried = []
+
+        class PortTaken(_FakeUdpSocket):
+            def bind(self, addr: tuple) -> None:
+                tried.append(addr)
+                if addr[1] == _LAN_SENDER_PORT:
+                    raise OSError(errno.EADDRINUSE, "address already in use")
+                super().bind(addr)
+
+        radio = ("192.168.1.50", 50001)
+        scan = PortTaken({1: [(_i_am_here(0x1), radio)]})
+        with _patched_lan_sockets([scan], [], broadcast_from=address):
+            result = await discover_lan_radios(timeout=3.0)
+        assert result == [{"host": "192.168.1.50", "remote_id": 0x1}]
+        assert tried[0] == (address or "", _LAN_SENDER_PORT)
+        assert scan.bound_to == (None if address is None else (address, 0))
+
+        tried.clear()
+        probe = PortTaken({1: [(_i_am_here(0x1), radio)]})
+        with _patched_lan_socket(probe):
+            assert await probe_lan_radio("192.168.1.50", timeout=3.0) is True
+        assert tried == [("", _LAN_SENDER_PORT)]
+
+    def test_the_id_is_this_computers_own(self) -> None:
+        ids = set()
+        for name, address in (
+            ("shack", "192.168.1.5"),
+            ("raspberrypi", "192.168.1.5"),
+            ("raspberrypi", "192.168.1.6"),
+            ("raspberrypi", None),
+        ):
+            with (
+                patch.object(socket, "gethostname", return_value=name),
+                patch("rigplane.discovery._source_address", return_value=address),
+            ):
+                assert _lan_sender_id() == _lan_sender_id()
+                ids.add(_lan_sender_id())
+        assert len(ids) == 4
+        assert 0 not in ids  # the IC-7610 ignores a sender id of 0
 
 
 # ---------------------------------------------------------------------------
@@ -3846,7 +3956,7 @@ class TestProbeGoodbyeOnTheWire:
 
 
 class _FakeRouteSocket:
-    """Socket stand-in for the UDP-connect probe in _local_ipv4_addresses.
+    """Socket stand-in for the UDP-connect lookup of ``_source_address``.
 
     ``connect`` records nothing and sends nothing (as on a real UDP socket);
     ``getsockname`` reports the scripted local address.
@@ -3855,6 +3965,9 @@ class _FakeRouteSocket:
     def __init__(self, local: str) -> None:
         self._local = local
         self.closed = False
+
+    def setsockopt(self, *_a: object) -> None:
+        pass
 
     def connect(self, _addr: tuple) -> None:
         pass
