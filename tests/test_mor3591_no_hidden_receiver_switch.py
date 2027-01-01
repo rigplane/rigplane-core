@@ -1085,7 +1085,8 @@ class TestSelectionEstablishedByReading:
         radio, wire = _radio("IC-9700")
         wire.d2_answer = 0
         assert await radio.get_freq() == _FREQ
-        assert len(wire.selection_reads) == 1
+        # Once to establish it, once to order the unanswered try of 25 00.
+        assert len(wire.selection_reads) == 2
         assert [_inner(f)[2] for f in wire.frames] == [b"\x25\x00", b"\x03"]
         assert radio._selected_receiver() == 0
         assert wire.selection_frames() == []

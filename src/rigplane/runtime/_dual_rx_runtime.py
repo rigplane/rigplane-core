@@ -378,11 +378,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             or not cmd_map.has("get_main_sub_band")
         ):
             return selected
+        return await self._read_receiver_selection()
+
+    async def _read_receiver_selection(self) -> int | None:
+        """Ask 0x07 0xD2 once; the answer is waited for outside the queue."""
         civ = self._commands.get_main_sub_band(to_addr=self._radio_addr)
         try:
-            resp = await self._send_civ_expect(
-                civ,
-                label="get_main_sub_band",
+            resp = await asyncio.wait_for(
+                self._civ_runtime.read_civ_after_dispatch(civ),
                 timeout=_SELECTION_READ_TIMEOUT_S,
             )
         except Exception:
@@ -439,33 +442,25 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         A plain read answers for the receiver selected on the panel, which may
         have changed unseen (MOR-7005). MAIN's own read is used where the
         profile addresses MAIN that way and the radio is known to answer it.
-        Firmware that may stay silent is only tried, without waiting: the
-        plain read follows at once, and the radio answers in order. ``last``
-        gives the value last observed for MAIN; with True only a fresh one.
+        Firmware that may stay silent is only tried: the radio answers in
+        order, so the answer to the 07 D2 sent next tells whether it did.
+        ``last`` gives the value last observed for MAIN; with True only a
+        fresh one.
         """
         if self._selected_receiver() is None and self._never_answered_since_connect():
             raise radio_not_ready(command_name, self._profile.model)
         fallback = self._selected_read_fallback
         if not fallback.answers(command_name):
-            tried = fallback.try_due(command_name)
-            if tried:
+            if fallback.try_due(command_name):
                 await self._ask_unawaited(command_name)
-            try:
-                value = await plain()
-            except ReceiverNotSelectedError:
-                # SUB is selected and MAIN was never observed: nothing was
-                # sent after the try, so let one sure answer follow it.
-                if tried:
-                    await self._ask_selection()
-                if not fallback.answers(command_name):
-                    raise
-            else:
-                if not fallback.answers(command_name):
-                    return value
+                if self._selected_receiver() is not None:
+                    await self._read_receiver_selection()
+            if not fallback.answers(command_name):
+                return await plain()
         # MAIN's read does not need the selection, but a caller may write the
         # value back through the selected receiver, and plain answers are
         # filed by it. The answer to this precedes MAIN's.
-        reports = self._selection_reports
+        reports, heard = self._selection_reports, self.last_reply_monotonic
         await self._ask_unawaited("get_main_sub_band")
         try:
             value = await own()
@@ -473,25 +468,27 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             # The IC-9700 refuses 25 / 26 in satellite mode.
             return await plain()
         except TimeoutError:
+            if (
+                self._selection_reports == reports
+                and self.last_reply_monotonic != heard
+            ):
+                # The radio does speak. A refusal names no command, so the
+                # unanswered 07 D2 may have taken the one meant for MAIN's read.
+                await self._read_receiver_selection()
             if self._selected_receiver() != RECEIVER_MAIN:
                 return last(False)
             with suppress(ReceiverNotSelectedError, KeyError):
                 return last(True)
-            raise
+            if self._selection_reports == reports:
+                raise
+            # MAIN is selected, the radio just said so: 03 / 04 are MAIN's.
+            return await plain()
         if self._selection_reports == reports:
             # That answer was lost: ask again, and trust nothing older.
-            await self._ask_selection()
+            await self._read_receiver_selection()
             if self._selection_reports == reports:
                 self._last_vfo = None
         return value
-
-    async def _ask_selection(self) -> None:
-        """Ask 07 D2 and wait for the answer outside the command queue."""
-        civ = self._commands.get_main_sub_band(to_addr=self._radio_addr)
-        try:
-            await self._civ_runtime.read_civ_after_dispatch(civ)
-        except Exception:
-            logger.debug("receiver selection read failed", exc_info=True)
 
     async def _ask_unawaited(self, command_name: str) -> None:
         """Send one declared read; its answer is filed when it arrives."""

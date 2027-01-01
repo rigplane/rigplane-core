@@ -2869,7 +2869,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._observed_freq_mode(receiver, "mode", "get_mode_info", max_age)
         )
         try:
-            filt = self._observed_freq_mode(receiver, "filter_num", "get_mode_info")
+            filt = self._observed_freq_mode(
+                receiver, "filter_num", "get_mode_info", max_age
+            )
         except ReceiverNotSelectedError:
             return Mode[mode_name], None
         return Mode[mode_name], cast("int | None", filt)
