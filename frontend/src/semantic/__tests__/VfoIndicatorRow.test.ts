@@ -32,6 +32,9 @@ let component: ReturnType<typeof mount> | null = null;
 let target: HTMLDivElement;
 
 function render(props: ComponentProps<typeof VfoIndicatorRow>): HTMLElement {
+  // A test that renders twice must read the second row, and the first one must
+  // not stay mounted (its meter loop outlives the file, MOR-6983).
+  if (component) unmount(component);
   component = mount(VfoIndicatorRow, { target, props });
   flushSync();
   return target;

@@ -5,6 +5,7 @@
     spots: DxSpot[];
     startFreq: number; // Hz
     endFreq: number;   // Hz
+    /** Omitted on a receive-only radio: a spot is then a label, not a button. */
     onTune?: (hz: number) => void;
   }
 
@@ -35,14 +36,24 @@
 
 <div class="dx-overlay" aria-hidden="true">
   {#each positioned as { spot, pct } (`${spot.call}@${spot.freq}@${spot.spotter}`)}
-    <button
-      class="dx-badge"
-      style="left: {pct}%"
-      onclick={(e) => handleClick(spot, e)}
-      title="{spot.call} — {spot.spotter}: {spot.comment}"
-    >
-      {spot.call}
-    </button>
+    {#if onTune}
+      <button
+        class="dx-badge"
+        style="left: {pct}%"
+        onclick={(e) => handleClick(spot, e)}
+        title="{spot.call} — {spot.spotter}: {spot.comment}"
+      >
+        {spot.call}
+      </button>
+    {:else}
+      <span
+        class="dx-badge dx-badge-label"
+        style="left: {pct}%"
+        title="{spot.call} — {spot.spotter}: {spot.comment}"
+      >
+        {spot.call}
+      </span>
+    {/if}
   {/each}
 </div>
 
@@ -71,7 +82,11 @@
     line-height: 1.4;
   }
 
-  .dx-badge:hover {
+  .dx-badge-label {
+    cursor: default;
+  }
+
+  button.dx-badge:hover {
     background: var(--accent);
     color: var(--bg);
   }

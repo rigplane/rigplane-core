@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from contextlib import suppress
 from functools import cache
 from typing import TYPE_CHECKING, Final
@@ -42,7 +43,10 @@ from ..channel_attach import (  # noqa: TID251
     RIGCTL_MAX_FRAME_BYTES,
     DataChannelSpec,
     data_channels_for,
+    decode_sent_mark,
+    encode_deflated_text,
 )
+from .peer_link import Arrival, PeerLink  # noqa: TID251
 
 if TYPE_CHECKING:
     from aiortc import (  # type: ignore[import-not-found]
@@ -74,6 +78,16 @@ _CLOSE_SENTINEL: Final = object()
 #: unread frames ends the connection instead of growing the queue.
 MAX_FRAMES_BEFORE_SERVE: Final = 64
 _RIGCTL_SEND_TIMEOUT_S: Final = 1.0
+
+#: Droppable bytes one peer may hold unsent, over its audio and scope channels
+#: together. Every channel of a peer shares one SCTP association, so what waits
+#: here also delays control (MOR-6858).
+MEDIA_BACKLOG_BYTES: Final = 32 * 1024
+#: Shorter texts go out as they are, like HTTP replies (``_send_json``).
+TEXT_DEFLATE_MIN_CHARS: Final = 1024
+#: Frames of the offered size one channel may hold unsent: 320 ms of 20 ms audio.
+#: Bounds small Opus frames in time, which the byte limit alone would not.
+MEDIA_BACKLOG_FRAMES: Final = 16
 
 logger = logging.getLogger(__name__)
 
@@ -118,18 +132,33 @@ class WebRtcDataChannelConnection(CloseNotifier):
         pc: RTCPeerConnection,
         *,
         text_channel: RTCDataChannel | None = None,
+        media_channels: Sequence[RTCDataChannel] = (),
+        peer_link: PeerLink | None = None,
     ) -> None:
         super().__init__()
+        # The peer's live list of lossy channels, shared by its connections.
+        self._media_channels = media_channels
         self._channel = channel
         self._text_channel = channel if text_channel is None else text_channel
         self._pc = pc
-        self._queue: asyncio.Queue[tuple[int, bytes] | object] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[int, bytes, Arrival | None] | object] = (
+            asyncio.Queue()
+        )
+        self.peer_link = peer_link
+        #: The client marks each text with its send time (``sent_clock``).
+        self.sent_clock = False
+        self._sent_ms: int | None = None
+        #: What the mark said about the message ``recv()`` returned last.
+        self.arrival: Arrival | None = None
+        self._accepted_bytes = 0
         self._rigctl_attach_pending = False
         self._rigctl_send_ready = asyncio.Event() if channel.label == "rigctl" else None
         if self._rigctl_send_ready is not None:
             channel.on("bufferedamountlow", self._rigctl_send_ready.set)
         # Until served, unread frames are bounded (MAX_FRAMES_BEFORE_SERVE).
         self.serving = False
+        #: The client asked for it in its attach frame (``text_deflate``).
+        self.text_deflate = False
         for source in self._channels():
             self._listen(source)
 
@@ -138,6 +167,14 @@ class WebRtcDataChannelConnection(CloseNotifier):
 
         def _on_message(message: str | bytes) -> None:
             if self._closed:
+                return
+            if isinstance(message, bytes) and (
+                self.sent_clock or self._waits_behind_attach(source)
+            ):
+                try:
+                    self._sent_ms = decode_sent_mark(message)
+                except ValueError as exc:
+                    logger.debug("WebRTC: %s on %r", exc, source.label)
                 return
             rigctl = self._rigctl_send_ready is not None
             if rigctl and (
@@ -160,7 +197,11 @@ class WebRtcDataChannelConnection(CloseNotifier):
             if rigctl and len(payload) > RIGCTL_MAX_FRAME_BYTES:
                 self.abort()
                 return
-            self._queue.put_nowait((opcode, payload))
+            arrival = None
+            if self._sent_ms is not None and self.peer_link is not None:
+                arrival = self.peer_link.judge(self._sent_ms)
+            self._sent_ms = None
+            self._queue.put_nowait((opcode, payload, arrival))
 
         def _on_close() -> None:
             self._mark_closed()
@@ -169,6 +210,20 @@ class WebRtcDataChannelConnection(CloseNotifier):
         # imperatively so mypy keeps the handler signatures typed.
         source.on("message", _on_message)  # type: ignore[no-untyped-call]
         source.on("close", _on_close)  # type: ignore[no-untyped-call]
+
+    def _waits_behind_attach(self, source: RTCDataChannel) -> bool:
+        """Whether a message came in one burst with an attach frame not read yet.
+
+        ``sent_clock`` is not known then. A client sends nothing binary on
+        ``control`` but marks, so the mark of its first command still counts.
+        Only the station has a ``peer_link``; a client gets compressed texts.
+        """
+        return (
+            self.peer_link is not None
+            and source.label == "control"
+            and not self.serving
+            and not self._queue.empty()
+        )
 
     def begin_rigctl_admission(self) -> bool:
         """The offerer must wait for the attach result before sending CAT."""
@@ -216,7 +271,7 @@ class WebRtcDataChannelConnection(CloseNotifier):
             self._closed and self._rigctl_send_ready is not None
         ):
             raise EOFError("data channel closed")
-        opcode, payload = item  # type: ignore[misc]
+        opcode, payload, self.arrival = item  # type: ignore[misc]
         return opcode, payload
 
     async def send_text(self, text: str) -> None:
@@ -233,7 +288,10 @@ class WebRtcDataChannelConnection(CloseNotifier):
                 raise OSError("rigctl send buffer stalled") from exc
             if not self.is_alive():
                 raise EOFError("rigctl data channel closed")
-        self._text_channel.send(text)
+        if self.text_deflate and len(text) >= TEXT_DEFLATE_MIN_CHARS:
+            self._put(self._text_channel, encode_deflated_text(text))
+            return
+        self._put(self._text_channel, text)
         self._rigctl_attach_pending = False
 
     async def _drain_rigctl(
@@ -247,7 +305,13 @@ class WebRtcDataChannelConnection(CloseNotifier):
 
     async def send_binary(self, data: bytes) -> None:
         """Send a binary message (on the lossy channel when split)."""
-        self._channel.send(data)
+        self._put(self._channel, data)
+
+    def _put(self, channel: RTCDataChannel, data: str | bytes) -> None:
+        before = _buffered_amount(channel)
+        channel.send(data)
+        if channel is self._channel:  # the one ``buffered_bytes`` reports
+            self._accepted_bytes += _buffered_amount(channel) - before
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         """Close ONLY this connection's DataChannel (MOR-4498).
@@ -296,8 +360,56 @@ class WebRtcDataChannelConnection(CloseNotifier):
         Reports aiortc's ``bufferedAmount``; anything unrecognized (a
         channel without that surface) reads as 0, i.e. no backpressure.
         """
-        amount = getattr(self._channel, "bufferedAmount", 0)
-        return amount if isinstance(amount, int) else 0
+        return _buffered_amount(self._channel)
+
+    def accepted_bytes(self) -> int:
+        """All bytes this connection put into the buffer of ``buffered_bytes``."""
+        return self._accepted_bytes
+
+    def admits_media(self, size: int, *, after_audio: bool = False) -> bool:
+        """Whether a droppable frame of ``size`` bytes may be queued now.
+
+        One budget for the whole peer (:class:`MediaBudget`). It counts the
+        unsent bytes of the lossy channels only. Bytes in flight are left out:
+        on a healthy path with a long delay they are normal, not a backlog.
+        Reliable messages are left out too: they are never skipped, and a long
+        API reply keeps its own 32 KB queued, which would silence the audio.
+        A closed channel counts until its bytes are gone: aiortc keeps them in
+        the send queue across the stream reset, ahead of a replacement's.
+        A frame is always admitted when nothing droppable waits, so one larger
+        than the budget still gets through.
+
+        The peer's channels are known only on a connection built with
+        ``media_channels`` (the station's session manager does); any other
+        connection answers for its own channel.
+
+        With ``after_audio`` the frame also needs an audio channel with at
+        most one PCM16 frame of backlog, and leaves room for the next one: on
+        a link too narrow for both, spectrum would take the room the audio
+        needs (MOR-6805).
+        """
+        if self.peer_link is not None:
+            self.peer_link.offer_media()
+        room = MEDIA_BACKLOG_BYTES
+        if after_audio:
+            audio = [
+                _buffered_amount(source)
+                for source in self._media_channels
+                if source.label == "audio"
+            ]
+            audio_frame = MEDIA_BACKLOG_BYTES // MEDIA_BACKLOG_FRAMES
+            if any(amount > audio_frame for amount in audio):
+                return False
+            if audio:
+                room -= 2 * audio_frame  # the next one may be stereo
+        own = self.buffered_bytes()
+        if own + size > MEDIA_BACKLOG_FRAMES * size:
+            return False
+        waiting = sum(
+            _buffered_amount(source)
+            for source in self._media_channels or (self._channel,)
+        )
+        return waiting == 0 or waiting + size <= room
 
     def set_buffer_low_watermark(self, value: int) -> None:
         """Request the drain-resume mark (best effort, aiortc may ignore it)."""
@@ -305,6 +417,11 @@ class WebRtcDataChannelConnection(CloseNotifier):
             self._channel.bufferedAmountLowThreshold = value
         except (AttributeError, TypeError):
             pass
+
+
+def _buffered_amount(channel: RTCDataChannel) -> int:
+    amount = getattr(channel, "bufferedAmount", 0)
+    return amount if isinstance(amount, int) else 0
 
 
 def _create_channel(pc: RTCPeerConnection, spec: DataChannelSpec) -> RTCDataChannel:

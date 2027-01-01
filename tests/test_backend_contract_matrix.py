@@ -20,31 +20,14 @@ from rigplane.commands import (
 )
 from rigplane.core.exceptions import CommandError
 from rigplane.radio import IcomRadio
-from rigplane.types import Mode, bcd_encode
+from rigplane.types import Mode
 
 from _helpers import ack_response as _ack_response
+from _helpers import freq_response as _freq_response
+from _helpers import mode_response as _mode_response
 from _helpers import wrap_civ_in_udp as _wrap_civ_in_udp
 from _helpers import observe_selected_receiver
 from rigplane_testkit.leaked_radio_guard import fake_connected
-
-
-def _selected_freq_response(freq: int) -> bytes:
-    """A CI-V 25 00 MAIN frequency response wrapped in UDP (MOR-7005)."""
-    civ = build_civ_frame(
-        CONTROLLER_ADDR, IC_7610_ADDR, 0x25, data=b"\x00" + bcd_encode(freq)
-    )
-    return _wrap_civ_in_udp(civ)
-
-
-def _selected_mode_response(mode: Mode, filt: int) -> bytes:
-    """A CI-V 26 00 MAIN mode response wrapped in UDP (MOR-7005)."""
-    civ = build_civ_frame(
-        CONTROLLER_ADDR,
-        IC_7610_ADDR,
-        0x26,
-        data=bytes([0x00, mode.value, 0x00, filt]),
-    )
-    return _wrap_civ_in_udp(civ)
 
 
 def _power_response(level: int) -> bytes:
@@ -170,12 +153,12 @@ def backend_fixture(request: pytest.FixtureRequest) -> _BackendFixture:
 
         def _arrange_freq(freq: int) -> None:
             transport.queue_response_on_send(
-                transport.send_seq + 1, _selected_freq_response(freq)
+                transport.send_seq + 1, _freq_response(freq)
             )
 
         def _arrange_mode(mode: Mode, filt: int) -> None:
             transport.queue_response_on_send(
-                transport.send_seq + 1, _selected_mode_response(mode, filt)
+                transport.send_seq + 1, _mode_response(mode, filt)
             )
 
         def _arrange_power(level: int) -> None:

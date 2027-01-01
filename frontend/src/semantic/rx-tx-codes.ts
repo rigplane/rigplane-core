@@ -85,4 +85,14 @@ export const RELEASE_UNCONFIRMED_NOTICE = 'release_unconfirmed';
 /** True for the release-unconfirmed notice rather than a blocking fault. */
 export const isReleaseUnconfirmedNotice = (fault: string | null | undefined): boolean =>
   fault === RELEASE_UNCONFIRMED_NOTICE;
+
+/**
+ * MOR-4822 — the computer-sound DATA switch notice code.
+ *
+ * The key command was accepted yet DATA could not be turned on for the
+ * computer's sound, so the voice may not go out. Same informational class
+ * as the other notices: never key-blocking, never a refusal — the fault
+ * line and the support report carry it.
+ */
+export const COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE = 'computer_sound_needs_data_on';
 export type FaultReasonCode = (typeof FAULT_REASON_CODES)[number];

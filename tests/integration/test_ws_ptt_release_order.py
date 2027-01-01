@@ -17,6 +17,7 @@ from rigplane.ws import WS_OP_CLOSE, WebSocketConnection, make_frame
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 from test_lost_reply_after_session_drop import _connect_lane_client  # noqa: E402
 from test_tx_under_fault_matrix import (  # noqa: E402
     _GATE_TIMEOUT_S,
@@ -42,8 +43,17 @@ _ANT = {"on": True}
 
 @pytest.fixture
 async def simulated_stack(tmp_path: Path) -> AsyncIterator[_Stack]:
+    # No test here is about losing the link, but the stand-up's short timers give
+    # it up when the runner is quiet for a couple of seconds, and the reconnect
+    # then refuses the commands under test (MOR-7128): run on the recorded
+    # session hold and the production idle watchdog.
     stack = await _stand_up_stack(
-        tmp_path, loss="release", tot_seconds=_LINK_FAULT_TOT_S, unsolicited=False
+        tmp_path,
+        loss="release",
+        tot_seconds=_LINK_FAULT_TOT_S,
+        unsolicited=False,
+        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
+        watchdog_timeout=30.0,
     )
     try:
         yield stack

@@ -289,6 +289,8 @@ class TciSession:
             maxsize=MAX_PENDING_INBOUND
         )
         self._pending: list[str] = []
+        # The last line this peer was sent, per command name.
+        self._told: dict[str, str] = {}
         self._flush_handle: asyncio.TimerHandle | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._done = False
@@ -341,7 +343,14 @@ class TciSession:
         if not self._done:
             loop.call_soon(lambda: asyncio.create_task(self.finish()))
 
-    def _send_now(self, line: str) -> bool:
+    def _note_told(self, line: str) -> None:
+        self._told[line.partition(":")[0]] = line
+
+    def _was_told(self, line: str) -> bool:
+        """Whether ``line`` is the last one of its command this peer was sent."""
+        return self._told.get(line.partition(":")[0]) == line
+
+    def _send_now(self, line: str, *, refusal: bool = False) -> bool:
         """Queue one reply; ``False`` when the session overflowed.
 
         When a coalesced flush is already scheduled, the reply queues
@@ -350,6 +359,8 @@ class TciSession:
         """
         if self._done:
             return False
+        if not refusal:
+            self._note_told(line)
         if self._pending:
             if len(self._pending) + 1 > MAX_QUEUED_OUTBOUND:
                 self._overflow()
@@ -365,6 +376,8 @@ class TciSession:
         if len(self._pending) + len(lines) > MAX_QUEUED_OUTBOUND:
             self._overflow()
             return
+        for line in lines:
+            self._note_told(line)
         self._pending.extend(lines)
         if self._flush_handle is None:
             loop = asyncio.get_running_loop()
@@ -514,7 +527,7 @@ class TciSession:
                 continue
             sender_ok = True
             for line in outcome.to_sender:
-                if not self._send_now(line):
+                if not self._send_now(line, refusal=outcome.refusal):
                     sender_ok = False
                     break
             if outcome.to_others:
@@ -834,6 +847,12 @@ class TciServer:
         """Fan broadcast lines out to every session (coalesced; loop thread)."""
         self._fanout(lines)
 
+    def correct(self, line: str) -> None:
+        """Send ``line`` to every session last told another one of its command."""
+        for session in list(self._sessions.values()):
+            if not session._was_told(line):
+                session._hold([line])
+
     def broadcast_binary(self, payload: bytes) -> None:
         """Fan one binary frame out to every session at once (loop thread)."""
         frame = make_frame(WS_OP_BINARY, bytes(payload))
@@ -898,6 +917,7 @@ class TciServer:
             session = TciSession(session_id, reader, writer, handler, self, self._clock)
             self._sessions[session_id] = session
             for line in burst:
+                session._note_told(line)
                 session._offer(make_frame(WS_OP_TEXT, line.encode("utf-8")))
             session.launch()
             logger.info("tci %s: connected", session_id)

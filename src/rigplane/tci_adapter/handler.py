@@ -62,13 +62,13 @@ from .commands import (
 from .notifier import (
     READ_PATHS,
     TciNotifier,
+    TransmitState,
     announced_modulations,
-    authority_keyed,
-    drive_percent,
     modulation_line,
     profile_cw_mode_target,
     project_state,
     radio_is_receive_only,
+    store_power_to_percent,
     supports_data_mode,
     tx_frequency,
     tx_role_tci,
@@ -203,6 +203,7 @@ class TciAdapterHandler:
         state_model_service: Any = None,
         config: TciAdapterConfig | None = None,
         clock: Callable[[], float] = time.monotonic,
+        transmit: TransmitState | None = None,
     ) -> None:
         supplied = (
             managed_tx_authority is not None,
@@ -249,7 +250,7 @@ class TciAdapterHandler:
             radio=radio,
             store=state_store,
             managed_present=all(supplied),
-            managed_tx_authority=managed_tx_authority,
+            transmit=transmit or TransmitState(state_store, managed_tx_authority),
         )
         self._executor = _TciCommandExecutor(self)
         self._ignored_logged: set[str] = set()
@@ -489,7 +490,6 @@ class TciAdapterHandler:
         state = await project_state(
             self._radio,
             self._store,
-            managed_keyed=authority_keyed(self._authority),
             fallback_modulation=self._notifier.modulation,
         )
         # Reads share the projection path: retain what was announced so a
@@ -567,8 +567,8 @@ class TciAdapterHandler:
         return self._reply(f"split_enable:0,{_tf(state.split)};")
 
     async def _read_trx(self) -> CommandOutcome:
-        state = await self._state()
-        return self._reply(f"trx:0,{_tf(state.ptt)};")
+        self._ensure_fresh("tci.read")
+        return self._reply(self._notifier.trx_line())
 
     async def _read_drive(self, name: str = "drive") -> CommandOutcome:
         state = await self._state()
@@ -635,7 +635,7 @@ class TciAdapterHandler:
         A refused PTT is never broadcast: other clients keep their own
         state, and the notifier (not the refusal) reports real changes.
         """
-        return CommandOutcome(to_sender=("trx:0,false;",))
+        return CommandOutcome(to_sender=("trx:0,false;",), refusal=True)
 
     async def _write_trx(self, args: tuple[str, ...]) -> CommandOutcome:
         """Key or unkey through the shared managed ingress (spec 7.3)."""
@@ -725,11 +725,14 @@ class TciAdapterHandler:
     async def _unkey(
         self, submission: asyncio.Task[ManagedTxSubmission] | None
     ) -> CommandOutcome:
-        """Release our lease, if any; always answered (spec 7.3)."""
+        """Release our lease, if any; always answered (spec 7.3).
+
+        With nothing of ours to release, the sender alone is told the state.
+        """
         if self._authority is None or self._queue is None or submission is None:
             return await self._sender_current(self._read_trx())
         try:
-            await execute_managed_ptt(
+            receipt = await execute_managed_ptt(
                 authority=self._authority,
                 queue=self._queue,
                 owner=self._owner,
@@ -742,7 +745,11 @@ class TciAdapterHandler:
         except Exception:
             logger.debug("tci %s: managed unkey failed", self._owner, exc_info=True)
             return await self._sender_current(self._read_trx())
-        return self._reply("trx:0,false;")
+        if not receipt.transition.effects:
+            # Accepted or not, this off ended nothing.
+            return await self._sender_current(self._read_trx())
+        # Not a fixed ``false``: another program may have keyed since.
+        return await self._read_trx()
 
     async def _check_tx_tuple(self) -> bool:
         """Admission-time check (spec 5.7): observed TX tuple matches.
@@ -1040,7 +1047,11 @@ class TciAdapterHandler:
             return await self._sender_current(self._read_drive("drive"))
         try:
             radio_profile = getattr(self._radio, "profile", None)
-            native, _normalized = resolve_power_level_target(
+            # The resolved byte keeps the profile-level meaning on every
+            # transport (MOR-6506): the CI-V edge converts it to the wire
+            # byte, so the reply below reports the admitted level the
+            # radio's own readback agrees with.
+            native, admitted = resolve_power_level_target(
                 pct / 100.0,
                 power_native_unit=getattr(self._radio, "native_power_unit", "raw_255"),
                 power_max_watts=getattr(radio_profile, "max_watts", None),
@@ -1059,7 +1070,7 @@ class TciAdapterHandler:
         except Exception:
             logger.debug("tci %s: set_rf_power failed", self._owner, exc_info=True)
             return await self._sender_current(self._read_drive("drive"))
-        actual = drive_percent(int(native), self._radio)
+        actual = store_power_to_percent(admitted)
         return self._reply(f"drive:0,{actual};")
 
     async def _write_key_speed(

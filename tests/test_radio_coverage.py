@@ -1124,7 +1124,6 @@ async def test_restore_state_calls_set_methods(
         set_data1_called = True
 
     with (
-        patch.object(radio, "confirm_main_selected", new=AsyncMock()),
         patch.object(radio, "set_freq", side_effect=mock_set_freq),
         patch.object(radio, "set_mode", side_effect=mock_set_mode),
         patch.object(radio, "set_rf_power", side_effect=mock_set_power),
@@ -1169,7 +1168,6 @@ async def test_restore_state_ignores_set_failure(
         raise ConnectionError("radio dead")
 
     with (
-        patch.object(radio, "confirm_main_selected", new=AsyncMock()),
         patch.object(radio, "set_freq", side_effect=failing),
         patch.object(radio, "set_mode", side_effect=failing),
         patch.object(radio, "set_rf_power", side_effect=failing),
@@ -2228,12 +2226,13 @@ async def test_get_filter_returns_filter_width(
     radio: IcomRadio, mock_transport: MockTransport
 ) -> None:
     """get_filter() returns filter width from mode response (lines 1117-1118)."""
+    from rigplane.commands import _CMD_MODE_GET
 
     mode_civ = build_civ_frame(
         CONTROLLER_ADDR,
         IC_7610_ADDR,
-        0x26,
-        data=bytes([0x00, Mode.USB.value, 0x00, 2]),
+        _CMD_MODE_GET,
+        data=bytes([Mode.USB.value, 2]),
     )
     mock_transport.queue_response(_wrap_civ_in_udp(mode_civ))
     result = await radio.get_filter()
@@ -2244,21 +2243,15 @@ async def test_set_filter_reads_mode_then_sets(
     radio: IcomRadio, mock_transport: MockTransport
 ) -> None:
     """set_filter() reads current mode then calls set_mode (lines 1122-1123)."""
+    from rigplane.commands import _CMD_MODE_GET
+
     mode_civ = build_civ_frame(
         CONTROLLER_ADDR,
         IC_7610_ADDR,
-        0x26,
-        data=bytes([0x00, Mode.USB.value, 0x00, 1]),
+        _CMD_MODE_GET,
+        data=bytes([Mode.USB.value, 1]),
     )
-    mock_transport.queue_response_on_send(1, _wrap_civ_in_udp(mode_civ))
-
-    # The radio says that MAIN is selected: the write below reaches it.
-    mock_transport.queue_response_on_send(
-        2,
-        _wrap_civ_in_udp(
-            build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x07, data=b"\xd2\x00")
-        ),
-    )
+    mock_transport.queue_response(_wrap_civ_in_udp(mode_civ))
 
     with patch.object(radio, "set_mode", new=AsyncMock()) as mock_set:
         await radio.set_filter(2)

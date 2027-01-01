@@ -23,7 +23,6 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 
 from serial_stub import SerialMockRadio
-from rigplane.core.exceptions import ReceiverNotSelectedError
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.commands.commander import Priority
 from rigplane.core.acquisition_scheduler import (
@@ -394,7 +393,6 @@ def mock_radio() -> MagicMock:
     radio.connected = True
     radio.radio_ready = True
     radio.control_connected = True
-    radio.confirm_main_selected = AsyncMock(return_value=None)
     return radio
 
 
@@ -2534,29 +2532,6 @@ class TestWsjtxCompatPrewarm:
         await srv._wsjtx_compat_prewarm()
 
         mock_radio.set_data_mode.assert_awaited_once_with(True)
-
-    async def test_prewarm_leaves_another_selected_receiver_alone(
-        self, mock_radio: MagicMock
-    ) -> None:
-        """MAIN is in USB, but DATA would be written to the selected SUB."""
-        cfg = RigctldConfig(
-            wsjtx_compat=True, wsjtx_data_mode=1, wsjtx_data_mod_input=5
-        )
-        srv = RigctldServer(
-            mock_radio, cfg, _protocol=MagicMock(), _handler=MagicMock()
-        )
-        mock_radio.get_mode_info = AsyncMock(return_value=(Mode.USB, 2))
-        mock_radio.get_data_mode = AsyncMock(return_value=False)
-        mock_radio.set_data_mode = AsyncMock(return_value=None)
-        mock_radio.set_data1_mod_input = AsyncMock(return_value=None)
-        mock_radio.confirm_main_selected = AsyncMock(
-            side_effect=ReceiverNotSelectedError("MAIN is not the selected receiver")
-        )
-
-        await srv._wsjtx_compat_prewarm()
-
-        mock_radio.set_data_mode.assert_not_awaited()
-        mock_radio.set_data1_mod_input.assert_not_awaited()
 
     async def test_prewarm_skips_when_data_already_on(
         self, mock_radio: MagicMock

@@ -277,6 +277,40 @@ describe('the surfaces render from the live adapter output', () => {
     expect(target.querySelectorAll('[data-testid="vfo-surface"]')).toHaveLength(1);
   });
 
+  // MOR-7061: the key button follows the loaded capabilities. `tx: false`
+  // hides the key (click and hold-to-talk alike) and keeps UNKEY.
+  describe('no key button for a radio without transmit', () => {
+    const rxOnlyCaps = (): Capabilities => ({
+      ...liveCaps(),
+      tx: false,
+      capabilities: liveCaps().capabilities.filter((tag) => tag !== 'tx'),
+    });
+
+    it('draws no key button but keeps UNKEY when the loaded capabilities carry no tx', () => {
+      h.caps = rxOnlyCaps();
+      render();
+      expect(q('[data-testid="rx-tx-surface"]')).not.toBeNull();
+      expect(q('[data-testid="rx-tx-key"]')).toBeNull();
+      const unkey = q<HTMLButtonElement>('[data-testid="rx-tx-unkey"]');
+      expect(unkey).not.toBeNull();
+      expect(unkey!.disabled).toBe(false);
+    });
+
+    it('shows no key while the radio transmits by another hand, and keeps UNKEY', () => {
+      h.caps = rxOnlyCaps();
+      h.snapshot = { ...IDLE, phase: 'active', intent: 'latched', radioTx: 'on', txRisk: 'confirmed-on' };
+      render();
+      expect(q('[data-testid="rx-tx-key"]')).toBeNull();
+      expect(q('[data-testid="rx-tx-unkey"]')).not.toBeNull();
+    });
+
+    it('renders the key exactly as today for a radio with tx', () => {
+      render();
+      expect(q('[data-testid="rx-tx-key"]')).not.toBeNull();
+      expect(q('[data-testid="rx-tx-unkey"]')).not.toBeNull();
+    });
+  });
+
   // MOR-1069, finding N1 (routed from the MOR-1068 verification). MOR-1068
   // wrapped the RX/TX surface in an inert `display: contents` zone shell on
   // EVERY path, so the single/default composition — the one sdr-test, the LCD

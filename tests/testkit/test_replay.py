@@ -241,12 +241,9 @@ class TestReplayFromRecordedSession:
         recording = Recording(Recording.load(out).records[:recorded_before_disconnect])
         trace = _civ_trace(recording)
         responder = ReplayResponder(recording)
-        # An IC-7610's MAIN is read by its own address, 25 00.
-        req = _civ(0x25, b"\x00", to=_RADIO_ADDR, frm=_CONTROLLER)
+        req = _civ(0x03, to=_RADIO_ADDR, frm=_CONTROLLER)
         # Latest wins: the second get_freq reply (7 074 000 Hz BCD).
-        expected = _civ(
-            0x25, b"\x00" + _freq_bcd(7_074_000), to=_CONTROLLER, frm=_RADIO_ADDR
-        )
+        expected = _civ(0x03, _freq_bcd(7_074_000), to=_CONTROLLER, frm=_RADIO_ADDR)
         assert responder.respond(req) == expected, trace
         assert responder.unanswered == [], trace
         # No unsolicited traffic was enabled, so only the open marker (cmd 0x00)

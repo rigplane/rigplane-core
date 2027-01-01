@@ -587,6 +587,15 @@ key (`_cmd_web`, MOR-3536). Relaxing it is a separate decision.
    PTT (`OBSERVED_PTT_PATH`); if the radio contradicts the reply, the next
    notification says so.
 
+Replies, the init burst and the poll take the `trx` state from one function
+(`tci_adapter/notifier.py: TransmitState`, MOR-7065). A key or
+release of ours counts at once. The radio's own answer counts once it has had
+`RELEASE_CHECK_DELAY_S` to follow and only if it is newer than that key or
+release. The poll compares the result with the last `trx` line each session was
+sent and corrects the sessions that were told something else. A refused key
+(`trx:0,false;`) is not such a line: another program may be transmitting, and a
+`true` right after the refusal would read as the sender's own key.
+
 ### 7.3a Preparation inside the admitted key
 
 Changing mode, DATA state or MOD input is a write that can alter what another
@@ -614,7 +623,7 @@ key is refused and A's writes complete first or are cancelled; `before_on`
 raising or timing out leaves RX with debt scheduled and no PTT_ON write.
 
 `trx:0,false`: `ManagedTxAuthority.submit_ptt(False, owner)`. If this owner holds
-nothing, reply the actual state and write nothing, matching `rigctld`
+nothing, reply the actual state, to the sender only, and write nothing, matching `rigctld`
 (`RigctldHandler._route_ptt`, "unkey declined").
 
 Open: whether `trx:0,true` should wait for the radio's observed TX before

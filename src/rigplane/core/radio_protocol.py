@@ -116,7 +116,6 @@ __all__ = [
     "SystemControlCapable",
     "RepeaterControlCapable",
     "LevelsCapable",
-    "MainSelectionConfirmCapable",
     "ManagedTxApi",
     "ManagedTxCapable",
     "ManagedTxSupervisor",
@@ -1890,16 +1889,6 @@ class ReceiverBankCapable(Protocol):
 
 
 @runtime_checkable
-class MainSelectionConfirmCapable(Protocol):
-    """MAIN can be read while SUB is selected, but is written as "the
-    selected receiver": a caller that writes back what it read asks first."""
-
-    async def confirm_main_selected(self, operation: str) -> None:
-        """Raise unless the radio says now that MAIN is selected."""
-        ...
-
-
-@runtime_checkable
 class TransceiverBankCapable(Protocol):
     """Radio exposes a bank of independent transceivers.
 
@@ -1954,12 +1943,12 @@ class VfoSlotCapable(Protocol):
     etc.).  Operations take an explicit ``receiver`` index matching the
     existing ``receiver: int = 0`` convention.
 
-    The slot parameter is always a single-character string (``"A"`` or
-    ``"B"``), case-insensitive on input and upper-case on output.
+    Selection accepts either letter case. Readback returns the upper-case
+    letter only when the provider can identify it, otherwise ``None``.
     """
 
-    async def get_vfo_slot(self, receiver: int = 0) -> str:
-        """Return the active VFO slot (``"A"`` or ``"B"``) for ``receiver``."""
+    async def get_vfo_slot(self, receiver: int = 0) -> str | None:
+        """Return A or B, or None for selected/unselected readback."""
         ...
 
     async def set_vfo_slot(self, slot: str, receiver: int = 0) -> None:

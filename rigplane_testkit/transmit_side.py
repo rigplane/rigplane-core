@@ -12,12 +12,13 @@ from typing import Literal
 
 __all__ = ["TransmitRule", "TransmitSide", "VfoRecord"]
 
-TransmitSide = Literal["MAIN", "SUB"]
+# "MAIN_UNSELECTED": the other VFO of the one receiver, on a radio without SUB.
+TransmitSide = Literal["MAIN", "SUB", "MAIN_UNSELECTED"]
 
 
 @dataclass(frozen=True)
 class TransmitRule:
-    """The receiver a key-down uses with Split off and with Split on."""
+    """The receiver or VFO a key-down uses with Split off and with Split on."""
 
     split_off: TransmitSide
     split_on: TransmitSide

@@ -644,6 +644,31 @@ async def test_recover_edge_closes_the_dead_duplex_first_and_opens_one_stream() 
     await sub.release()
 
 
+async def test_last_listener_leaving_a_recovering_session_keeps_the_press() -> None:
+    """Receive went silent during a press and the last listener leaves
+    (MOR-7119): the transmit stream stays as it is, and the page is told once
+    that nothing is being restored any more."""
+    now = [100.0]
+    radio = _DeadDuplexRadio()
+    session = AudioSession(radio, monotonic=lambda: now[0])
+    events: list[tuple[str, AudioSessionState]] = []
+    session.add_listener(lambda event: events.append((event.reason, event.state)))
+    sub = await session.subscribe_rx("listener")
+    lease = await session.acquire_tx("web-tx")
+    now[0] += 10.0
+    session._check_liveness_locked()
+    assert session.reported_state is AudioSessionState.RECOVERING
+    radio.opens.clear()
+
+    await sub.release()
+    await lease.push(b"\x01" * 8)
+
+    assert radio.opens == [] and radio.closed == 0 and radio.tx_running
+    assert events[-1] == ("rx_idle", AudioSessionState.TX_ONLY)
+    await lease.release()
+    assert not radio.tx_running and session.state is AudioSessionState.IDLE
+
+
 async def test_recover_edge_closes_nothing_while_frames_are_fresh() -> None:
     """Frames arriving: the stream is live and the typed close is not asked."""
     radio = _DeadDuplexRadio()

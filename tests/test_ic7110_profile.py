@@ -65,7 +65,9 @@ def _rep(body_hex: str) -> bytes:
     return bytes.fromhex(f"FEFE{_E0}{_BA}{body_hex}FD")
 
 
-# Every read [commands] declares, as hand-written request frames.
+# Every read [commands] declares, as hand-written request frames. The
+# scope views always carry the 00 MAIN / 01 SUB selector on the wire, so
+# the bare map bodies below are read identities only — never sent as-is.
 READ_FRAMES = {
     "get_transceiver_id": _req("1900"),
     "get_freq": _req("03"),
@@ -79,7 +81,25 @@ READ_FRAMES = {
     "get_s_meter_sql_status": _req("1501"),
     "get_s_meter": _req("1502"),
     "get_transceiver_status": _req("1C00"),
+    "scope_on": _req("2710"),
+    "scope_data_output": _req("2711"),
+    "get_scope_main_sub": _req("2712"),
+    "get_scope_single_dual": _req("2713"),
+    "get_scope_mode": _req("2714"),
+    "get_scope_span": _req("2715"),
+    "get_scope_edge": _req("2716"),
 }
+# The four flag writes the shared panorama path sends (G p.20): panel and
+# waveform output on/off. Every other scope write is refused.
+SCOPE_WRITE_FRAMES = {
+    "scope_panel_off": _req("271000"),
+    "scope_panel_on": _req("271001"),
+    "scope_output_off": _req("271100"),
+    "scope_output_on": _req("271101"),
+}
+# A span write for preset 3 (25 000 Hz): 00 50 02 00 00 is its
+# little-endian BCD. Admitted nowhere, refused before the wire.
+SPAN_WRITE_FRAME = _req("2715000050020000")
 PTT_OFF_FRAME = _req("1C0000")
 # 07 D1 selects SUB (guide): documented, but deliberately undeclared, so
 # Core never moves the operator's selection.
@@ -140,7 +160,7 @@ class TestProfileLoads:
         assert config.id == "icom_ic7110"
         assert config.civ_addr == ADDR
         assert config.receiver_count == 2
-        assert config.has_lan is False
+        assert config.has_lan is True
         assert config.has_wifi is True
         assert config.experimental is True
         profile = config.to_profile()
@@ -148,12 +168,29 @@ class TestProfileLoads:
         assert profile.receive_only is not None
         assert profile.experimental is True
 
-    def test_hand_written_read_bodies_equal_receive_only_bodies(self) -> None:
-        """The hand-written set of bodies is exactly what may leave."""
+    def test_hand_written_read_bodies_are_admitted_and_writes_listed(self) -> None:
+        """The hand-written reads are admitted, and the admitted set holds
+        exactly those plus the four flag writes and the six selector-form
+        scope views (27 14/15/16 with the 00/01 receiver byte)."""
         profile = get_radio_profile("IC-7110")
         assert profile.receive_only_bodies is not None
         bodies = {frame[4:-1] for frame in READ_FRAMES.values()}
-        assert bodies == profile.receive_only_bodies
+        assert bodies < profile.receive_only_bodies
+        assert profile.receive_only_bodies - bodies == {
+            bytes.fromhex(body)
+            for body in (
+                "271000",
+                "271001",
+                "271100",
+                "271101",
+                "271400",
+                "271401",
+                "271500",
+                "271501",
+                "271600",
+                "271601",
+            )
+        }
 
     def test_every_declared_get_command_is_listed(self) -> None:
         profile = get_radio_profile("IC-7110")
@@ -171,6 +208,32 @@ class TestProfileLoads:
         profile = get_radio_profile("IC-7110")
         assert profile.receive_only_bodies is not None
         assert bytes.fromhex("1C0000") not in profile.receive_only_bodies
+
+    def test_span_write_body_is_admitted_nowhere(self) -> None:
+        """No viewport write may leave: the span SET body is in neither
+        the read set nor the admitted set."""
+        profile = get_radio_profile("IC-7110")
+        assert profile.receive_only_bodies is not None
+        assert SPAN_WRITE_FRAME[4:-1] not in profile.receive_only_bodies
+
+    def test_scope_span_presets_are_half_widths(self) -> None:
+        """The 27 15 ladder (G p.33): ±half-widths, published doubled."""
+        profile = get_radio_profile("IC-7110")
+        assert profile.scope_span_presets_hz == (
+            2500,
+            5000,
+            10000,
+            25000,
+            50000,
+            100000,
+            250000,
+            500000,
+        )
+        assert profile.scope_span_preset_semantics == "half_width"
+        assert profile.scope_span_view_widths_hz == tuple(
+            2 * preset for preset in profile.scope_span_presets_hz
+        )
+        assert "scope" in profile.capabilities
 
 
 class TestExplicitNameOnly:
@@ -295,6 +358,29 @@ class TestReceiveOnlySeats:
             ), name
             assert transport.sent_packets[-1].endswith(frame), name
 
+    async def test_admitted_scope_flag_writes_pass(self) -> None:
+        radio, transport = _connected_radio()
+        for name, frame in SCOPE_WRITE_FRAMES.items():
+            assert (
+                await radio._send_civ_raw(frame, wait_response=False)  # noqa: SLF001
+                is None
+            ), name
+            assert transport.sent_packets[-1].endswith(frame), name
+
+    async def test_span_write_refused_with_zero_bytes(self) -> None:
+        radio, transport = _connected_radio()
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio.set_scope_span(3)
+        assert excinfo.value.reason_code == "receive_only"
+        assert transport.sent_packets == []
+
+    async def test_scope_mode_write_refused_with_zero_bytes(self) -> None:
+        radio, transport = _connected_radio()
+        with pytest.raises(TxInterlockRefusal) as excinfo:
+            await radio.set_scope_mode(1)
+        assert excinfo.value.reason_code == "receive_only"
+        assert transport.sent_packets == []
+
     async def test_admitted_read_round_trip_through_wrapped_reply(self) -> None:
         radio, transport = _connected_radio()
         transport.queue_response(wrap_civ_in_udp(REPLY_FREQ))
@@ -380,8 +466,8 @@ class TestModelsMarksExperimental:
         assert entry["name"] == "Icom IC-7110 (experimental)"
         assert entry["experimental"] is True
         assert entry["protocol"] == "civ"
-        assert entry["transports"] == ["USB CI-V"]
-        assert entry["backends"] == ["serial"]
+        assert entry["transports"] == ["LAN", "USB CI-V"]
+        assert entry["backends"] == ["lan", "serial"]
         assert entry["profile_only"] is False
 
     def test_models_text_marks_ic7110(self, capsys) -> None:

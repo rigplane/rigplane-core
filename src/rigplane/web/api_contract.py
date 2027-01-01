@@ -25,6 +25,19 @@ class UnappliedWritesCapability(TypedDict, total=False):
     unappliedWrites: dict[str, str]
 
 
+class FrontPanelVfoChangeCapability(TypedDict, total=False):
+    """Optional VFO-link fact in the capabilities body (MOR-4565).
+
+    ``frontPanelVfoChangeUnreported`` is ``True`` only when the profile
+    declares ``[vfo].front_panel_vfo_change_by_transport`` ``"unreported"``
+    for the live link's control transport: a VFO change made on the radio
+    does not reach Core over that link. Omitted when the profile claims
+    nothing for the link, which does not mean the radio reports it.
+    """
+
+    frontPanelVfoChangeUnreported: bool
+
+
 class PreampBandGroup(TypedDict):
     """A preamp domain for the half-open frequency range [minHz, maxHz)."""
 
@@ -432,6 +445,13 @@ class ManagedTransmitBlockRecord(TypedDict):
     intent: NotRequired[ManagedTxIntentRecord]
     releaseRequired: NotRequired[bool]
     lastError: NotRequired[str | None]
+    # Notice-only codes, never a failed state: ``radio_not_transmitting``
+    # (MOR-5433), ``tx_state_unknown`` (MOR-5433 round 2),
+    # ``release_unconfirmed`` (MOR-6189) and
+    # ``computer_sound_needs_data_on`` (MOR-4822: the DATA switch for a key
+    # carrying the computer's sound failed). A notice survives the release
+    # that follows and the next accepted key clears it; receivers tolerate
+    # unknown codes as before.
     notice: NotRequired[str | None]
     txReadback: NotRequired[Literal["supported", "unsupported"]]
     lastActuation: NotRequired[ManagedTxActuationRecord | None]
@@ -700,6 +720,10 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "rttyTones",
             "preBandGroups",
             "memory",
+            # MOR-4565: present only when the profile declares that the live
+            # link does not report a VFO change made on the radio.
+            "frontPanelVfoChangeUnreported",
+            "receiveOnly",
         ),
     },
     "/api/v1/managed-transmit": {

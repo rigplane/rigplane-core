@@ -636,8 +636,13 @@ function deriveModeFilter(
   state: ServerState | null, caps: Capabilities | null, activeId: ReceiverId | null,
 ): ModeFilterViewModel | undefined {
   if (!caps) return undefined;
-  const modeChoices = caps.modes ?? [];
-  const filterChoices = caps.filters ?? [];
+  // MOR-7061: a receive-only profile refuses every write -- no mode or
+  // filter is offered, so the choice groups hide with their buttons
+  // (structural false bears no reading), while the width facts below
+  // keep their observed values for the readings and the panorama.
+  const receiveOnly = caps.receiveOnly === true;
+  const modeChoices = receiveOnly ? [] : (caps.modes ?? []);
+  const filterChoices = receiveOnly ? [] : (caps.filters ?? []);
   const hasFilterSelect = filterChoices.length > 0;
   // MOR-5172: read-side width facts follow the loader-derived readback tag
   // (a width READING can arrive), not the write-side `filter_width`.
@@ -666,7 +671,7 @@ function deriveModeFilter(
     && (!hasCap(caps, 'data_mode') || (isDataModeValue(dataValue) && strictFieldAvailable(state, activeBase + '.dataMode')));
   const activeNarrow = activeId !== null && isFieldFreshlyObserved(state, `${activeBase}.narrow`)
     ? (activeRx?.narrow ?? null) : null;
-  const activeFilterConfiguration = configObserved
+  const activeFilterConfiguration = !receiveOnly && configObserved
     ? copyFilterConfiguration(resolveFilterModeConfig(caps, activeRx?.mode ?? undefined, activeRx?.dataMode ?? undefined, activeNarrow), filterChoices) : null;
   const widthMin = filterConfig?.minHz ?? filterConfig?.table?.[0] ?? caps.filterWidthMin;
   const widthMax = filterConfig?.maxHz
@@ -676,9 +681,9 @@ function deriveModeFilter(
     activeFilterConfiguration,
     // MOR-2513: a null (unobserved) mode maps onto the absent value, so
     // the reading is `unknown` — never a fabricated mode.
-    currentMode: txAuxField(hasModes, modeObserved, rx?.mode ?? undefined, fieldMessage(state, `${base}mode`)),
+    currentMode: txAuxField(receiveOnly ? false : hasModes, modeObserved, rx?.mode ?? undefined, fieldMessage(state, `${base}mode`)),
     modeChoices,
-    currentFilter: txAuxField(hasFilterSelect, filterObserved, numOrUndef(rx?.filter ?? undefined), fieldMessage(state, `${base}filter`)),
+    currentFilter: txAuxField(receiveOnly ? false : hasFilterSelect, filterObserved, numOrUndef(rx?.filter ?? undefined), fieldMessage(state, `${base}filter`)),
     filterChoices,
     filterWidth: txAuxField(hasWidth, widthObserved, numOrUndef(rx?.filterWidth ?? undefined), fieldMessage(state, `${base}filterWidth`)),
     // MOR-3677: the composed display verdict for the ACTIVE receiver —
@@ -1343,9 +1348,14 @@ function deriveRadioWideIndicators(
   const hasVfoPair = caps.vfoScheme !== 'single';
   const equalizeStructural = hasVfoPair && hasCap(caps, 'vfo_equalize');
   const swapStructural = hasVfoPair && hasCap(caps, 'vfo_swap');
+  // MOR-7061: Core refuses the receiver select on a receive-only radio, so
+  // the MAIN/SUB buttons draw disabled like an unselectable receiver — the
+  // same treatment as dual watch beside them. Structural stays true, so the
+  // buttons stay drawn and the lit active-receiver mark (a reading) stays.
+  const receiveOnly = caps.receiveOnly === true;
   const actions: DualActionBlockViewModel = {
-    main: availability(dualReceiver, mainOperational),
-    sub: availability(dualReceiver, subOperational),
+    main: availability(dualReceiver, !receiveOnly && mainOperational),
+    sub: availability(dualReceiver, !receiveOnly && subOperational),
     equalize: availability(equalizeStructural, state !== null),
     swap: availability(swapStructural, state !== null),
   };
@@ -1493,7 +1503,11 @@ function deriveBand(
   const freqRanges = caps.freqRanges ?? [];
   if (freqRanges.length === 0) return undefined;
 
-  const bandChoices: BandChoice[] = flattenBands(freqRanges)
+  // MOR-7061: a receive-only profile refuses every write -- no band is
+  // offered, while the readings keep the declared plan as evidence and
+  // the tuning envelope goes quiet (the entry gates on its bounds).
+  const receiveOnly = caps.receiveOnly === true;
+  const declaredChoices: BandChoice[] = flattenBands(freqRanges)
     // A band whose boundaries or default frequency are not finite numbers is
     // OMITTED rather than emitted with a fabricated value: there is no
     // frequency to tune to and therefore no permit to state. Omission is the
@@ -1519,8 +1533,9 @@ function deriveBand(
   // sits on VHF while MAIN is on HF carries two different honest readings.
   // One derivation function for both receivers; `currentBand` below is the
   // active receiver's entry of this map, never a second computation.
+  const bandChoices = receiveOnly ? [] : declaredChoices;
   const receiverBand = (key: 'main' | 'sub'): BandField<string> =>
-    bandReadingAt(state, freqRanges, bandChoices.length > 0, `${key}.`, state?.[key]);
+    bandReadingAt(state, freqRanges, declaredChoices.length > 0, `${key}.`, state?.[key]);
   const receiverBands = { main: receiverBand('main'), sub: receiverBand('sub') };
   const currentBand = onSub ? receiverBands.sub : receiverBands.main;
   // MOR-1356: which receiver the raw `state.active` names is an ORDINARY fact
@@ -1557,14 +1572,14 @@ function deriveBand(
     receiverBands,
     bandChoices,
     currentBandTx,
-    tuneMinHz: starts.length > 0 ? Math.min(...starts) : null,
-    tuneMaxHz: ends.length > 0 ? Math.max(...ends) : null,
+    tuneMinHz: receiveOnly ? null : (starts.length > 0 ? Math.min(...starts) : null),
+    tuneMaxHz: receiveOnly ? null : (ends.length > 0 ? Math.max(...ends) : null),
     // MOR-6382: the SAME ranges as a union — the entry validates a typed
     // frequency against these pairs, so a value in a gap between ranges is
     // rejected up front instead of silently refused at dispatch. Profiles
     // overlap ranges (a band inside general coverage); the entry names each
     // pair to the user, so overlapping and touching pairs are one.
-    tuneRanges: mergeTuneRanges(freqRanges),
+    tuneRanges: receiveOnly ? [] : mergeTuneRanges(freqRanges),
   };
 }
 
@@ -1719,7 +1734,14 @@ function deriveAntenna(state: ServerState | null, caps: Capabilities | null): An
  * like `deriveMeters` — evidence is per-field "was this ever reported",
  * not a capability check; see `ScanViewModel`'s doc comment.
  */
-function deriveScan(state: ServerState | null): ScanViewModel | undefined {
+function deriveScan(state: ServerState | null, caps: Capabilities | null): ScanViewModel | undefined {
+  // MOR-7061: on a receive-only radio nothing in the scan panel can ever be
+  // used — START cannot start (no `scan` tag, so the command-layer gate
+  // holds every scan intent), STOP cannot fire (scanning is never observed)
+  // and TYPE/SPAN/RESUME are already hidden for lack of the tag — so the
+  // group is absent and the panel is not drawn. No reading is lost: the
+  // backend never observes a scan leaf on such a profile.
+  if (caps?.receiveOnly === true) return undefined;
   const raw = [state?.scanning, state?.scanType, state?.scanResumeMode];
   if (!raw.some((v) => v !== undefined)) return undefined;
   const resumeRaw = numOrUndef(state?.scanResumeMode);
@@ -1870,12 +1892,32 @@ function deriveScopeControls(
 ): ScopeControlsViewModel | undefined {
   if (!hasCap(caps, 'scope')) return undefined;
   const hasReceiverSelect = hasCap(caps, 'dual_rx');
+  // MOR-7061: every scope-control leaf dispatches a radio intent — the
+  // SPAN steppers only move the follow subscription, which writes nothing
+  // on this profile, but the brief hides them anyway (no button-free span
+  // display exists). On a receive-only radio no leaf is offered, so the
+  // row and the radio-held More section draw nothing. The observed value
+  // stays a known reading: the scope stream mode and the native width are
+  // read off these facts (scope-adapter clones this group), so the panorama
+  // keeps working exactly as before. The browser-side row tail, screen
+  // groups and local waterfall offset live outside these leaves and stay.
+  const receiveOnly = caps?.receiveOnly === true;
   const sc = state?.scopeControls;
   function field<T>(leaf: keyof NonNullable<ServerState['scopeControls']>, value: T | undefined, structural = true) {
     const path = `scopeControls.${leaf}`;
     const availability = getFieldAvailability(state, path);
-    return txAuxField(structural && availability !== 'undeclared', availability === 'available',
-      value, fieldMessage(state, path));
+    if (!receiveOnly) {
+      return txAuxField(structural && availability !== 'undeclared', availability === 'available',
+        value, fieldMessage(state, path));
+    }
+    // Not offered — but an observed value stays a known reading, so the
+    // scope stream mode and the native width (read off these facts) keep
+    // working exactly as before; only the control is gone.
+    const observed = availability === 'available' && value !== undefined;
+    return {
+      reading: observed ? { status: 'known' as const, value } : { status: 'unknown' as const },
+      availability: { structural: false, operational: false },
+    };
   }
 
   return {
@@ -2289,11 +2331,16 @@ function deriveRadioViewModel(
   const modInputSource = projectModInputSource(state);
   const facts = deriveTxCapabilities(caps, { txTarget: observedTarget, modInputSource });
   const target = facts.txTarget;
+  const split = boolFact(state, 'split', state?.split);
   const txTarget = target.status === 'known'
     ? {
       status: 'known' as const, receiver: target.receiver, frequencyHz: target.frequencyHz,
-      slot: (target.slot === null
-        ? { kind: 'unslotted' } : { kind: 'slotted', id: target.slot }) as Slot,
+      slot: (target.slot !== null ? { kind: 'slotted', id: target.slot }
+        : caps.vfoScheme !== 'ab' || caps.vfoReadback !== 'selected_unselected'
+          ? { kind: 'unslotted' }
+          : split.status === 'known'
+            ? { kind: 'relative', role: split.value ? 'unselected' : 'selected' }
+            : { kind: 'unknown' }) as Slot,
     }
     : { status: 'unknown' as const, reason: target.reason };
   const txPermit = facts.frequencyPermit;
@@ -2413,7 +2460,6 @@ function deriveRadioViewModel(
     });
   });
 
-  const split = boolFact(state, 'split', state?.split);
   const dualWatch = boolFact(state, 'dualWatch', state?.dualWatch);
   // Structural = the model has it. Operational = usable right now: the
   // hardware scope needs an observed scope-control block, the audio FFT needs
@@ -2465,6 +2511,16 @@ function deriveRadioViewModel(
       disabledReasons.push({ field: `receiver.${receiverId}`, code: 'capability-unavailable' });
     }
   }
+  // MOR-7061: on a receive-only radio Core refuses the receiver select, so
+  // both receivers read as unselectable — the same reason the page already
+  // uses for a receiver that cannot be selected. `receiverSelectDisabled`
+  // (VfoSurface) then holds the tile select buttons and identity selectors
+  // inert; the active-receiver reading and its lit mark are untouched.
+  if (caps?.receiveOnly === true) {
+    for (const receiverId of topology.structuralReceivers) {
+      disabledReasons.push({ field: `receiver.${receiverId}`, code: 'capability-unavailable' });
+    }
+  }
 
   // Conditional spread, not a plain `txAux: deriveTxAux(...)` property: an
   // object literal assigning a key to `undefined` still shows up in
@@ -2485,7 +2541,7 @@ function deriveRadioViewModel(
   const repeater = deriveRepeater(state, caps);
   const ritXit = deriveRitXit(state, caps);
   const antenna = deriveAntenna(state, caps);
-  const scan = deriveScan(state);
+  const scan = deriveScan(state, caps);
   const cwKeyer = deriveCwKeyer(state, caps);
   const scopeControls = deriveScopeControls(state, caps);
   const scopeDisplay = deriveScopeDisplay(caps, scopeDisplaySnapshot);

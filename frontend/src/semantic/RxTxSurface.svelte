@@ -46,12 +46,14 @@
     tx: TxAuthoritySnapshot;
     standard?: boolean;
     momentary?: boolean;
+    /** The radio's `tx` capability; `null` while it is not known yet. */
+    hasTx?: boolean | null;
     onPttDown?: () => void;
     onPttUp?: (options?: { automatic?: boolean }) => void;
     onRequestKey: () => void;
     onRequestUnkey: () => void;
   }
-  let { view, tx, standard = false, momentary = false, onPttDown = () => {}, onPttUp = () => {}, onRequestKey, onRequestUnkey }: Props = $props();
+  let { view, tx, standard = false, momentary = false, hasTx = null, onPttDown = () => {}, onPttUp = () => {}, onRequestKey, onRequestUnkey }: Props = $props();
 
   const blockedId = nextSurfaceId();
   let rf = $derived(rfState(tx));
@@ -122,6 +124,9 @@
   const unkeyButton = unkeyPress.attach;
   onDestroy(() => { alive = false; pttHold.destroy(); unkeyPress.destroy(); });
   let pressed = $derived(tx.phase !== 'idle' && tx.phase !== 'failed');
+  /** MOR-7061: no key button for a radio known to have no `tx`. A hold that
+      is still down keeps its button until it ends. */
+  let showKey = $derived(hasTx !== false || held);
   let showTxState = $derived(
     tx.phase !== 'idle' || rf === 'transmitting' || rf === 'uncertain' || tx.fault !== null || tx.notice != null,
   );
@@ -210,6 +215,7 @@
          the shared `control-button.css` vocabulary, applied to this existing
          button; they add no gate and change no handler. `data-active` restates
          `pressed`, the same value `aria-pressed` already carries. -->
+    {#if showKey}
     {#if momentary}
     {@const holdLabel = t('core.rxTx.holdToTalk')}
     <!-- The momentary hold button is marked unconditionally. The separate
@@ -233,6 +239,7 @@
       onclick={onRequestKey}
       aria-label="Key transmitter"
     >{standard ? 'PTT' : 'Key transmitter'}</button>
+    {/if}
     {/if}
     <!-- Unkey is never gated (NEVER_GUARDED.unkey): no capability attribute,
          no `disabled`, no conditional rendering, no guard in the handler. -->

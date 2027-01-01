@@ -404,12 +404,19 @@
     runtime.caps?.vfoScheme === 'main_sub' || runtime.caps?.vfoScheme === 'single',
   );
   let frequencyEntrySupported = $derived(
-    directFrequencyEntrySupported || receiverFrequencyEntrySupported,
+    // MOR-7061: a receive-only radio is tuned at the radio, so the readout opens no entry.
+    runtime.caps?.receiveOnly !== true
+      && (directFrequencyEntrySupported || receiverFrequencyEntrySupported),
+  );
+  // MOR-7061: without a tune handler every frequency readout is a reading — no digit
+  // select, arrow or wheel step that Core would refuse.
+  let tuneFromReadout = $derived(
+    runtime.caps?.receiveOnly === true ? undefined : tuneFrequency,
   );
 
   type FrequencyEntryCapture = Readonly<{
     target: VfoSelection;
-    expectedActiveSlot?: 'A' | 'B';
+    expectedActiveSlot?: 'A' | 'B' | 'selected';
     providerGeneration: number;
     sessionEpoch: number;
     topologyId: string;
@@ -426,12 +433,14 @@
       && caps?.providerGeneration === capture.providerGeneration
       && model?.topologyId === capture.topologyId
       && model.vfos.some((candidate) => candidate.receiver === capture.target.receiver
-        && candidate.slot.kind === capture.target.slot.kind
-        && (candidate.slot.kind !== 'slotted' || (capture.target.slot.kind === 'slotted'
-          && candidate.slot.id === capture.target.slot.id)));
+        && slotIdentity(candidate.slot) === slotIdentity(capture.target.slot));
     if (!baseMatches || caps == null || state == null) return false;
     if (capture.target.slot.kind === 'unslotted') {
       return caps.vfoScheme === 'main_sub' || caps.vfoScheme === 'single';
+    }
+    if (capture.target.slot.kind === 'relative') {
+      return directFrequencyEntrySupported && caps.vfoReadback === 'selected_unselected'
+        && capture.target.receiver === 'MAIN';
     }
     if (capture.target.slot.kind !== 'slotted' || capture.target.receiver !== 'MAIN') return false;
     const activeSlot = state.main?.activeSlot;
@@ -452,12 +461,14 @@
       || stateGeneration !== caps.providerGeneration
       || model === null) return;
     const candidateExists = model.vfos.some((candidate) => candidate.receiver === target.receiver
-      && candidate.slot.kind === target.slot.kind
-      && (candidate.slot.kind !== 'slotted' || (target.slot.kind === 'slotted'
-        && candidate.slot.id === target.slot.id)));
+      && slotIdentity(candidate.slot) === slotIdentity(target.slot));
     if (!candidateExists) return;
-    let expectedActiveSlot: 'A' | 'B' | undefined;
-    if (target.slot.kind === 'slotted') {
+    let expectedActiveSlot: FrequencyEntryCapture['expectedActiveSlot'];
+    if (target.slot.kind === 'relative') {
+      if (target.receiver !== 'MAIN' || !directFrequencyEntrySupported
+        || caps.vfoReadback !== 'selected_unselected') return;
+      expectedActiveSlot = 'selected';
+    } else if (target.slot.kind === 'slotted') {
       if (target.receiver !== 'MAIN' || !directFrequencyEntrySupported) return;
       const activeSlot = state.main?.activeSlot;
       const slotStatus = getFieldStatus(state, 'main.activeSlot');
@@ -488,7 +499,11 @@
     }
     const command = frequencyEntryCommand;
     if (command?.status === 'pending') return 'Sending frequency…';
-    if (command?.status === 'acknowledged') return 'Waiting for the selected VFO readback…';
+    if (command?.status === 'acknowledged') {
+      const slot = frequencyEntryCapture?.target.slot;
+      return slot?.kind === 'relative' && slot.role === 'unselected'
+        ? 'Waiting for the unselected VFO readback…' : 'Waiting for the selected VFO readback…';
+    }
     if (command?.status === 'confirmed') return 'Frequency confirmed.';
     if (command?.status === 'failed' || command?.status === 'timed-out'
       || command?.status === 'cancelled') return command.error ?? 'Frequency change was not confirmed.';
@@ -1006,6 +1021,11 @@
       throw error;
     }
   };
+
+  // MOR-7061: the window can be open while the tab moves to a receive-only radio.
+  $effect(() => {
+    if (runtime.caps?.receiveOnly === true) closeMemoryWindow();
+  });
 
   const stopWatchingTx = tx.subscribe((next) => {
     txState = next;
@@ -1625,19 +1645,9 @@
     }
     const active = canonicalView?.vfos.filter(vfo => vfo.isActive) ?? [];
     const vfo = active.length === 1 ? active[0] : null;
-    // A 'relative' SELECTED slot maps to 'single' only when the slot concept
-    // genuinely does not apply (MOR-4562 — vfoReadback 'none', e.g. the
-    // G7250, or a legacy payload with no absolute slot evidence): the
-    // receiver-level selected-VFO leaves are the only identity the radio can
-    // ever report, the same rule `inspect` re-derives from the same
-    // (state, caps) via `relativeVfoIdentityUnknown`. With
-    // 'selected_unselected' readback the same view-model shape is a
-    // TRANSIENT unknown — `activeSlot` is merely unobserved on a radio that
-    // does report it — so the selection stays null: an unknown relative
-    // slot is never projected as a known one, never an invented slot letter.
-    const relativeSelectedIsSlotless = runtime.caps?.vfoReadback !== 'selected_unselected';
+    // The selected relative VFO uses the receiver-level passband readings.
     const selection = vfo && (vfo.slot.kind === 'slotted' || vfo.slot.kind === 'unslotted'
-        || (vfo.slot.kind === 'relative' && vfo.slot.role === 'selected' && relativeSelectedIsSlotless))
+        || (vfo.slot.kind === 'relative' && vfo.slot.role === 'selected'))
       ? { receiver: vfo.receiver, slot: vfo.slot.kind === 'slotted' ? vfo.slot.id : 'single' as const } : null;
     const stream = scopeStream;
     const authority = scopeAuthority;
@@ -2072,9 +2082,10 @@
     const capture = frequencyEntryCapture;
     if (capture !== null) {
       if (!frequencyAuthorityMatches(capture)) return;
-      if (capture.target.slot.kind === 'slotted' && capture.expectedActiveSlot !== undefined) {
+      const slot = capture.target.slot;
+      if ((slot.kind === 'slotted' || slot.kind === 'relative') && capture.expectedActiveSlot !== undefined) {
         const lifecycle = vfo.onDirectFrequencyChange({
-          frequencyHz, receiver: capture.target.receiver, slot: capture.target.slot.id,
+          frequencyHz, receiver: capture.target.receiver, slot: slot.kind === 'relative' ? slot.role : slot.id,
           expectedActiveSlot: capture.expectedActiveSlot,
           providerGeneration: capture.providerGeneration, sessionEpoch: capture.sessionEpoch,
         });
@@ -2265,7 +2276,7 @@
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
       handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
     {pendingFrequencyHz}
-    onTuneFrequency={tuneFrequency}
+    onTuneFrequency={tuneFromReadout}
     vfoOperations={receiverVfoOperations}
     frequencyRenderer={externalPresentation?.record.appearances.frequency}
     signalRenderer={externalPresentation?.record.appearances.meter.signal}
@@ -2328,7 +2339,9 @@
     open={frequencyEntryCapture !== null}
     targetLabel={frequencyEntryCapture
       ? `${frequencyEntryCapture.target.receiver}${frequencyEntryCapture.target.slot.kind === 'slotted'
-        ? ` VFO ${frequencyEntryCapture.target.slot.id}` : ''}` : ''}
+        ? ` VFO ${frequencyEntryCapture.target.slot.id}`
+        : frequencyEntryCapture.target.slot.kind === 'relative'
+          ? ` ${frequencyEntryCapture.target.slot.role} VFO` : ''}` : ''}
     returnFocus={frequencyEntryCapture?.trigger}
     status={frequencyEntryStatus}
     onclose={() => {
@@ -2441,12 +2454,13 @@
               showRadioWideFacts={false}
               {groupLabel}
               onSelectVfo={selectVfo}
-              onTuneFrequency={tuneFrequency}
+              onTuneFrequency={tuneFromReadout}
               onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
               disabled={!operational}
               indicatorReceiver={receiverId}
               suppressIdentitySelectors={stripBy === 'slot'}
               abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
+              frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
               {receiverInstruments}
               continuitySession={meterContinuitySession}
               {pendingFrequencyHz}
@@ -2500,7 +2514,8 @@
         {operationControls}
         onSelectVfo={selectVfo}
         abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
-        onTuneFrequency={tuneFrequency}
+        frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
+        onTuneFrequency={tuneFromReadout}
         onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
         {hasDualReceiver}
         {receiverInstruments}
@@ -2535,7 +2550,7 @@
   -->
   {#snippet rxTxSurface(standard = false)}
     {#if view}
-      <RxTxSurface {view} tx={txState} {standard}
+      <RxTxSurface {view} tx={txState} {standard} hasTx={runtime.caps?.tx ?? null}
         momentary={runtime.pttStyle === 'momentary'} onPttDown={tx.pttOn} onPttUp={tx.pttOff}
         onRequestKey={requestKey} onRequestUnkey={requestUnkey} />
     {/if}
@@ -3062,6 +3077,7 @@
         moreScreen={screenGroup}
         {rowTail}
         {moreAsSheet}
+        receiveOnly={runtime.caps?.receiveOnly === true}
         onToggleChange={(field, next) => SCOPE_TOGGLE_INTENT[field](next)}
         onChoiceChange={(field, value) => SCOPE_CHOICE_INTENT[field](value)}
         spanHz={runtime.scope?.spanControl?.spanHz ?? null}
@@ -3227,7 +3243,10 @@
     {@render zoned('cwKeyer', view?.cwKeyer !== undefined, body, allowBare, chrome)}
   {/snippet}
   {#snippet hostedMemory(allowBare = allowBareSurfaces, chrome?: PanelChrome)}
-    {@render zoned('memory', true, memorySurface, allowBare, chrome)}
+    <!-- MOR-7061: a stored channel exists to be tuned to, which a
+         receive-only radio refuses — the surface stays unmounted, so no
+         declared zone keeps an empty memory frame. -->
+    {@render zoned('memory', runtime.caps?.receiveOnly !== true, memorySurface, allowBare, chrome)}
   {/snippet}
   {#snippet hostedRepeater(allowBare = allowBareSurfaces, chrome?: PanelChrome)}
     {@render zoned('repeater', repeaterReceiver(view) !== null, repeaterSurface, allowBare, chrome)}

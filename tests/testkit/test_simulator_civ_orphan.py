@@ -105,6 +105,11 @@ async def _die_with_gap(
     Returns after the gap-opening round, proving the gap predates death.
     """
     client = await _make_client()
+    # CI-V traffic renews no hold, so the test's short hold can run out on a
+    # loaded host while the client is still talking; the orphan then keeps an
+    # earlier frontier. Hold long until the client dies, then count from there.
+    hold_s = sim.keepalive_hold_s
+    sim.keepalive_hold_s = 30.0
     try:
         await _login_and_claim(client, sim)
         await _open_stream(client, sim, open_seq)
@@ -120,6 +125,8 @@ async def _die_with_gap(
         assert sim.civ_gap_open is True
     finally:
         client.close()  # unclean death: no token-remove, no close, no ping
+        sim.keepalive_hold_s = hold_s
+        sim._arm_keepalive()
 
 
 async def _wait_hold_released(sim: MockIcomRadio, budget_s: float = 5.0) -> None:

@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
+from .controller_authority import received_in_doubt
 from .managed_tx_fence import TxAbortFence
 
-__all__ = ["LocalTxWorkRunner", "received_work_is_current"]
+__all__ = [
+    "LocalTxWorkRunner",
+    "ReceivedWork",
+    "received_work_is_current",
+    "running_received_work",
+]
 
 
 _T = TypeVar("_T")
@@ -22,6 +29,31 @@ LocalTxWork = Callable[[CurrencyCheck], Awaitable[_T]]
 received_work_is_current: ContextVar[CurrencyCheck | None] = ContextVar(
     "received_work_is_current", default=None
 )
+
+
+class ReceivedWork(NamedTuple):
+    """What is judged when a request arrives, not when it runs."""
+
+    #: For CW text and a tune: whether no forced release came since.
+    is_current: CurrencyCheck | None
+    #: Whether the link of the controller session that sent it was in doubt.
+    in_doubt: bool
+
+
+@contextmanager
+def running_received_work(received: ReceivedWork) -> Iterator[None]:
+    """Run with what was judged on arrival.
+
+    Tasks started inside copy it: one that outlives the request must start
+    under ``ReceivedWork(None, False)``.
+    """
+    is_current = received_work_is_current.set(received.is_current)
+    in_doubt = received_in_doubt.set(received.in_doubt)
+    try:
+        yield
+    finally:
+        received_in_doubt.reset(in_doubt)
+        received_work_is_current.reset(is_current)
 
 
 async def _drain(task: asyncio.Task[object]) -> None:

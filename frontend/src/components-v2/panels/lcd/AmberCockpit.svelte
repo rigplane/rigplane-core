@@ -629,7 +629,12 @@
          sparklines). Each row is ~18px tall; the combined aux block
          stays inside `auto` track without encroaching on scope. -->
     <div class="lcd-aux-row" style:grid-area="aux">
+      <!-- MOR-7061: a recall tunes and sets the mode, which Core refuses
+           on a receive-only radio — the strip is not drawn. Telemetry
+           below is passive and stays. -->
+      {#if caps?.receiveOnly !== true}
       <AmberMemoryStrip onQsy={handleQsyRecall} />
+      {/if}
       <AmberTelemetryStrip />
     </div>
 

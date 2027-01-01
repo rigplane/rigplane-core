@@ -48,7 +48,7 @@ from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport import Connection
-from rigplane.web.web_routing import _handle_route_radio_post
+from rigplane.web.web_routing import dispatch_http_with_controller_gate
 from rigplane.ws import WS_OP_TEXT
 from test_managed_tx_authority import FakeConfigStore
 from test_managed_tx_http_route import _reader, _Writer
@@ -212,6 +212,8 @@ async def test_sibling_cat_release_revokes_a_key_waiting_in_the_queue(
     assert _ON not in desk.operations()
     assert desk.holder() is None
     assert keyer.ws.sent == ["RPRT -9\n"]
+    # MOR-6926: nothing was on the air, so the sibling's success is true.
+    assert sibling.ws.sent == ["RPRT 0\n", "RPRT 0\n"]  # the tuner, the off
 
 
 async def test_cat_release_revokes_a_received_web_press(desk: SimpleNamespace) -> None:
@@ -318,12 +320,16 @@ async def test_forced_release_revokes_transmit_work_received_over_http(
         _managed_tx_authority=lambda: desk.authority,
         _handle_http_commands=run,
         _handle_radio_control=run,
+        _controller=None,
     )
-    server.received_http_work = partial(
-        WebServer.received_http_work, cast(WebServer, server)
+    server.note_received_work = partial(
+        WebServer.note_received_work, cast(WebServer, server)
     )
-    await _handle_route_radio_post(
-        cast(WebServer, server), cast(Any, None), "POST", path, None, None, None
+    await dispatch_http_with_controller_gate(
+        cast(WebServer, server),
+        cast(Any, SimpleNamespace(get_extra_info=lambda _: None)),
+        "POST",
+        path,
     )
     (is_current,) = received
     assert is_current()
@@ -413,6 +419,8 @@ async def test_sibling_cat_release_with_a_key_pending_keeps_the_web_transmission
         free.set()
     await desk.clock.elapse(0)
     assert keyer.ws.sent == ["RPRT -9\n"]
+    # MOR-6926: the tuner, the cancelled key, the ended transmission.
+    assert sibling.ws.sent == ["RPRT 0\n"] * 3
     assert desk.operations() == [_ON, _OFF]
 
 
@@ -489,6 +497,8 @@ async def test_sibling_cat_release_ends_an_admitted_key_only_until_it_is_sent(
     await desk.clock.elapse(0)
     assert desk.holder() == (_OWNER if sent else None)
     assert wire.written == ([_ON] if sent else [_OFF])
+    # MOR-6926: success is answered only where the off ended something.
+    assert sibling.ws.sent == ["RPRT -9\n" if sent else "RPRT 0\n"]
     if sent:
         assert keyer.ws.sent == ["RPRT 0\n"]
         await (await desk.authority.submit_force_off()).wait_settlement()
@@ -612,6 +622,8 @@ async def test_release_leaves_another_owners_press_and_hold(
     await stranger.send("T 0")
     assert desk.holder() == _OWNER
     assert desk.operations() == [_ON]
+    # MOR-6926: only the off under the running transmission is refused.
+    assert stranger.ws.sent == ["RPRT 0\n", "RPRT -9\n"]
 
 
 async def test_a_press_received_after_the_release_keys(desk: SimpleNamespace) -> None:

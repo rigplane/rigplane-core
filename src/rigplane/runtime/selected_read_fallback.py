@@ -115,8 +115,6 @@ class SelectedReadFallback:
         #: Selected-VFO commands (25, 26) the radio answered with selector 00
         #: in this generation: their paths never fall back again.
         self._selected_answered: set[int] = set()
-        #: Direct reads of a selected-VFO command that went unanswered.
-        self._direct_timeouts: dict[int, int] = {}
 
     def reset(self) -> None:
         """A new CI-V generation: forget every attempt and label."""
@@ -125,7 +123,6 @@ class SelectedReadFallback:
         self._used.clear()
         self._answered_by.clear()
         self._selected_answered.clear()
-        self._direct_timeouts.clear()
 
     # -- profile data ---------------------------------------------------------
 
@@ -143,32 +140,6 @@ class SelectedReadFallback:
             if acquisition_query_from_wire_tuple(cmd_map.get(selected)) == primary:
                 return acquisition_query_from_wire_tuple(cmd_map.get(plain))
         return None
-
-    # -- direct reads (``get_freq(0)`` / ``get_mode_info(0)``) -----------------
-
-    def plain_read_may_stand_in(self, primary: AcquisitionQuery | None) -> bool:
-        """Whether a direct read of *primary* may be read plain on this firmware.
-
-        True only when the profile declares the plain read and the
-        selected-VFO read has never been answered in this CI-V generation.
-        Whether MAIN is selected is the caller's to ask. The poll's record (``_attempts``) is not involved.
-        """
-
-        return (
-            primary is not None
-            and self.fallback_for(primary) is not None
-            and primary.command not in self._selected_answered
-        )
-
-    def note_direct_timeouts(self, primary: AcquisitionQuery, count: int) -> None:
-        """*count* direct reads of *primary* went unanswered so far."""
-
-        self._direct_timeouts[primary.command] = count
-
-    def direct_timeouts(self, primary: AcquisitionQuery) -> int:
-        """How many direct reads of *primary* went unanswered so far."""
-
-        return self._direct_timeouts.get(primary.command, 0)
 
     def firmware_note(self, primary: AcquisitionQuery | None) -> str:
         """The profile's firmware hint when *primary* is a declared fallback read."""

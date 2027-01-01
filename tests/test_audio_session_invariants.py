@@ -6,8 +6,8 @@ diffing against OBSERVED transport leg liveness. These invariants pin the
 contract the scattered arming sites used to violate:
 
 - **I1** — a held ``TxLease`` IS TX demand: from every reachable state, a
-  ``lease.push`` on a full-duplex transport converges (arms TX) and never
-  raises ``AudioNotStartedError``.
+  ``lease.push`` converges (arms TX) and never raises
+  ``AudioNotStartedError``, on LAN and on a shared USB device alike.
 - **I2** — every transition converges: after any single public input the
   session state equals ``_desired()`` (modulo transient RECOVERING) AND the
   observed transport legs match it.
@@ -107,9 +107,12 @@ async def _apply_op(
 
 
 @pytest.mark.parametrize("prefix", _DEMAND_PREFIXES)
-async def test_i2_every_demand_transition_converges(prefix: tuple[str, ...]) -> None:
-    """I2: after every demand op the session converges to _desired() (LAN)."""
-    radio = LanLikeRadio()
+@pytest.mark.parametrize("radio_type", [LanLikeRadio, ExclusiveUsbRadio])
+async def test_i2_every_demand_transition_converges(
+    radio_type: type[LanLikeRadio] | type[ExclusiveUsbRadio], prefix: tuple[str, ...]
+) -> None:
+    """I2: after every demand op the session converges to _desired()."""
+    radio = radio_type()
     session = AudioSession(radio)
     subs: list[RxSubscription] = []
     leases: list[TxLease] = []
@@ -135,13 +138,16 @@ async def test_i2_every_demand_transition_converges(prefix: tuple[str, ...]) -> 
         ("acq_tx", "sub_rx", "rel_rx"),  # mode-change shape -> TX_ONLY
     ],
 )
-async def test_i1_held_lease_push_never_rejects(prefix: tuple[str, ...]) -> None:
-    """I1: a held TX lease always converges to a pushable TX leg (LAN).
+@pytest.mark.parametrize("radio_type", [LanLikeRadio, ExclusiveUsbRadio])
+async def test_i1_held_lease_push_never_rejects(
+    radio_type: type[LanLikeRadio] | type[ExclusiveUsbRadio], prefix: tuple[str, ...]
+) -> None:
+    """I1: a held TX lease always converges to a pushable TX leg.
 
     Whether the lease was deferred (bare ``acquire_tx``) or the TX leg is
     already live, a ``push`` converges and never raises (push-converges).
     """
-    radio = LanLikeRadio()
+    radio = radio_type()
     session = AudioSession(radio)
     subs: list[RxSubscription] = []
     leases: list[TxLease] = []

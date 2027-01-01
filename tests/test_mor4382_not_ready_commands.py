@@ -30,6 +30,7 @@ from rigplane.core.exceptions import (
     ReceiverNotSelectedError,
     TimeoutError,
 )
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import CommandLifecycleEvent
 from rigplane.radio import IcomRadio
 from rigplane.rigctld.contract import RigctldConfig
@@ -136,32 +137,14 @@ class TestSelectionRefusalSurvives:
 
     @pytest.mark.asyncio
     async def test_unselected_receiver_read_still_refused(self) -> None:
-        radio = _unit_radio("IC-9700")
-        radio._civ_runtime.start_worker()
-        try:
-            # The radio talked (the answer stamps CI-V liveness) and reports
-            # MAIN selected; the SUB read has no route on this profile and
-            # still refuses.
-            observe_selected_receiver(radio, 0)
-            with pytest.raises(ReceiverNotSelectedError):
-                await asyncio.wait_for(radio.get_freq(receiver=1), 10)
-        finally:
-            await radio._civ_runtime.stop_worker()
-            radio._connected = False
-
-    @pytest.mark.asyncio
-    async def test_main_read_while_sub_selected_uses_own_address(self) -> None:
-        # MOR-7005: MAIN has its own 26 00 read, so the selection no longer
-        # gates it -- the silent transport times the read out instead of
-        # refusing it.
         radio = _unit_radio("IC-7610")
         radio._civ_runtime.start_worker()
         try:
+            # The radio talked (the answer stamps CI-V liveness) and reports
+            # SUB selected; MAIN's mode was never observed in this window.
             observe_selected_receiver(radio, 1)
-            with pytest.raises(TimeoutError) as excinfo:
+            with pytest.raises(ReceiverNotSelectedError):
                 await asyncio.wait_for(radio.get_mode_info(receiver=0), 10)
-            assert not isinstance(excinfo.value, RadioNotReadyError)
-            assert not isinstance(excinfo.value, ReceiverNotSelectedError)
         finally:
             await radio._civ_runtime.stop_worker()
             radio._connected = False
@@ -195,37 +178,16 @@ class TestAnsweredButSelectionUnknown:
     rigctld maps to ``RPRT -9`` (the CI failure: ``int(b'RPRT -9')``)."""
 
     @pytest.mark.asyncio
-    async def test_silent_radio_is_not_ready_despite_an_older_value(self) -> None:
-        # MOR-7005: right after a reconnect the value of the connection before
-        # is still fresh, and no answer of this one.
-        radio = _unit_radio("IC-7610")
-        radio._state_cache.update_freq(14_074_000)
-        radio._state_cache.update_mode("USB", 1)
-        radio._civ_runtime.start_worker()
-        try:
-            assert radio.last_valid_frame_monotonic is None
-            with pytest.raises(RadioNotReadyError):
-                await asyncio.wait_for(radio.get_freq(), 10)
-            with pytest.raises(RadioNotReadyError):
-                await asyncio.wait_for(radio.get_mode_info(), 10)
-        finally:
-            await radio._civ_runtime.stop_worker()
-            radio._connected = False
-
-    @pytest.mark.asyncio
-    async def test_get_freq_with_unknown_selection_reads_main_directly(self) -> None:
-        # MOR-7005: MAIN has its own 25 00 read, so an unknown selection is
-        # no longer a not-ready error for it -- on the silent transport the
-        # read times out as a plain timeout instead.
+    async def test_get_freq_is_retriable_not_ready(self) -> None:
         radio = _unit_radio("IC-7610")
         radio._civ_runtime.start_worker()
         try:
             _radio_answered_without_selection(radio)
             assert radio.last_valid_frame_monotonic is not None
             assert radio._selection_known_since is None
-            with pytest.raises(TimeoutError) as excinfo:
+            with pytest.raises(TimeoutError, match=_SELECTION_PENDING_MATCH) as excinfo:
                 await asyncio.wait_for(radio.get_freq(), 10)
-            assert not isinstance(excinfo.value, RadioNotReadyError)
+            assert isinstance(excinfo.value, RadioNotReadyError)
             assert not isinstance(excinfo.value, ReceiverNotSelectedError)
         finally:
             await radio._civ_runtime.stop_worker()
@@ -525,6 +487,8 @@ class TestRigctldMirrorReadiness:
                         assert await _exchange(writer, reader, b"\\chk_vfo\n") == b"1\n"
                     command = b"f VFOB\n" if receiver == 1 else b"f\n"
                     live_freq = await radio.get_freq(receiver=receiver)
+                    receiver_name = "SUB" if receiver == 1 else "MAIN"
+                    assert radio.radio_state.receiver(receiver_name).freq == live_freq
                     assert await _exchange(writer, reader, command) == (
                         f"{live_freq}\n".encode()
                     )
@@ -536,15 +500,24 @@ class TestRigctldMirrorReadiness:
                     sim.civ_standby(True)
                     await radio.connect()
                     assert radio.connected and not radio.radio_ready
-                    mirror = (
-                        radio.radio_state.sub
-                        if receiver == 1
-                        else radio.radio_state.main
+                    mirror = radio.radio_state.receiver(receiver_name)
+                    readback = radio.profile.vfo_readback_for_transport(
+                        control_transport_of(radio)
                     )
-                    assert mirror.freq == live_freq
+                    if readback == "selected_unselected":
+                        # Neither role survives a connection generation. Also
+                        # exercise the readiness guard with a stale mirror.
+                        assert mirror.active_slot is None
+                        assert mirror.freq == mirror.unselected_vfo.freq_hz == 0
+                        assert await _exchange(writer, reader, command) == b"RPRT -5\n"
+                        mirror.freq = live_freq
+                    else:
+                        assert mirror.freq == live_freq
                     reply = await _exchange(writer, reader, command)
                     assert reply == b"RPRT -5\n", reply
                     assert await _exchange(writer, reader, b"v\n") == b"RPRT -5\n"
+                    if readback == "selected_unselected":
+                        mirror.freq = 0  # Remove the injected value before recovery.
                     sim.civ_standby(False)
                     await await_until(
                         lambda: radio.radio_ready,

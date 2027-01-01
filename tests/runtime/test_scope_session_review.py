@@ -461,9 +461,28 @@ async def test_sub_fixed_slot_capture_preserves_main_selected_edge(sdk):
             assert '"error"' not in message.data
             # A grant can precede the radio write: a session that is not ready yet
             # defers it (MOR-6789). Wait for the write and the MAIN reselect.
-            assert await await_until(
-                lambda: sim.views[1][2] == 2 and radio._scope_controls().receiver == 0
-            )
+            try:
+                assert await await_until(
+                    lambda: (
+                        sim.views[1][2] == 2 and radio._scope_controls().receiver == 0
+                    )
+                )
+            except AssertionError as exc:
+                # MOR-7105: seen once in CI with no session warning. A bare
+                # timeout does not say which gate held the write, so report
+                # the radio and session state that matters on failure.
+                session = radio.scope_session()
+                raise AssertionError(
+                    "SUB fixed write never observed within "
+                    f"{_STUCK_S}s: sim.views={sim.views} "
+                    "selected_receiver="
+                    f"{radio._scope_controls().receiver} "
+                    f"ready={session._ready} "
+                    f"tx={session.transmitting} "
+                    f"paused={session._paused} "
+                    f"desired={session._desired} "
+                    f"applied={session._applied}"
+                ) from exc
             assert radio._scope_controls().edge == sim.views[0][2] == 1
 
 

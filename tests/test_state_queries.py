@@ -35,7 +35,7 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.profiles.rig_loader import discover_rigs
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime import _state_queries as state_queries_module
-from rigplane.core.radio_transport import RadioTransport
+from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.runtime._state_queries import acquisition_profile_for_transport
 from rigplane.runtime._state_queries import availability_source_queries
 from rigplane.runtime._state_queries import build_state_queries
@@ -1635,10 +1635,11 @@ class TestFetchInitialState:
     @pytest.mark.parametrize("model", _shipped_civ_models())
     async def test_dispatches_all_queries(self, radio, model: str) -> None:
         radio._profile = resolve_radio_profile(model=model)
-        refreshed = availability_source_queries(radio._profile)
+        transport = control_transport_of(radio)
+        refreshed = availability_source_queries(radio._profile, transport=transport)
         queries = [
             query
-            for query in build_state_queries(radio._profile)
+            for query in build_state_queries(radio._profile, transport=transport)
             if query not in refreshed
         ]
         assert queries, f"{model}: initial acquisition must not be empty"

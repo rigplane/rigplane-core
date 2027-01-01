@@ -47,7 +47,6 @@ from rigplane.core.radio_protocol import (
     AudioCapable,
     DspControlCapable,
     LevelsCapable,
-    MainSelectionConfirmCapable,
     ManagedTxApi,
     Radio,
     RepeaterControlCapable,
@@ -1525,8 +1524,10 @@ async def _read_modify_verify_restore(
             evidence={
                 "original": original,
                 "reason": (
-                    "current value outside active settable domain; not mutated to "
-                    "keep the run non-destructive"
+                    "original value unknown; cannot restore after a write"
+                    if original is None
+                    else "current value outside active settable domain; not mutated "
+                    "to keep the run non-destructive"
                 ),
             },
         )
@@ -1719,23 +1720,6 @@ async def _check_freq_reverse_sync(
 # ---------------------------------------------------------------------------
 
 
-async def _confirm_main(radio: Radio, operation: str) -> None:
-    """MAIN is read by its own address where it has one, but written through
-    the selected receiver: the check must not move SUB instead."""
-    if isinstance(radio, MainSelectionConfirmCapable):
-        await radio.confirm_main_selected(operation)
-
-
-async def _set_main_freq(radio: Radio, freq_hz: int) -> None:
-    await _confirm_main(radio, "freq.write")
-    await radio.set_freq(freq_hz, 0)
-
-
-async def _set_main_mode(radio: Radio, mode: str, filter_num: int | None) -> None:
-    await _confirm_main(radio, "mode.set")
-    await radio.set_mode(mode, filter_num, 0)
-
-
 async def _check_freq_write(
     radio: Radio,
     entry: CapabilityDeclarationEntry,
@@ -1759,7 +1743,7 @@ async def _check_freq_write(
         radio,
         entry,
         read=lambda: radio.get_freq(0),
-        write=lambda value: _set_main_freq(radio, value),
+        write=lambda value: radio.set_freq(value, 0),
         make_changed=lambda f: f + 1000,
         per_check_timeout=per_check_timeout,
     )
@@ -1807,7 +1791,7 @@ async def _check_mode_set(
 
     try:
         _, w_fail = await _guard(
-            _set_main_mode(radio, changed_mode, None),
+            radio.set_mode(changed_mode, None, 0),
             entry,
             per_check_timeout=per_check_timeout,
         )
@@ -1847,7 +1831,7 @@ async def _check_mode_set(
     finally:
         try:
             _, restore_fail = await _guard(
-                _set_main_mode(radio, orig_mode, orig_filter),
+                radio.set_mode(orig_mode, orig_filter, 0),
                 entry,
                 per_check_timeout=per_check_timeout,
             )
@@ -2881,7 +2865,7 @@ _VALUE_RULE_FNS: dict[str, Callable[[Any], Any]] = {
     ),
     ValueRule.BUMP_HZ: lambda v: v + 100,
     # VFO slot select: "A" <-> "B".
-    ValueRule.VFO_AB_FLIP: lambda s: "B" if str(s).upper() == "A" else "A",
+    ValueRule.VFO_AB_FLIP: lambda slot: {"A": "B", "B": "A"}[slot],
     # CW keyer speed in WPM (real range 6-48): pick a DIFFERENT in-range value.
     ValueRule.KEY_SPEED_WPM: lambda w: 24 if int(w) != 24 else 20,
     # T11 / MOR-646 — scope controls.
@@ -2916,6 +2900,8 @@ _VALUE_RULE_FNS: dict[str, Callable[[Any], Any]] = {
 # control is outside its settable domain, the check must SKIP without writing
 # because a test value could never be restored from.
 _VALUE_RULE_RESTORABLE: dict[str, Callable[[Any], bool]] = {
+    # Relative readback gives no letter to restore after a selection.
+    ValueRule.VFO_AB_FLIP: lambda slot: slot in ("A", "B"),
     # MOR-672 — only the valid ``CT`` SQL-type codes (0=off / 1=TONE / 2=TSQL)
     # are restorable; an out-of-range read must SKIP rather than write.
     ValueRule.SQL_TYPE_CYCLE: lambda v: 0 <= int(v) <= 2,

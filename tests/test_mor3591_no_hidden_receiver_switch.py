@@ -34,20 +34,15 @@ from rigplane.core.exceptions import (
     ReceiverNotSelectedError,
     TimeoutError,
 )
-from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.types import (
     CivFrame,
-    Mode,
     RepeaterShiftDirection,
     ToneSquelchType,
     bcd_encode,
 )
 from rigplane.radio import IcomRadio
-from rigplane.runtime.callable_support import (
-    main_has_own_read,
-    unselected_selector_is_sub,
-)
+from rigplane.runtime.callable_support import unselected_selector_is_sub
 from rigplane.testing.timing import VirtualClock, await_until
 
 from test_radio import MockTransport
@@ -55,16 +50,12 @@ from rigplane_testkit.leaked_radio_guard import fake_connected
 
 _SELECT_CODES = frozenset({0xD0, 0xD1})
 _FREQ = 145_500_000
-_SUB_FREQ = 435_000_000
 _ACK = 0xFB
 
 # Reads whose reply carries a value; anything else is answered with an ACK.
-# The own-address MAIN reads answer MAIN's values whatever the selection is.
 _READ_REPLY: dict[tuple[int, ...], bytes] = {
     (0x03,): bcd_encode(_FREQ),
     (0x04,): bytes([0x01, 0x01]),
-    (0x25, 0x00): bcd_encode(_FREQ),
-    (0x26, 0x00): bytes([0x01, 0x00, 0x01]),
     # The request already carries selector 01; the reply echoes it.
     (0x25, 0x01): bcd_encode(_FREQ),
     (0x26, 0x01): bytes([0x01, 0x00, 0x01]),  # USB, DATA off, FIL1
@@ -344,11 +335,6 @@ def _expected(radio: IcomRadio, op: Op, receiver: int, selected: int | None) -> 
         return "direct"
     if receiver == 1 and profile.supports_cmd29(*op.cmd):
         return "cmd29"
-    if receiver == 0 and op.name in ("get_freq", "get_mode_info"):
-        # MOR-7005: MAIN has its own 25 00 / 26 00 read on a MAIN-readable
-        # profile, whatever the panel selection is -- even an unknown one.
-        assert main_has_own_read(profile, control_transport_of(radio))
-        return "own"
     if receiver == 0 and (profile.supports_cmd29(*op.cmd) or selected == 0):
         return "sent"
     if selected is None:
@@ -409,10 +395,6 @@ class TestNoHiddenSelectionSwitch:
         if expected == "plain":
             assert all(not _inner(f)[0] for f in wire.frames)
             assert all(_inner(f)[2][0] == op.cmd[0] for f in wire.frames)
-        elif expected == "own":
-            assert all(not _inner(f)[0] for f in wire.frames)
-            want = {"get_freq": b"\x25\x00", "get_mode_info": b"\x26\x00"}[op.name]
-            assert all(_inner(f)[2] == want for f in wire.frames)
         elif expected == "cmd29":
             assert all(_inner(f)[:2] == (True, receiver) for f in wire.frames)
         elif expected == "direct":
@@ -773,21 +755,26 @@ class TestSelectionCheckedAtWireDispatch:
         ],
         ids=["get_freq", "get_mode_info"],
     )
-    async def test_queued_sub_read_refused_when_selection_changes(
+    @pytest.mark.parametrize(
+        ("receiver", "new_selection"), [(0, 1), (1, 0)], ids=["main", "sub"]
+    )
+    async def test_queued_selected_read_refused_when_selection_changes(
         self,
         virtual_clock: VirtualClock,
         operation: Callable[[IcomRadio, int], Awaitable[Any]],
         opcode: int,
+        receiver: int,
+        new_selection: int,
     ) -> None:
         radio, transport = _commander_radio("IC-9700")
-        _observe_selection(radio, 1)  # the read is for the selected one
+        _observe_selection(radio, receiver)  # the read is for the selected one
         radio._civ_runtime.start_worker()
         try:
             read = await _queued_behind_a_selection_change(
                 radio,
                 transport,
-                lambda r: operation(r, 1),
-                new_selection=0,
+                lambda r: operation(r, receiver),
+                new_selection=new_selection,
                 clock=virtual_clock,
             )
             with pytest.raises(ReceiverNotSelectedError):
@@ -798,63 +785,6 @@ class TestSelectionCheckedAtWireDispatch:
         sent = _civ_frames(transport.sent_packets)
         assert sent == [b"\x1c\x00"]  # the plain read never reached the wire
         assert opcode not in [frame[0] for frame in sent]
-
-    @pytest.mark.asyncio
-    @pytest.mark.timeout(30)
-    @pytest.mark.parametrize(
-        ("operation", "answer", "want_wire", "want"),
-        [
-            (
-                lambda r: r.get_freq(receiver=0),
-                b"\x00" + bcd_encode(_FREQ),
-                b"\x25\x00",
-                _FREQ,
-            ),
-            (
-                lambda r: r.get_mode_info(receiver=0),
-                bytes([0x00, 0x01, 0x00, 0x01]),
-                b"\x26\x00",
-                (Mode.USB, 1),
-            ),
-        ],
-        ids=["get_freq", "get_mode_info"],
-    )
-    async def test_queued_main_read_survives_selection_change(
-        self,
-        virtual_clock: VirtualClock,
-        operation: Callable[[IcomRadio], Awaitable[Any]],
-        answer: bytes,
-        want_wire: bytes,
-        want: Any,
-    ) -> None:
-        from test_radio import _wrap_civ_in_udp
-
-        # MOR-7005: MAIN has its own 25 00 / 26 00 read, so a selection
-        # change between admission and dispatch refuses nothing: the read
-        # goes out as MAIN's own and answers with MAIN's values.
-        radio, transport = _commander_radio("IC-9700")
-        _observe_selection(radio, 0)
-        radio._civ_runtime.start_worker()
-        try:
-            read = await _queued_behind_a_selection_change(
-                radio,
-                transport,
-                operation,
-                new_selection=1,
-                clock=virtual_clock,
-            )
-            transport.queue_response(
-                _wrap_civ_in_udp(
-                    build_civ_frame(CONTROLLER_ADDR, 0xA2, want_wire[0], data=answer)
-                )
-            )
-            assert await read == want
-        finally:
-            await radio._civ_runtime.stop_worker()
-            radio._connected = False
-        sent = _civ_frames(transport.sent_packets)
-        assert sent == [b"\x1c\x00", want_wire]
-        assert b"\x07\xd2" not in sent
 
 
 class TestFailedSelectLeavesSelectionUnknown:
@@ -970,36 +900,29 @@ class TestMalformedSelectors:
 
 
 class TestMainReadsAreReceiverAware:
-    """P2: MAIN has its own 25 00 / 26 00 read; never SUB's value for MAIN."""
+    """P2: MAIN reads follow the SUB rule; never SUB's value for MAIN."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("model", ["IC-9700", "IC-7610"])
     async def test_main_read_while_sub_selected(self, model: str) -> None:
         radio, wire = _radio(model)
+        _observe_selection(radio, 0)
+        _feed(radio, 0x03, *bcd_encode(145_000_000))
+        _feed(radio, 0x04, 0x01, 0x02)  # USB FIL2
         _observe_selection(radio, 1)
-        _feed(radio, 0x03, *bcd_encode(_SUB_FREQ))
-        _feed(radio, 0x04, 0x03, 0x02)  # SUB's CW FIL2
-        assert await radio.get_freq(receiver=0) == _FREQ
+        assert await radio.get_freq(receiver=0) == 145_000_000
         mode, filt = await radio.get_mode_info(receiver=0)
-        assert (mode.name, filt) == ("USB", 1)
-        # The reads went out as MAIN's own 25 00 / 26 00, never the plain
-        # 03/04 that would answer for the selected SUB.
-        assert [_inner(f)[2] for f in wire.frames] == [b"\x25\x00", b"\x26\x00"]
-        assert wire.selection_frames() == []
+        assert (mode.name, filt) == ("USB", 2)
+        assert wire.frames == []  # the plain 03/04 would read SUB
 
     @pytest.mark.asyncio
-    async def test_main_read_with_unknown_selection_reads_main_directly(
-        self,
-    ) -> None:
+    async def test_main_read_with_unknown_selection_is_not_ready(self) -> None:
         radio, wire = _radio("IC-9700")
-        assert await radio.get_freq(receiver=0) == _FREQ
-        mode, filt = await radio.get_mode_info(receiver=0)
-        assert (mode.name, filt) == ("USB", 1)
-        # Each read asked for the selection once and went on without it:
-        # MAIN needs no selection to address.
-        assert len(wire.selection_reads) == 2
-        assert wire.selection_frames() == []
-        assert [_inner(f)[2] for f in wire.frames] == [b"\x25\x00", b"\x26\x00"]
+        with pytest.raises(RadioNotReadyError):
+            await radio.get_freq(receiver=0)
+        with pytest.raises(RadioNotReadyError):
+            await radio.get_mode_info(receiver=0)
+        assert wire.frames == []
 
 
 class TestDirectSubWriteKeepsReadback:
@@ -1132,7 +1055,7 @@ class TestSelectionEstablishedByReading:
         wire.d2_answer = 0
         assert await radio.get_freq() == _FREQ
         assert len(wire.selection_reads) == 1
-        assert [_inner(f)[2] for f in wire.frames] == [b"\x25\x00"]
+        assert [_inner(f)[2] for f in wire.frames] == [b"\x03"]
         assert radio._selected_receiver() == 0
         assert wire.selection_frames() == []
 
@@ -1143,7 +1066,7 @@ class TestSelectionEstablishedByReading:
         # fail-closed as the retriable not-ready (never a value, never a
         # selection switch, never a receiver refusal).
         with pytest.raises(RadioNotReadyError):
-            await radio.get_freq(receiver=1)
+            await radio.get_freq()
         assert len(wire.selection_reads) == 1
         assert wire.frames == []
 

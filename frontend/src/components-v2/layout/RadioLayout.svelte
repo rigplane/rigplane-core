@@ -433,8 +433,10 @@
   // The Operating group below exists while ANY of its members lacks a
   // main-screen home: the VFO row (shown only without the semantic deck) or an
   // undeclared DSP / RF front end / RIT-XIT / CW surface (AGC rides on DSP).
-  let hasSettingsRadioControls = $derived(!semanticDeck || !declared.has('dsp')
-    || !declared.has('rfFrontEnd') || !declared.has('ritXitScan') || !declared.has('cwKeyer'));
+  // MOR-7061: a receive-only radio refuses every one of them.
+  let hasSettingsRadioControls = $derived(caps?.receiveOnly !== true && (!semanticDeck
+    || !declared.has('dsp') || !declared.has('rfFrontEnd') || !declared.has('ritXitScan')
+    || !declared.has('cwKeyer')));
 
   /**
    * MOR-5791 C1 — the single guarded entry point for the desktop Settings

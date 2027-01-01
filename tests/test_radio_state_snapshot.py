@@ -40,10 +40,6 @@ class _SnapshotFakeRadio:
     def _check_connected(self) -> None:
         return None
 
-    async def confirm_main_selected(self, operation: str) -> None:
-        self.calls.append(("confirm_main_selected", (operation,)))
-        self._maybe_fail("confirm_main_selected")
-
     def _maybe_fail(self, name: str) -> None:
         if name in self.fail:
             raise TimeoutError(f"{name} failed")
@@ -244,24 +240,6 @@ async def test_restore_skips_absent_keys_and_restores_present_ones() -> None:
     assert ("set_attenuator", (True,)) in full.calls
     assert ("set_preamp", (2,)) in full.calls
     assert not full.called("_set_vfo_wire")
-
-
-async def test_restore_writes_no_frequency_or_mode_to_an_unconfirmed_receiver() -> None:
-    """Both were read from MAIN and are written to the selected receiver:
-    without the radio's word that this is MAIN they are left alone."""
-    radio = _SnapshotFakeRadio()
-    snap = await snapshot_state(radio)  # type: ignore[arg-type]
-    radio.fail.add("confirm_main_selected")
-
-    await restore_state(radio, snap)  # type: ignore[arg-type]
-
-    assert not radio.called("set_freq")
-    assert not radio.called("set_mode")
-    assert radio.called("set_split")
-    # Asked once: a late answer to a first question must not pass for a second.
-    asked = [call for call in radio.calls if call[0] == "confirm_main_selected"]
-    assert len(asked) == 1
-    assert radio.called("set_preamp")
 
 
 async def test_restore_never_changes_the_selection() -> None:

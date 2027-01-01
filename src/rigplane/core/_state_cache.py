@@ -47,9 +47,7 @@ class StateCache:
         freq: Last-known VFO-A frequency in Hz.
         freq_ts: Monotonic timestamp of the last ``freq`` update.
         mode: Last-known mode as a hamlib mode string (e.g. ``"USB"``).
-        filter_width: Last-known filter number (1–3) or, once the radio
-            reported one, IF width in Hz; ``None`` when unknown.
-        filter_num: Filter number (1–3) that came with ``mode``, or ``None``.
+        filter_width: Last-known IC-7610 filter number (1–3) or ``None``.
         mode_ts: Monotonic timestamp of the last mode update.
         vfo: Current VFO name (always ``"VFOA"`` for now).
         vfo_ts: Monotonic timestamp of the last VFO update.
@@ -122,9 +120,6 @@ class StateCache:
 
     # Dual watch (IC-7610 0x07 0xC2)
     dual_watch: bool = False
-
-    # Filter number that came with ``mode``
-    filter_num: int | None = None
 
     # ------------------------------------------------------------------
     # Freshness check
@@ -199,7 +194,6 @@ class StateCache:
         """
         self.mode = mode
         self.filter_width = filter_width
-        self.filter_num = filter_width
         self.mode_ts = time.monotonic()
 
     def invalidate_mode(self) -> None:

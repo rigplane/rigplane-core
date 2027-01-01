@@ -47,7 +47,6 @@ from ..core.state_acquisition_policy import RadioAcquisitionProfile
 from ..core.state_store import StateStore
 from ..radio_protocol import (
     CivCommandCapable,
-    MainSelectionConfirmCapable,
     StateModelCapable,
     StateModelService,
     StateStoreCapable,
@@ -85,6 +84,7 @@ from .contract import (  # noqa: TID251
     data_mode_withheld,
     is_ptt_off,
 )
+from .handler import runs_late  # noqa: TID251
 from .protocol import ArgumentCountError  # noqa: TID251
 from .routing import resolved_radio_profile  # noqa: TID251
 from .utils import get_mode_reader  # noqa: TID251
@@ -1219,10 +1219,6 @@ class RigctldServer:
             return
         try:
             mode_name, _ = await get_mode()
-            # That was MAIN's mode; DATA is read and written on the selected
-            # receiver.
-            if isinstance(self._radio, MainSelectionConfirmCapable):
-                await self._radio.confirm_main_selected("wsjtx_compat")
             data_on = await self._radio.get_data_mode()
             # A plain DATA flag does not tell us whether the rig is in DATA1,
             # DATA2, or DATA3.  When the embedded LAN bridge requests an
@@ -1512,6 +1508,20 @@ class RigctldServer:
                         self._config.command_rate_limit,
                     )
                     schedule_response(None, immediate_error=HamlibError.EIO)
+                    continue
+
+                # Only a data channel's reader has it, from a client that
+                # stamps what it sends (MOR-6982).
+                arrival = getattr(reader, "arrival", None)
+                if arrival is not None and arrival.stale and not runs_late(cmd):
+                    logger.warning(
+                        "client #%d %s refused, %s ms old: it crossed a break "
+                        "of the link",
+                        client_id,
+                        cmd.long_cmd,
+                        arrival.age_ms,
+                    )
+                    schedule_response(cmd, immediate_error=HamlibError.ERJCTED)
                     continue
 
                 if wire_protocol is None and not can_hold_for_link(cmd):

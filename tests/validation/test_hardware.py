@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from rigplane.core.exceptions import CommandRejectedError, ReceiverNotSelectedError
+from rigplane.core.exceptions import CommandRejectedError
 from rigplane.core.exceptions import TimeoutError as RigTimeoutError
 from rigplane.core.radio_protocol import Radio
 from rigplane.core.radio_state import RadioState
@@ -301,24 +301,6 @@ def _digisel_preamp_mock(*, preamp_start: int = 0, digisel_on: bool = True):
     radio.get_digisel = AsyncMock(side_effect=_get_digisel)
     radio.set_digisel = AsyncMock(side_effect=_set_digisel)
     return radio, preamp_store, digisel_store
-
-
-async def test_write_checks_leave_another_selected_receiver_alone():
-    """MAIN is read by its own address but written through the selected
-    receiver: with SUB selected the frequency and mode checks write nothing."""
-    radio = _make_mock_radio()
-    radio.confirm_main_selected = AsyncMock(
-        side_effect=ReceiverNotSelectedError("MAIN is not the selected receiver")
-    )
-    levels = await execute_hardware_checks(
-        radio, _x6200_template(), OperatorSafetyBlock(), allow_writes=True
-    )
-    checks = _flatten(levels)
-
-    assert checks["freq.write"].status is CheckStatus.FAIL
-    assert checks["mode.set"].status is CheckStatus.FAIL
-    radio.set_freq.assert_not_awaited()
-    radio.set_mode.assert_not_awaited()
 
 
 async def test_default_run_produces_artifact_with_expected_statuses(connected_radio):
