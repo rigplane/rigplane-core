@@ -6,9 +6,9 @@ import asyncio
 import contextlib
 import io
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from types import SimpleNamespace
-from typing import get_args
+from typing import Any, TypeVar, get_args
 
 import pytest
 import pytest_asyncio
@@ -75,6 +75,96 @@ async def _request_audio_retry(radio, ingress: str, *, receiver: int = 0) -> dic
     assert response["id"] == "retry-audio"
     assert response["ok"] is True
     return response["result"]
+
+
+_T = TypeVar("_T")
+
+
+def _innermost_wait(task: asyncio.Task[Any]) -> tuple[str, int, str]:
+    """Innermost Python frame of a suspended task (MOR-5586).
+
+    ``Task.get_stack`` reports only the outermost frame on this
+    interpreter, so walk the ``cr_await`` chain to the frame that is
+    really parked.
+    """
+    frame = None
+    coro: Any = task.get_coro()
+    while coro is not None and hasattr(coro, "cr_frame"):
+        current = coro.cr_frame
+        if current is None:
+            break
+        frame = current
+        nxt = getattr(coro, "cr_await", None)
+        coro = nxt if hasattr(nxt, "cr_frame") else None
+    if frame is None:
+        return ("?", 0, "?")
+    code = frame.f_code
+    return (code.co_filename, frame.f_lineno, code.co_name)
+
+
+def _loop_timers_pending(loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether ``loop`` still holds a live timer (MOR-5586)."""
+    scheduled = getattr(loop, "_scheduled", None) or []
+    return any(not handle.cancelled() for handle in scheduled)
+
+
+def _expiry(label: str, timeout: float, task: asyncio.Task[Any]) -> TimeoutError:
+    """The 2 s bound, naming where the operation kept waiting (MOR-5586)."""
+    file, line, func = _innermost_wait(task)
+    return TimeoutError(
+        f"{label} timed out after {timeout}s; "
+        f"waited at: {func} ({file.split('/')[-1]}:{line})"
+    )
+
+
+async def _await_reporting_waits(
+    label: str, coro: Coroutine[Any, Any, _T], *, timeout: float = 2.0
+) -> _T:
+    """Await ``coro``; on timeout report where it kept waiting (MOR-5586).
+
+    The ``timeout`` is VIRTUAL loop time: a
+    :class:`~rigplane.testing.timing.VirtualClock` is installed on the running
+    loop, and time moves only while the operation is parked on a timer
+    (``elapse_until`` fires timer by timer up to what is left of the 2 s). A
+    loaded host that never ticks the loop spends none of the budget. When
+    nothing is scheduled at all the operation waits for a real event (socket
+    setup): ``await_until`` then settles real callbacks without moving the
+    clock, so a host stall rides out; a run stuck on a real event fails here
+    with the same message instead of hanging to the test-level timeout. On
+    expiry the error names the innermost frame the task was parked at.
+    """
+    loop = asyncio.get_running_loop()
+    async with VirtualClock.on_running_loop() as clock:
+        task: asyncio.Task[_T] = asyncio.ensure_future(coro)
+        try:
+            start = clock()
+            while not task.done():
+                remaining = timeout - (clock() - start)
+                if remaining <= 0:
+                    raise _expiry(label, timeout, task)
+                if _loop_timers_pending(loop):
+                    try:
+                        await clock.elapse_until(
+                            task.done, limit=remaining, description=label
+                        )
+                    except AssertionError as exc:
+                        if _loop_timers_pending(loop):
+                            raise _expiry(label, timeout, task) from exc
+                        # The last timer vanished mid-settle: fall through to
+                        # the real-event wait below.
+                else:
+                    try:
+                        await await_until(
+                            lambda: task.done() or _loop_timers_pending(loop),
+                            description=label,
+                        )
+                    except AssertionError as exc:
+                        raise _expiry(label, timeout, task) from exc
+        except TimeoutError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        return task.result()
 
 
 @pytest_asyncio.fixture
@@ -885,14 +975,12 @@ async def test_tx_rebuild_after_spent_repair_rearms_held_rx(
     lease = None
     try:
         if ingress == "session":
-            # No wall-clock bound (MOR-5586): the test asserts the re-arm,
-            # not a 2 s latency. Awaiting the operation itself waits on the
-            # real event (loop ticks for the datagram endpoint); the test's
-            # own timeout stays the bound for a stuck run.
-            lease = await session.acquire_tx("tx")
+            lease = await _await_reporting_waits(
+                "session.acquire_tx", session.acquire_tx("tx")
+            )
             assert session.state is AudioSessionState.RX_TX
         else:
-            await radio.start_tx()
+            await _await_reporting_waits("radio.start_tx", radio.start_tx())
         stream = radio._audio_stream
         transport = radio._audio_transport
         assert stream is not None and stream.state is AudioState.TRANSMITTING
