@@ -2165,6 +2165,17 @@ types live in `rigplane.web.api_contract` (`ManagedTransmitDocument`,
   `audioReceive` object of `GET /api/v1/info`
   (`web/handlers/audio.py: AudioBroadcaster.rx_start_status`): schema
   version 1 with the latest RX-start `failure`, or `null`.
+- The public state payload carries `digitalVoice` — the same record as the
+  `digitalVoice` object of `GET /api/v1/info`
+  (`web/server.py: WebServer._digital_voice_payload`): `enabled`/`receiver`
+  say whether the FreeDV station decoder is switched on and for which
+  receiver; `sync`, `snr_db`, `tune_hint` and `overloaded` are its live
+  status (the off-state record — no sync, no SNR, no hint, not overloaded —
+  while switched off). The `set_digital_voice` command (`enabled: bool`,
+  `receiver?: int=0`) switches it; enabling on a non-USB receiver first
+  replays `set_mode` to USB. The `digital_voice` capability tag in
+  `GET /api/v1/capabilities` says the station offers it (decoder configured
+  and PCM RX audio). Refused without a decoder or on Opus-native radios.
 
 ### `set_band` workflow (`/api/v1/ws`)
 

@@ -401,6 +401,24 @@ class AudioReceiveRecord(TypedDict):
     failure: AudioReceiveFailureRecord | None
 
 
+class DigitalVoiceRecord(TypedDict):
+    """The wire ``digitalVoice`` object of ``GET /api/v1/info`` and the
+    public state payload (MOR-3139).
+
+    Produced from the one station demodulator: ``enabled``/``receiver``
+    say whether the station decoder is switched on and for which
+    receiver, the rest is its status (the off-state record — no sync,
+    no SNR, no hint, not overloaded — while switched off).
+    """
+
+    enabled: bool
+    receiver: int
+    sync: bool
+    snr_db: int | None
+    tune_hint: int
+    overloaded: bool
+
+
 class ManagedTxIntentRecord(TypedDict):
     """The ``managedTransmit.intent`` object of the managed-transmit
     document. ``owner`` is present only for a PTT intent."""

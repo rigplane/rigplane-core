@@ -282,6 +282,14 @@ _TABLE: dict[str, CommandMetadata] = {
     "vfo_swap": _cmd(_SWITCH),
     "vfo_equalize": _cmd(_SWITCH),
     "set_data_mode": _int_rx("mode", "dataMode"),
+    # Digital voice (FreeDV): the published state object carries the same
+    # name; ``receiver`` is optional for older clients and defaults to MAIN.
+    "set_digital_voice": _cmd(
+        _SWITCH,
+        _p("enabled", "boolean"),
+        _rx(required=False),
+        state="digitalVoice",
+    ),
     # Transmit keying.
     "ptt": _cmd(_FORBIDDEN, _p("state", "boolean"), state="ptt"),
     "ptt_on": _cmd(_FORBIDDEN, state="ptt"),

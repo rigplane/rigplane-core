@@ -50,7 +50,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from rigplane.sdr.types import IqSourceSpec
-    from rigplane.web.handlers.audio import ListeningPipelineFactory
+    from rigplane.web.handlers.audio import (
+        ListeningPipelineFactory,
+        VoiceDemodulatorFactory,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -2807,6 +2810,7 @@ async def _run_web_station_with_busy_hold(
     managed_tx_composition: ManagedTxCompositionPort | None,
     shutdown_backstop: _ShutdownBackstop | None,
     listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
+    voice_demodulator_factory: "VoiceDemodulatorFactory | None" = None,
 ) -> int:
     """Run web/station when the radio publishes a start-up busy signal.
 
@@ -2845,6 +2849,7 @@ async def _run_web_station_with_busy_hold(
                 managed_tx_composition=managed_tx_composition,
                 shutdown_backstop=shutdown_backstop,
                 listening_pipeline_factory=listening_pipeline_factory,
+                voice_demodulator_factory=voice_demodulator_factory,
             )
         except BaseException as exc:
             await session.__aexit__(type(exc), exc, exc.__traceback__)
@@ -2862,6 +2867,7 @@ async def _run_web_station_with_busy_hold(
             shutdown_backstop=shutdown_backstop,
             startup_enter=enter_task,
             listening_pipeline_factory=listening_pipeline_factory,
+            voice_demodulator_factory=voice_demodulator_factory,
         )
     except BaseException as exc:
         await _settle_background_enter(enter_task)
@@ -2909,13 +2915,16 @@ async def _run(
     args: argparse.Namespace,
     *,
     listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
+    voice_demodulator_factory: "VoiceDemodulatorFactory | None" = None,
 ) -> int:
     with startup_event_output(
         args.command in ("web", "station")
         and bool(getattr(args, "managed_runtime", False))
     ):
         return await _run_with_startup_output(
-            args, listening_pipeline_factory=listening_pipeline_factory
+            args,
+            listening_pipeline_factory=listening_pipeline_factory,
+            voice_demodulator_factory=voice_demodulator_factory,
         )
 
 
@@ -2923,6 +2932,7 @@ async def _run_with_startup_output(
     args: argparse.Namespace,
     *,
     listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
+    voice_demodulator_factory: "VoiceDemodulatorFactory | None" = None,
 ) -> int:
     wants_stats = bool(getattr(args, "stats", False))
     if args.command == "audio" and args.audio_command == "caps" and not wants_stats:
@@ -3115,6 +3125,7 @@ async def _run_with_startup_output(
                 managed_tx_composition=managed_tx_composition,
                 shutdown_backstop=backstop,
                 listening_pipeline_factory=listening_pipeline_factory,
+                voice_demodulator_factory=voice_demodulator_factory,
             )
         async with session:
             if args.command == "audio" and args.audio_command == "caps":
@@ -3227,6 +3238,7 @@ async def _run_with_startup_output(
                     managed_tx_composition=managed_tx_composition,
                     shutdown_backstop=backstop,
                     listening_pipeline_factory=listening_pipeline_factory,
+                    voice_demodulator_factory=voice_demodulator_factory,
                 )
             elif args.command == "scope":
                 return await _cmd_scope(radio, args)
@@ -5026,6 +5038,7 @@ async def _cmd_web(
     shutdown_backstop: _ShutdownBackstop | None = None,
     startup_enter: asyncio.Task[Any] | None = None,
     listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
+    voice_demodulator_factory: "VoiceDemodulatorFactory | None" = None,
 ) -> int:
     import pathlib
 
@@ -5142,6 +5155,7 @@ async def _cmd_web(
         config_kwargs["radio_model"] = _radio_model
     config_kwargs["await_initial_state"] = True
     config_kwargs["listening_pipeline_factory"] = listening_pipeline_factory
+    config_kwargs["voice_demodulator_factory"] = voice_demodulator_factory
     config = WebConfig(**config_kwargs)
     _print_serial_identity_no_response(radio)
     _print_serial_baud_notice(radio)
@@ -5748,7 +5762,9 @@ def probe_main(
 
 
 def main(
-    *, listening_pipeline_factory: "ListeningPipelineFactory | None" = None
+    *,
+    listening_pipeline_factory: "ListeningPipelineFactory | None" = None,
+    voice_demodulator_factory: "VoiceDemodulatorFactory | None" = None,
 ) -> None:
     import logging
 
@@ -5932,7 +5948,11 @@ def main(
             loop = asyncio.new_event_loop()
             try:
                 exit_code = loop.run_until_complete(
-                    _run(args, listening_pipeline_factory=listening_pipeline_factory)
+                    _run(
+                        args,
+                        listening_pipeline_factory=listening_pipeline_factory,
+                        voice_demodulator_factory=voice_demodulator_factory,
+                    )
                 )
             except (KeyboardInterrupt, asyncio.CancelledError):
                 # MOR-2875: a cancelled shutdown ends with the signal exit

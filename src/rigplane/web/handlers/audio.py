@@ -115,8 +115,12 @@ __all__ = [
     "RxNoiseSuppressionRequest",
     "RxNoiseSuppressionStatus",
     "RxPcmTapSource",
+    "VoiceDemodStatus",
+    "VoiceDemodulator",
+    "VoiceDemodulatorFactory",
     "audio_tx_format_message",
     "parse_rx_noise_suppression_request",
+    "parse_rx_digital_voice_request",
     "parse_tx_input_facts",
     "rx_noise_suppression_status",
 ]
@@ -185,6 +189,10 @@ TX_DROP_NOTIFY_AFTER = 10
 # The plain no-frames toast text (MOR-4602). The catalog's
 # ``core.toast.txAudioNoFrames`` is its localized form.
 _TX_NO_FRAMES_MESSAGE = "TX stopped with no audio frames received from the browser"
+
+# Digital-voice status sampling floor (MOR-3139): the ``digitalVoice``
+# state object is pushed when it changes, at most twice a second.
+_DIGITAL_VOICE_STATUS_INTERVAL_S = 0.5
 
 
 class AudioTxFormat(TypedDict):
@@ -982,6 +990,50 @@ def listening_settings_factory(
     return None
 
 
+class VoiceDemodStatus(TypedDict):
+    """What a voice demodulator reports about the decoded signal (MOR-3139).
+
+    ``sync`` says a signal is being decoded now; ``snr_db`` carries the
+    signal quality only while in sync; ``tune_hint`` is +1 when the signal
+    sits above the dial, -1 when below, 0 when there is none;
+    ``overloaded`` says this computer cannot decode in real time.
+    """
+
+    sync: bool
+    snr_db: int | None
+    tune_hint: int
+    overloaded: bool
+
+
+class VoiceDemodulator(Protocol):
+    """One channel of radio sound in, the same number of decoded speech
+    samples out (MOR-3139). Core owns the contract; the modem lives
+    outside Core and matches it structurally."""
+
+    # One channel of normalized float PCM. Return one sample per input
+    # sample: decoded speech where there is signal, silence where not.
+    def process(self, samples: np.ndarray, sample_rate: int) -> np.ndarray: ...
+
+    def status(self) -> VoiceDemodStatus: ...
+
+    def reset(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+VoiceDemodulatorFactory = Callable[[], VoiceDemodulator]
+
+
+def parse_rx_digital_voice_request(msg: dict[str, Any]) -> bool:
+    """Whether an ``audio_start`` asks for decoded speech (MOR-3139).
+
+    Strictly opt-in: only a boolean ``true`` in ``rx_digital_voice``
+    requests it. Unknown or non-boolean values are ignored, so an older
+    client (or a newer field) keeps today's radio sound.
+    """
+    return msg.get("rx_digital_voice") is True
+
+
 @dataclass
 class _ClientListeningState:
     requested: bool = False
@@ -1011,6 +1063,8 @@ class AudioBroadcaster:
         on_rx_start_status_change: Callable[[], None] | None = None,
         adaptive_egress: bool = False,
         listening_pipeline_factory: ListeningPipelineFactory | None = None,
+        voice_demodulator_factory: VoiceDemodulatorFactory | None = None,
+        on_digital_voice_change: Callable[[], None] | None = None,
     ) -> None:
         self.HIGH_WATERMARK = get_audio_broadcaster_high_watermark()
         self._radio = radio
@@ -1032,6 +1086,26 @@ class AudioBroadcaster:
         self._rx_wire_seq: dict[int, int] = {}
         self._listening_pipeline_factory = listening_pipeline_factory
         self._client_listening: dict[int, _ClientListeningState] = {}
+        # Digital-voice (FreeDV) seam (MOR-3139): one demodulator per
+        # station, created when switched on and fed the enabled receiver's
+        # channel while the relay runs. Only listeners whose
+        # ``audio_start`` carried ``rx_digital_voice: true`` hear the
+        # speech; everyone else keeps today's bytes.
+        self._voice_demodulator_factory = voice_demodulator_factory
+        self._on_digital_voice_change = on_digital_voice_change
+        self._digital_voice_enabled = False
+        self._digital_voice_receiver = 0
+        self._voice_demodulator: VoiceDemodulator | None = None
+        self._voice_format: tuple[object, int] | None = None
+        self._voice_status_last: VoiceDemodStatus = {
+            "sync": False,
+            "snr_db": None,
+            "tune_hint": 0,
+            "overloaded": False,
+        }
+        self._voice_status_at = 0.0
+        self._voice_failure_logged = False
+        self._client_digital_voice: dict[int, bool] = {}
         # Stable per-browser identity supplied by the client on audio_start
         # (MOR-924 reconnect coalescing). When a browser's audio WS drops on
         # a soft_reconnect / audio re-arm and the client reconnects, the new
@@ -1149,6 +1223,7 @@ class AudioBroadcaster:
         rx_noise_suppression: bool = False,
         listening_settings: ListeningSettings = ListeningSettings(),
         listening_focus: ListeningFocus = "both",
+        rx_digital_voice: bool = False,
     ) -> asyncio.Queue[bytes]:
         """Register a new WebSocket client and start relaying if first.
 
@@ -1201,6 +1276,7 @@ class AudioBroadcaster:
                         stale_ws.append(old_ws)
             self._clients[client_id] = queue
             self._client_listening[client_id] = _ClientListeningState()
+            self._client_digital_voice[client_id] = rx_digital_voice is True
             if ws is not None:
                 self._client_ws[client_id] = ws
             if identity is not None:
@@ -1296,6 +1372,7 @@ class AudioBroadcaster:
         listening = self._client_listening.pop(client_id, None)
         if listening is not None:
             self._close_listening_pipelines(listening)
+        self._client_digital_voice.pop(client_id, None)
         self._client_opus_transcoders.pop(client_id, None)
         self._client_opus_pcm_buffers.pop(client_id, None)
         self._client_link_quality.pop(client_id, None)
@@ -2017,6 +2094,176 @@ class AudioBroadcaster:
                 "audio: listening noise reduction: provider_error during PCM processing"
             )
             return pcm_data
+
+    @property
+    def digital_voice_enabled(self) -> bool:
+        """Whether FreeDV routing is on AND its demodulator is still alive."""
+        return self._digital_voice_enabled and self._voice_demodulator is not None
+
+    def set_digital_voice(self, enabled: bool, receiver: int) -> None:
+        """Switch FreeDV routing on or off for one receiver (MOR-3139).
+
+        Enabling creates the station demodulator at once (so a missing or
+        broken provider fails the command, not the first packet); disabling
+        closes and drops it. With no factory an enable is refused.
+        """
+        if enabled:
+            if self._voice_demodulator_factory is None:
+                raise ValueError(
+                    "set_digital_voice is not available: "
+                    "this station has no voice demodulator"
+                )
+            if self._voice_demodulator is None:
+                self._voice_demodulator = self._voice_demodulator_factory()
+                self._voice_format = None
+                self._voice_failure_logged = False
+                self._voice_status_at = 0.0
+                self._voice_status_last = {
+                    "sync": False,
+                    "snr_db": None,
+                    "tune_hint": 0,
+                    "overloaded": False,
+                }
+            self._digital_voice_receiver = receiver
+            self._digital_voice_enabled = True
+        else:
+            self._digital_voice_enabled = False
+            demodulator, self._voice_demodulator = self._voice_demodulator, None
+            if demodulator is not None:
+                try:
+                    demodulator.close()
+                except Exception:
+                    logger.debug(
+                        "audio: digital voice demodulator close failed",
+                        exc_info=True,
+                    )
+
+    def digital_voice_status(self) -> VoiceDemodStatus:
+        """The current demodulator status, or the off-state record."""
+        if not self.digital_voice_enabled:
+            return dict(self._voice_status_off())
+        assert self._voice_demodulator is not None
+        try:
+            return self._read_voice_status(self._voice_demodulator)
+        except Exception:
+            self._voice_provider_failed("status read")
+            return dict(self._voice_status_off())
+
+    @staticmethod
+    def _voice_status_off() -> VoiceDemodStatus:
+        return {"sync": False, "snr_db": None, "tune_hint": 0, "overloaded": False}
+
+    @staticmethod
+    def _read_voice_status(demodulator: VoiceDemodulator) -> VoiceDemodStatus:
+        status = demodulator.status()
+        return VoiceDemodStatus(
+            sync=bool(status.get("sync", False)),
+            snr_db=status.get("snr_db"),
+            tune_hint=int(status.get("tune_hint", 0)),
+            overloaded=bool(status.get("overloaded", False)),
+        )
+
+    def _voice_provider_failed(self, where: str) -> None:
+        """Drop FreeDV after a demodulator failure; the relay goes on.
+
+        The relay never stops for a provider exception: FreeDV switches
+        off, the failure is logged once per episode, the state is
+        published, and every client hears radio sound again.
+        """
+        demodulator, self._voice_demodulator = self._voice_demodulator, None
+        if demodulator is not None:
+            try:
+                demodulator.close()
+            except Exception:
+                logger.debug(
+                    "audio: digital voice demodulator close failed", exc_info=True
+                )
+        self._digital_voice_enabled = False
+        self._voice_status_last = dict(self._voice_status_off())
+        if not self._voice_failure_logged:
+            self._voice_failure_logged = True
+            logger.warning(
+                "audio: digital voice provider failed (%s); "
+                "FreeDV switched off, clients hear radio sound again",
+                where,
+            )
+        self._notify_digital_voice_change()
+
+    def _notify_digital_voice_change(self) -> None:
+        if self._on_digital_voice_change is None:
+            return
+        try:
+            self._on_digital_voice_change()
+        except Exception:
+            logger.debug("audio: digital voice change callback failed", exc_info=True)
+
+    def _sample_voice_status(self) -> None:
+        """Poll the demodulator status at most twice a second (MOR-3139).
+
+        Called from the relay loop; a changed status publishes through the
+        server callback, whose own broadcast throttle carries it to pages.
+        """
+        demodulator = self._voice_demodulator
+        if demodulator is None:
+            return
+        now = time.monotonic()
+        if now - self._voice_status_at < _DIGITAL_VOICE_STATUS_INTERVAL_S:
+            return
+        self._voice_status_at = now
+        try:
+            status = self._read_voice_status(demodulator)
+        except Exception:
+            self._voice_provider_failed("status poll")
+            return
+        if status != self._voice_status_last:
+            self._voice_status_last = status
+            self._notify_digital_voice_change()
+
+    def _run_voice_demodulator(self, pcm_data: bytes) -> bytes | None:
+        """Decode one relay packet's channel to speech (MOR-3139).
+
+        Runs the enabled receiver's channel through the demodulator once
+        per packet and returns the full interleaved frame with only that
+        channel replaced. ``None`` when there is nothing to decode
+        (switched off, Opus-native radio) — the caller then serves today's
+        bytes. A codec or sample-rate change resets the demodulator first.
+        """
+        demodulator = self._voice_demodulator
+        if demodulator is None or not self._digital_voice_enabled:
+            return None
+        if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
+            return None
+
+        import numpy as np
+
+        try:
+            source_format = (self._radio_codec, self._sample_rate)
+            if self._voice_format != source_format:
+                # A fresh demodulator has nothing to reset.
+                if self._voice_format is not None:
+                    demodulator.reset()
+                self._voice_format = source_format
+            channels = max(1, self._channels)
+            channel = (
+                self._digital_voice_receiver
+                if self._digital_voice_receiver < channels
+                else 0
+            )
+            source: np.ndarray[Any, np.dtype[np.int16]] = np.frombuffer(
+                pcm_data, dtype="<i2"
+            ).reshape(-1, channels)
+            samples = source[:, channel].astype(np.float32) / 32768.0
+            processed = demodulator.process(samples, self._sample_rate)
+            if processed.shape != samples.shape or not np.isfinite(processed).all():
+                raise ValueError("invalid digital voice PCM output")
+            frame = source.copy()
+            frame[:, channel] = np.clip(processed * 32768.0, -32768, 32767).astype(
+                np.int16
+            )
+            return bytes(frame.tobytes())
+        except Exception:
+            self._voice_provider_failed("PCM processing")
+            return None
 
     def record_client_stats(
         self,
@@ -2793,6 +3040,20 @@ class AudioBroadcaster:
                     # frequency.
                     self._tap_registry.feed(audio_data, self._channels)
 
+                # Digital voice (MOR-3139): decode the enabled receiver's
+                # channel once per packet, on the shared PCM after DSP and
+                # tap fan-out and BEFORE the monitor squelch (an SSB squelch
+                # would cut a weak digital signal). The demodulator is fed
+                # whenever FreeDV is on and the relay runs — even with no
+                # flagged listener yet — so the panel keeps showing live
+                # state ("Hear radio" clears ``rx_digital_voice`` while
+                # FreeDV stays on). Only listeners whose ``audio_start``
+                # carried ``rx_digital_voice: true`` hear the speech;
+                # everyone else keeps today's bytes.
+                voice_frame: bytes | None = None
+                if self.digital_voice_enabled:
+                    voice_frame = self._run_voice_demodulator(audio_data)
+
                 if (
                     self._clients
                     and self._radio_codec
@@ -2832,7 +3093,18 @@ class AudioBroadcaster:
                         self._adaptive_evaluate(client_id)
                     # Listening providers preserve sample count, so frame
                     # duration still describes the processed PCM payload.
-                    processed = self._process_client_listening(client_id, audio_data)
+                    if voice_frame is not None and self._client_digital_voice.get(
+                        client_id, False
+                    ):
+                        # A digital-voice listener hears the speech with no
+                        # listening noise suppression on top, and the monitor
+                        # squelch (applied to ``audio_data`` above) does not
+                        # mute it.
+                        processed = voice_frame
+                    else:
+                        processed = self._process_client_listening(
+                            client_id, audio_data
+                        )
                     span = None
                     if client_id in self._rx_timeline:
                         span = self._position_of(pkt, processed)
@@ -2913,6 +3185,8 @@ class AudioBroadcaster:
                             except asyncio.QueueFull:
                                 pass
                 self._seq = (self._seq + 1) & 0xFFFF
+                if self.digital_voice_enabled:
+                    self._sample_voice_status()
                 for client_id in dead_ids:
                     self._drop_client(client_id)
                     logger.info("audio-broadcaster: removed dead client during relay")
@@ -2958,6 +3232,21 @@ class AudioBroadcaster:
                 pass
             self._relay_task = None
         await self._release_subscription()
+        # Digital voice (MOR-3139): the relay fed the demodulator, so a
+        # stopped relay leaves stale decoder state behind and the published
+        # status would keep its last values (for example sync true). Reset
+        # the demodulator and publish the off-signal status; the FreeDV
+        # switch itself stays as the operator left it.
+        if self._voice_demodulator is not None:
+            try:
+                self._voice_demodulator.reset()
+            except Exception:
+                logger.debug(
+                    "audio: digital voice demodulator reset failed",
+                    exc_info=True,
+                )
+            self._voice_status_last = dict(self._voice_status_off())
+            self._notify_digital_voice_change()
         logger.info("audio-broadcaster: relay stopped")
 
 
@@ -3177,6 +3466,7 @@ class AudioHandler:
                     rx_noise_suppression=suppression["rx_noise_suppression"],
                     listening_settings=suppression.get("settings", ListeningSettings()),
                     listening_focus=_parse_listening_focus(msg) or "both",
+                    rx_digital_voice=parse_rx_digital_voice_request(msg),
                 )
             elif direction == "tx":
                 if self._on_audio_start is not None:
@@ -3825,6 +4115,7 @@ class AudioHandler:
         rx_noise_suppression: bool = False,
         listening_settings: ListeningSettings = ListeningSettings(),
         listening_focus: ListeningFocus = "both",
+        rx_digital_voice: bool = False,
     ) -> None:
         """Subscribe to audio broadcaster for RX frames (idempotent re-arm).
 
@@ -3852,6 +4143,7 @@ class AudioHandler:
             rx_noise_suppression=rx_noise_suppression,
             listening_settings=listening_settings,
             listening_focus=listening_focus,
+            rx_digital_voice=rx_digital_voice,
         )
         if self._frame_queue is not previous_queue:
             # Wake a sender parked in get() on the replaced queue: it drops

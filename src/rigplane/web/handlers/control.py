@@ -1010,6 +1010,7 @@ class ControlHandler:
             "scan_set_df_span",
             "scan_set_resume",
             "set_data_mode",
+            "set_digital_voice",
             "set_mic_gain",
             "set_vox",
             "set_compressor_level",
@@ -2962,6 +2963,10 @@ class ControlHandler:
             recall_queued=recall_queued,
         )
 
+        # Server-owned commands never reach the radio queue.
+        if name == "set_digital_voice":
+            return await self._enqueue_digital_voice(params, q)
+
         # Dispatch to group handlers
         for handler in (
             self._enqueue_rc_frequency,
@@ -3002,6 +3007,31 @@ class ControlHandler:
         if handler is None:
             return None
         return await handler(self, params, radio)
+
+    async def _enqueue_digital_voice(
+        self, params: dict[str, Any], q: Any
+    ) -> dict[str, Any]:
+        """Admit ``set_digital_voice`` (MOR-3139).
+
+        Server-owned like monitor mute: the flag lives on the web server,
+        not in the radio. Enabling on a non-USB receiver first replays the
+        existing ``set_mode`` path (a queued ``SetMode`` to USB), exactly
+        as the mode knob would. Read-only sessions keep the same permission
+        as a mode change: this never keys, so it stays out of
+        ``_TX_COMMANDS``.
+        """
+        enabled = params.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("set_digital_voice 'enabled' must be a boolean")
+        rx = _int_param(params.get("receiver", 0), "receiver")
+        _refuse_unsupported_receiver(self._radio, rx, operation="set_digital_voice")
+        server = self._server
+        if server is None:
+            raise RuntimeError("no command queue available")
+        set_voice = getattr(server, "set_digital_voice", None)
+        if not callable(set_voice):
+            raise RuntimeError("digital voice is not available")
+        return set_voice(enabled=enabled, receiver=rx, queue=q)
 
     async def _apply_monitor_mute(
         self, params: dict[str, Any], radio: "Radio | None"

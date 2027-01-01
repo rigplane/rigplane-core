@@ -2941,6 +2941,7 @@ class TestProductionManagedTxComposition:
             managed_tx_composition=composition,
             shutdown_backstop=backstop,
             listening_pipeline_factory=listening_factory,
+            voice_demodulator_factory=None,
         )
 
     @pytest.mark.asyncio

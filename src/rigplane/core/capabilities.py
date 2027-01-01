@@ -8,6 +8,7 @@ __all__ = [
     "KNOWN_CAPABILITIES",
     # Re-export all CAP_* constants for convenient `from .capabilities import CAP_NB`
     "CAP_AUDIO",
+    "CAP_DIGITAL_VOICE",
     "CAP_DUAL_RX",
     "CAP_DUAL_WATCH",
     "CAP_LAN_DUAL_RX_AUDIO_ROUTING",
@@ -86,6 +87,12 @@ CAP_DUAL_WATCH = "dual_watch"
 CAP_AF_LEVEL = "af_level"
 CAP_RF_GAIN = "rf_gain"
 CAP_SQUELCH = "squelch"
+# Digital voice (FreeDV receive, MOR-3139). Server-PROJECTED, never
+# profile-declared: present only when the station was given a voice
+# demodulator factory AND the radio's RX audio is PCM (Opus-native radios
+# have no PCM for the demodulator). Deliberately outside
+# KNOWN_CAPABILITIES: no TOML may declare it per radio.
+CAP_DIGITAL_VOICE = "digital_voice"
 
 # LAN audio stereo routing via the ``0x1A 05 00 72`` "Phones L/R Mix" CI-V
 # sub-command (IC-7610 menu path: Connectors → Phones → L/R Mix).  Declaring
