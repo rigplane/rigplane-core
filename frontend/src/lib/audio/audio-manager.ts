@@ -83,10 +83,6 @@ const SERVER_TX_REFUSAL = 'audio_start: TX audio unavailable';
 // the server refused the transmit start alone; receive on the same socket
 // goes on.
 const SERVER_TX_DEVICE_REFUSAL_PREFIX = 'audio_start: TX audio failed to start:';
-// Close reason of a remote client's local proxy: its control grant was
-// suspended (and the radio released) since this transmit stream started.
-// Mirrors AUDIO_TX_SUSPENDED_CLOSE_REASON in rigplane-pro proxy/server.py.
-const TX_SUSPENDED_CLOSE_REASON = 'controller_grant_suspended';
 const SERVER_RX_REFUSAL_PREFIX = 'audio_start: RX audio failed to start:';
 // The publishable RX-start failure categories (src/rigplane/audio/
 // usb_driver.py: audio_start_failure_reason) that mean the radio's USB
@@ -1062,14 +1058,8 @@ class AudioManager {
       // ANY socket close, regardless of session currency: it never keyed the
       // radio, so there is nothing to resume, and holding it pending would
       // hang the caller's PTT press through an unbounded reconnect backoff.
-      // MOR-6805: a suspension of the remote grant ended the operator's key,
-      // so the microphone waits for a new press. A refused reopen may mean
-      // the same when the socket was lost before the suspension. Any other
-      // loss resumes.
       if (this._txEnabled
         && (this.txAdmission !== null
-          || info.reason === TX_SUSPENDED_CLOSE_REASON
-          || (keyedRefusal && this.controller?.remote())
           || (protocols.length > 0 && this.controller?.current(epoch) !== true))) {
         this._failTxAudio('Удалённое TX-аудио потеряно.');
       }

@@ -127,6 +127,7 @@ vi.mock('$lib/audio/audio-manager', () => ({
     setControllerBinding: vi.fn(),
     destroy: vi.fn(),
     onChange: vi.fn(() => () => {}),
+    notifyControlConnected: vi.fn(),
   },
 }));
 
@@ -637,6 +638,29 @@ describe('FrontendRuntime.bootstrap()', () => {
     const cleanup = await pending;
     expect(rt.remoteController).toBe(true);
     await cleanup();
+  });
+
+  it('hurries a pending audio retry on each return of the control channel, until cleanup', async () => {
+    const stop = vi.fn();
+    vi.mocked(onControlSessionTransition).mockReturnValueOnce(stop);
+    const rt = await freshRuntime();
+    const cleanup = await rt.bootstrap();
+    const transition = vi.mocked(onControlSessionTransition).mock.calls.at(-1)![0];
+    transition({ state: 'disconnected', epoch: 1 });
+    expect(audioManager.notifyControlConnected).not.toHaveBeenCalled();
+    transition({ state: 'connected', epoch: 2 });
+    expect(audioManager.notifyControlConnected).toHaveBeenCalledOnce();
+    await cleanup();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('a failed bootstrap leaves no control subscription behind', async () => {
+    const stop = vi.fn();
+    vi.mocked(onControlSessionTransition).mockReturnValueOnce(stop);
+    controller.waitForPrimary.mockRejectedValueOnce(new Error('no primary'));
+    const rt = await freshRuntime();
+    await expect(rt.bootstrap()).rejects.toThrow('no primary');
+    expect(stop).toHaveBeenCalledOnce();
   });
 
   it('refuses busy acquisition before any control or microphone activity and permits deliberate retry', async () => {

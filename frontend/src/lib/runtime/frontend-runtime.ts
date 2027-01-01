@@ -535,6 +535,7 @@ class FrontendRuntime {
       return cleanup;
     } catch (error) {
       stopController();
+      stopControlAudioRetry?.();
       signal?.removeEventListener('abort', abort);
       this._capabilitiesUnsubscribe?.();
       this._capabilitiesUnsubscribe = null;
