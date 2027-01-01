@@ -38,7 +38,6 @@ def test_the_layout_is_fixed_and_begins_like_the_old_frame() -> None:
         incarnation=0xA1B2C3D4,
         generation=0x1000005,
         start=2**40 + 1,
-        concealed=True,
     )
     old = encode_audio_frame(
         MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16, 70_000, 480, 2, 20, b""
@@ -47,14 +46,13 @@ def test_the_layout_is_fixed_and_begins_like_the_old_frame() -> None:
     assert data[1:8] == old[1:8]
     assert (
         data[8:].hex()
-        == "d4c3b2a1" + "05000001" + "0100000000010000" + "01000000" + "01020304"
+        == "d4c3b2a1" + "05000001" + "0100000000010000" + "00000000" + "01020304"
     )
 
     frame = TimedRxReader().read(data)
     assert frame is not None
     assert (frame.codec, frame.sequence) == (AUDIO_CODEC_PCM16, 70_000 & 0xFFFF)
     assert (frame.sample_rate, frame.channels) == (48_000, 2)
-    assert frame.concealed
     assert frame.payload == b"\x01\x02\x03\x04"
     assert frame.span(1) == MediaSpan(frame.generation, 2**40 + 1, 1)
 
@@ -112,6 +110,5 @@ def test_other_and_broken_messages_are_no_timed_frames() -> None:
 
 def test_flags_of_a_later_version_are_ignored() -> None:
     data = bytearray(_frame(1))
-    data[24:28] = b"\xfe\xff\xff\xff"
-    frame = TimedRxReader().read(bytes(data))
-    assert frame is not None and not frame.concealed
+    data[24:28] = b"\xff\xff\xff\xff"
+    assert TimedRxReader().read(bytes(data)) == TimedRxReader().read(_frame(1))

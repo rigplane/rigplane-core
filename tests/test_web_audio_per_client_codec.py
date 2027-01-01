@@ -1644,8 +1644,6 @@ class TestRxTimeline:
             assert parsed[0] is not None and parsed[1] is not None
             assert parsed[0].generation == parsed[1].generation
             assert (parsed[0].start, parsed[1].start) == (0, 480)
-            # Concealed PCM is silence already: only native Opus carries the mark.
-            assert (parsed[0].concealed, parsed[1].concealed) == (False, False)
             assert [frame.codec for frame in parsed] == [
                 AUDIO_CODEC_PCM16,
                 AUDIO_CODEC_PCM16,
@@ -1972,41 +1970,47 @@ class TestRxTimeline:
         finally:
             await handler._stop_rx()
 
-    async def test_native_opus_passes_position_and_mark(self) -> None:
+    async def test_a_lost_native_opus_packet_is_a_gap_in_the_positions(self) -> None:
+        """The packet put in for it decodes to 20 ms, but only 10 ms are missing:
+        sent with a position, it would push away the audio after the gap."""
         radio, bus = _make_radio(codec=AudioCodec.OPUS_1CH)
         broadcaster = AudioBroadcaster(radio)
-        handler = AudioHandler(_make_ws(), radio, broadcaster)
-        await handler._handle_control(
+        timed = AudioHandler(_make_ws(), radio, broadcaster)
+        plain = AudioHandler(_make_ws(), radio, broadcaster)
+        await timed._handle_control(
             {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
         )
-        payloads = [b"\xf8" + bytes(59), b"\xf8" + bytes([1]) + bytes(58)]
+        await plain._handle_control({"type": "audio_start", "direction": "rx"})
+        payloads = [b"\xf8" + bytes([index]) + bytes(58) for index in range(3)]
+        spans = [MediaSpan(9, 0, 960), MediaSpan(9, 960, 480), MediaSpan(9, 1440, 960)]
         packets = [
             AudioPacket(
                 ident=0x80,
                 send_seq=index,
                 data=payload,
-                span=MediaSpan(9, index * 960, 960),
+                span=span,
                 concealed=index == 1,
             )
-            for index, payload in enumerate(payloads)
+            for index, (payload, span) in enumerate(zip(payloads, spans))
         ]
         try:
-            await _inject_packets(bus, handler._frame_queue, packets)
-            frames = await _drain(handler._frame_queue, 2)
+            await _inject_packets(bus, plain._frame_queue, packets)
+            plain_frames = await _drain(plain._frame_queue, 3)
+            timed_frames = await _drain(timed._frame_queue, 2)
+            assert timed._frame_queue.empty()
+            assert [frame[AUDIO_HEADER_SIZE:] for frame in plain_frames] == payloads
             reader = TimedRxReader()
-            parsed = [reader.read(frame) for frame in frames]
-            assert all(frame[0] == MSG_TYPE_AUDIO_RX_TIMED for frame in frames)
-            assert all(frame is not None for frame in parsed)
-            assert [frame.codec for frame in parsed] == [
-                AUDIO_CODEC_OPUS,
-                AUDIO_CODEC_OPUS,
+            parsed = [reader.read(frame) for frame in timed_frames]
+            assert [
+                (frame.codec, frame.start, frame.payload)  # type: ignore[union-attr]
+                for frame in parsed
+            ] == [
+                (AUDIO_CODEC_OPUS, 0, payloads[0]),
+                (AUDIO_CODEC_OPUS, 1440, payloads[2]),
             ]
-            assert [frame.payload for frame in parsed] == payloads
-            assert [frame.start for frame in parsed] == [0, 960]  # type: ignore[union-attr]
-            assert [frame.concealed for frame in parsed] == [False, True]  # type: ignore[union-attr]
-            assert parsed[0].generation == parsed[1].generation  # type: ignore[union-attr]
         finally:
-            await handler._stop_rx()
+            await timed._stop_rx()
+            await plain._stop_rx()
 
     async def test_packet_without_span_arrives_as_plain_frame(self) -> None:
         """A spanless packet on a timed subscription keeps today's 0x10."""

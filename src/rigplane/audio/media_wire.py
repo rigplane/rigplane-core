@@ -16,11 +16,12 @@ offset type    meaning
 8      uint32  incarnation: random, one per station process
 12     uint32  generation
 16     uint64  position of the first sample per channel
-24     uint32  flags; bit 0: the station made this sound up for a lost one
+24     uint32  flags, none defined yet
 28             payload, never empty
 ====== ======= ==========================================================
 
-Receivers ignore flags and frame types they do not know.
+Receivers ignore flags and frame types they do not know. Sound that the station
+itself missed is a gap in the positions, or silence inside the sound.
 """
 
 from __future__ import annotations
@@ -39,7 +40,6 @@ __all__ = [
 
 MSG_TYPE_AUDIO_RX_TIMED = 0x12
 _HEADER = struct.Struct("<BBHHBBIIQI")
-_CONCEALED = 0x0001
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +56,6 @@ class TimedRxFrame:
     channels: int
     generation: int
     start: int
-    concealed: bool
     payload: bytes
 
     def span(self, samples: int) -> MediaSpan:
@@ -75,7 +74,6 @@ def encode_timed_rx_frame(
     incarnation: int,
     generation: int,
     start: int,
-    concealed: bool = False,
 ) -> bytes:
     """Serialize one frame; ``sample_rate`` in Hz."""
     return (
@@ -89,7 +87,7 @@ def encode_timed_rx_frame(
             incarnation,
             generation,
             start,
-            _CONCEALED if concealed else 0,
+            0,
         )
         + payload
     )
@@ -128,7 +126,7 @@ class TimedRxReader:
             incarnation,
             wire_generation,
             start,
-            flags,
+            _flags,
         ) = _HEADER.unpack_from(data)
         if not self._bound:
             self._bound = True
@@ -146,6 +144,5 @@ class TimedRxReader:
             channels=channels,
             generation=generation,
             start=start,
-            concealed=bool(flags & _CONCEALED),
             payload=data[_HEADER.size :],
         )

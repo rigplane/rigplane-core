@@ -2831,6 +2831,14 @@ class AudioBroadcaster:
                         span = pkt.span if self._positions_fit_the_wire() else None
                         if span is None:  # nothing with a position continues this
                             self._rx_timeline[client_id] = (0, 0)
+                        elif pkt.concealed and self._radio_codec in (
+                            AudioCodec.OPUS_1CH,
+                            AudioCodec.OPUS_2CH,
+                        ):
+                            # An Opus packet put in for a lost one decodes to its
+                            # own length, not to that of the gap. The positions
+                            # show the gap.
+                            continue
                     out_frames: Sequence[tuple[int, int, bytes, int | None]] = (
                         [
                             (*plain, None)
@@ -2866,10 +2874,6 @@ class AudioBroadcaster:
                                 incarnation=_RX_TIMELINE_INCARNATION,
                                 generation=span.generation,
                                 start=start,
-                                # Concealed PCM is silence and needs no mark.
-                                concealed=pkt.concealed
-                                and self._radio_codec
-                                in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH),
                             )
                         elif frame is None:
                             frame = encode_audio_frame(
