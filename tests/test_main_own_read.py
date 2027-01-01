@@ -314,6 +314,58 @@ async def test_a_lost_poll_answer_does_not_hold_the_direct_read(
             assert _bodies(fake, start) == [plain]
 
 
+@virtual_clock
+@_MODELS
+async def test_concurrent_reads_ask_once(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        await _poll_main(clock, radio)
+        start = len(fake.wire_frames)
+        both = asyncio.gather(radio.get_freq(0), radio.get_freq(0))
+        await clock.elapse_until(both.done, limit=20.0, description="both reads")
+        assert await both == [_MAIN_HZ, _MAIN_HZ]
+        assert _bodies(fake, start) == ["2500"]
+
+
+@virtual_clock
+@_MODELS
+async def test_an_own_answer_refreshes_what_a_plain_read_falls_back_to(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        fake.select_sub()  # the radio-wide cache learns SUB's values
+        for command in (0x03, 0x04):
+            await _run(clock, radio.send_civ(command, wait_response=True))
+        assert radio.state_cache.freq == _SUB_HZ
+        assert radio.state_cache.mode == "CW"
+        fake.select_main()
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True))
+        await _poll_main(clock, radio)
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        # The poll's question is open, so the read is plain; that answer is lost.
+        for command, plain, read, value in (
+            (0x25, 0x03, radio.get_freq, _MAIN_HZ),
+            (0x26, 0x04, radio.get_mode, ("USB", 1)),
+        ):
+            fake.lose_next_answer(command)
+            await _run(
+                clock, radio.send_civ(command, data=b"\x00", wait_response=False)
+            )
+            fake.lose_next_answer(plain)
+            assert await _run(clock, read(0)) == value
+
+
 def test_which_profiles_address_main() -> None:
     """Profile data: 25 00 / 26 00 address MAIN on every Icom with two receivers."""
     rigs = discover_rigs(REPO_ROOT / "rigs")

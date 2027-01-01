@@ -424,9 +424,22 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         )
 
     async def _get_frequency_main(
-        self, *, bypass_cache: bool = False, update_cache: bool = True
+        self,
+        *,
+        bypass_cache: bool = False,
+        update_cache: bool = True,
+        own: bool = False,
     ) -> int:
-        """Read MAIN receiver frequency with optional cache updates."""
+        """Read MAIN receiver frequency with optional cache updates.
+
+        ``own``: by 25 00, MAIN's own address, where the cache, which plain
+        answers of the other receiver reach too, does not stand in.
+        """
+        if own:
+            freq = await self._get_selected_freq(dedupe=not bypass_cache)
+            if update_cache:
+                self._state_cache.update_freq(freq)
+            return freq
         civ = self._commands.get_freq(to_addr=self._radio_addr)
         try:
             resp = await self._send_civ_expect(
@@ -768,21 +781,29 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             raise
 
     async def _get_mode_info_main(
-        self, *, update_cache: bool = True
+        self, *, update_cache: bool = True, own: bool = False
     ) -> tuple[Mode, int | None]:
-        """Read MAIN receiver mode/filter with optional cache updates."""
+        """Read MAIN receiver mode/filter with optional cache updates.
+
+        ``own``: by 26 00, as in :meth:`_get_frequency_main`.
+        """
         civ = self._commands.get_mode(to_addr=self._radio_addr)
         try:
-            resp = await self._send_civ_expect(civ, label="get_mode_info_main")
-            mode, filt = parse_mode_response(resp)
+            if own:
+                mode, filt = await self._get_selected_mode()
+            else:
+                resp = await self._send_civ_expect(civ, label="get_mode_info_main")
+                mode, filt = parse_mode_response(resp)
             if update_cache:
                 if filt is not None:
                     self._filter_width = filt
                 self._state_cache.update_mode(mode.name, filt)
             return mode, filt
         except TimeoutError:
-            if update_cache and self._state_cache.is_fresh(
-                "mode", self._cache_ttl_mode
+            if (
+                update_cache
+                and not own
+                and self._state_cache.is_fresh("mode", self._cache_ttl_mode)
             ):
                 logger.debug(
                     "get_mode_info: timeout, returning cached %s",
@@ -852,10 +873,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     # Selected / Unselected receiver freq & mode (0x25 / 0x26)
     # ------------------------------------------------------------------
 
-    async def _get_selected_freq(self) -> int:
+    async def _get_selected_freq(self, *, dedupe: bool = False) -> int:
         """Read the selected (active) receiver frequency via CI-V 0x25 0x00."""
         civ = self._commands.get_selected_freq(to_addr=self._radio_addr)
-        resp = await self._send_civ_expect(civ, label="get_selected_freq")
+        resp = await self._send_civ_expect(
+            civ, key="get_selected_freq", dedupe=dedupe, label="get_selected_freq"
+        )
         _rcvr, freq = _parse_selected_freq_response(resp)
         return freq
 

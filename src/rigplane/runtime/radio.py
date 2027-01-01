@@ -2662,7 +2662,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 main_freq = await self._read_answered_main(
                     0x25,
                     "get_freq",
-                    self._get_selected_freq,
+                    lambda: self._get_frequency_main(
+                        bypass_cache=bypass_cache, own=True
+                    ),
                     lambda: int(
                         cast(
                             int,
@@ -2704,7 +2706,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         selector 00 is MAIN and this radio already answered *command* in this
         CI-V generation (the state poll asks it), so firmware that never
         answers it costs no wait, and while the poll's own question is not
-        open: the repeat would wait behind it. Like the plain read it is
+        open: a direct repeat would wait behind it. Like the plain read it is
         refused when the selection changes before the wire. A refusal (IC-9700 in satellite mode) means
         a plain read; after a lost answer ``last`` gives the value MAIN's own
         address last answered.
@@ -2712,7 +2714,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if not (
             selector_zero_is_main(self._profile, control_transport_of(self))
             and self._selected_read_fallback.selected_answered(command)
-        ) or self._civ_request_tracker.awaits_answer(
+        ) or self._civ_request_tracker.sink_awaits_answer(
             CivRequestKey(command, None, data_prefix=b"\x00")
         ):
             return None
@@ -2879,7 +2881,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 main_mode = await self._read_answered_main(
                     0x26,
                     "get_mode_info",
-                    self._get_selected_mode,
+                    lambda: self._get_mode_info_main(own=True),
                     lambda: self._observed_mode_info(
                         receiver, own_read=(0x26, self._cache_ttl_mode)
                     ),
