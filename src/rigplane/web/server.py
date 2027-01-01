@@ -2729,6 +2729,10 @@ class WebServer:
             # A newer change notification already built a fresher document;
             # never queue an older record behind it.
             return
+        # The page now shows this reading: the next broadcast compares with it.
+        self._last_announced_observed_ptt = ObservedPtt(
+            document["txObservation"]["observedPtt"]
+        )
         event = {"type": "event", "name": "managed_transmit_changed", "data": document}
         for q in list(self._control_event_queues):
             if (

@@ -2716,7 +2716,10 @@ async def test_webrtc_rx_rearm_with_tx_active_preserves_relay(
         )
         # The relay never dropped: same task, same RX demand, one client.
         assert len(broadcaster._clients) == 1  # noqa: SLF001
-        assert broadcaster._relay_task is relay_before  # noqa: SLF001
+        relay_after = broadcaster._relay_task  # noqa: SLF001
+        assert relay_after is relay_before, (
+            f"the relay was replaced: old {relay_before!r}, new {relay_after!r}"
+        )
         assert broadcaster._subscription is subscription_before  # noqa: SLF001
         # TX sailed through the re-arm: still keyed, still flowing.
         assert stack.sim.ptt_on is True
