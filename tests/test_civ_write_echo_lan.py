@@ -21,9 +21,12 @@ from rigplane.core.tx_observation import (
     TxMeterLog,
     project_observed_ptt,
 )
+from rigplane.core.tx_safety import TxOwner, TxSource
 from rigplane.profiles import get_radio_profile
 from rigplane.exceptions import TimeoutError as CivTimeoutError
 from rigplane.radio import IcomRadio
+from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
+from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 from rigplane.testing.timing import await_until
 from rigplane_testkit.icom import MockIcomRadio
@@ -338,6 +341,83 @@ async def test_a_lost_echo_of_the_off_never_shows_receive_early(
             )
             assert snapshot.field(OBSERVED_PTT_PATH).source.source == "poll_response"
         finally:
+            sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
+            await radio.disconnect()
+    finally:
+        await sim.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("confirmation", "stays_keyed"),
+    [
+        pytest.param("ack", False, id="ack-releases"),
+        pytest.param("ack", True, id="ack-stays-keyed"),
+        pytest.param("echo", False, id="echo-releases"),
+        pytest.param("echo", True, id="echo-stays-keyed"),
+    ],
+)
+async def test_managed_release_waits_for_the_radios_own_answer(
+    confirmation: Literal["ack", "echo"], stays_keyed: bool
+) -> None:
+    """MOR-7059: without the transmit authority the off goes out
+    fire-and-forget and the supervisor reads PTT right after it. On a
+    radio that echoes the off, the echo has the same bytes as a receive
+    readback: it must neither be stored as one nor settle that read, so
+    a radio that keeps transmitting is not shown as receiving and its
+    release stays owed until the radio's own answer arrives. A radio
+    that confirms with FB behaves as before.
+    """
+    profile = get_radio_profile("G7250")
+    sim = MockIcomRadio(
+        radio_addr=profile.civ_addr,
+        write_confirmation=confirmation,
+        stateful_ptt=True,
+        unsolicited_civ=False,
+    )
+    sim.model_id = bytes([profile.civ_addr])
+    await sim.start()
+    try:
+        radio = await _connect(sim, model="G7250")
+        try:
+            runtime = ManagedRadioRuntime(
+                "test",
+                service_factory=lambda host: managed_tx_effect_service(host),
+                provider_lifecycle=radio,
+            )
+            await runtime.replace_provider(ready=True)
+            owner = TxOwner(TxSource.WEBSOCKET, "web-1")
+            await runtime.request_on(owner)
+            assert sim.ptt_on
+            lease_id = runtime.tx_snapshot.lease_id
+            assert lease_id is not None
+            if stays_keyed:
+                sim.ignored_civ_commands.add((0x1C, 0x00))
+            await runtime.request_off(owner, lease_id)
+            assert sim.ptt_on is stays_keyed
+            snapshot = radio.state_store.snapshot()
+            assert project_observed_ptt(snapshot) is (
+                ObservedPtt.ON if stays_keyed else ObservedPtt.OFF
+            )
+            if stays_keyed:
+                # The echo counted for nothing: the release is still owed.
+                assert runtime.tx_snapshot.lease_id is not None
+                sim.ignored_civ_commands.clear()
+                await await_until(
+                    lambda: runtime.tx_snapshot.lease_id is None,
+                    timeout=10.0,
+                    description="release confirms after the radio obeys",
+                )
+            else:
+                assert runtime.tx_snapshot.lease_id is None
+                assert resolve_rf_state(snapshot) is RfState.RX
+                assert (
+                    snapshot.field(OBSERVED_PTT_PATH).source.source == "poll_response"
+                )
+                ledger = radio._civ_runtime._ptt_reply_ledger  # noqa: SLF001
+                assert ledger.orphan_count == 0
+        finally:
+            sim.ignored_civ_commands.clear()
             sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
             await radio.disconnect()
     finally:

@@ -563,6 +563,18 @@ class CivRequestTracker:
                 return True
         return False
 
+    def ack_sink_pending(self, token: int) -> bool:
+        """Whether a fire-and-forget ACK sink is still owed its answer.
+
+        MOR-7059: the managed PTT read waits on this for the PTT-off
+        sink ``write_managed_ptt`` registered — claimed by the off's
+        echo or FB, or gone once its answer window passes.
+        """
+        return any(
+            waiter.token == token and waiter.future is None
+            for waiter in self._ack_waiters
+        )
+
     def mark_sent(
         self,
         sent_monotonic: float,

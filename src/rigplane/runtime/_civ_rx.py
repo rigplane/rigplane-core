@@ -159,6 +159,10 @@ _SCOPE_BACKLOG_SHED_THRESHOLD = 256
 _SCOPE_BACKLOG_KEEP_LATEST = 64
 _RAW_RECEIVED_FRAME_BYTES_LIMIT = 256
 _POWER_ON_PATH = FieldPath.global_("tx_state", "power_on")
+# How often the managed PTT read re-checks whether the PTT-off's echo or FB
+# has been seen yet (MOR-7059). The read waits at most one answer window, so
+# the granularity only bounds the release-confirmation latency, not its wait.
+_MANAGED_OFF_READ_HOLD_S = 0.005
 
 #: Fallback freshness TTLs for CI-V observations, keyed ``(scope, family,
 #: name)`` — rig-blind, and read by ``_observation_max_age`` only for a path
@@ -801,6 +805,9 @@ class CivRuntime:
         self._pump_source_generation: int | None = None
         self._civ_data_transaction: _CivDataTransaction | None = None
         self._managed_tx_ports: dict[int, _ManagedTxPortToken] = {}
+        # The outstanding managed PTT-off (sink token, dispatch time) whose
+        # echo or FB the next authoritative PTT read waits for (MOR-7059).
+        self._managed_off_sink: tuple[int, float] | None = None
         self._poisoned_managed_tx_generations: set[int] = set()
         self._managed_tx_sends: dict[int, set[asyncio.Task[None]]] = {}
         self._managed_tx_retirements: dict[int, asyncio.Task[None]] = {}
@@ -940,13 +947,13 @@ class CivRuntime:
         """Publish one exact PTT response only while its binding stays current.
 
         Registered with ``nak_terminal=False``, so this read owns no NAK
-        waiter. ``write_managed_ptt`` sends with ``expect="none"`` and owns no
-        waiter either, and ``core/tx_safety.py: TxSafetySupervisor`` issues
-        this read as soon as that write returns — so a refusal of the write
-        reaches the tracker with this read as the only ACK/NAK waiter in
-        registration order, and would settle it. Declining the waiter leaves
-        that refusal an orphan and lets the read wait for its own ``1C 00``
-        answer (``tests/test_raw_civ_transaction.py:
+        waiter. ``write_managed_ptt`` sends with ``expect="none"``; a PTT-off
+        additionally owns a fire-and-forget sink for its echo (MOR-7059),
+        which a refusal of the write retires instead, and
+        ``core/tx_safety.py: TxSafetySupervisor`` issues this read as soon as
+        that write returns — so a refusal of the write never settles this
+        read either way, and the read waits for its own ``1C 00`` answer
+        (``tests/test_raw_civ_transaction.py:
         test_refused_managed_ptt_write_leaves_the_next_read_authoritative``).
 
         Two costs, both larger than "a slower failure of the same shape".
@@ -985,6 +992,12 @@ class CivRuntime:
         ``ack_orphans``.
         """
         async with self._ptt_read_lock:
+            # MOR-7059: the read the supervisor sends right after the off
+            # must not go out before the off's echo or FB has been seen —
+            # while a read is in flight it wins over the echo, and the echo
+            # would settle the read. Only the read waits; the off above
+            # already reached the radio.
+            await self._hold_ptt_read_for_managed_off()
             token = self._managed_tx_ports.get(provider_generation)
             managed = token is not None
             if token is None:
@@ -1017,6 +1030,30 @@ class CivRuntime:
             finally:
                 if self._active_ptt_read is read:
                     self._active_ptt_read = None
+
+    async def _hold_ptt_read_for_managed_off(self) -> None:
+        """Wait for the managed PTT-off's echo or FB, or its answer window.
+
+        MOR-7059: a radio that echoes the off answers the write with the
+        same bytes as a receive readback, and a waiting read wins over an
+        echo in ``resolve_write_echo`` — so a read sent before the echo
+        arrives is settled by the echo, confirming a release the radio
+        may have ignored. The read waits here until the off's sink is
+        claimed or its existing reply time-out (``_civ_get_timeout``, the
+        window the sink expires on) has passed.
+        """
+        owed = self._managed_off_sink
+        if owed is None:
+            return
+        sink_token, sent_at = owed
+        deadline = sent_at + self._host._civ_get_timeout
+        tracker = self._host._civ_request_tracker
+        while tracker.ack_sink_pending(sink_token):
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(_MANAGED_OFF_READ_HOLD_S)
+        if self._managed_off_sink is owed:
+            self._managed_off_sink = None
 
     def _ptt_read_is_current(self, read: _AuthoritativePttRead) -> bool:
         token = read.token
@@ -1109,9 +1146,33 @@ class CivRuntime:
         token = self._managed_tx_ports.get(provider_generation)
         if token is None or not self._managed_tx_port_is_current(token):
             raise ConnectionError("managed TX physical port is stale")
-        await self.execute_civ_transaction(
-            civ_frame, expect="none", owner=token, is_current=is_current
-        )
+        # MOR-7059: the off goes out exactly as before — fire-and-forget —
+        # but it is registered with its write identity like the
+        # non-blocking sends, so its echo claims this write instead of
+        # being stored as a receive reading or settling the next PTT read.
+        parsed = parse_civ_frame(civ_frame)
+        sink_token: int | None = None
+        if parsed.command == 0x1C and parsed.sub == 0x00 and parsed.data == b"\x00":
+            registered = self._host._civ_request_tracker.register_ack(
+                wait=False,
+                write_identity=read_identity_from_frame(parsed),
+            )
+            if isinstance(registered, int):
+                sink_token = registered
+        try:
+            await self.execute_civ_transaction(
+                civ_frame,
+                expect="none",
+                owner=token,
+                is_current=is_current,
+                ack_sink_token=sink_token,
+            )
+        except (Exception, asyncio.CancelledError):
+            if sink_token is not None:
+                self._host._civ_request_tracker.unregister_ack_sink(sink_token)
+            raise
+        if sink_token is not None:
+            self._managed_off_sink = (sink_token, time.monotonic())
 
     async def retire_managed_tx_port(self, provider_generation: int) -> None:
         token = self._managed_tx_ports.get(provider_generation)
@@ -1323,12 +1384,17 @@ class CivRuntime:
         owner: object | None = None,
         nak_terminal: bool = True,
         is_current: Callable[[], bool] | None = None,
+        ack_sink_token: int | None = None,
     ) -> RawCivTransactionResult:
         """Execute one explicitly-scoped raw CI-V transaction.
 
         Unlike the poller/commander path, this does not infer whether a command
         should ACK or return data. The caller must choose ``none``, ``ack``, or
         ``data`` so vendor-specific commands remain deterministic.
+
+        ``ack_sink_token`` is the caller's fire-and-forget sink for an
+        ``expect="none"`` send (MOR-7059); it is marked sent here, and the
+        caller takes it back when the send fails.
 
         ``nak_terminal`` applies to ``expect="data"`` only. A CI-V refusal
         names no command, and ``core/civ.py: CivRequestTracker.resolve`` gives
@@ -1370,6 +1436,10 @@ class CivRuntime:
 
         if expect == "none":
             self.start_pump()
+            if ack_sink_token is not None:
+                self._host._civ_request_tracker.mark_sent(
+                    time.monotonic(), token=ack_sink_token
+                )
             await self._send_civ_frame_now(
                 civ_frame, owner=owner, is_current=is_current
             )
