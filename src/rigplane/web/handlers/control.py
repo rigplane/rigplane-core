@@ -1010,6 +1010,7 @@ class ControlHandler:
             "scan_set_df_span",
             "scan_set_resume",
             "set_data_mode",
+            "set_digital_voice",
             "set_mic_gain",
             "set_vox",
             "set_compressor_level",
@@ -3003,6 +3004,33 @@ class ControlHandler:
             return None
         return await handler(self, params, radio)
 
+    async def _apply_digital_voice(
+        self,
+        params: dict[str, Any],
+        radio: "Radio | None",  # noqa: ARG002
+    ) -> dict[str, Any]:
+        """Admit ``set_digital_voice`` (MOR-3139).
+
+        Server-owned like monitor mute: the flag lives on the web server,
+        not in the radio, so it bypasses the radio queue — the web page
+        sends the ordinary ``set_mode`` command itself. Read-only sessions
+        keep the same permission as a mode change: this never keys, so it
+        stays out of ``_TX_COMMANDS``.
+        """
+        enabled = params.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("set_digital_voice 'enabled' must be a boolean")
+        rx = _int_param(params.get("receiver", 0), "receiver")
+        _refuse_unsupported_receiver(self._radio, rx, operation="set_digital_voice")
+        server = self._server
+        if server is None:
+            raise RuntimeError("no command queue available")
+        set_voice = getattr(server, "set_digital_voice", None)
+        if not callable(set_voice):
+            raise RuntimeError("digital voice is not available")
+        result: dict[str, Any] = set_voice(enabled=enabled, receiver=rx)
+        return result
+
     async def _apply_monitor_mute(
         self, params: dict[str, Any], radio: "Radio | None"
     ) -> dict[str, Any]:
@@ -3367,6 +3395,7 @@ class ControlHandler:
         "get_civ_output_ant": _ro_get_civ_output_ant,
         "get_af_mute": _ro_get_af_mute,
         "set_monitor_mute": _apply_monitor_mute,
+        "set_digital_voice": _apply_digital_voice,
         "get_tuning_step": _ro_get_tuning_step,
         "get_utc_offset": _ro_get_utc_offset,
         "get_band_edge_freq": _ro_get_band_edge_freq,
