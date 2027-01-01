@@ -131,10 +131,7 @@ export class ManagedTxController {
     // While this page's own key is still unanswered a receive confirms
     // nothing — the key may arrive after the read — so the debts stay
     // until the last key settles (MOR-5766).
-    // MOR-7129: a fresh receive that still owes the release confirms
-    // nothing either; a transmission seen now is not the one stopped.
-    const keepForOwedRelease = this.#state.fresh && this.#state.intent === null && this.#state.releaseRequired;
-    if (generation === this.#generation && this.#keysInFlight === 0 && !keepForOwedRelease) {
+    if (generation === this.#generation && this.#keysInFlight === 0) {
       if (this.#state.fresh && this.#state.intent !== 'latched') {
         this.#latchStopUnconfirmed = false;
         this.#latchStopGeneration = null;
