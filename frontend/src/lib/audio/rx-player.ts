@@ -171,6 +171,9 @@ export class RxPlayer {
   // MOR-7168: true while a context parked by stop({ keepContext: true })
   // waits for the next start() — which clears it — or a closing stop().
   private _kept = false;
+  // MOR-7168: counts stop() calls so a renewal suspended across a stop
+  // never trims the queue a restart rebuilt.
+  private _stopGeneration = 0;
   private preGain: GainNode | null = null;
   private mainGain: GainNode | null = null;
   private subGain: GainNode | null = null;
@@ -323,9 +326,10 @@ export class RxPlayer {
    * nudging a context that re-entered ``suspended``.
    */
   start(): void {
-    // Only a kept context is ever replaced: a live one (e.g. 'interrupted'
-    // on iOS mid-session) resumes by itself, so rebuilding it would drop it.
-    if (this._kept && this.ctx && this.ctx.state !== 'running' && this.ctx.state !== 'suspended') {
+    // Only a kept 'closed' context is ever replaced: a live or kept one
+    // (e.g. 'interrupted' on iOS mid-session) resumes by itself, so
+    // rebuilding it would drop the context the operator started by a press.
+    if (this._kept && this.ctx && this.ctx.state === 'closed') {
       this.stop();
     }
     if (this.ctx) {
@@ -374,6 +378,7 @@ export class RxPlayer {
    *  closes a parked context too. */
   stop(options?: { keepContext?: boolean }): void {
     this._resumeAttempt++;
+    this._stopGeneration++;
     this._stopScheduledSources();
     this._resetStall();
     this._playback = emptyPlayback();
@@ -440,9 +445,12 @@ export class RxPlayer {
     };
   }
 
-  /** Best-effort resume of a suspended context. Safe to call repeatedly. */
-  private _resume(): void {
-    if (this.ctx && this.ctx.state === 'suspended') {
+  /** Best-effort resume of a suspended context — and, from a user gesture,
+   *  of an 'interrupted' one (iOS only resumes those inside a press). Safe
+   *  to call repeatedly. */
+  private _resume(fromGesture = false): void {
+    if (this.ctx && (this.ctx.state === 'suspended'
+      || (fromGesture && this.ctx.state === 'interrupted'))) {
       const context = this.ctx;
       const attempt = ++this._resumeAttempt;
       this._playback.resumeOutcome = 'pending';
@@ -478,13 +486,18 @@ export class RxPlayer {
   private async _renewContext(): Promise<void> {
     const context = this.ctx;
     if (!context) return;
+    const stopGeneration = this._stopGeneration;
     this._armRenewal(WEBKITGTK_RENEWAL_INTERVAL_MS);
     if (context.state === 'running') {
       try { await context.suspend(); } catch { /* resume below either way */ }
     }
     if (this.ctx !== context) return;  // stop() ran while suspended
+    // MOR-7168: a stop during the suspend may have parked the context and a
+    // restart may have rebuilt the queue — never trim it then. Still resume:
+    // the late suspend would otherwise leave the kept context suspended.
     this._resume();
-    if (typeof document === 'undefined' || !document.hidden) {
+    if (this._stopGeneration === stopGeneration
+      && (typeof document === 'undefined' || !document.hidden)) {
       this._trimToBounds(this._floorSec);
     }
   }
@@ -521,10 +534,11 @@ export class RxPlayer {
    *  ``resume()`` runs inside a user gesture. Neither ``focus`` nor
    *  ``visibilitychange`` comes when the window already has focus and the
    *  operator simply starts using the page, so a pointer or key gesture nudges
-   *  a suspended context the same way. ``_resume()`` is a no-op while the
+   *  a suspended context the same way — and the only path that also resumes
+   *  an 'interrupted' one (MOR-7168). ``_resume()`` is a no-op while the
    *  context runs and never starts one. Bound as an arrow property so
    *  add/removeEventListener see a stable reference. */
-  private _onGesture = (): void => { this._resume(); };
+  private _onGesture = (): void => { this._resume(true); };
 
   private _attachResumeListeners(): void {
     if (this._resumeListenersAttached) return;

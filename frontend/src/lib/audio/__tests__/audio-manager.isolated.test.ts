@@ -1823,4 +1823,17 @@ describe('AudioManager kept RX context across automatic stops (MOR-7168)', () =>
     expect(rxStop).toHaveBeenCalledTimes(1);
     expect(rxStop).toHaveBeenLastCalledWith();
   });
+
+  it('an automatic destroy parks the player, an explicit destroy closes it', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    rxStop.mockClear();
+    audioManager.destroy({ automatic: true });
+    expect(rxStop).toHaveBeenCalledTimes(1);
+    expect(rxStop).toHaveBeenLastCalledWith({ automatic: true, keepContext: true });
+    rxStop.mockClear();
+    audioManager.destroy();
+    expect(rxStop).toHaveBeenCalledTimes(1);
+    expect(rxStop).toHaveBeenLastCalledWith();
+  });
 });

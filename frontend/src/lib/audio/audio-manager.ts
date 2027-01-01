@@ -1506,7 +1506,10 @@ class AudioManager {
   destroy(options?: { automatic?: boolean }): void {
     this.capabilitiesUnsubscribe?.();
     this.capabilitiesUnsubscribe = null;
-    this.stopRx(options);
+    // MOR-7168: an automatic destroy parks the receive context while LIVE
+    // is still wanted (a later start() reuses it); an explicit destroy()
+    // closes it. Transmit teardown and close() stay as they are.
+    this.stopRx(options?.automatic === true ? { automatic: true, keepContext: true } : options);
     this.stopTx(options);
     this.close();
   }
