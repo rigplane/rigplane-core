@@ -69,15 +69,10 @@ _EXPECTED_COUNTS = {
     # MOR-3678: send_cw_text is unsupported while [cw_text].supported = false.
     "FTX-1": (13, 23),
     "IC-705": (29, 7),
-    # IC-7110 (MOR-7003): the receive-only profile declares no
-    # antenna surface and no tuning write: get_mode_info (via the declared
-    # get_mode) and send_civ (CI-V protocol), plus the panorama's seven
-    # (MOR-7005): enable/disable, the two captures, get_scope_dual and
-    # get/set_scope_receiver. That last write is declared so that asking for
-    # it ends in the receive_only refusal, not in silence. The ten audio
-    # operations come with the audio capability; the transmit half of them
-    # is refused with the same reason (MOR-7010).
-    "IC-7110": (19, 17),
+    # IC-7110 (MOR-7138): full control from the maker's paper (no
+    # [receive_only] table); get_scope_dual is the seventh unsupported one:
+    # the radio has no dual scope (27 13 knows only Single).
+    "IC-7110": (29, 7),
     "IC-7300": (26, 10),
     # MK2 = the IC-7300's 26 plus the four shared ANT1/RX-ANT relations:
     # get/set_antenna [0x12] is declared, and get_antenna_1/set_antenna_1/

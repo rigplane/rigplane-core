@@ -44,6 +44,10 @@ with its link cut, so the session-loss PTT behaviour is UNRECORDED and
 rows 1-3 cover both ``ptt_on_session_loss`` values the
 way the IC-7610 matrix does.
 
+Rows 1 and 1b also run for the IC-7110 on the common Icom LAN stack
+(MOR-7138): no one here can key a real one, so the release after a lost
+link is proven on the simulator.
+
 FAKE RADIOS ONLY — the simulator and the serial fake; nothing here can
 key a real radio. Assertions pin the required behaviour; a row that
 fails on current code is a product defect, never a reason to weaken the
@@ -112,6 +116,7 @@ from test_tx_under_fault_matrix import (  # noqa: E402
     _WATCHDOG_TIMEOUT_S,
     _http_json,
     _serve_radio,
+    _stand_up_stack,
     _tear_down_stack,
     _wait_ptt,
     _wait_ptt_observed,
@@ -247,6 +252,30 @@ async def _stand_up_g7250_lan_stack(
         with contextlib.suppress(Exception):
             await sim.stop()
         raise
+
+
+async def _stand_up_lan_stack(
+    tmp_path: Path,
+    model: str,
+    *,
+    loss: str,
+    keepalive_hold_s: float = DEFAULT_KEEPALIVE_HOLD_S,
+) -> _Stack:
+    """The LAN stack for *model*: the G7250 one, or the common Icom one."""
+    if model == "G7250":
+        return await _stand_up_g7250_lan_stack(
+            tmp_path, loss=loss, keepalive_hold_s=keepalive_hold_s
+        )
+    return await _stand_up_stack(
+        tmp_path,
+        loss=loss,
+        tot_seconds=_LINK_FAULT_TOT_S,
+        unsolicited=False,
+        sim_options={"keepalive_hold_s": keepalive_hold_s},
+        # As in the G7250 stack: the data watchdog finds the cut first.
+        watchdog_timeout=30.0,
+        model=model,
+    )
 
 
 async def _stand_up_g7250_serial_stack(
@@ -445,9 +474,10 @@ def _cut_everything() -> FaultPlan:
 
 
 @pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
+@pytest.mark.parametrize("model", ["G7250", "IC-7110"])
 @pytest.mark.parametrize("lane", ["ws", "rigctld"])
 async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
-    lane: str, tmp_path: Path
+    lane: str, model: str, tmp_path: Path
 ) -> None:
     """Row 1: all datagrams dropped both ways while keyed (hold).
 
@@ -456,8 +486,8 @@ async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
     After the return the first PTT write is OFF, no PTT ON is written,
     the simulator ends in receive, and a new press afterwards works.
     """
-    cell_id = f"g7250-lan-hold-{lane}"
-    stack = await _stand_up_g7250_lan_stack(tmp_path, loss="hold")
+    cell_id = f"{model}-lan-hold-{lane}"
+    stack = await _stand_up_lan_stack(tmp_path, model, loss="hold")
     sim = stack.sim
     client = await _connect_lane(stack, lane)
     try:
@@ -512,9 +542,10 @@ async def test_lan_cut_while_keyed_holds_tx_then_releases_first(
 
 
 @pytest.mark.realtime(reason="real UDP simulator, real release and retry timing")
+@pytest.mark.parametrize("model", ["G7250", "IC-7110"])
 @pytest.mark.parametrize("lane", ["ws", "rigctld"])
 async def test_lan_long_cut_still_keyed_is_released_after_return(
-    lane: str, tmp_path: Path, record_property: Any
+    lane: str, model: str, tmp_path: Path, record_property: Any
 ) -> None:
     """Row 1b: the cut outlasts the session hold while keyed (hold).
 
@@ -524,9 +555,9 @@ async def test_lan_long_cut_still_keyed_is_released_after_return(
     OFF, no ON is ever written, the simulator ends in receive, the
     release debt is cleared, and a new press afterwards works.
     """
-    cell_id = f"g7250-lan-long-hold-{lane}"
-    stack = await _stand_up_g7250_lan_stack(
-        tmp_path, loss="hold", keepalive_hold_s=_ROW3_SESSION_HOLD_S
+    cell_id = f"{model}-lan-long-hold-{lane}"
+    stack = await _stand_up_lan_stack(
+        tmp_path, model, loss="hold", keepalive_hold_s=_ROW3_SESSION_HOLD_S
     )
     sim = stack.sim
     client = await _connect_lane(stack, lane)
@@ -577,13 +608,13 @@ async def test_lan_long_cut_still_keyed_is_released_after_return(
         assert not sim.ptt_on
         await _wait_released(stack.composition)
         line = (
-            f"G7250 long cut [{lane}]: link back -> first OFF written "
+            f"{model} long cut [{lane}]: link back -> first OFF written "
             f"{offs[0][0] - returned_at:.1f} s, "
             f"-> receive {received_at - returned_at:.1f} s, "
             f"logins {logins} -> {sim.login_count}"
         )
         print(line)
-        record_property("g7250_long_cut", line)
+        record_property("long_cut", line)
         warnings.warn(line, UserWarning)
         client = await _reconnect_lane(stack, lane, client)
         recheck = [on for _at, on in sim.ptt_set_writes[writes:]]

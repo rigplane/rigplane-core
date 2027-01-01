@@ -35,9 +35,8 @@ from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.core import civ as civ_module
 from rigplane.core.radio_protocol import RadioIdentityStatus
-from rigplane.profiles import get_radio_profile
 from rigplane.runtime import _civ_rx
-from rigplane.runtime.tx_interlock import TxInterlockRefusal
+from test_ic7110_simulator import _ALLOWED_READS
 from rigplane.testing.timing import (
     VirtualClock,
     await_until,
@@ -204,18 +203,19 @@ async def test_rx_pcm_flows_then_stop_closes(
 
 
 # ---------------------------------------------------------------------------
-# (b) transmit stays refused while receive runs
+# (b) key and unkey while receive runs
 # ---------------------------------------------------------------------------
 
 
 @virtual_clock
 @pytest.mark.timeout(60)
-async def test_tx_stays_refused_while_rx_runs(
+async def test_key_release_while_rx_runs(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every transmit start entry refuses before a device opens, the
-    key-down refuses before a byte leaves, and every CI-V body on the
-    wire is in the receive-only list."""
+    """PTT keys and unkeys while receive audio runs: 1C 00 01 then
+    1C 00 00 go out, the fake's ptt follows both, RX keeps flowing, and
+    the wire holds nothing beyond the 12 reads, the two PTT frames and
+    the TX-only meter polls a keyed radio answers."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
         backend = SimulatedRadioUsbAudioBackend(_SIM_AUDIO_DEVICE)
@@ -225,29 +225,25 @@ async def test_tx_stays_refused_while_rx_runs(
             await _connect(clock, radio)
             packets: list[Any] = []
             await _start(clock, radio.start_rx(packets.append))
-            await _packets_until(packets, 1, "packets before the tx attempts")
+            await _packets_until(packets, 1, "packets before the key")
             driver = radio._serial_audio_driver
-            with pytest.raises(TxInterlockRefusal) as excinfo:
-                await radio.start_tx()
-            assert excinfo.value.reason_code == "receive_only"
-            with pytest.raises(TxInterlockRefusal):
-                await radio.start_audio_tx_pcm()
-            with pytest.raises(TxInterlockRefusal):
-                await radio.start_audio_tx_opus()
-            with pytest.raises(TxInterlockRefusal):
-                await radio.start_audio_opus(packets.append, tx_enabled=True)
-            before = len(fake.commands)
-            with pytest.raises(TxInterlockRefusal):
-                await radio.set_ptt(True)
-            assert len(fake.commands) == before
+            await _start(clock, radio.set_ptt(True))
+            assert fake.ptt is True
+            await _start(clock, radio.set_ptt(False))
             assert fake.ptt is False
+            await _packets_until(packets, 2, "packets after the release")
             assert radio._pcm_tx_fmt is None
             assert backend.tx_streams == []
             assert backend.duplex_streams == []
             assert driver.tx_running is False
-            # Whole bodies: nothing but the receive-only list ever left.
-            allowed = get_radio_profile("IC-7110").receive_only_bodies
-            assert allowed is not None
+            # Whole bodies: the reads, the two PTT frames and the TX-only
+            # meter polls of a keyed radio.
+            tx_meters = {
+                bytes([0x15, sub]) for sub in (0x11, 0x12, 0x13, 0x14, 0x15, 0x16)
+            }
+            allowed = (
+                set(_ALLOWED_READS) | {b"\x1c\x00\x01", b"\x1c\x00\x00"} | tx_meters
+            )
             for body in _wire_bodies(fake):
                 assert body in allowed, body.hex()
             await radio.stop_rx()

@@ -335,6 +335,50 @@ class CivSerialFake(UsbPresenceListeners):
             and command_map.has("get_dual_watch")
             and command_map.get("get_dual_watch") == (_CMD_DUAL_WATCH, _SUB_DUAL_WATCH)
         )
+        # MOR-7138: the dual-band writes the IC-7110 profile declares. 05/06
+        # write the panel-selected receiver; 25 00/25 01 and 26 00/26 01 with
+        # data write MAIN's selected/other VFO, never SUB; 07 D0/D1 select
+        # MAIN/SUB, 07 B0 swaps their banks, 16 59 with data switches
+        # dualwatch; 27 12/14/15/16 with data move the synthetic scope's
+        # shown receiver, mode, span and edge. Each flag pairs the dual-band
+        # panel with the profile's declaration, so a fake without either
+        # answers exactly as before.
+        self._writes_main_vfo_freq = self._dual_band and all(
+            command_map.has(name) and profile.supports_command(name)
+            for name in ("set_selected_freq", "set_unselected_freq")
+        )
+        self._writes_main_vfo_mode = self._dual_band and all(
+            command_map.has(name) and profile.supports_command(name)
+            for name in ("set_selected_mode", "set_unselected_mode")
+        )
+        self._selects_main_sub = (
+            self._dual_band
+            and profile.vfo_main_code is not None
+            and profile.vfo_sub_code is not None
+        )
+        self._main_select_code = profile.vfo_main_code
+        self._sub_select_code = profile.vfo_sub_code
+        self._swaps_main_sub = self._dual_band and profile.vfo_swap_code is not None
+        self._swap_code = profile.vfo_swap_code
+        self._writes_dual_watch = self._serves_dual_watch and all(
+            command_map.has(name) and profile.supports_command(name)
+            for name in ("set_dual_watch_on", "set_dual_watch_off")
+        )
+        self._writes_scope_view = (
+            frozenset(
+                name
+                for name in (
+                    "set_scope_main_sub",
+                    "set_scope_single_dual",
+                    "set_scope_mode",
+                    "set_scope_span",
+                    "set_scope_edge",
+                )
+                if profile.supports_command(name)
+            )
+            if self._dual_band
+            else frozenset()
+        )
         self._accepts_selected_mode = profile.set_mode_via_selected
         # MOR-5463: the unselected VFO and the A/B selection, for a profile
         # that declares the 0x25/0x26 selector-01 pair and the 07 select
@@ -407,7 +451,7 @@ class CivSerialFake(UsbPresenceListeners):
         self._squelch_open = True
         self._sub_frequency_hz = frequency_hz
         self._sub_mode = mode
-        self._sub_data_mode = 0
+        self._sub_data_mode = 0  # SUB DATA flag: the 1A 06 write routes it here
         self._sub_filter_width = filter_width
         self._sub_s_meter = s_meter
         self._sub_squelch_open = True
@@ -1068,6 +1112,22 @@ class CivSerialFake(UsbPresenceListeners):
                 _CMD_VFO,
                 data=bytes([_SUB_SELECTED_RECEIVER, self._selected_receiver]),
             )
+        # MOR-7138: the operator's MAIN/SUB selection over the wire. 07 D0/D1
+        # select MAIN/SUB (the panel test-setup methods, driven by the
+        # profile's codes, not a table here); 07 B0 exchanges the two banks.
+        # Anything with data on D2, or any other payload, is not a form the
+        # radio answers.
+        if cmd == _CMD_VFO and parsed.sub is None:
+            if self._selects_main_sub and len(parsed.data) == 1:
+                if parsed.data[0] == self._main_select_code:
+                    self.select_main()
+                    return self._ack()
+                if parsed.data[0] == self._sub_select_code:
+                    self.select_sub()
+                    return self._ack()
+            if self._swaps_main_sub and bytes(parsed.data) == bytes([self._swap_code]):
+                self._swap_main_sub()
+                return self._ack()
         if cmd == _CMD_FREQ_GET and not parsed.data:
             return build_civ_frame(
                 CONTROLLER_ADDR,
@@ -1096,6 +1156,11 @@ class CivSerialFake(UsbPresenceListeners):
                     self._mode, self._data_mode, self._filter_width = mode, data, filt
                     return self._ack()
         if cmd == _CMD_CTL_MEM and parsed.sub == _SUB_DATA_MODE:
+            # A dual-band panel reads and writes the shown receiver's DATA
+            # flag and filter (MOR-7138); any other fake keeps MAIN's.
+            sub_data = self._uses_sub_bank()
+            cur_data = self._sub_data_mode if sub_data else self._data_mode
+            cur_filt = self._sub_filter_width if sub_data else self._filter_width
             if not parsed.data and self._data_mode_read_refused:
                 return self._nak()
             if not parsed.data and self._can_read_data_mode:
@@ -1104,9 +1169,7 @@ class CivSerialFake(UsbPresenceListeners):
                     self._civ_addr,
                     cmd,
                     sub=_SUB_DATA_MODE,
-                    data=bytes(
-                        [self._data_mode, self._filter_width if self._data_mode else 0]
-                    ),
+                    data=bytes([cur_data, cur_filt if cur_data else 0]),
                 )
             if self._can_write_data_mode and len(parsed.data) in (1, 2):
                 data = parsed.data[0]
@@ -1114,13 +1177,22 @@ class CivSerialFake(UsbPresenceListeners):
                 if data <= self._data_mode_count and (
                     filt is None or (filt in (1, 2, 3) if data else filt == 0)
                 ):
-                    self._data_mode = data
-                    if filt:
-                        self._filter_width = filt
+                    if sub_data:
+                        self._sub_data_mode = data
+                        if filt:
+                            self._sub_filter_width = filt
+                    else:
+                        self._data_mode = data
+                        if filt:
+                            self._filter_width = filt
                     return self._ack()
         if cmd == _CMD_FREQ_SET:
             if len(parsed.data) == 5:
-                self._frequency_hz = bcd_decode(parsed.data)
+                # A dual-band panel tunes the shown receiver (MOR-7138).
+                if self._uses_sub_bank():
+                    self._sub_frequency_hz = bcd_decode(parsed.data)
+                else:
+                    self._frequency_hz = bcd_decode(parsed.data)
                 return self._ack()
             return self._nak()
         if cmd == _CMD_MODE_GET and not parsed.data:
@@ -1133,9 +1205,15 @@ class CivSerialFake(UsbPresenceListeners):
             )
         if cmd == _CMD_MODE_SET:
             if parsed.data:
-                self._mode = parsed.data[0]
-                if len(parsed.data) > 1:
-                    self._filter_width = parsed.data[1]
+                # A dual-band panel modes the shown receiver (MOR-7138).
+                if self._uses_sub_bank():
+                    self._sub_mode = parsed.data[0]
+                    if len(parsed.data) > 1:
+                        self._sub_filter_width = parsed.data[1]
+                else:
+                    self._mode = parsed.data[0]
+                    if len(parsed.data) > 1:
+                        self._filter_width = parsed.data[1]
                 return self._ack()
             return self._nak()
         if cmd == _CMD_PTT and parsed.sub == _SUB_PTT:
@@ -1164,6 +1242,17 @@ class CivSerialFake(UsbPresenceListeners):
                 sub=_SUB_DUAL_WATCH,
                 data=bytes([int(self._dualwatch)]),
             )
+        # MOR-7138: 16 59 with data switches dualwatch (the profile's
+        # set_dual_watch_on/off); any other payload is not answered.
+        if (
+            cmd == _CMD_DUAL_WATCH
+            and parsed.sub == _SUB_DUAL_WATCH
+            and self._writes_dual_watch
+            and len(parsed.data) == 1
+            and parsed.data[0] in (0x00, 0x01)
+        ):
+            self.dualwatch = bool(parsed.data[0])
+            return self._ack()
         if (
             cmd == _CMD_METER
             and parsed.sub == _SUB_SQUELCH
@@ -1236,6 +1325,24 @@ class CivSerialFake(UsbPresenceListeners):
             self._filter_width,
         )
 
+    def _swap_main_sub(self) -> None:
+        """Exchange the MAIN and SUB banks (07 B0, MOR-7138): frequency,
+        mode, DATA flag and filter of each receiver trade places. The VFO
+        slots inside MAIN and the panel selection are untouched."""
+        self._frequency_hz, self._sub_frequency_hz = (
+            self._sub_frequency_hz,
+            self._frequency_hz,
+        )
+        self._mode, self._sub_mode = self._sub_mode, self._mode
+        self._data_mode, self._sub_data_mode = (
+            self._sub_data_mode,
+            self._data_mode,
+        )
+        self._filter_width, self._sub_filter_width = (
+            self._sub_filter_width,
+            self._filter_width,
+        )
+
     def _uses_sub_bank(self) -> bool:
         """Whether panel-routed reads address SUB (dual-band panels only)."""
         return self._dual_band and self._selected_receiver == 1
@@ -1265,12 +1372,15 @@ class CivSerialFake(UsbPresenceListeners):
         return self._squelch_open
 
     def _relative_vfo_answer(self, parsed: CivFrame) -> bytes | None:
-        """``25 01`` / ``26 01`` reads, ``25 0x`` writes and ``07 00/01``.
+        """``25 01`` / ``26 01`` reads, ``25 0x`` / ``26 0x`` writes and
+        ``07 00/01``.
 
         The reads also serve dual-band panels (scheme "main_sub"): 25 01 /
         26 01 address MAIN's other VFO there, never the SUB receiver. The
-        write and select branches stay A/B-only through their own flags, so
-        a dual-band panel keeps NAKing them.
+        25/26 writes do the same where the profile declares them (MOR-7138):
+        25 00 / 26 00 with data write MAIN's selected VFO, 25 01 / 26 01
+        MAIN's other VFO, never SUB. The A/B write and select branches stay
+        A/B-only through their own flags.
 
         ``None``: not one of these requests (the caller NAKs it).
         """
@@ -1300,6 +1410,35 @@ class CivSerialFake(UsbPresenceListeners):
                     ]
                 ),
             )
+        if (
+            cmd == _CMD_SEL_FREQ_GET
+            and self._writes_main_vfo_freq
+            and len(data) == 6
+            and data[0] in (0x00, 0x01)
+        ):
+            if data[0] == 0x00:
+                self._frequency_hz = bcd_decode(data[1:])
+            else:
+                self._unselected_frequency_hz = bcd_decode(data[1:])
+            return self._ack()
+        if (
+            cmd == _CMD_SEL_MODE
+            and self._writes_main_vfo_mode
+            and len(data) == 4
+            and data[0] in (0x00, 0x01)
+        ):
+            _, mode, data_mode, filt = data
+            if data_mode <= self._data_mode_count and filt in (1, 2, 3):
+                if data[0] == 0x00:
+                    self._mode = mode
+                    self._data_mode = data_mode
+                    self._filter_width = filt
+                else:
+                    self._unselected_mode = mode
+                    self._unselected_data_mode = data_mode
+                    self._unselected_filter_width = filt
+                return self._ack()
+            return None
         if (
             cmd == _CMD_SEL_FREQ_GET
             and self._writes_relative_vfo_freq
@@ -1409,8 +1548,11 @@ class CivSerialFake(UsbPresenceListeners):
 
         27 12 names the shown receiver, 27 13 answers single scope (00),
         and 27 14/15/16 answer the addressed receiver's live panel state.
-        Anything with a payload — a write the receive-only profile refuses
-        before the wire — falls through to the NAK below.
+        Where the profile declares the SET form (MOR-7138), the same
+        subcommand with data moves the synthetic sweeps: 27 12 selects the
+        shown receiver, 27 14 the addressed receiver's mode, 27 15 its
+        half-width span, 27 16 its fixed edge. A fixed/scroll mode write
+        without a panel-set window, and any other payload, is NAKed.
         """
         state = self._require_synthetic()
         sub = parsed.sub
@@ -1423,6 +1565,11 @@ class CivSerialFake(UsbPresenceListeners):
                 sub=sub,
                 data=bytes([state.shown_receiver]),
             )
+        if sub == _SUB_SCOPE_MAIN_SUB and len(data) == 1 and data[0] in (0, 1):
+            if "set_scope_main_sub" not in self._writes_scope_view:
+                return self._nak()
+            self.set_scope_shown_receiver(data[0])
+            return self._ack()
         if sub == _SUB_SCOPE_SINGLE_DUAL and not data:
             return build_civ_frame(
                 CONTROLLER_ADDR,
@@ -1430,6 +1577,13 @@ class CivSerialFake(UsbPresenceListeners):
                 _CMD_SCOPE,
                 sub=sub,
                 data=b"\x00",
+            )
+        if sub == _SUB_SCOPE_SINGLE_DUAL and data == b"\x00":
+            # Single is the only setting the guide lists (p.20).
+            return (
+                self._ack()
+                if "set_scope_single_dual" in self._writes_scope_view
+                else self._nak()
             )
         if (
             sub in (_SUB_SCOPE_MODE, _SUB_SCOPE_SPAN, _SUB_SCOPE_EDGE)
@@ -1450,6 +1604,41 @@ class CivSerialFake(UsbPresenceListeners):
                 sub=sub,
                 data=payload,
             )
+        if (
+            sub == _SUB_SCOPE_MODE
+            and len(data) == 2
+            and data[0] in (0x00, 0x01)
+            and data[1] in (0x00, 0x01, 0x02, 0x03)
+            and "set_scope_mode" in self._writes_scope_view
+        ):
+            receiver, mode = data
+            if mode == 0 or receiver in state.windows_hz:
+                if mode == 0:
+                    self.set_scope_mode(receiver, 0)
+                else:
+                    state.modes[receiver] = mode
+                return self._ack()
+            return self._nak()
+        if (
+            sub == _SUB_SCOPE_SPAN
+            and len(data) == 6
+            and data[0] in (0x00, 0x01)
+            and "set_scope_span" in self._writes_scope_view
+        ):
+            span_hz = bcd_decode(data[1:])
+            if span_hz <= 0:
+                return self._nak()
+            self.set_scope_span_hz(data[0], span_hz)
+            return self._ack()
+        if (
+            sub == _SUB_SCOPE_EDGE
+            and len(data) == 2
+            and data[0] in (0x00, 0x01)
+            and data[1] in (0x01, 0x02, 0x03, 0x04)
+            and "set_scope_edge" in self._writes_scope_view
+        ):
+            state.edges[data[0]] = data[1]
+            return self._ack()
         return self._nak()
 
     def _synthetic_frames(self) -> tuple[bytes, ...]:

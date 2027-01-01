@@ -24,9 +24,7 @@ import pytest
 from rigplane.backends.config import LanBackendConfig
 from rigplane.backends.factory import create_radio
 from rigplane.core.radio_protocol import RadioIdentityStatus
-from rigplane.profiles import get_radio_profile
 from rigplane.radio import IcomRadio
-from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane.testing.timing import VirtualClock, await_until_released
 from rigplane.types import AudioCodec
 
@@ -79,13 +77,15 @@ async def _collect(
 
 @pytest.mark.timeout(240)
 async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
-    """Connect by name, hear MAIN, survive a drop, refuse every transmit."""
+    """Connect by name, hear MAIN, survive a drop, key and unkey: transmit
+    works like on any other Icom now (the receive-only table is gone)."""
     clock = virtual_clock
     sim = MockIcomRadio(
         radio_addr=_ADDR,
         enable_audio=True,
         capture_civ_frames=True,
         capture_tx_audio=True,
+        stateful_ptt=True,
     )
     radio: IcomRadio | None = None
     cleanup_error: BaseException | None = None
@@ -135,8 +135,8 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
         assert sim._audio_rx_format is not None  # noqa: SLF001
         assert sim._audio_rx_format.codec == int(AudioCodec.PCM_1CH_16BIT)
         assert sim._audio_rx_format.sample_rate == 48_000
-        # The login still names a transmit format (the profile has no
-        # [audio] tx_codec, so the resolver falls back to PCM mono).
+        # The login still names a transmit format (the profile's [audio]
+        # tx_codec is PCM mono, as the resolver had fallen back to).
         assert sim.audio_tx_format == TxAudioFormat(
             codec=int(AudioCodec.PCM_1CH_16BIT), sample_rate=48_000
         )
@@ -151,8 +151,12 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
             assert {len(packet.data) for packet in first} == set(_RX_PACKET_LENS)
 
             # (3) the link drops while sound runs, then returns: a second
-            # login, not the first session living on.
+            # login, not the first session living on. Keyed across the
+            # drop, the fake ends unkeyed (power-off always releases
+            # simulated PTT, in both session-loss modes).
             assert sim.login_count == 1
+            await _bounded(clock, "set_ptt(True)", radio.set_ptt(True), 10.0)
+            assert sim.ptt_on
             sim.reboot(at=0.0, down_for=2.0, busy_for=0.5)
             sim._frequency = _FREQ_LATER  # noqa: SLF001
 
@@ -168,6 +172,7 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
 
             await _bounded(clock, "relogin after the drop", _wait_later(), 90.0)
             assert sim.reboot_count == 1
+            assert not sim.ptt_on
             assert await _bounded(clock, "get_mode", radio.get_mode(), 30.0) == (
                 "USB",
                 1,
@@ -180,23 +185,24 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
             assert 0 < stats["estimated_latency_ms"] < 1000
             assert stats["tx_packets_sent"] == 0
 
-            # (4) receive only: every transmit entry refuses by reason.
-            refusals = [
-                lambda: radio.set_ptt(True),
-                lambda: radio.start_tx(),
-                lambda: radio.start_audio_tx_pcm(),
-                lambda: radio.start_audio_tx_opus(),
-                lambda: radio.start_audio_opus(lambda _: None, tx_enabled=True),
-                lambda: radio.audio_session.acquire_tx("ic7110-lan-receive"),
-            ]
-            for refuse in refusals:
-                with pytest.raises(TxInterlockRefusal) as excinfo:
-                    await refuse()
-                assert excinfo.value.reason_code == "receive_only"
-            assert radio.get_audio_stats()["state"] == "receiving"
-            # The release is never refused, and it reaches the radio.
-            # Driven like every other radio call here: the send waits out the
-            # CI-V gap on the virtual clock, which stands still unless driven.
+            # (4) transmit works: key and unkey reach the radio, ptt
+            # follows, and the PTT read-back agrees both times.
+            baseline = set(_bodies(sim))
+            await _bounded(clock, "set_ptt(True)", radio.set_ptt(True), 10.0)
+
+            async def _keyed() -> None:
+                while b"\x1c\x00\x01" not in _bodies(sim):
+                    await asyncio.sleep(0.05)
+
+            await _bounded(clock, "the key-down", _keyed(), 30.0)
+            assert sim.ptt_on
+            keyed_read = await _bounded(
+                clock,
+                "ptt read-back keyed",
+                radio.send_civ(0x1C, sub=0x00),
+                30.0,
+            )
+            assert keyed_read is not None and bytes(keyed_read.data) == b"\x01"
             await _bounded(clock, "set_ptt(False)", radio.set_ptt(False), 10.0)
 
             async def _released() -> None:
@@ -204,19 +210,30 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
                     await asyncio.sleep(0.05)
 
             await _bounded(clock, "the transmit release", _released(), 30.0)
+            assert not sim.ptt_on
+            released_read = await _bounded(
+                clock,
+                "ptt read-back released",
+                radio.send_civ(0x1C, sub=0x00),
+                30.0,
+            )
+            assert released_read is not None and bytes(released_read.data) == b"\x00"
+            assert radio.get_audio_stats()["state"] == "receiving"
         finally:
             await _bounded(clock, "sub.release", sub.release(), 10.0)
 
         await _bounded(clock, "disconnect", radio.disconnect(), 10.0)
         assert not radio.connected
 
-        # Over connect, reconnect and disconnect only the allowed bodies left,
-        # and the transmit release (1C 00 00), which is never refused.
-        allowed = get_radio_profile("IC-7110").receive_only_bodies
-        assert allowed is not None
+        # Over connect, reconnect, key/unkey and disconnect, nothing left
+        # beyond what the polls had already sent plus the two PTT frames
+        # (a keyed radio also answers the TX-only meter polls).
         seen = _bodies(sim)
         assert seen, "the radio was never asked anything"
-        other = set(seen) - allowed - {b"\x1c\x00\x00"}
+        key_frames = {b"\x1c\x00\x01", b"\x1c\x00\x00"}
+        tx_meters = {bytes([0x15, sub]) for sub in (0x11, 0x12, 0x13, 0x14, 0x15, 0x16)}
+        assert key_frames <= set(seen)
+        other = set(seen) - baseline - key_frames - tx_meters
         assert not other, [body.hex() for body in other]
         assert sim.audio_tx_frames == []
         assert sim.audio_tx_pcm() == b""

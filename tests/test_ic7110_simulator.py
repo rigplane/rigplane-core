@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-from collections.abc import Coroutine, Iterator
+from collections.abc import Collection, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,8 @@ from rigplane.core.acquisition_scheduler import (
 )
 from rigplane.core.exceptions import (
     CommandRejectedError,
+    ConnectionError,
+    ReceiverNotSelectedError,
     TimeoutError,
 )
 from rigplane.core.radio_protocol import RadioIdentityStatus
@@ -54,9 +56,7 @@ from rigplane.runtime._state_queries import (
     wire_parts_for_query,
 )
 from rigplane.runtime.callable_support import main_has_own_read
-from rigplane.runtime.radio_scope_source import RadioScopeSource
-from rigplane.runtime.tx_interlock import TxInterlockRefusal, check_receive_only_frame
-from rigplane.scope.models import View
+from rigplane.runtime.tx_interlock import check_receive_only_frame
 from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane_testkit.serial import CivSerialFake, civ_serial
 from rigplane_testkit.sim.identity import UNVERIFIED_IDENTITY_TOKEN
@@ -129,11 +129,28 @@ async def test_main_sub_answers_stay_off_for_other_fakes(
     model: str, addr: str, reads: tuple[str, ...]
 ) -> None:
     """The synthesized MAIN/SUB answers belong to a profile without a
-    recording; a fake built directly refuses these reads as before."""
+    recording; a fake built directly refuses these reads as before. The
+    dual-band writes stay off too: 25 00 / 26 00 with data, 07 D0/D1/B0,
+    16 59 with data and 27 12 with data are NAKed, and the panel state is
+    untouched."""
     fake = CivSerialFake(model=model, model_id=bytes.fromhex(addr), echo=False)
     for read in reads:
         reply = await _ask(fake, f"FEFE{addr}E0{read}FD")
         assert reply == _literal(f"FEFEE0{addr}FAFD"), read
+    for write in (
+        "25000000101400",  # 25 00 + 14.100 MHz
+        "2600050002",  # 26 00 + FM, DATA off, FIL2
+        "07D0",
+        "07D1",
+        "07B0",
+        "165901",
+        "271201",
+    ):
+        reply = await _ask(fake, f"FEFE{addr}E0{write}FD")
+        assert reply == _literal(f"FEFEE0{addr}FAFD"), write
+    assert fake.frequency_hz == _FREQ_MAIN
+    assert (fake.mode, fake.filter_width) == (0x01, 1)
+    assert fake.selected_receiver == 0 and fake.dualwatch is False
 
 
 def test_factory_routes_ic7110_to_the_dual_receiver_serial_class() -> None:
@@ -212,26 +229,149 @@ async def test_selection_dualwatch_and_meters(clock: VirtualClock) -> None:
 
 
 @virtual_clock
-async def test_identity_status_and_refusals(clock: VirtualClock) -> None:
-    """19 00 answers the placeholder; 1C 00 reads receiving; an undeclared
-    write gets a NAK (FA). A key-down frame keys the fake, as it would key a
-    radio: that is how a test sees one. Every frame is recorded."""
+async def test_identity_status_and_key_release(clock: VirtualClock) -> None:
+    """19 00 answers the placeholder; 1C 00 reads the key state; 1C 00 01
+    keys and 1C 00 00 unkeys, ptt following both, as on a radio. An
+    undeclared write (07 00: no VFO A here) gets a NAK (FA). Every frame
+    is recorded."""
     fake = _profile_fake()
     assert await _ask(fake, "FEFEBAE01900FD") == _literal("FEFEE0BA190000FD")
     assert await _ask(fake, "FEFEBAE01C00FD") == _literal("FEFEE0BA1C0000FD")
     assert fake.ptt is False
     assert await _ask(fake, "FEFEBAE01C0001FD") == _literal("FEFEE0BAFBFD")
     assert fake.ptt is True
+    assert await _ask(fake, "FEFEBAE01C00FD") == _literal("FEFEE0BA1C0001FD")
+    assert await _ask(fake, "FEFEBAE01C0000FD") == _literal("FEFEE0BAFBFD")
+    assert fake.ptt is False
+    assert await _ask(fake, "FEFEBAE01C00FD") == _literal("FEFEE0BA1C0000FD")
     assert await _ask(fake, "FEFEBAE00700FD") == _literal("FEFEE0BAFAFD")
     assert await _ask(fake, "FEFEBAE01C01FD") == _literal("FEFEE0BAFAFD")
-    bodies = {(frame.command, frame.sub, bytes(frame.data)) for frame in fake.commands}
-    assert bodies == {
+    bodies = [(frame.command, frame.sub, bytes(frame.data)) for frame in fake.commands]
+    assert bodies == [
         (0x19, 0x00, b""),
         (0x1C, 0x00, b""),
         (0x1C, 0x00, b"\x01"),
+        (0x1C, 0x00, b""),
+        (0x1C, 0x00, b"\x00"),
+        (0x1C, 0x00, b""),
         (0x07, None, b"\x00"),
         (0x1C, 0x01, b""),
-    }
+    ]
+
+
+@virtual_clock
+async def test_wire_select_swap_and_dualwatch(clock: VirtualClock) -> None:
+    """07 D0/D1 select MAIN/SUB over the wire (guide p.5), 07 B0 exchanges
+    the two banks, 07 D2 reads the selection, and 16 59 with data switches
+    dualwatch (guide: 00 off, 01 on). Anything else on these subcommands is
+    NAKed and moves nothing."""
+    fake = _profile_fake()
+    fake.sub_frequency_hz, fake.sub_mode = _FREQ_SUB, 0x03
+    fake.sub_filter_width = 2
+    assert await _ask(fake, "FEFEBAE007D2FD") == _literal("FEFEE0BA07D200FD")
+    assert await _ask(fake, "FEFEBAE007D1FD") == _literal("FEFEE0BAFBFD")
+    assert fake.selected_receiver == 1
+    assert await _ask(fake, "FEFEBAE007D2FD") == _literal("FEFEE0BA07D201FD")
+    fake.frequency_hz = 14_100_000
+    fake.mode = 0x05
+    fake.filter_width = 2
+    assert await _ask(fake, "FEFEBAE007B0FD") == _literal("FEFEE0BAFBFD")
+    assert fake.selected_receiver == 1
+    assert fake.frequency_hz == _FREQ_SUB
+    assert (fake.mode, fake.filter_width) == (0x03, 2)
+    assert fake.sub_frequency_hz == 14_100_000
+    assert (fake.sub_mode, fake.sub_filter_width) == (0x05, 2)
+    assert await _ask(fake, "FEFEBAE007D0FD") == _literal("FEFEE0BAFBFD")
+    assert fake.selected_receiver == 0
+    assert await _ask(fake, "FEFEBAE0165901FD") == _literal("FEFEE0BAFBFD")
+    assert fake.dualwatch is True
+    assert await _ask(fake, "FEFEBAE01659FD") == _literal("FEFEE0BA165901FD")
+    assert await _ask(fake, "FEFEBAE0165900FD") == _literal("FEFEE0BAFBFD")
+    assert fake.dualwatch is False
+    assert await _ask(fake, "FEFEBAE0165902FD") == _literal("FEFEE0BAFAFD")
+    assert fake.dualwatch is False
+    assert await _ask(fake, "FEFEBAE007D000FD") == _literal("FEFEE0BAFAFD")
+    assert fake.selected_receiver == 0
+
+
+@virtual_clock
+async def test_relative_vfo_writes_hit_main_only(clock: VirtualClock) -> None:
+    """25 00 / 26 00 with data write MAIN's selected VFO, 25 01 / 26 01
+    MAIN's other VFO, never SUB; the reads then return what was written."""
+    fake = _profile_fake()
+    fake.sub_frequency_hz, fake.sub_mode = _FREQ_SUB, 0x03
+    fake.sub_filter_width = 2
+    # 25 00 + 14.100 MHz in BCD, little-endian on the wire.
+    assert await _ask(fake, "FEFEBAE025000000101400FD") == _literal("FEFEE0BAFBFD")
+    assert fake.frequency_hz == 14_100_000
+    assert fake.sub_frequency_hz == _FREQ_SUB
+    assert await _ask(fake, "FEFEBAE02500FD") == _literal("FEFEE0BA25000000101400FD")
+    # 25 01 + 7.050 MHz: MAIN's other VFO moves, SUB never does.
+    assert await _ask(fake, "FEFEBAE025010000050700FD") == _literal("FEFEE0BAFBFD")
+    assert fake._unselected_frequency_hz == 7_050_000
+    assert await _ask(fake, "FEFEBAE02501FD") == _literal("FEFEE0BA25010000050700FD")
+    assert fake.sub_frequency_hz == _FREQ_SUB
+    # 26 00 + CW/DATA1/FIL2, then 26 01 + FM/DATA0/FIL3 for the other VFO.
+    assert await _ask(fake, "FEFEBAE02600030102FD") == _literal("FEFEE0BAFBFD")
+    assert (fake.mode, fake._data_mode, fake.filter_width) == (0x03, 1, 2)
+    assert await _ask(fake, "FEFEBAE02600FD") == _literal("FEFEE0BA2600030102FD")
+    assert await _ask(fake, "FEFEBAE02601050003FD") == _literal("FEFEE0BAFBFD")
+    assert (fake._unselected_mode, fake._unselected_data_mode) == (0x05, 0)
+    assert fake._unselected_filter_width == 3
+    assert await _ask(fake, "FEFEBAE02601FD") == _literal("FEFEE0BA2601050003FD")
+    assert (fake.sub_mode, fake.sub_filter_width) == (0x03, 2)
+
+
+@virtual_clock
+async def test_data_mode_routing_follows_the_panel(clock: VirtualClock) -> None:
+    """1A 06 reads and writes the shown receiver's DATA flag and filter:
+    the MAIN write keeps MAIN's filter, the SUB write keeps SUB's, and
+    neither receiver sees the other's."""
+    fake = _profile_fake()
+    assert await _ask(fake, "FEFEBAE01A06FD") == _literal("FEFEE0BA1A060000FD")
+    assert await _ask(fake, "FEFEBAE01A060102FD") == _literal("FEFEE0BAFBFD")
+    assert await _ask(fake, "FEFEBAE01A06FD") == _literal("FEFEE0BA1A060102FD")
+    assert await _ask(fake, "FEFEBAE007D1FD") == _literal("FEFEE0BAFBFD")
+    assert await _ask(fake, "FEFEBAE01A06FD") == _literal("FEFEE0BA1A060000FD")
+    assert await _ask(fake, "FEFEBAE01A060103FD") == _literal("FEFEE0BAFBFD")
+    assert await _ask(fake, "FEFEBAE01A06FD") == _literal("FEFEE0BA1A060103FD")
+    assert await _ask(fake, "FEFEBAE007D0FD") == _literal("FEFEE0BAFBFD")
+    assert await _ask(fake, "FEFEBAE01A06FD") == _literal("FEFEE0BA1A060102FD")
+
+
+@virtual_clock
+async def test_scope_view_writes_move_the_sweeps(clock: VirtualClock) -> None:
+    """27 12 selects the shown receiver; 27 14, 27 15 and 27 16 with data
+    set the addressed receiver's mode, half-width span and fixed edge, which
+    the synthetic sweeps are built from. A fixed/scroll write without a
+    panel-set window, and any other payload, is NAKed."""
+    fake = _profile_fake()
+    assert await _ask(fake, "FEFEBAE0271201FD") == _literal("FEFEE0BAFBFD")
+    assert await _ask(fake, "FEFEBAE02712FD") == _literal("FEFEE0BA271201FD")
+    assert await _ask(fake, "FEFEBAE0271401FD") == _literal("FEFEE0BA27140100FD")
+    assert await _ask(fake, "FEFEBAE0271501FD") == _literal(
+        "FEFEE0BA2715010025000000FD"
+    )
+    # SUB half-width span to 5 kHz (BCD, little-endian on the wire).
+    assert await _ask(fake, "FEFEBAE02715010050000000FD") == _literal("FEFEE0BAFBFD")
+    assert await _ask(fake, "FEFEBAE0271501FD") == _literal(
+        "FEFEE0BA2715010050000000FD"
+    )
+    assert await _ask(fake, "FEFEBAE027140100FD") == _literal("FEFEE0BAFBFD")
+    assert await _ask(fake, "FEFEBAE027160102FD") == _literal("FEFEE0BAFBFD")
+    assert await _ask(fake, "FEFEBAE0271601FD") == _literal("FEFEE0BA27160102FD")
+    # MAIN has no panel-set window: fixed mode is NAKed, centre is not.
+    assert await _ask(fake, "FEFEBAE027140001FD") == _literal("FEFEE0BAFAFD")
+    assert await _ask(fake, "FEFEBAE027140000FD") == _literal("FEFEE0BAFBFD")
+    # Anything else on these subcommands is NAKed: a truncated span, a
+    # mode outside 0-3, a receiver outside 0-1; the good state stays put.
+    assert await _ask(fake, "FEFEBAE02715010050FD") == _literal("FEFEE0BAFAFD")
+    assert await _ask(fake, "FEFEBAE027140009FD") == _literal("FEFEE0BAFAFD")
+    assert await _ask(fake, "FEFEBAE0271202FD") == _literal("FEFEE0BAFAFD")
+    assert await _ask(fake, "FEFEBAE0271501FD") == _literal(
+        "FEFEE0BA2715010050000000FD"
+    )
+    assert await _ask(fake, "FEFEBAE0271601FD") == _literal("FEFEE0BA27160102FD")
 
 
 # ---------------------------------------------------------------------------
@@ -272,8 +412,9 @@ def _radio_for(fake: CivSerialFake) -> Ic9700SerialRadio:
     return radio
 
 
-# Every read the end-to-end tests below may send, by hand: the 12 reads the
-# capability profile's [receive_only] list admits, as whole command bodies.
+# Every read the end-to-end tests below may send, by hand, as whole command
+# bodies. Key/unkey frames are checked separately in _assert_ptt_key_release,
+# never in this set.
 _ALLOWED_READS = {
     bytes.fromhex(body)
     for body in (
@@ -291,13 +432,14 @@ _ALLOWED_READS = {
         "1C00",
     )
 }
-assert len(_ALLOWED_READS) == 12  # the profile's whole admitted read set
+assert len(_ALLOWED_READS) == 12  # the whole read set the tests exercise
 
 
 def _assert_only_reads(fake: CivSerialFake) -> None:
     """Every frame Core put on the wire is one of the 12 reads above, the
     frames a silent radio never heard included. Whole bodies are compared, so
-    a wrapped read or a frame to any other address would show too."""
+    a wrapped read or a frame to any other address would show too. Call this
+    before the key/release below: the two PTT frames are checked there."""
     sent = set()
     for raw in fake.wire_frames:
         assert raw[:4] == bytes([0xFE, 0xFE, _ADDR, _FROM_CONTROLLER]), raw.hex()
@@ -307,18 +449,22 @@ def _assert_only_reads(fake: CivSerialFake) -> None:
     assert sent <= _ALLOWED_READS, [body.hex() for body in sent - _ALLOWED_READS]
 
 
-async def _assert_ptt_refused(radio: Ic9700SerialRadio, fake: CivSerialFake) -> None:
-    """A deliberate key-down is refused before a byte leaves: the fake never
-    records a 1C 00 01 frame."""
+async def _assert_ptt_key_release(
+    clock: VirtualClock, radio: Ic9700SerialRadio, fake: CivSerialFake
+) -> None:
+    """Key and unkey through the production class: 1C 00 01 then 1C 00 00 go
+    out, ptt follows, and the fake ends unkeyed."""
     before = len(fake.commands)
-    with pytest.raises(TxInterlockRefusal):
-        await radio.set_ptt(True)
-    assert len(fake.commands) == before
+    await _read(clock, radio.set_ptt(True))
+    assert fake.ptt is True
+    await _read(clock, radio.set_ptt(False))
     assert fake.ptt is False
-    assert not any(
-        (frame.command, frame.sub, bytes(frame.data)) == (0x1C, 0x00, b"\x01")
-        for frame in fake.commands
-    )
+    keys = [
+        bytes(frame.data)
+        for frame in fake.commands[before:]
+        if (frame.command, frame.sub) == (0x1C, 0x00)
+    ]
+    assert keys == [b"\x01", b"\x00"]
 
 
 async def _connect(clock: VirtualClock, radio: Ic9700SerialRadio) -> None:
@@ -401,15 +547,11 @@ async def test_end_to_end_main_reads_then_panel_select(
             assert await _read(clock, radio.get_s_meter()) == 241
             assert await _read(clock, radio.get_s_meter_sql_status(receiver=1)) is False
             store = radio._state_store.snapshot()
-            assert (
-                store.field(FieldPath.receiver("0", "meters", "s_meter")).value == 120
-            )
-            assert (
-                store.field(FieldPath.receiver("1", "meters", "s_meter")).value == 241
-            )
+            assert store.field(FieldPath.receiver("0", "meters", "s_meter")).value == 0
+            assert store.field(FieldPath.receiver("1", "meters", "s_meter")).value == 60
 
             _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -432,7 +574,7 @@ async def test_end_to_end_with_echo_on_and_off(
             await _assert_main_state(clock, radio, _FREQ_2M)
 
             _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -456,7 +598,7 @@ async def test_lost_answer_then_frequency_returns(
             assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
 
             _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -483,7 +625,7 @@ async def test_silence_then_answers_again(
             assert radio.connected
 
             _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -538,7 +680,7 @@ async def test_noise_between_question_and_answer(
             assert (await again).freq_hz == _FREQ_MAIN
 
             _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -560,7 +702,149 @@ async def test_nak_then_frequency_returns(
             assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
 
             _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(120)
+async def test_tune_main_and_span_over_usb(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full control over USB: set_freq tunes MAIN (05), set_mode with a
+    filter modes it (26 00), and set_scope_span narrows the panorama
+    (27 15); the exact bytes go out, the fake's state moves, and the
+    read-backs return what was written."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = _profile_fake()
+        radio = _radio_for(fake)
+        try:
+            await _connect(clock, radio)
+            await _read(clock, radio.set_freq(14_100_000))
+            bodies = [raw[4:-1] for raw in fake.wire_frames]
+            assert bytes.fromhex("050000101400") in bodies
+            assert fake.frequency_hz == 14_100_000
+            assert await _read(clock, radio.get_freq()) == 14_100_000
+            await _read(clock, radio.set_mode("FM", filter_width=2))
+            bodies = [raw[4:-1] for raw in fake.wire_frames]
+            assert bytes.fromhex("2600050002") in bodies
+            assert (fake.mode, fake.filter_width) == (0x05, 2)
+            assert await _read(clock, radio.get_mode()) == ("FM", 2)
+            seen = await _enable_scope_collecting(clock, radio)
+            await clock.elapse(1.0)
+            assert len(seen) > 0
+            await _read(clock, radio.set_scope_span(3))
+            bodies = [bytes(raw[4:-1]) for raw in fake.wire_frames]
+            assert bytes.fromhex("2715000050020000") in bodies
+            assert await _read(clock, radio.get_scope_span()) == 3
+            await clock.elapse(1.0)
+            assert (seen[-1].start_freq_hz, seen[-1].end_freq_hz) == (
+                14_075_000,
+                14_125_000,
+            )
+            assert radio.scope_session().span_settled(0)
+            await _disable_scope(clock, radio)
+            _assert_only_scope_bodies(
+                fake,
+                extra={
+                    bytes.fromhex("050000101400"),
+                    bytes.fromhex("2600050002"),
+                    bytes.fromhex("2715000050020000"),
+                },
+            )
+            await _assert_ptt_key_release(clock, radio, fake)
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(60)
+async def test_main_tune_while_sub_selected_is_refused(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With SUB selected on the panel, a tune for MAIN follows the shared
+    rule: ReceiverNotSelectedError before a byte leaves, and SUB's
+    frequency did not change. Core never switches the selection itself."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = _profile_fake()
+        radio = _radio_for(fake)
+        try:
+            await _connect(clock, radio)
+            await _read(clock, radio.select_receiver(1))
+            assert fake.selected_receiver == 1
+            assert bytes.fromhex("07D1") in [raw[4:-1] for raw in fake.wire_frames]
+            mark = len(fake.wire_frames)
+            sub_before = fake.sub_frequency_hz
+            main_before = fake.frequency_hz
+            with pytest.raises(ReceiverNotSelectedError):
+                await _read(clock, radio.set_freq(_FREQ_2M, receiver=0))
+            assert len(fake.wire_frames) == mark
+            assert fake.sub_frequency_hz == sub_before
+            assert fake.frequency_hz == main_before
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(60)
+async def test_key_and_unkey_over_usb(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """set_ptt keys and unkeys through the production class: 1C 00 01 then
+    1C 00 00 go out over USB and the fake's ptt follows both."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = _profile_fake()
+        radio = _radio_for(fake)
+        try:
+            await _connect(clock, radio)
+            await _read(clock, radio.set_ptt(True))
+            assert fake.ptt is True
+            await _read(clock, radio.set_ptt(False))
+            assert fake.ptt is False
+            bodies = [raw[4:-1] for raw in fake.wire_frames]
+            assert bytes.fromhex("1C0001") in bodies
+            assert bytes.fromhex("1C0000") in bodies
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(120)
+async def test_keyed_link_loss_then_release(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keyed, the USB port disappears, comes back, and the release reaches
+    the returned device: the radio holds TX while gone, and the fake ends
+    unkeyed after the OFF."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = _profile_fake()
+        radio = _radio_for(fake)
+        try:
+            await _connect(clock, radio)
+            await _read(clock, radio.set_ptt(True))
+            assert fake.ptt is True
+            mark = len(fake.wire_frames)
+            fake.usb_vanish()
+            await clock.elapse_until(
+                lambda: not radio.connected, limit=15.0, description="link down"
+            )
+            with pytest.raises((ConnectionError, OSError)):
+                await _read(clock, radio.get_freq(bypass_cache=True))
+            assert fake.ptt is True
+            fake.usb_reappear()
+            await clock.elapse_until(
+                lambda: radio.connected, limit=30.0, description="link back"
+            )
+            assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
+            await _read(clock, radio.set_ptt(False))
+            assert fake.ptt is False
+            offs = [
+                raw
+                for raw in fake.wire_frames[mark:]
+                if raw[4:-1] == bytes.fromhex("1C0000")
+            ]
+            assert offs, "the release never reached the returned device"
         finally:
             await radio.disconnect()
 
@@ -617,7 +901,7 @@ async def test_main_reads_direct_while_sub_selected(
             assert radio.radio_state.main.mode == "USB"
 
             _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -679,7 +963,7 @@ async def test_unasked_selected_frames_do_not_reach_main(
             assert radio.last_valid_frame_monotonic > heard
 
             _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -728,16 +1012,14 @@ async def test_sub_selected_start_stays_ready_without_main_meters(
             for path in meter_paths:
                 with pytest.raises(KeyError):
                     store.field(path)
-            assert (
-                store.field(FieldPath.receiver("1", "meters", "s_meter")).value == 241
-            )
+            assert store.field(FieldPath.receiver("1", "meters", "s_meter")).value == 60
             assert (
                 store.field(FieldPath.receiver("1", "operator_toggles", "dcd")).value
                 is False
             )
 
             _assert_only_reads(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -852,8 +1134,8 @@ _SCOPE_BINS = 475
 # Every body Core may put on the wire in the scope tests below, by hand:
 # the 12 receive reads, the 10 scope reads the shared panorama path sends
 # (flags, shown receiver, single scope, and the MAIN/SUB mode/span/edge
-# views) and the 4 flag writes. Viewport writes (mode, span, edge,
-# source, dual) are absent on purpose: the receive-only list refuses them.
+# views) and the 4 flag writes. Viewport writes (mode, span, edge) go out
+# only where a test applies them, and are passed in as extra there.
 _ALLOWED_SCOPE_BODIES = {
     bytes.fromhex(body)
     for body in (
@@ -890,22 +1172,24 @@ _ALLOWED_SCOPE_BODIES = {
         "271101",
     )
 }
-assert len(_ALLOWED_SCOPE_BODIES) == 29  # the profile's whole scope set
+assert len(_ALLOWED_SCOPE_BODIES) == 29  # the whole scope set
 
 
-def _assert_only_scope_bodies(fake: CivSerialFake) -> None:
-    """Every frame Core put on the wire is one of the 29 admitted bodies,
-    compared whole: a wrapped read, a viewport write or a foreign body
-    would show too."""
+def _assert_only_scope_bodies(
+    fake: CivSerialFake, extra: Collection[bytes] = frozenset()
+) -> None:
+    """Every frame Core put on the wire is one of the 29 admitted bodies
+    (or an applied viewport write the test passes in as extra), compared
+    whole: a wrapped read, an unapplied write or a foreign body would
+    show too."""
     sent = set()
     for raw in fake.wire_frames:
         assert raw[:4] == bytes([0xFE, 0xFE, _ADDR, _FROM_CONTROLLER]), raw.hex()
         assert raw[-1:] == b"\xfd", raw.hex()
         sent.add(raw[4:-1])
     assert sent, "the radio was never asked anything"
-    assert sent <= _ALLOWED_SCOPE_BODIES, [
-        body.hex() for body in sent - _ALLOWED_SCOPE_BODIES
-    ]
+    allowed = _ALLOWED_SCOPE_BODIES | set(extra)
+    assert sent <= allowed, [body.hex() for body in sent - allowed]
 
 
 async def _enable_scope_collecting(clock: VirtualClock, radio: Ic9700SerialRadio):
@@ -955,7 +1239,7 @@ async def test_scope_enable_gives_a_whole_centre_frame(
             assert await _read(clock, radio.get_scope_mode()) == 0
 
             _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -984,7 +1268,7 @@ async def test_operator_tuning_moves_the_centre(
             )
 
             _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -1015,7 +1299,7 @@ async def test_panel_span_change_arrives(
             assert await _read(clock, radio.get_scope_span()) == 1
 
             _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -1079,7 +1363,7 @@ async def test_sub_shown_scope_is_never_labelled_main(
             )
 
             _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -1113,7 +1397,7 @@ async def test_cut_middle_part_drops_only_that_sweep(
             assert not any(frame.start_freq_hz == 145_497_500 for frame in seen)
 
             _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -1144,7 +1428,7 @@ async def test_out_of_range_frame_does_no_harm(
             assert len(seen[-1].pixels) == _SCOPE_BINS
 
             _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -1192,19 +1476,19 @@ async def test_disable_restores_panel_and_output(
             assert bytes.fromhex("271100") not in bodies
 
             _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
 
 @virtual_clock
 @pytest.mark.timeout(60)
-async def test_refused_span_write_is_known_and_stream_goes_on(
+async def test_span_write_applies_and_stream_goes_on(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """(h) A refused span write ends as the known receive_only refusal:
-    one attempt, never on the wire, the panorama goes on and the
-    session settles. Preset 3 is 25 000 Hz: 00 50 02 00 00 is its
+    """(h) An applied span write goes out once (27 15 with the receiver
+    byte and the span), the panorama goes on narrower and the session
+    settles. Preset 3 is 25 000 Hz: 00 50 02 00 00 is its
     little-endian BCD."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
@@ -1214,65 +1498,27 @@ async def test_refused_span_write_is_known_and_stream_goes_on(
             seen = await _enable_scope_collecting(clock, radio)
             await clock.elapse(1.0)
             marked = len(seen)
-            task = asyncio.create_task(radio.set_scope_span(3))
-            await clock.elapse_until(task.done, limit=10.0, description="refused span")
-            with pytest.raises(TxInterlockRefusal) as excinfo:
-                await task
-            assert excinfo.value.reason_code == "receive_only"
-            # One attempt only, and the write body never left: a refused
-            # span is the 27 15 read selector plus the span bytes.
+            await _read(clock, radio.set_scope_span(3))
+            # One attempt only, and the write body left: 27 15 with the
+            # 00 receiver byte plus the span bytes.
             attempts = [
                 raw[4:-1]
                 for raw in fake.wire_frames
                 if raw[4:-1].startswith(bytes.fromhex("271500")) and len(raw[4:-1]) > 3
             ]
-            assert attempts == []
-            assert bytes.fromhex("2715000050020000") not in {
-                raw[4:-1] for raw in fake.wire_frames
-            }
-            # Refused before the session keeps it: nothing to capture either.
-            assert bytes.fromhex("271500") not in {
-                raw[4:-1] for raw in fake.wire_frames
-            }
-            assert radio.scope_session().span_settled(0)
+            assert attempts == [bytes.fromhex("2715000050020000")]
+            assert await _read(clock, radio.get_scope_span()) == 3
             await clock.elapse(1.0)
-            assert len(seen) > marked, "the stream stopped at the refusal"
+            assert len(seen) > marked, "the stream stopped at the write"
+            assert (seen[-1].start_freq_hz, seen[-1].end_freq_hz) == (
+                _FREQ_MAIN - 25_000,
+                _FREQ_MAIN + 25_000,
+            )
+            assert radio.scope_session().span_settled(0)
             await _disable_scope(clock, radio)
 
-            _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
-        finally:
-            await radio.disconnect()
-
-
-@virtual_clock
-@pytest.mark.timeout(60)
-async def test_refused_setting_does_not_stop_the_next_viewer(
-    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A mode or a pinned window asked for between two viewers is refused at
-    once, not kept and applied (and refused) when the next viewer comes."""
-    with _virtual_backend_time(monkeypatch, clock):
-        fake = _profile_fake()
-        radio = _radio_for(fake)
-        source = RadioScopeSource(radio.profile, radio.scope_session())
-        try:
-            await _connect(clock, radio)
-            await _read(clock, source.start())
-            await _read(clock, source.stop())  # the restore waits out the grace
-            for refused in (
-                radio.set_scope_mode(1),
-                source.set_view(View(14_000_000, 14_200_000), 0),
-                source.set_view(View(7_000_000, 7_200_000), 1),
-            ):
-                with pytest.raises(TxInterlockRefusal) as excinfo:
-                    await _read(clock, refused)
-                assert excinfo.value.reason_code == "receive_only"
-            await _read(clock, source.start())
-            assert await _read(clock, radio.get_scope_session_state()) == (True, True)
-            await _read(clock, source.stop())
-
-            _assert_only_scope_bodies(fake)
+            _assert_only_scope_bodies(fake, extra={bytes.fromhex("2715000050020000")})
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -1282,9 +1528,9 @@ async def test_refused_setting_does_not_stop_the_next_viewer(
 async def test_scope_wire_stays_inside_the_allowed_list(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """(i) A full panorama run — enable, a refused span, reads,
-    disable — sends only admitted whole bodies, and set_ptt(True)
-    stays refused with nothing on the wire."""
+    """(i) A full panorama run — enable, reads, disable — sends only
+    admitted whole bodies; key and unkey then go out as the two PTT
+    frames and the fake ends unkeyed."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
         radio = _radio_for(fake)
@@ -1293,17 +1539,13 @@ async def test_scope_wire_stays_inside_the_allowed_list(
             seen = await _enable_scope_collecting(clock, radio)
             await clock.elapse(1.0)
             assert seen, "no scope frame arrived"
-            task = asyncio.create_task(radio.set_scope_span(3))
-            await clock.elapse_until(task.done, limit=10.0, description="refused span")
-            with pytest.raises(TxInterlockRefusal):
-                await task
             assert await _read(clock, radio.get_freq()) == _FREQ_MAIN
             assert await _read(clock, radio.get_mode()) == ("USB", 1)
             assert await _read(clock, radio.get_s_meter()) == 120
             await _disable_scope(clock, radio)
 
             _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()
 
@@ -1331,6 +1573,6 @@ async def test_reads_go_on_while_the_panorama_streams(
             assert len(seen) > marked, "the stream stopped at the reads"
 
             _assert_only_scope_bodies(fake)
-            await _assert_ptt_refused(radio, fake)
+            await _assert_ptt_key_release(clock, radio, fake)
         finally:
             await radio.disconnect()

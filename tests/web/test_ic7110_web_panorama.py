@@ -1,8 +1,9 @@
-"""The IC-7110 panorama through the real server and WebSocket (MOR-7005).
+"""The IC-7110 panorama through the real server and WebSocket (MOR-7005, MOR-7138).
 
-A receive-only radio is watched as it is: the browser asks for a wider view,
-gets the radio's own window, and the only writes on the wire are the two flag
-writes the profile admits, put back when the last viewer leaves.
+The browser asks for a width and the radio is set to the span that covers it,
+for the receiver whose scope the radio shows; the radio's own span comes back
+when the last viewer leaves. The radio has one scope at a time (27 13 knows
+only Single), so no dual-scope write is ever sent.
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ from rigplane.testing.timing import await_until
 from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_subscription
 from tests.runtime.test_scope_session_review import web
 from tests.test_ic7110_simulator import (
-    _ALLOWED_SCOPE_BODIES,
     _FREQ_MAIN,
     _FREQ_SUB,
     _profile_fake,
@@ -32,13 +32,14 @@ pytestmark = [
 
 # Ends a stuck run only; every wait is for a real event.
 _STUCK_S = 25.0
-_PTT_OFF = bytes.fromhex("1C0000")
 
 
 @pytest.mark.parametrize(
     ("receiver", "tuned"), [(0, _FREQ_MAIN), (1, _FREQ_SUB)], ids=["MAIN", "SUB"]
 )
-async def test_browser_sees_the_radios_own_window(receiver: int, tuned: int) -> None:
+async def test_browser_width_sets_the_radios_span_and_back(
+    receiver: int, tuned: int
+) -> None:
     fake = _profile_fake()
     fake.sub_frequency_hz = _FREQ_SUB
     fake.set_scope_shown_receiver(receiver)
@@ -72,8 +73,8 @@ async def test_browser_sees_the_radios_own_window(receiver: int, tuned: int) -> 
                 for frame in frames:
                     assert frame.pixels
                     assert (frame.coverage_start_hz, frame.coverage_end_hz) == (
-                        tuned - 2_500,
-                        tuned + 2_500,
+                        tuned - 50_000,
+                        tuned + 50_000,
                     )
             assert await await_until(
                 lambda: not radio.scope_session().active, timeout=_STUCK_S
@@ -82,9 +83,16 @@ async def test_browser_sees_the_radios_own_window(receiver: int, tuned: int) -> 
     finally:
         await radio.disconnect()
 
-    sent = {raw[4:-1] for raw in fake.wire_frames}
-    assert sent <= _ALLOWED_SCOPE_BODIES | {_PTT_OFF}, [
-        body.hex() for body in sent - _ALLOWED_SCOPE_BODIES
+    writes = [
+        raw[4:-1]
+        for raw in fake.wire_frames
+        if raw[4:6] in (b"\x27\x13", b"\x27\x15") and len(raw) > 8
+    ]
+    # 27 15, the receiver, the half-width in BCD: 50 kHz, then 2.5 kHz back.
+    address = bytes([0x27, 0x15, receiver])
+    assert writes == [
+        address + bytes.fromhex("0000050000"),
+        address + bytes.fromhex("0025000000"),
     ]
     assert fake.ptt is False
 

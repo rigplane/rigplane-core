@@ -4,8 +4,9 @@ MOR-4300. Every IC-7300 and IC-7300MK2 receives 70.000-70.500 MHz, so
 the 4 m band row is plain profile data with no display gate: the band
 button is shown in every band-plan region, and the radio itself decides
 whether it transmits on 70 MHz (MOR-4303 — only the European versions
-do). No CI-V ``bsr_code`` exists for 70 MHz, so the button tunes
-``default_hz`` directly.
+do). The IC-7110 joins them (MOR-7138): its EUR version transmits on
+70.0-70.5 MHz (Basic Manual p. 88). No CI-V ``bsr_code`` exists for
+70 MHz, so the button tunes ``default_hz`` directly.
 
 Covers, in order: shipped profile data, and the band where a client
 enters it — a real ``WebServer`` on real sockets, the serial radio Core
@@ -100,7 +101,7 @@ _FOUR_METRE_TX_ROW = {
 
 
 class TestShippedFourMetreRows:
-    @pytest.mark.parametrize("model", ["IC-7300", "IC-7300MK2"])
+    @pytest.mark.parametrize("model", ["IC-7300", "IC-7300MK2", "IC-7110"])
     def test_icom_four_metre_row(self, model: str):
         """Edges, default tuning frequency, rated power and the absent
         ``bsr_code`` (no 70 MHz band code exists, so the band button
@@ -139,6 +140,7 @@ class TestShippedFourMetreRows:
         assert overlapping == {
             ("IC-7300", "4m"),
             ("IC-7300MK2", "4m"),
+            ("IC-7110", "4m"),
             ("FTX-1", "4m"),
         }
 

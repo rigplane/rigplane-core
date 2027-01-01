@@ -78,7 +78,7 @@ Then follow steps 5 to 8 above.
 ## IC-7110 USB check for Core developers { #ic-7110 }
 
 !!! warning "Development builds only"
-    This IC-7110 profile is not in Core 3.5.1, Core 3.6.13 or RigPlane Pro. The following instructions require a development build whose `rigplane probe --help` explicitly lists the experimental IC-7110 option. If it is missing, stop here. Do not select a different Icom profile.
+    This IC-7110 profile is not in Core 3.6.14 or earlier. The following instructions require a development build whose `rigplane probe --help` explicitly lists the experimental IC-7110 option. If it is missing, stop here. Do not select a different Icom profile.
 
 This check compares the display with replies to CI-V reads. It has been exercised with simulated replies only. The operator turns the dial. The computer does not tune the radio. It does not test audio, network control, spectrum, FT8, PTT or transmission.
 

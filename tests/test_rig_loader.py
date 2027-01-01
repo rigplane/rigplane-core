@@ -2033,6 +2033,7 @@ choices = [
             "break_in_delay",
         },
         "ic705.toml": {"rit"},
+        "ic7110.toml": {"rit"},
         "ic7300.toml": {"rit"},
         "ic7300mk2.toml": {"rit"},
         "ic905.toml": {"rit"},
@@ -3493,7 +3494,7 @@ class TestScopeFixedEdgeRanges:
             assert bool(rig.to_profile().scope_fixed_edge_ranges) is (
                 path.stem == "ic7610"
             ), path.name
-        assert checked == 6
+        assert checked == 7
         g7250 = tomllib.loads((RIGS_DIR / "g7250.toml").read_text())
         assert "get_scope_fixed_edge" not in g7250.get("commands", {})
         ic905 = load_rig(RIGS_DIR / "ic905.toml")
@@ -3856,23 +3857,7 @@ _SHIPPED_RX_ONLY_BANDS = {
     "ftx1.toml": (),
     "g7250.toml": (),
     "ic705.toml": ("2200m", "630m", "WFM", "Air", "Gen"),
-    # MOR-7003: the receive-only IC-7110 flags every band row (160m..70cm).
-    "ic7110.toml": (
-        "160m",
-        "80m",
-        "60m",
-        "40m",
-        "30m",
-        "20m",
-        "17m",
-        "15m",
-        "12m",
-        "10m",
-        "6m",
-        "4m",
-        "2m",
-        "70cm",
-    ),
+    "ic7110.toml": ("2200m", "630m", "WFM", "Air", "Gen"),
     "ic7300.toml": (),
     "ic7300mk2.toml": (),
     "ic7610.toml": (),

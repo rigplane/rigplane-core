@@ -7,6 +7,7 @@ from rigplane.profiles.rig_loader import load_rig
 from rigplane.runtime.radio_scope_source import RadioScopeSource, RadioScopeWriter
 from rigplane.scope import ScopeFrame
 from rigplane.scope.models import Coverage, FollowView, ScopeSourcePlugin, View
+from test_receive_only_profile import _load_receive_only_profile
 
 
 class Writer(RadioScopeWriter):
@@ -755,11 +756,25 @@ async def test_external_span_change_is_adopted_without_writes(model):
 
 @pytest.mark.parametrize("half_width", [2_500, 250_000], ids=["narrow", "wide"])
 @pytest.mark.parametrize("receiver", [0, 1])
-async def test_receive_only_follow_view_writes_no_viewport(receiver, half_width):
+async def test_receive_only_follow_view_writes_no_viewport(
+    tmp_path, receiver, half_width
+):
     """A receive-only radio is watched as it is: a follow view of either
     receiver takes the radio's whole window, narrower or wider than the asked
-    100 kHz, and only the two flags are written."""
-    profile = load_rig(Path("rigs/ic7110.toml")).to_profile()
+    100 kHz, and only the two flags are written. The example profile is the
+    shared helper's IC-9700 with an injected ``[receive_only]`` table, so
+    the mechanism keeps its coverage now the IC-7110 is full-control
+    (MOR-7138)."""
+    profile = _load_receive_only_profile(
+        tmp_path,
+        "IC-9700",
+        allowed=(
+            bytes.fromhex("271000"),
+            bytes.fromhex("271001"),
+            bytes.fromhex("271100"),
+            bytes.fromhex("271101"),
+        ),
+    )
     sim = _SimRadio(profile, start_span_hz=half_width)
     session = _sim_session(sim, profile)
     source = RadioScopeSource(profile, session)
