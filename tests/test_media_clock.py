@@ -15,10 +15,11 @@ from test_lan_rx_playout import LanAudioFake, media_index
 from test_yaesu_audio import _make_traced_radio
 
 from rigplane.audio import AudioPacket, AudioStream
+from rigplane.audio.lan_stream import _RX_MIN_DELAY, _RxPlayoutBuffer
 from rigplane.audio.media_clock import CaptureStream, MediaClock, MediaSpan
 from rigplane.audio_bus import AudioBus
 from rigplane.core.types import AudioCodec
-from rigplane.testing.timing import VirtualClock, virtual_clock
+from rigplane.testing.timing import ManualClock, VirtualClock, virtual_clock
 
 #: First sample of each datagram in a 20 ms block of the fake stereo radio.
 _FRAGMENT_START = (0, 341, 682)
@@ -358,6 +359,36 @@ async def test_lan_opus_varied_lengths_forget_the_pattern(
     *_, previous, last = [_span(p) for _, p in fake.output if not p.concealed]
     assert last.generation > previous.generation
     assert last.start == 0
+
+
+def test_opus_packet_that_misses_its_slot_still_counts_as_another_length() -> None:
+    """It arrives after its slot ended and before the delayed timer runs."""
+    twenty, forty = b"\xf8\xff\xfe", b"\xf9\xff\xfe\xff\xfe"
+    clock = ManualClock()
+    buffer = _RxPlayoutBuffer(AudioCodec.OPUS_1CH, 48_000, clock)
+
+    def push(seq: int, data: bytes) -> None:
+        buffer.push(AudioPacket(0x9781, seq, data, received_at=clock()), clock())
+
+    played: dict[int, MediaSpan] = {}
+
+    def play(until: float) -> None:
+        while (deadline := buffer.deadline) is not None and deadline <= until:
+            clock.advance(max(0.0, deadline - clock()))
+            packet = buffer.pop(clock())
+            if packet is not None and not packet.concealed:
+                played[packet.send_seq] = _span(packet)
+
+    for seq in (0, 1, 3, 5):  # 4 never comes
+        push(seq, twenty)
+    play(_RX_MIN_DELAY + 0.030)
+    assert sorted(played) == [0, 1]
+    clock.advance(0.075)
+    push(2, forty)
+    play(1.0)
+    assert sorted(played) == [0, 1, 3, 5]
+    assert played[0].generation == played[3].generation < played[5].generation
+    assert (played[3].start, played[5].start) == (80 * 48, 0)
 
 
 @virtual_clock
