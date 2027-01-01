@@ -529,7 +529,7 @@ describe('remote TX audio admission before managed PTT', () => {
     const r = await rig();
     r.controller.pttOn();
     await vi.advanceTimersByTimeAsync(0);
-    expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx', transmission: 'new' }));
+    expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx', source: 'microphone' }));
     txSend?.(new ArrayBuffer(4));
     expect(r.sendPtt).not.toHaveBeenCalled();
     expect(r.socket.sent.some((frame) => frame instanceof ArrayBuffer)).toBe(false);
@@ -574,7 +574,7 @@ describe('remote TX audio admission before managed PTT', () => {
       return error;
     });
     try {
-      expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx', transmission: 'new' }));
+      expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx', source: 'microphone' }));
       txSend?.(new ArrayBuffer(4));
       expect(settled).not.toHaveBeenCalled();
       expect(r.sendPtt).not.toHaveBeenCalled();
@@ -1638,7 +1638,7 @@ describe('local controller session audio', () => {
     await starting;
 
     expect(txStarts(socket)).toEqual([
-      { type: 'audio_start', direction: 'tx', transmission: 'new' },
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
       { type: 'audio_tx_input', ...inputReport },
     ]);
 
@@ -1647,7 +1647,7 @@ describe('local controller session audio', () => {
     const resumed = FakeWebSocket.instances[1];
     resumed.open();
     expect(txStarts(resumed)).toEqual([
-      { type: 'audio_start', direction: 'tx', transmission: 'resumed' },
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
       { type: 'audio_tx_input', ...inputReport },
     ]);
   });
@@ -1662,7 +1662,7 @@ describe('local controller session audio', () => {
     socket.open();
     await audioManager.startTx();
 
-    expect(txStarts(socket)).toEqual([{ type: 'audio_start', direction: 'tx', transmission: 'new' }]);
+    expect(txStarts(socket)).toEqual([{ type: 'audio_start', direction: 'tx', source: 'microphone' }]);
   });
 
   it('defers the audio socket while a lost local session is re-acquired', async () => {
@@ -1687,7 +1687,7 @@ describe('local controller session audio', () => {
   });
 });
 
-describe('TX transmission marker (MOR-7091)', () => {
+describe('TX source mark (MOR-7091)', () => {
   const notify = vi.fn();
   const sessionKey = 'c'.repeat(64);
 
@@ -1731,14 +1731,14 @@ describe('TX transmission marker (MOR-7091)', () => {
     return { audioManager, socket };
   }
 
-  it('sends `new` for the first start of a press when the socket is already open', async () => {
+  it('marks the first start with the microphone source when the socket is already open', async () => {
     const { socket } = await pressedWithOpenSocket();
     expect(txStarts(socket)).toEqual([
-      { type: 'audio_start', direction: 'tx', transmission: 'new' },
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
     ]);
   });
 
-  it('sends `new` for the first start of a press when the socket opens for it', async () => {
+  it('marks the first start with the microphone source when the socket opens for it', async () => {
     const { audioManager } = await import('../audio-manager');
     audioManager.setOperatorNotifier(notify);
     const state = { ready: true, current: true };
@@ -1749,26 +1749,30 @@ describe('TX transmission marker (MOR-7091)', () => {
     socket.open();
     await starting;
     expect(txStarts(socket)).toEqual([
-      { type: 'audio_start', direction: 'tx', transmission: 'new' },
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
     ]);
   });
 
-  it('sends `resumed` after a lost socket and `new` again on the next press', async () => {
+  it('marks every transmit start, and only transmit starts', async () => {
     const { audioManager, socket } = await pressedWithOpenSocket();
     socket.serverClose();
     await vi.advanceTimersByTimeAsync(500);
     const resumed = FakeWebSocket.instances[1];
     resumed.open();
     expect(txStarts(resumed)).toEqual([
-      { type: 'audio_start', direction: 'tx', transmission: 'resumed' },
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
     ]);
     audioManager.stopTx();
     await audioManager.startTx();
     await vi.advanceTimersByTimeAsync(0);
     expect(txStarts(resumed)).toEqual([
-      { type: 'audio_start', direction: 'tx', transmission: 'resumed' },
-      { type: 'audio_start', direction: 'tx', transmission: 'new' },
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
     ]);
+    const others = resumed.sent
+      .map((raw) => JSON.parse(raw as string))
+      .filter((msg) => msg.type !== 'audio_start' || msg.direction !== 'tx');
+    expect(others.every((msg) => !('source' in msg))).toBe(true);
   });
 
 });

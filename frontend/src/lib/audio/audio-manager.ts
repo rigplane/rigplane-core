@@ -60,10 +60,6 @@ export interface AudioTxInputUplink extends TxInputFacts {
   type: 'audio_tx_input';
 }
 
-/** Press marker of `audio_start direction=tx` (MOR-7091): `new` starts a
- *  press, `resumed` re-arms it after a lost socket; absent keeps legacy. */
-export type AudioTxTransmission = 'new' | 'resumed';
-
 export interface AudioRoutingConfig {
   focus: AudioFocus;
   split_stereo: boolean;
@@ -361,10 +357,6 @@ class AudioManager {
     promise: Promise<string | null>;
     resolve: (error: string | null) => void;
   } | null = null;
-  // MOR-7091: first `audio_start` of the press sends `"new"`, later ones
-  // `"resumed"`; reset at every press start.
-  private txPressFirstStart = true;
-
   // Reactive state (read externally)
   get rxEnabled(): boolean { return this._rxEnabled; }
   get txEnabled(): boolean { return this._txEnabled; }
@@ -687,9 +679,6 @@ class AudioManager {
     if (this.controller?.remote() && !this.controller.ready()) return 'Удалённое управление недоступно.';
     const epoch = this.controller?.epoch() ?? 0;
     if (this._txEnabled) return this.txAdmission?.promise ?? null;
-    // A new press: its first `audio_start direction=tx` carries
-    // `transmission: "new"` (MOR-7091).
-    this.txPressFirstStart = true;
     const startGeneration = ++this.txStartGeneration;
     // MOR-3753: a new attempt supersedes a latched TX failure — cleared at
     // entry, after the guards, so a stale failure never outlives its retry
@@ -774,12 +763,10 @@ class AudioManager {
     return admission;
   }
 
-  /** `audio_start direction=tx` with the press marker (MOR-7091) plus the
+  /** `audio_start direction=tx` with the microphone mark (MOR-7091) plus the
    *  open capture's facts (MOR-5829), which the server forgets at each start. */
   private _sendTxStart(ws: MessageTransport): void {
-    const transmission: AudioTxTransmission = this.txPressFirstStart ? 'new' : 'resumed';
-    this.txPressFirstStart = false;
-    ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx', transmission }));
+    ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx', source: 'microphone' }));
     const facts = this.txMic.inputFacts;
     if (facts) {
       const uplink: AudioTxInputUplink = { type: 'audio_tx_input', ...facts };

@@ -73,8 +73,7 @@ from ..api_contract import (  # noqa: TID251
     AudioDeviceCandidateRecord,
     AudioReceiveFailureRecord,
     AudioReceiveRecord,
-    AudioTxTransmission,
-    parse_audio_tx_transmission,
+    parse_audio_tx_source,
 )
 from ...runtime.computer_sound_data import VOICE_MODES
 from ..protocol import (  # noqa: TID251
@@ -3021,9 +3020,8 @@ class AudioHandler:
         self._controller_claimed = False
         self._rx_active = False
         self._tx_active = False
-        # Marked page stream (MOR-7091): ``None`` is the legacy stream.
-        self._tx_transmission: AudioTxTransmission | None = None
-        self._tx_cat_epoch: int | None = None
+        # Page microphone stream (MOR-7091): False is the legacy stream.
+        self._tx_from_mic: bool = False
         # TX lease on the radio-owned AudioSession singleton (MOR-580,
         # ADR §3.3). None when the radio lacks a session (legacy direct
         # path) or when TX is not active.
@@ -3199,12 +3197,7 @@ class AudioHandler:
                         return
                 was_active = self._tx_active or self._tx_lease is not None
                 previous_facts = self._tx_facts
-                transmission = parse_audio_tx_transmission(msg)
-                cat_epoch: int | None = None
-                if transmission == "new":
-                    authority = self._managed_tx_authority
-                    if authority is not None:
-                        cat_epoch = authority.cat_tx_epoch_nowait()
+                from_mic = parse_audio_tx_source(msg) is not None
                 try:
                     facts = browser_tx_audio_facts(self._radio)
                     transcoder_ready = facts.codec != AudioCodec.PCM_1CH_16BIT or (
@@ -3280,8 +3273,7 @@ class AudioHandler:
                     # same transmission, not a new one.
                     self._reset_tx_frame_accounting()
                 self._tx_active = True
-                self._tx_transmission = transmission
-                self._tx_cat_epoch = cat_epoch
+                self._tx_from_mic = from_mic
                 logger.info("audio: TX active")
                 await self._send_tx_format(transcoder_ready)
         elif msg_type == "audio_stop":
@@ -3775,18 +3767,12 @@ class AudioHandler:
         except Exception:
             return None
 
-    def _marked_blocked_by_cat(self) -> bool:
-        # A marked page stream never feeds a CAT-started transmission,
-        # except a ``new`` press sent while that same transmission is on.
-        if self._tx_transmission is None:
+    def _mic_blocked_by_cat(self) -> bool:
+        # A page microphone never feeds a CAT-started transmission.
+        if not self._tx_from_mic:
             return False
         authority = self._managed_tx_authority
-        if authority is None:
-            return False
-        current = authority.cat_tx_epoch_nowait()
-        if current is None:
-            return False
-        return not (self._tx_transmission == "new" and self._tx_cat_epoch == current)
+        return authority is not None and authority.cat_keyed_nowait()
 
     async def _push_tx(
         self,
@@ -3807,7 +3793,12 @@ class AudioHandler:
         remote = ticket is not None and ticket.remote
 
         async def submission_guard() -> bool:
-            if self._marked_blocked_by_cat():
+            if self._mic_blocked_by_cat():
+                self._warn_tx_throttled(
+                    "mic_blocked_by_cat",
+                    "audio: TX frame dropped action=mic_blocked_by_cat size=%d",
+                    len(data),
+                )
                 return False
             if self._tx_gate is None:
                 return not remote
@@ -4214,7 +4205,12 @@ class AudioHandler:
             tx_currency = self._remote_tx_currency()
             if tx_currency is None:
                 return
-        if self._marked_blocked_by_cat():
+        if self._mic_blocked_by_cat():
+            self._warn_tx_throttled(
+                "mic_blocked_by_cat",
+                "audio: TX frame dropped action=mic_blocked_by_cat size=%d",
+                len(payload),
+            )
             return
         # MOR-2870: the web path gets the bridge's fail-closed rule — a
         # frame reaches the rig only while the managed intent is keyed or a

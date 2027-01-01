@@ -82,17 +82,17 @@ class AudioRetryResult(TypedDict):
     reason: NotRequired[AudioRetryRefusalReason]
 
 
-AudioTxTransmission = Literal["new", "resumed"]
-"""Marker of ``audio_start direction=tx``: ``new`` starts a press, ``resumed``
-re-arms it after a lost socket; absent keeps the legacy stream, which serves
-whatever transmission is keyed while armed."""
+AudioTxSource = Literal["microphone"]
+"""Marker of ``audio_start direction=tx``: the page's microphone stream.
+
+Absent or any other value keeps the legacy stream, which serves whatever
+transmission is keyed while armed."""
 
 
-def parse_audio_tx_transmission(msg: dict[str, Any]) -> AudioTxTransmission | None:
-    """Read the ``transmission`` marker, or ``None`` for the legacy stream."""
-    value = msg.get("transmission")
-    if value == "new" or value == "resumed":
-        return value
+def parse_audio_tx_source(msg: dict[str, Any]) -> AudioTxSource | None:
+    """Read the ``source`` marker, or ``None`` for the legacy stream."""
+    if msg.get("source") == "microphone":
+        return "microphone"
     return None
 
 

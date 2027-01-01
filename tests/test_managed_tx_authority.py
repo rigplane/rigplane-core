@@ -14,6 +14,7 @@ from rigplane.runtime.managed_tx_authority import (
     TOT_EXPIRED_LAST_ERROR,
     ManagedTxAuthority,
     ShutdownResult,
+    TxChannel,
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfig
 from rigplane.runtime.managed_tx_effect_lane import (
@@ -1060,6 +1061,77 @@ async def test_rekey_while_release_pending_keeps_the_new_over(
         ActuationOperation.PTT_ON,
         ActuationOperation.FORCE_RECEIVE,
     ]
+    await managed.close()
+
+
+async def _cat_key(managed: ManagedTxAuthority, owner: str) -> None:
+    submission = await managed.start_ptt_submission(
+        True, owner, channel=TxChannel(owner, cat=True)
+    )
+    await submission.wait_settlement()
+    assert submission.outcome is ManagedTxOutcome.ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_cat_keyed_nowait_page_key_is_false() -> None:
+    """A page key never reads as CAT-keyed."""
+    managed, *_ = authority()
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.cat_keyed_nowait() is False
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.cat_keyed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_cat_keyed_nowait_cat_key_is_true() -> None:
+    """A CAT key reads as CAT-keyed while it keys."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    assert managed.cat_keyed_nowait() is True
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.cat_keyed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_cat_keyed_nowait_released_but_owed_is_true() -> None:
+    """A CAT key still reads as CAT-keyed while its release is owed."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    gate = managed._lane.block_next()
+    release = await managed.submit_ptt(False, "a")
+    assert release.outcome is ManagedTxOutcome.ACCEPTED
+    assert (await managed.snapshot()).state.release_required
+    assert managed.cat_keyed_nowait() is True
+    gate.set()
+    await release.wait_settlement()
+    assert not (await managed.snapshot()).state.release_required
+    assert managed.cat_keyed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_cat_keyed_nowait_latched_transmit_after_cat_key_is_false() -> None:
+    """A latched transmit after a CAT key never reads as CAT-keyed."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert await managed.transmit_on() is ManagedTxOutcome.ACCEPTED
+    assert managed.cat_keyed_nowait() is False
+    await managed.force_off()
+    assert managed.cat_keyed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_cat_keyed_nowait_force_off_leaves_false() -> None:
+    """After a force off settles, nothing reads as CAT-keyed."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
+    assert not (await managed.snapshot()).state.release_required
+    assert managed.cat_keyed_nowait() is False
     await managed.close()
 
 

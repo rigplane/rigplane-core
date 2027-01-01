@@ -1986,17 +1986,15 @@ The socket stays open and this client's receive goes on; the client ends
 only the transmit attempt. Every other transmit start failure keeps its
 earlier handling (the socket closes).
 
-An `audio_start` with `direction: "tx"` may carry `transmission: "new" |
-"resumed"` (MOR-7091): `new` is the first start of one press, `resumed` is
-every later automatic start of the same press after its socket was lost and
-came back. A marked stream never feeds a transmission that a CAT channel
-started: its frames are dropped silently, in the audio path and in the push
-submission guard, so a frame already in flight is stopped too. One exception:
-a `new` start sent while that CAT transmission is already on is the operator
-pressing again, and it feeds that one. Absent or any other value keeps the
-legacy stream, which serves whatever transmission is keyed while it is armed
-(the Pro cable bridge sends one unmarked start per connection over many keys).
-Local and remote tickets follow the same rule.
+An `audio_start` with `direction: "tx"` may carry `source: "microphone"`
+(MOR-7091): the page's microphone stream. It never feeds a transmission a
+CAT channel started — while the CAT key is on or its release is still owed.
+Such frames are dropped with a throttled log line, in the audio path and in
+the push submission guard, so a frame already in flight is stopped too.
+Absent or any other value keeps the legacy stream, which serves whatever
+transmission is keyed while it is armed (the Pro cable bridge sends one
+unmarked start per connection over many keys). Local and remote tickets
+follow the same rule.
 
 ### `/api/v1/ws` command envelope
 
