@@ -62,6 +62,7 @@ from .commands import (
 from .notifier import (
     READ_PATHS,
     TciNotifier,
+    TransmitState,
     announced_modulations,
     modulation_line,
     profile_cw_mode_target,
@@ -202,6 +203,7 @@ class TciAdapterHandler:
         state_model_service: Any = None,
         config: TciAdapterConfig | None = None,
         clock: Callable[[], float] = time.monotonic,
+        transmit: TransmitState | None = None,
     ) -> None:
         supplied = (
             managed_tx_authority is not None,
@@ -248,7 +250,7 @@ class TciAdapterHandler:
             radio=radio,
             store=state_store,
             managed_present=all(supplied),
-            managed_tx_authority=managed_tx_authority,
+            transmit=transmit or TransmitState(state_store, managed_tx_authority),
         )
         self._executor = _TciCommandExecutor(self)
         self._ignored_logged: set[str] = set()
@@ -488,7 +490,6 @@ class TciAdapterHandler:
         state = await project_state(
             self._radio,
             self._store,
-            authority=self._authority,
             fallback_modulation=self._notifier.modulation,
         )
         # Reads share the projection path: retain what was announced so a

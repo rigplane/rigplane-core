@@ -9,14 +9,15 @@ so a burst never fails before the first acquisition lands.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass
 from typing import Any
 
 from ..audio.route import profile_data_mode_count
 from ..core.radio_protocol import ReceiveOnlyCapable
-from ..core.state_pipeline_contracts import FieldPath
-from ..core.state_store import SnapshotDelta, StateStore
+from ..core.state_pipeline_contracts import FieldPath, Observation
+from ..core.state_store import FieldSnapshot, SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
 from ..runtime.managed_tx_authority import ManagedTxAuthority, OwnTx
 from .commands import (
@@ -35,6 +36,7 @@ __all__ = [
     "AdapterState",
     "READ_PATHS",
     "TciNotifier",
+    "TransmitState",
     "announced_modulations",
     "drive_percent",
     "modulation_line",
@@ -43,7 +45,6 @@ __all__ = [
     "radio_is_receive_only",
     "store_power_to_percent",
     "supports_data_mode",
-    "transmitting",
     "tx_role_raw",
     "tx_role_tci",
 ]
@@ -88,9 +89,6 @@ _RIT_FREQ_PATH = FieldPath.global_("operator_controls", "rit_freq")
 _RIT_ON_PATH = FieldPath.global_("tx_state", "rit_on")
 _RIT_TX_PATH = FieldPath.global_("tx_state", "rit_tx")
 _POWER_PATH = FieldPath.global_("operator_controls", "power_level")
-#: Every definite answer the radio gave about transmit. A read that failed
-#: leaves it alone, while :data:`OBSERVED_PTT_PATH` turns unknown.
-_PTT_ANSWER_PATH = FieldPath.global_("tx_state", "ptt")
 
 #: Every store path a TCI read can project: the adapter handler asks
 #: acquisition to refresh exactly these (instead of an empty request,
@@ -127,7 +125,6 @@ class AdapterState:
     rit_on: bool
     rit_tx: bool
     drive: int
-    ptt: bool
 
 
 def _store_value(store: StateStore, path: FieldPath) -> Any:
@@ -360,34 +357,58 @@ def tx_role_tci(store: StateStore, *, split: bool) -> tuple[str | None, int | No
     return (None, None)
 
 
-def transmitting(store: StateStore, authority: ManagedTxAuthority | None) -> bool:
-    """What ``trx`` says, for replies, the burst and the poll alike (MOR-7065).
+class TransmitState:
+    """What ``trx`` says: one object for all sessions of a server (MOR-7065)."""
 
-    A key or release of ours counts at once; the radio's own answer counts
-    from the moment it has had time to follow, and only if it is newer. While
-    we hold nothing, the last answer stands until the radio gives another one.
-    A key of ours is contradicted only by a current answer.
-    """
-    own = (
-        OwnTx(held=False, since=float("-inf"), settled=True)
-        if authority is None
-        else authority.own_tx_nowait()
-    )
-    if not own.settled:
-        return own.held
-    snapshot = store.snapshot()
-    try:
-        answer = snapshot.field(OBSERVED_PTT_PATH if own.held else _PTT_ANSWER_PATH)
-    except KeyError:
-        return own.held
-    if (
-        answer.last_observed_monotonic <= own.since
-        or answer.provider_generation != snapshot.provider_generation
-    ):
-        return own.held
-    if own.held:
-        return project_observed_ptt(snapshot) is not ObservedPtt.OFF
-    return answer.value is True
+    def __init__(self, store: StateStore, authority: ManagedTxAuthority | None) -> None:
+        self._store = store
+        self._authority = authority
+        self._ptt_answer: FieldSnapshot | None = None
+        store.subscribe_observations(self._note_ptt_answer)
+        with contextlib.suppress(KeyError):
+            self._keep_ptt_answer(store.field(OBSERVED_PTT_PATH))
+
+    def _note_ptt_answer(self, observation: Observation) -> None:
+        if observation.path == OBSERVED_PTT_PATH:
+            self._keep_ptt_answer(self._store.field(OBSERVED_PTT_PATH))
+
+    def _keep_ptt_answer(self, reading: FieldSnapshot) -> None:
+        """Keep the radio's last ON or OFF; a failed read answers nothing.
+
+        The store holds only the newest reading, and a failed read replaces an
+        answer there at once, often before the next poll looks.
+        """
+        if (
+            reading.value in (ObservedPtt.ON, ObservedPtt.OFF)
+            and reading.source.source != "write_echo"
+        ):
+            self._ptt_answer = reading
+
+    def transmitting(self) -> bool:
+        """The state for replies, the burst and the poll alike.
+
+        A key or release of ours counts at once; the radio's own answer counts
+        from the moment it has had time to follow, and only if it is newer.
+        While we hold nothing, the last answer stands until the radio gives
+        another one. A key of ours is contradicted only by a current answer.
+        """
+        own = (
+            OwnTx(held=False, since=float("-inf"), settled=True)
+            if self._authority is None
+            else self._authority.own_tx_nowait()
+        )
+        answer = self._ptt_answer
+        if (
+            not own.settled
+            or answer is None
+            or answer.last_observed_monotonic <= own.since
+            or answer.provider_generation != self._store.provider_generation
+        ):
+            return bool(own.held)
+        if own.held:
+            current = project_observed_ptt(self._store.snapshot())
+            return current is not ObservedPtt.OFF
+        return answer.value is ObservedPtt.ON
 
 
 def profile_cw_mode_target(radio: Any, name: str) -> str:
@@ -461,7 +482,6 @@ async def project_state(
     radio: Any,
     store: StateStore,
     *,
-    authority: ManagedTxAuthority | None = None,
     fallback_modulation: str = "USB",
 ) -> AdapterState:
     """Project the notifier state: store first, radio second, default last."""
@@ -601,7 +621,6 @@ async def project_state(
         rit_on=bool(rit_on),
         rit_tx=bool(rit_tx),
         drive=int(drive),
-        ptt=transmitting(store, authority),
     )
 
 
@@ -655,16 +674,15 @@ class TciNotifier:
         radio: Any,
         store: StateStore,
         managed_present: bool,
-        managed_tx_authority: Any = None,
+        transmit: TransmitState | None = None,
     ) -> None:
         self._radio = radio
         self._store = store
         self._managed_present = managed_present
-        self._authority = managed_tx_authority
+        self._transmit = transmit or TransmitState(store, None)
         self._baseline = store.snapshot()
         self._modulation = "USB"
         self._last_sent: dict[str, str] = {}
-
     @property
     def managed_present(self) -> bool:
         """Whether the managed TX composition backs this server (spec 7.2)."""
@@ -709,7 +727,7 @@ class TciNotifier:
             f"vfo:0,0,{state.freq_a};",
             f"vfo:0,1,{state.freq_b};",
             modulation_line(self._store, state.modulation),
-            f"trx:0,{_bool(state.ptt)};",
+            self.trx_line(),
             "tune:0,false;",
             f"drive:0,{state.drive};",
             f"tune_drive:0,{state.drive};",
@@ -724,13 +742,12 @@ class TciNotifier:
 
     def trx_line(self) -> str:
         """The ``trx`` line that is true now; store only, no radio I/O."""
-        return f"trx:0,{_bool(transmitting(self._store, self._authority))};"
+        return f"trx:0,{_bool(self._transmit.transmitting())};"
 
     async def _current_state(self) -> AdapterState:
         state = await project_state(
             self._radio,
             self._store,
-            authority=self._authority,
             fallback_modulation=self._modulation,
         )
         self._modulation = state.modulation

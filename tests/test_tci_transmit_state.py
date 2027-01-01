@@ -62,13 +62,13 @@ async def tci(virtual_clock: VirtualClock) -> AsyncIterator[SimpleNamespace]:
         await virtual_clock.elapse(seconds)
 
     async def answer(value: ObservedPtt) -> None:
-        # As the radio backends publish it: a failed read is unknown, and
-        # leaves the last definite answer in the other field.
+        # As the radio backends publish it: a failed or garbled read is unknown.
+        # The older field is not to be trusted here: it can miss an answer, and
+        # a garbled one writes "off" into it.
         await elapse(0.1)
         now = virtual_clock.now
+        observe(store, _PTT, False, at=now, max_age=2.0)
         observe(store, OBSERVED_PTT_PATH, value, at=now, max_age=2.0)
-        if value is not ObservedPtt.UNKNOWN:
-            observe(store, _PTT, value is ObservedPtt.ON, at=now, max_age=2.0)
 
     async def send(program: object, *args: str) -> CommandOutcome:
         outcome = await program.on_command("trx", ("0", *args))  # type: ignore[attr-defined]
@@ -142,6 +142,22 @@ async def test_a_radio_that_kept_transmitting_is_told_until_it_says_receive(
     assert (again.to_sender, again.to_others) == ((_ON,), ())
 
     await tci.answer(ObservedPtt.OFF)
+    assert tci.now() == _OFF
+
+
+async def test_an_answer_lost_to_a_failed_read_before_the_next_poll_stands(
+    tci: SimpleNamespace,
+) -> None:
+    """Nothing asks for the state between the answer and the failed read."""
+    await tci.answer(ObservedPtt.OFF)
+    assert tci.now() == _OFF
+
+    await tci.answer(ObservedPtt.ON)
+    await tci.answer(ObservedPtt.UNKNOWN)
+    assert tci.now() == _ON
+
+    await tci.answer(ObservedPtt.OFF)
+    await tci.answer(ObservedPtt.UNKNOWN)
     assert tci.now() == _OFF
 
 

@@ -588,8 +588,8 @@ key (`_cmd_web`, MOR-3536). Relaxing it is a separate decision.
    notification says so.
 
 Replies, the init burst and the poll take the `trx` state from one function
-(`tci_adapter/notifier.py: transmitting`, MOR-7065). A key or release of ours
-counts at once. The radio's own answer counts once it has had
+(`tci_adapter/notifier.py: TransmitState`, MOR-7065). A key or
+release of ours counts at once. The radio's own answer counts once it has had
 `RELEASE_CHECK_DELAY_S` to follow and only if it is newer than that key or
 release. The poll compares the result with the last `trx` line each session was
 sent and corrects the sessions that were told something else. A refused key
