@@ -965,6 +965,10 @@ class MockIcomRadio(AudioPortMixin):
         # command builders.
         self.capture_civ_frames: bool = capture_civ_frames
         self.civ_frames_received: list[bytes] = []
+        # Monotonic stamp of each captured frame (same order): the exact
+        # dispatch boundary for leg-timing tests, which must not read it
+        # through their own poll loop (a late wake moves time across legs).
+        self.civ_frames_received_at: list[float] = []
         # Opt-in retention of client audio-frame payloads (default off):
         # ``audio_tx_frames`` entries carry the bytes after the 0x18 header
         # in ``payload`` (``b""`` when off, so long soaks retain no payload
@@ -1402,6 +1406,7 @@ class MockIcomRadio(AudioPortMixin):
     def clear_captured_civ_frames(self) -> None:
         """Drop all CI-V frames recorded so far (test helper)."""
         self.civ_frames_received.clear()
+        self.civ_frames_received_at.clear()
 
     # ------------------------------------------------------------------
     # Scheduled events (reboot / keepalive silence / drop_session)
@@ -2565,6 +2570,7 @@ class MockIcomRadio(AudioPortMixin):
 
         if self.capture_civ_frames:
             self.civ_frames_received.append(bytes(civ))
+            self.civ_frames_received_at.append(time.monotonic())
 
         if self.lan_civ_echo:
             # Recorded IC-7610 LAN behaviour: the request CI-V frame comes

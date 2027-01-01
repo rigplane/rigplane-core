@@ -29,6 +29,7 @@ import pytest
 from rigplane.backends.factory import create_radio
 from rigplane.cli import _build_backend_config, _build_parser
 from rigplane.commands import _level_bcd_decode, parse_civ_frame
+from rigplane.testing.timing import await_until
 from rigplane_testkit.icom import MockIcomRadio, _level_bcd_encode
 
 from testkit.test_g7250_session_wire import (
@@ -264,6 +265,18 @@ def _lan_power_set_payloads(sim: _G7250LanPowerSim) -> list[bytes]:
     return sets
 
 
+async def _await_lan_power_set(sim: _G7250LanPowerSim, payload: bytes) -> None:
+    """Wait until the sim has handled a power SET with this payload.
+
+    A LAN power SET is sent without waiting for an answer, so on a busy host
+    the sim may handle it after the call returned (MOR-7051).
+    """
+    await await_until(
+        lambda: payload in _lan_power_set_payloads(sim),
+        description=f"the LAN power SET {payload.hex()}",
+    )
+
+
 @pytest.mark.realtime(reason="real LAN simulator and the production web startup")
 @pytest.mark.asyncio
 async def test_web_lan_5w_ask_sends_lan_raw_0() -> None:
@@ -296,7 +309,7 @@ async def test_web_lan_5w_ask_sends_lan_raw_0() -> None:
         assert status == 200, (status, body)
 
         # The wire SET carries raw 0, BCD-encoded: the LAN raw storing 5 W.
-        assert b"\x00\x00" in _lan_power_set_payloads(sim)
+        await _await_lan_power_set(sim, b"\x00\x00")
         assert sim.power_watts == 5
 
         state = await _http_state(host, port)
@@ -339,7 +352,7 @@ async def test_rigctld_lan_set_level_rfpower_reports_the_admitted_readback() -> 
         try:
             # The bottom of the domain: wire raw 0, the register stores 5 W.
             assert await _cmd("L RFPOWER 0") == "RPRT 0"
-            assert b"\x00\x00" in _lan_power_set_payloads(sim)
+            await _await_lan_power_set(sim, b"\x00\x00")
             assert sim.power_watts == 5
 
             # Same session, immediately: the pending overlay must carry the
@@ -353,7 +366,7 @@ async def test_rigctld_lan_set_level_rfpower_reports_the_admitted_readback() -> 
             # smallest LAN raw storing 50 W (121), read back as the shared
             # watts currency floor(50 * 255 / 100) = 127.
             assert await _cmd("L RFPOWER 0.5") == "RPRT 0"
-            assert _level_bcd_encode(121) in _lan_power_set_payloads(sim)
+            await _await_lan_power_set(sim, _level_bcd_encode(121))
             assert sim.power_watts == 50
             assert await _cmd("l RFPOWER") == f"{127 / 255:.6f}"
             assert await radio.get_rf_power() == 127
@@ -392,7 +405,7 @@ async def test_web_lan_int_13_ask_sends_lan_raw_0() -> None:
         assert status == 200, (status, body)
 
         # The wire SET carries raw 0, BCD-encoded: the LAN byte storing 5 W.
-        assert b"\x00\x00" in _lan_power_set_payloads(sim)
+        await _await_lan_power_set(sim, b"\x00\x00")
         assert sim.power_watts == 5
 
         state = await _http_state(host, port)
@@ -413,7 +426,7 @@ async def test_sdk_and_sync_executor_int_13_on_lan_sends_raw_0() -> None:
     async with _lan_session(sim) as (radio, _web):
         # SDK seat: straight through the async radio.
         await radio.set_rf_power(13)
-        assert b"\x00\x00" in _lan_power_set_payloads(sim)
+        await _await_lan_power_set(sim, b"\x00\x00")
         assert sim.power_watts == 5
         assert await radio.get_rf_power() == 12
 
@@ -428,7 +441,7 @@ async def test_sdk_and_sync_executor_int_13_on_lan_sends_raw_0() -> None:
             power_write_quantum=_G7250_QUANTUM,
         )
         await _SyncCommandExecutor(SimpleNamespace(_radio=radio)).execute(intent)
-        assert b"\x00\x00" in _lan_power_set_payloads(sim)
+        await _await_lan_power_set(sim, b"\x00\x00")
         assert sim.power_watts == 5
         assert await radio.get_rf_power() == 12
 
@@ -490,7 +503,7 @@ async def test_tci_lan_drive_write_replies_the_admitted_percent() -> None:
             assert line == "drive:0,5;"
 
             # The wire SET carries raw 0, BCD-encoded; the radio stores 5 W.
-            assert b"\x00\x00" in _lan_power_set_payloads(sim)
+            await _await_lan_power_set(sim, b"\x00\x00")
             assert sim.power_watts == 5
         finally:
             await client.close()
