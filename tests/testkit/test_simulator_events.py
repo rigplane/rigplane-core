@@ -659,7 +659,10 @@ async def test_reboot_busy_window_longer_than_reconnect_rounds_recovers(
 
 
 @pytest.mark.realtime(reason="real UDP: what arrives at a port the client has left")
-async def test_unsolicited_civ_stops_when_the_client_disconnects() -> None:
+@pytest.mark.parametrize("civ_goodbye_lost", [False, True], ids=["civ", "control"])
+async def test_unsolicited_civ_stops_when_the_client_disconnects(
+    monkeypatch: pytest.MonkeyPatch, civ_goodbye_lost: bool
+) -> None:
     """MOR-7078: a radio stops sending once the client has disconnected.
 
     The simulator went on streaming to the closed client's port, which another
@@ -667,6 +670,16 @@ async def test_unsolicited_civ_stops_when_the_client_disconnects() -> None:
     and dropped its own answers.
     """
     mock = MockIcomRadio(unsolicited_civ=True, unsolicited_interval_s=0.02)
+    if civ_goodbye_lost:  # only the control session says goodbye
+        handle = mock._handle_civ  # noqa: SLF001
+
+        def lose_goodbye(data: bytes, *args: Any) -> None:
+            disconnect = len(data) == 0x10 and data[4] == 0x05
+            close = len(data) == 0x16 and data[0x15] == 0x00
+            if not (disconnect or close):
+                handle(data, *args)
+
+        monkeypatch.setattr(mock, "_handle_civ", lose_goodbye)
     await mock.start()
     radio = IcomRadio(
         host="127.0.0.1",
@@ -685,5 +698,37 @@ async def test_unsolicited_civ_stops_when_the_client_disconnects() -> None:
         sent = mock.unsolicited_sent
         await asyncio.sleep(0.2)  # ten cadences
         assert mock.unsolicited_sent == sent
+    finally:
+        await mock.stop()
+
+
+@pytest.mark.realtime(reason="real UDP: a marker still due when the client leaves")
+async def test_a_delayed_open_marker_is_not_sent_after_the_client_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock = MockIcomRadio(open_marker_delay_s=1.0)
+    await mock.start()
+    radio = IcomRadio(
+        host="127.0.0.1",
+        port=mock.control_port,
+        username="testuser",
+        password="testpass",
+        model="IC-7610",
+    )
+    sent_to_civ: list[bytes] = []
+    send = mock._send  # noqa: SLF001
+
+    def spy(proto: Any, packet: bytes, addr: tuple[str, int], port: str) -> None:
+        if port == "civ":
+            sent_to_civ.append(packet)
+        send(proto, packet, addr, port)
+
+    try:
+        with fast_connect():
+            await radio.connect()
+        await radio.disconnect()
+        monkeypatch.setattr(mock, "_send", spy)
+        await asyncio.sleep(1.2)  # past the marker's due time
+        assert sent_to_civ == []
     finally:
         await mock.stop()

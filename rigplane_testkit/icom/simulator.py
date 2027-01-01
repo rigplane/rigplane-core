@@ -2189,6 +2189,7 @@ class MockIcomRadio(AudioPortMixin):
                 # session is a no-op (main's rule from #4142).
                 if struct.unpack_from("<I", data, 0x1C)[0] == self.token:
                     self._retire_token()
+                    self._civ_stream_open = False
                     self._audio_end_session("token_remove")
             return
 
@@ -2266,6 +2267,7 @@ class MockIcomRadio(AudioPortMixin):
                 # ``core/transport.py``: ``disconnect``). A disconnect from
                 # any other identity changes nothing. This is a simulator
                 # choice; the recorded rule is the live-token remove above.
+                self._civ_stream_open = False
                 self._audio_end_session("disconnect")
             return
 
@@ -2454,7 +2456,10 @@ class MockIcomRadio(AudioPortMixin):
                         asyncio.get_running_loop().call_later(
                             self.open_marker_delay_s,
                             lambda m=marker, p=proto, a=addr: (
-                                self._civ_udp is not None and self._send(p, m, a, "civ")
+                                self._civ_udp is not None
+                                and self._civ_stream_open
+                                and self._civ_owner_addr == a
+                                and self._send(p, m, a, "civ")
                             ),
                         )
                     else:
