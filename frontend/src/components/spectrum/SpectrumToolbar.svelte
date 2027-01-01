@@ -393,7 +393,7 @@
   {/if}
 {/snippet}
 
-  {#snippet rowTail()}
+{#snippet rowTail()}
   <!-- MOR-2545 PR3 — the host's row tail, placed by the surface between the
        receiver capsule and [MORE ▾]: STEP · BANDS · spacer · the wide-only
        AVG/PEAK quick keys (hidden FIRST by the container query, before the
