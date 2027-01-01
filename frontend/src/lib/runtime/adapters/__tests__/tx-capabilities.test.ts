@@ -100,7 +100,14 @@ describe('deriveTxCapabilities', () => {
       }).txTarget).toEqual({ ...TARGET, slot: null });
     },
   );
-  it('still requires an A/B slot under ab, rejecting the slot-less shape', () => {
+  it('permits an in-band relative target without an A/B letter', () => {
+    const facts = derive({ vfoScheme: 'ab', receivers: 1, vfoReadback: 'selected_unselected' }, {
+      txTarget: TARGET, modInputSource: { status: 'unknown' },
+    });
+    expect(facts.txTarget).toEqual(TARGET);
+    expect(facts.frequencyPermit.status).toBe('allowed');
+  });
+  it('requires an A/B slot when ab does not declare relative readback', () => {
     expect(derive({ vfoScheme: 'ab', receivers: 1 }, {
       txTarget: { ...TARGET, slot: null }, modInputSource: { status: 'unknown' },
     }).txTarget).toEqual({ status: 'unknown', reason: 'contradiction' });

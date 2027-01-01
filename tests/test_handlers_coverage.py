@@ -34,6 +34,7 @@ from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.scope import ScopeFrame
 from rigplane.types import AudioCodec
+from support.key_registry import KeyRegistry
 from rigplane.web import server as server_module
 from rigplane.web.handlers import (
     AudioBroadcaster,
@@ -2212,12 +2213,9 @@ async def test_control_run_skips_non_utf8_text_frame() -> None:
         def __init__(self) -> None:
             self.disconnects: list[str] = []
 
-        def cancel_pending_ptt(self, session_id: str) -> None:
-            pass
-
-        def owner_disconnect(self, session_id: str):
+        def start_owner_disconnect(self, session_id: str) -> asyncio.Task[None]:
             self.disconnects.append(session_id)
-            return self._release()
+            return asyncio.create_task(self._release())
 
         async def _release(self) -> None:
             return None
@@ -2324,6 +2322,15 @@ async def test_subscribe_unsubscribe_and_subscribed_streams_property() -> None:
 
     await handler._handle_subscribe({"streams": "not-a-list"})
     await handler._handle_unsubscribe({"streams": "not-a-list"})
+
+    # MOR-6805: the client has the full state since it connected; an events-only
+    # subscription does not send it again.
+    sent = ws.send_text.await_count
+    await handler._handle_subscribe({"streams": ["events"]})
+    assert "events" in handler.subscribed_streams
+    assert ws.send_text.await_count == sent
+    await handler._handle_subscribe({"streams": ["state", "events"]})
+    assert ws.send_text.await_count == sent + 1
 
 
 async def test_send_state_snapshot_uses_canonical_envelope() -> None:
@@ -3873,6 +3880,7 @@ def _degraded_server() -> SimpleNamespace:
         *,
         ready: asyncio.Future[None],
         expires_at_monotonic: float,
+        key: object,
     ) -> asyncio.Task[object]:
         async def complete() -> object:
             await ready
@@ -3882,6 +3890,9 @@ def _degraded_server() -> SimpleNamespace:
         return asyncio.create_task(complete())
 
     authority.start_ptt_submission = start_ptt_submission
+    keys = KeyRegistry()
+    authority.receive_key = keys.receive_key
+    authority.key_is_registered = keys.key_is_registered
     queue = _QueueRecorder()
 
     async def enqueue_managed_positive_tx(

@@ -46,6 +46,7 @@ _EXPECTED: dict[str, tuple[str, str]] = {
     "FTX-1": (_U, _U),
     "FT-991A": (_U, _U),
     "G7250": (_U, _U),
+    "IC-7110": (_U, _U),
     "TX-500": (_U, _U),
     "X6100": (_U, _U),
     "X6200": (_U, _U),

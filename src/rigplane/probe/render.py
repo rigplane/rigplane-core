@@ -120,14 +120,25 @@ class AbsentAnswer:
     reply_hex: str | None
 
 
-def probe_help(prog: str = DEFAULT_PROBE_PROG) -> str:
-    """The probe help text, naming the command the user actually ran."""
-    return f"""{prog} - record how your radio answers, into one file you can send to us.
+def probe_help(prog: str = DEFAULT_PROBE_PROG, *, core: bool = False) -> str:
+    """The probe help text, naming the command the user actually ran.
+
+    The Core entry point (``core=True``) names the experimental IC-7110
+    check and its USB keying precaution; the Pro sidecar entry point
+    keeps the generic text and never names the model.
+    """
+    promise = (
+        "It sends no command that\nchanges a setting, transmits, starts the tuner"
+        " or writes to radio memory."
+        if core
+        else "It sends no command that\ntransmits, changes a setting, starts the"
+        " tuner or writes to radio memory.\nOpening the port can still pulse"
+        " DTR or RTS; if your radio keys from\nthose lines, switch that off first."
+    )
+    text = f"""{prog} - record how your radio answers, into one file you can send to us.
 
 By default this only READS. It asks the radio the questions its profile lists
-(frequency, mode, settings...) and writes the replies to a file. It does not
-change any setting, does not transmit, does not start the tuner and does not
-write to radio memory. Nothing is uploaded: you decide whether to send the file.
+(frequency, mode, settings...) and writes the replies to a file. {promise} Nothing is uploaded: you decide whether to send the file.
 
 With no arguments it scans USB serial ports for your radio and asks which
 one is yours. You can also name the model and port yourself:
@@ -138,18 +149,44 @@ one is yours. You can also name the model and port yourself:
 
   --include-private   also read stored memory contents (may hold callsigns/text)
 """
+    if core:
+        text += (
+            "The experimental IC-7110 check sends read commands only.\n"
+            "A USB driver may still pulse DTR or RTS when the port opens and key"
+            " the radio,\nso USB SEND and USB keying must be OFF on the IC-7110"
+            " first.\n"
+        )
+    return text
 
 
 def start_screen(
-    profile_name: str, port_label: str, n_questions: int, *, checks: bool = False
+    profile_name: str,
+    port_label: str,
+    n_questions: int,
+    *,
+    checks: bool = False,
+    declared_only: bool = False,
 ) -> str:
     """The screen shown before the read pass starts (``checks``: checks follow)."""
-    title, promise = ("READ ONLY", "It changes nothing and never transmits.")
+    title, promise = (
+        "READ ONLY",
+        "It sends no command that transmits or changes a setting. "
+        "Opening the port can still pulse DTR or RTS; "
+        "if your radio keys from those lines, switch that off first.",
+    )
+    if declared_only:
+        promise = (
+            "CI-V read requests only. Before opening the port, set USB SEND, "
+            "USB Keying (CW) and USB Keying (RTTY) to OFF. "
+            "The driver may pulse DTR or RTS on open and key the transmitter."
+        )
     if checks:
         title = "read, then optional checks"
         promise = (
-            "The read part changes nothing and never transmits; "
-            "each optional check after it asks you first."
+            "The read part sends no command that transmits or changes a setting; "
+            "each optional check after it asks you first. "
+            "Opening the port can still pulse DTR or RTS; "
+            "if your radio keys from those lines, switch that off first."
         )
     return (
         f"RigPlane radio probe - {title}\n"
@@ -317,8 +354,13 @@ def pre_save_summary(
     )
 
 
-def closing_line(path: str) -> str:
+def closing_line(path: str, *, declared_only: bool = False) -> str:
     """The line printed after the file is saved; it names the full path."""
+    if declared_only:
+        return (
+            f"Saved to {path}. Keep the file on your own computer. "
+            "If you are asked to share it, send only a short summary, not the file."
+        )
     return (
         f"Saved to {path}. "
         "Nothing was uploaded. Send the file to the person who asked you for it."
@@ -326,11 +368,17 @@ def closing_line(path: str) -> str:
 
 
 def discovery_announcement() -> str:
-    """The lines printed before scanning USB serial ports for the radio."""
+    """The lines printed before scanning USB serial ports for the radio.
+
+    The scan itself opens every port, so the DTR/RTS precaution prints
+    here, before the first open, not only on the later start screen.
+    """
     return (
         "Looking for your radio on USB serial ports...\n"
         "This only asks each port a read-only identity question; "
-        "it changes nothing.\n"
+        "it sends no command that transmits or changes a setting.\n"
+        "Opening a port can still pulse DTR or RTS; "
+        "if your radio keys from those lines, switch that off first.\n"
     )
 
 
@@ -494,7 +542,7 @@ def checks_block_start(n: int) -> str:
         f"Next there {count}. Each one CHANGES one or more settings on your radio "
         "for a moment, asks the radio what it now says, then sets them back and reads "
         "them again to confirm. If the radio does not take a setting back, this "
-        "program tells you what to set by hand. None of them transmits, starts the antenna tuner or writes to the radio's "
+        "program tells you what to set by hand. None of them sends a command that transmits, starts the antenna tuner or writes to the radio's "
         "memory channels. You can say no to any check.\n"
         'Do not touch the knobs or buttons of the radio until this program says "done".\n'
         "Do not transmit while a check runs: no PTT, no CW key, no VOX, "

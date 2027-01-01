@@ -146,7 +146,7 @@ describe('typed non-PTT radio intents', () => {
     expect(lifecycle.getCommandLifecycle('freq-1', 7)?.status).toBe('pending');
   });
 
-  it('accepts only the exact fixed-slot frequency envelope', () => {
+  it('accepts fixed slots and relative roles without mixing the two', () => {
     const params = {
       freq: 14_074_000, receiver: 0 as const, slot: 'B' as const,
       expected_active_slot: 'A' as const, provider_generation: 31,
@@ -154,7 +154,12 @@ describe('typed non-PTT radio intents', () => {
     intents.dispatchRadioIntent({ id: 'slot-freq', name: 'set_vfo_freq', params });
     expect(harness.sendCommand).toHaveBeenCalledExactlyOnceWith('set_vfo_freq', params, 'slot-freq');
 
+    intents.dispatchRadioIntent({
+      name: 'set_vfo_freq', params: { ...params, slot: 'unselected', expected_active_slot: 'selected' },
+    });
     for (const malformed of [
+      { ...params, slot: 'unselected' },
+      { ...params, expected_active_slot: 'selected' },
       { ...params, slot: 'MAIN' },
       { ...params, expected_active_slot: 'SUB' },
       { ...params, provider_generation: 31.5 },
@@ -163,7 +168,7 @@ describe('typed non-PTT radio intents', () => {
     ]) expect(() => intents.dispatchRadioIntent({
       name: 'set_vfo_freq', params: malformed,
     } as unknown as RadioIntent)).toThrow(/invalid radio intent/i);
-    expect(harness.sendCommand).toHaveBeenCalledTimes(1);
+    expect(harness.sendCommand).toHaveBeenCalledTimes(2);
   });
 
   it('sends only a source selection or a channel selection for set_memory_mode', () => {

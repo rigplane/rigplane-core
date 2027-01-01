@@ -25,6 +25,7 @@ from test_web_command_batch_http import _post_json
 
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.profiles import resolve_radio_profile
 from rigplane.rig_loader import load_rig
 from rigplane.runtime.radio import IcomRadio
@@ -893,6 +894,10 @@ class TestSetBandProductionComposition:
         # The connect flow learns it from the radio's 0x07 0xD2 answer;
         # this fixture bypasses connect, so deliver that answer here.
         observe_selected_receiver(radio, receiver)
+        rx = radio.radio_state.sub if receiver else radio.radio_state.main
+        original_slots = (rx.vfo_a, rx.vfo_b, rx.unselected_vfo)
+        # USB is the initial mode. Require an actual change even on 6 m.
+        rx.mode = "LSB"
         srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
         poller = RadioPoller(
             radio,
@@ -953,16 +958,22 @@ class TestSetBandProductionComposition:
             # What the radio itself reports afterwards: its echo of the new
             # frequency and mode went through the real CI-V receive path.
             def _settled_on_fallback() -> bool:
-                vfo = (
-                    radio.radio_state.sub if receiver else radio.radio_state.main
-                ).vfo_a  # type: ignore[union-attr]
-                return bool(vfo.freq_hz == expected_hz and vfo.mode == expected_mode)
+                return rx.freq == expected_hz and rx.mode == expected_mode
 
             await await_until(
                 _settled_on_fallback,
                 timeout=5.0,
                 description="radio state settles on the fallback freq/mode",
             )
+            readback = profile.vfo_readback_for_transport(control_transport_of(radio))
+            if readback == "selected_unselected":
+                assert rx.active_slot is None
+                assert (rx.vfo_a, rx.vfo_b, rx.unselected_vfo) == original_slots
+                vfo = rx.selected_vfo
+            else:
+                assert rx.active_slot == "A"
+                vfo = rx.vfo_a
+            assert (vfo.freq_hz, vfo.mode) == (expected_hz, expected_mode)
         finally:
             request.cancel()
             consumer.cancel()

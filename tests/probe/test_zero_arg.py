@@ -8,6 +8,7 @@ opener. Discovery selection through the real parser + dispatch lives in
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import io
 import re
@@ -230,6 +231,36 @@ def test_discovery_announcement_mentions_read_only_identity() -> None:
     text = render.discovery_announcement()
     assert "read-only identity question" in text
     assert text.isascii()
+
+
+def test_discovery_announcement_carries_keying_precaution() -> None:
+    text = render.discovery_announcement()
+    assert "sends no command that transmits" in text
+    assert "DTR" in text and "RTS" in text
+    assert "switch that off first" in text
+    assert "never transmits" not in text
+    assert "does not transmit" not in text
+
+
+async def test_scan_prints_precaution_before_opening_ports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # MOR-7013 C: with no port the scan opens every USB port itself, so the
+    # DTR/RTS precaution must be out before discovery runs, also into a file.
+    written = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(written, encoding="utf-8"))
+    seen: list[str] = []
+
+    async def discover() -> list:
+        seen.append(written.getvalue().decode())
+        return []
+
+    monkeypatch.setattr(probe_cli, "discover_serial_radios", discover)
+    args = argparse.Namespace(yes=True, out=None, include_private=False, label="")
+    assert await probe_cli._run_with_selection(args, RIGS) == 3
+    [before_the_scan] = seen
+    assert "DTR or RTS" in before_the_scan
+    assert "switch that off first" in before_the_scan
 
 
 def test_found_line_format() -> None:

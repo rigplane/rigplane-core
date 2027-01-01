@@ -62,6 +62,27 @@
   --v2-text-disabled: #4D6074;
   --v2-text-subdued: #8ca0b8;
   --v2-text-subtle: #7b8da1;
+  /* Popovers of the unhosted scope toolbar: they read the dark-only --text and
+   * --text-muted while their surface follows the theme (MOR-6436). */
+  --v2-text-popover: #e6edf3;
+  --v2-text-popover-muted: #8b949e;
+  /* Text that kept one fixed colour in every theme (MOR-6436): violet station
+   * headings, the red of a hovered close button, the amber of the LCD keys. */
+  --v2-text-violet: #C084FC;
+  --v2-text-danger: #ff4444;
+  --v2-text-lcd-amber: #c8a030;
+  /* Amber text (MOR-6436): the reason lines of the scope "More" panel. Light
+   * themes override it with their own dark amber. */
+  --v2-text-amber: #c9a14a;
+  /* Selected option words on the scope popovers (MOR-6436 follow-up): the
+   * fixed cyan below is 1.1-1.5:1 on the light popover surfaces. Light
+   * themes override it with their own dark selected colour (at least 4.5:1
+   * on --v2-bg-darkest with the selection wash); the dark default stays cyan. */
+  --v2-text-selected: #00d4ff;
+  /* "By schedule" mark in the status bar (MOR-6436): dim text on an input
+   * surface. Light themes that fall below 4.5:1 override it with their own
+   * secondary text; the dark default stays the dim colour. */
+  --v2-text-schedule: var(--v2-text-dim);
 
   /* ── Typography ──────────────────────────────────────────────────────────── */
   --v2-font-mono: 'Roboto Mono', monospace;
@@ -278,7 +299,7 @@
   --v2-vfo-main-freq-inactive: var(--v2-text-muted);
   --v2-vfo-main-freq-hover: var(--v2-text-white);
   --v2-vfo-main-freq-selected-bg: var(--v2-accent-cyan);
-  --v2-vfo-main-freq-selected-text: var(--v2-text-white);
+  --v2-vfo-main-freq-selected-text: var(--btn-on-accent-text, var(--v2-text-white));
   
   --v2-vfo-sub-freq-active: var(--v2-text-white);
   --v2-vfo-sub-freq-inactive: var(--v2-text-muted);

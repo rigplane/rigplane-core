@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -21,6 +22,7 @@ from rigplane.core.exceptions import CommandError, CommandNotSupportedError
 from rigplane.core.exceptions import ConnectionError as RadioConnectionError
 from rigplane.core.priority_exchange import ExchangeTier
 from rigplane.runtime.managed_tx_effect_lane import (
+    WriteCheck,
     ManagedTxActuator,
     ManagedTxEffectLane,
 )
@@ -94,6 +96,27 @@ async def test_managed_on_uses_profile_ptt_and_propagates_currency(
     # MOR-2862: an ON still returns right after the write, without a read.
     radio._transport.query.assert_not_awaited()
     assert radio.radio_state.ptt is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", [ActuationOperation.PTT_ON, ActuationOperation.FORCE_RECEIVE]
+)
+async def test_a_managed_write_is_reported_before_the_wire_is_quiet_again(
+    operation: ActuationOperation,
+) -> None:
+    radio = _profile_radio()
+    radio._transport.query = AsyncMock(side_effect=CommandError("no answer"))
+    check = WriteCheck(ready=lambda: True, holds=lambda: True)
+    seen: list[bool] = []
+
+    async def write(_command: str, *, on_committed: Any, **_: Any) -> None:
+        on_committed()
+        seen.append(check.written)
+
+    radio._transport.write = write
+    await radio.actuate(_token(), operation, is_current=check)
+    assert seen == [True]
 
 
 @pytest.mark.asyncio

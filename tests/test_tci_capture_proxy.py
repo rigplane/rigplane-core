@@ -25,7 +25,7 @@ from rigplane.tci.frames import (
     StreamType,
     pack_header,
 )
-from rigplane.tci.handler import CommandOutcome
+from rigplane.tci.handler import CommandOutcome, TciHandler
 from rigplane.tci.server import TciServer
 from rigplane.testing.timing import await_until
 from rigplane.ws import make_accept_key
@@ -87,7 +87,7 @@ BURST = [
 ]
 
 
-class FakeUpstream:
+class FakeUpstream(TciHandler):
     """Leaf handler: init burst, echo vfo writes, record everything."""
 
     def __init__(self) -> None:

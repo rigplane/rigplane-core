@@ -141,11 +141,17 @@ def describe_rig(rig: RigConfig) -> dict[str, Any]:
         "model": rig.model,
         "id": rig.id,
         "maker": maker,
-        "name": f"{maker} {rig.model}",
+        # MOR-7003: an experimental profile is shown as such; the marker
+        # lives on the display name so the --model value stays copyable.
+        # The typed "experimental" fact below lets API consumers gate on
+        # it without parsing the display name.
+        "name": f"{maker} {rig.model}"
+        + (" (experimental)" if rig.experimental else ""),
         "transports": transports,
         "protocol": protocol,
         "backends": backends,
         "profile_only": not backends,
+        "experimental": rig.experimental,
     }
 
 

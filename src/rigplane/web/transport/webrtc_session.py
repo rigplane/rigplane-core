@@ -61,6 +61,7 @@ from ..channel_attach import (  # noqa: TID251
     RigctlAttachErrorV1,
     data_channel_spec,
 )
+from .peer_link import PeerLink  # noqa: TID251
 from .webrtc_contract import (  # noqa: TID251
     IceCandidateInit,
     WebRtcAnswer,
@@ -141,6 +142,7 @@ class _Session:
         self._now = now
         self._close_reason: WebRtcSessionEndReason | None = None
         self._ended_emitted = False
+        self.peer_link = PeerLink()
         self.tasks: set[asyncio.Task[None]] = set()
         # The task currently running ``negotiate()`` for this peer, if any:
         # it drives ``setLocalDescription`` (and its ICE gather) and must be
@@ -162,6 +164,8 @@ class _Session:
         # The split-kind half (scope/audio) waiting for its partner, at most
         # ONE per (kind, carriage); it already queues its frames.
         self.unpaired: dict[tuple[str, str], WebRtcDataChannelConnection] = {}
+        # The peer's lossy channels (audio, scope): one send budget for all.
+        self.media_channels: list[RTCDataChannel] = []
 
     async def start_audio(
         self,
@@ -275,6 +279,22 @@ class _Session:
                     path="unknown",
                 ).to_json(),
             )
+
+
+def _note_packets(pc: "RTCPeerConnection", link: PeerLink) -> None:
+    """Tell ``link`` of every packet of the peer before aiortc handles it."""
+    try:
+        ice = pc.sctp.transport.transport
+        receive = ice._recv  # noqa: SLF001 - aiortc has no public hook
+
+        async def heard() -> bytes:
+            data: bytes = await receive()
+            link.heard()
+            return data
+
+        ice._recv = heard  # noqa: SLF001
+    except AttributeError:
+        logger.exception("WebRTC: cannot see the peer's packets; stamps are ignored")
 
 
 class WebRtcSessionManager:
@@ -407,6 +427,7 @@ class WebRtcSessionManager:
             ):
                 offer = RTCSessionDescription(sdp=offer_sdp, type=offer_type)
                 await pc.setRemoteDescription(offer)
+                _note_packets(pc, session.peer_link)
                 answer = await pc.createAnswer()
                 await pc.setLocalDescription(answer)
         except Exception as exc:
@@ -605,8 +626,16 @@ class WebRtcSessionManager:
         ):
             channel.close()
             return
+        if spec.max_retransmits == 0:
+            session.media_channels[:] = [
+                source
+                for source in session.media_channels
+                if source.readyState != "closed" or source.bufferedAmount
+            ] + [channel]
         if spec.carries == "all":
-            conn = WebRtcDataChannelConnection(channel, session.pc)
+            conn = WebRtcDataChannelConnection(
+                channel, session.pc, peer_link=session.peer_link
+            )
         else:
             partner_carriage = "text" if spec.carries == "binary" else "binary"
             own_key = (spec.kind, spec.carries)
@@ -620,7 +649,12 @@ class WebRtcSessionManager:
                     with contextlib.suppress(Exception):
                         channel.close()
                     return
-                first = WebRtcDataChannelConnection(channel, session.pc)
+                first = WebRtcDataChannelConnection(
+                    channel,
+                    session.pc,
+                    media_channels=session.media_channels,
+                    peer_link=session.peer_link,
+                )
                 session.unpaired[own_key] = first
                 asyncio.get_running_loop().call_later(
                     _ATTACH_TIMEOUT_S, self._close_unpaired, session, own_key, first
@@ -751,6 +785,11 @@ class WebRtcSessionManager:
                 return
         while True:
             conn.serving = True  # past the attach: the handler reads freely
+            # Control only: its channel carries no binary messages of its own.
+            conn.text_deflate = kind == "control" and params.text_deflate
+            conn.sent_clock = (kind == "control" and params.sent_clock) or (
+                kind == "rigctl" and params.rigctl_version == 2
+            )
             attachment_owners: set[str] = set()
             session.controller_owners[conn] = attachment_owners
             on_audio_start = None

@@ -232,15 +232,15 @@
   let dspTokens = $derived<IndToken[]>([
     ...(hasCap('nb') && rxAvailable('nb') ? [{
       id: 'nb' as const,
-      label: (rx?.nb ?? false) || (rx?.nbLevel ?? 0) > 0
+      label: (rx?.nb ?? false)
         ? `NB ${rx?.nbLevel ?? 0}` : 'NB',
-      active: (rx?.nb ?? false) || (rx?.nbLevel ?? 0) > 0,
+      active: (rx?.nb ?? false),
     }] : []),
     ...(hasCap('nr') && rxAvailable('nr') ? [{
       id: 'nr' as const,
-      label: (rx?.nr ?? false) || (rx?.nrLevel ?? 0) > 0
+      label: (rx?.nr ?? false)
         ? `NR ${rx?.nrLevel ?? 0}` : 'NR',
-      active: (rx?.nr ?? false) || (rx?.nrLevel ?? 0) > 0,
+      active: (rx?.nr ?? false),
     }] : []),
     ...(hasCap('notch') ? [
       ...(rxAvailable('manualNotch')

@@ -415,7 +415,9 @@ async def test_soft_reconnect_does_full_connect_when_ctrl_dead(
     connect_mock.assert_awaited_once()
     rearm.assert_awaited_once()
     on_reconnect.assert_called_once()
-    ensure_audio.assert_awaited_once()
+    # Nothing is owed: the session's audio standby serves the channel, so
+    # recovery does not open the audio transport (MOR-6892).
+    ensure_audio.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime._poller_types import validate_command_queue_entry_currency
 from rigplane.runtime.controller_authority import ControllerAuthority
+from rigplane.runtime.managed_tx_authority import TxChannel, TxKey
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane.testing.timing import VirtualClock
@@ -37,6 +38,7 @@ from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.transport.webrtc import WebRtcDataChannelConnection
 from rigplane.web.transport.webrtc_session import WebRtcSessionManager, _Session
 from rigplane.ws import WS_OP_CLOSE, WS_OP_TEXT, WebSocketConnection, make_frame
+from support.key_registry import KeyRegistry
 from test_managed_tx_http_route import _Writer, _reader
 from test_web_managed_ptt_rejection import _QueueStack, _drain_one, _release
 from test_webrtc_split_channel import _FakeChannel, _FakePc
@@ -51,8 +53,9 @@ class _Submission:
         raise AssertionError("Web PTT admission waited for provider settlement")
 
 
-class _Authority:
+class _Authority(KeyRegistry):
     def __init__(self) -> None:
+        super().__init__()
         self.calls: list[tuple[bool, str]] = []
         self.next_outcome = ManagedTxOutcome.ACCEPTED
         self.force_off_calls = 0
@@ -61,6 +64,7 @@ class _Authority:
         self.tot_deadline = 120.0
         self.disconnect_started = asyncio.Event()
         self.disconnect_gate: asyncio.Event | None = None
+        self.started_by: TxChannel | None = None
 
     def start_ptt_submission(
         self,
@@ -69,8 +73,10 @@ class _Authority:
         *,
         ready: asyncio.Future[None],
         expires_at_monotonic: float,
+        key: TxKey,
     ) -> asyncio.Task[_Submission]:
         self.calls.append((on, owner))
+        self.started_by = key.channel
         submission = _Submission(self.next_outcome)
 
         async def complete() -> _Submission:
@@ -93,8 +99,17 @@ class _Authority:
         self.force_off_calls += 1
         return _Submission(self.next_outcome)
 
-    def cancel_pending_ptt(self, owner: str) -> None:
-        pass
+    def start_owner_disconnect(self, owner: str) -> asyncio.Task[ManagedTxOutcome]:
+        return asyncio.create_task(self.owner_disconnect(owner))
+
+    def close_channel(self, channel: TxChannel) -> asyncio.Task[ManagedTxOutcome]:
+        if self.started_by is channel:
+            return self.start_owner_disconnect(channel.owner)
+
+        async def nothing_of_ours() -> ManagedTxOutcome:
+            return ManagedTxOutcome.REJECTED
+
+        return asyncio.create_task(nothing_of_ours())
 
     async def owner_disconnect(self, owner: str) -> ManagedTxOutcome:
         self.disconnect_calls.append(owner)
@@ -1137,8 +1152,8 @@ async def test_cancelled_handler_finishes_cleanup_and_retains_disconnect_release
         assert not handler._cmd_flush_tasks  # noqa: SLF001
         assert not handler._cmd_pending  # noqa: SLF001
         assert pending_flush.cancelling()
-        assert server.retained
-        release_task = next(iter(server.retained))
+        release_task = handler._disconnect_task  # noqa: SLF001
+        assert release_task is not None
         assert authority.disconnect_started.is_set()
         assert not release_task.cancelled()
         authority.disconnect_gate.set()
