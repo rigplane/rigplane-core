@@ -426,12 +426,18 @@ async def test_ft991a_tx_func_roundtrip_over_cat_sim(monkeypatch):
     await radio._transport.connect()
     try:
         assert await radio.get_tx_func() == 0
+        # Absolute FA/FB registers keep their letters across split changes.
+        assert fake.model.handle("FB007074000;") is None
         await radio.set_tx_func(1)
         assert await radio.get_tx_func() == 1
         assert await radio.get_split() is True
+        adapter = YaesuObservationAdapter.from_radio(radio)
+        assert await adapter._read_tx_target() == KnownTxTarget(
+            receiver="MAIN", slot="B", frequency_hz=7_074_000
+        )
         await radio.set_tx_func(0)
         assert await radio.get_split() is False
-        target = await YaesuObservationAdapter.from_radio(radio)._read_tx_target()
+        target = await adapter._read_tx_target()
         assert target == KnownTxTarget(
             receiver="MAIN", slot="A", frequency_hz=14_074_000
         )

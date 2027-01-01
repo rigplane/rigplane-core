@@ -178,10 +178,12 @@ def test_latency_harness_default_is_passthrough(tmp_path: Path) -> None:
 async def _round_trip_legs(sim: PanoramaSimulator) -> tuple[float, float, float]:
     """One real-client get_freq: (request-leg s, reply-leg s, RTT s).
 
-    The request leg ends when the simulator dispatches the request
-    (``civ_frames_received`` grows — after the uplink dispatch delay, before
-    any downlink delay); the reply leg ends when the client's reply arrives.
-    Starts and stops the simulator around the round trip.
+    The request leg ends when the simulator dispatches the request — read
+    from the simulator's own stamp (``civ_frames_received_at``: after the
+    uplink dispatch delay, before any downlink delay), never from the
+    client's poll loop, whose late wake moves time across legs. The reply
+    leg ends when the client's reply arrives. Starts and stops the
+    simulator around the round trip.
     """
     sim.capture_civ_frames = True
     await sim.start()
@@ -202,11 +204,11 @@ async def _round_trip_legs(sim: PanoramaSimulator) -> tuple[float, float, float]
             pending = asyncio.ensure_future(client.get_freq())
 
             async def _wait_dispatch() -> None:
-                while len(sim.civ_frames_received) == baseline:
+                while len(sim.civ_frames_received_at) == baseline:
                     await asyncio.sleep(0.005)
 
             await asyncio.wait_for(_wait_dispatch(), 10.0)
-            dispatched = time.monotonic()
+            dispatched = sim.civ_frames_received_at[baseline]
             await asyncio.wait_for(pending, 10.0)
             finished = time.monotonic()
         finally:

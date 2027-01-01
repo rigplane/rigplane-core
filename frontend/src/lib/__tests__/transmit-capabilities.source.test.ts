@@ -207,6 +207,7 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
     "ControlInstrumentRendererHost seat={receiverSeat}": notTx("Selects the active receiver; does not swap/copy the transmit VFO."),
   },
   "../../semantic/VfoSurface.svelte": {
+    "HardwareButton onclick={() => selectAbsoluteSlot(id)}": notTx("Selects VFO A or B on the radio; does not key, swap or copy."),
     "HardwareButton onclick={() => selectVfo(vfo)}": notTx("Selects the active receiver; does not swap/copy the transmit VFO."),
     "button class=\"vfo-select\"": notTx("Selects the active receiver; does not swap/copy the transmit VFO.", 3),
   },

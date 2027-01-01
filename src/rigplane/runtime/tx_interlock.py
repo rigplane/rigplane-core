@@ -79,6 +79,7 @@ __all__ = [
     "receive_only_refusal",
     "get_tx_interlock_command_family_metadata",
     "is_exact_raw_dekey_frame",
+    "is_exact_raw_stop_frame",
     "is_exact_raw_transmission_end_frame",
     "resolve_rf_state",
     "send_civ_frame",
@@ -640,6 +641,21 @@ def is_exact_raw_dekey_frame(frame: bytes) -> bool:
     return _is_exact_dekey_triple(command, sub, data)
 
 
+def is_exact_raw_stop_frame(frame: bytes) -> bool:
+    """True when one whole well-formed frame is exactly one of the four stops.
+
+    PTT off, tuner off, voice memory stop or CW stop
+    (``RECEIVE_ONLY_STOP_BODIES``), bare or inside a ``0x29`` receiver wrapper.
+    """
+
+    unwrapped = _unwrap_civ_frame(frame)
+    if unwrapped is None:
+        return False
+    command, _sub, data = unwrapped
+    wrapped = command == _CIV_RECEIVER_PREFIX_COMMAND
+    return bytes(data[1:] if wrapped else frame[4:-1]) in RECEIVE_ONLY_STOP_BODIES
+
+
 #: The reason code refusing any transmit start on a receive-only profile
 #: (MOR-7010). Shared by the refusal itself and every seat that decides the
 #: answer from it, so the code on the wire never drifts from this one.
@@ -697,21 +713,13 @@ def check_receive_only_frame(
         raise refuse()
     if frame[2] != radio_addr:
         raise refuse()
-    command, _sub, data = unwrapped
-    if command == _CIV_RECEIVER_PREFIX_COMMAND:
-        # Only the four stops pass wrapped; a wrapped body that starts or
-        # arms a transmission refuses before any list is consulted.
-        inner = bytes(data[1:])
-        if len(data) < 2 or civ_body_starts_or_arms_transmission(inner):
-            raise refuse()
-        if inner not in RECEIVE_ONLY_STOP_BODIES:
-            raise refuse()
+    if is_exact_raw_stop_frame(frame):
         return
+    if unwrapped[0] == _CIV_RECEIVER_PREFIX_COMMAND:
+        raise refuse()  # only the four stops pass wrapped
     body = bytes(frame[4:-1])
     if civ_body_starts_or_arms_transmission(body):
         raise refuse()
-    if body in RECEIVE_ONLY_STOP_BODIES:
-        return
     if radio_addr == 0x00:
         raise refuse()
     if body not in admitted_bodies:

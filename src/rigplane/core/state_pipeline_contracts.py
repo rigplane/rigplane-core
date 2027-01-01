@@ -6,12 +6,15 @@ events. They intentionally do not implement a production StateStore.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from types import MappingProxyType
 from enum import StrEnum
+from fractions import Fraction
+from types import MappingProxyType
 from typing import Any, Final, Literal, cast, get_args
 
+from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.tx_target import tx_target_from_dict, validate_tx_target
 
 __all__ = [
@@ -39,7 +42,9 @@ __all__ = [
     "PANEL_ADJUSTABLE_FIELD_NAMES",
     "PANEL_FIELD_NAMES",
     "PendingPolicy",
+    "PowerScaleByTransport",
     "PowerWriteQuantum",
+    "RfPowerScale",
     "SourceMetadata",
     "TX_METER_FIELD_NAMES",
     "VfoSlot",
@@ -1149,6 +1154,114 @@ class PowerWriteQuantum:
     quantum_w: float
     raw_min: int
     raw_max: int
+
+
+def _exact_scale_fraction(value: int | float | Fraction) -> Fraction:
+    """An exact Fraction for a loader-validated power-scale fact.
+
+    ``str()`` keeps the decimal the TOML author wrote (``95`` stays 95, and
+    a ``9.5`` would stay 19/2, not the binary float near it); ints and
+    Fractions convert exactly.
+    """
+    if isinstance(value, Fraction):
+        return value
+    return Fraction(str(value)) if isinstance(value, float) else Fraction(value)
+
+
+@dataclass(frozen=True, slots=True)
+class RfPowerScale:
+    """One control transport's raw-byte <-> watts storage map (MOR-6506).
+
+    Declared in a profile as ``[controls.rf_power].scale_by_transport``
+    (one entry per transport) and produced by the profile loader; measured
+    on the Xiegu G7250 over LAN (firmware 2.0.1, 2026-12-31): a write of
+    raw ``r`` stores ``W = floor(min_w + r * (max_w - min_w) / 255)`` whole
+    watts, so raw 0 stores 5 W where the USB link stores 0 W. The default
+    link (a transport without an entry) keeps the USB storage map — the
+    same shape with ``min_watts == 0`` — so a profile without the table
+    behaves exactly as before on every transport.
+
+    All three maps compute in exact :class:`~fractions.Fraction`
+    arithmetic, so the write byte and the readback level agree exactly.
+    """
+
+    min_watts: float
+    max_watts: float
+
+    def stored_watts(self, raw: int) -> int:
+        """Whole watts a write of raw byte *raw* stores on this link."""
+        lowest = _exact_scale_fraction(self.min_watts)
+        span = _exact_scale_fraction(self.max_watts) - lowest
+        return math.floor(lowest + Fraction(raw) * span / 255)
+
+    def smallest_raw_for_watts(self, watts: int | float | Fraction) -> int:
+        """Smallest raw byte in 0..255 storing *watts* whole watts."""
+        lowest = _exact_scale_fraction(self.min_watts)
+        span = _exact_scale_fraction(self.max_watts) - lowest
+        target = _exact_scale_fraction(watts)
+        if span <= 0:
+            return 0
+        return max(0, min(255, math.ceil((target - lowest) * 255 / span)))
+
+    def readback_level(self, raw: int) -> float:
+        """Normalized level a read of raw byte *raw* publishes.
+
+        The shared watts currency every transport publishes in: the USB
+        readback byte for the stored watts over ``max_watts``
+        (``floor(W * 255 / max_w) / 255``) — so the same stored watts read
+        over LAN and over USB publish the same level.
+        """
+        return self.public_raw_for_wire(raw) / 255
+
+    def public_raw_for_wire(self, wire: int) -> int:
+        """Profile-level (USB) raw byte storing the same watts as *wire*.
+
+        The wire byte differs per transport; the public value keeps the
+        meaning it has on the profile-level map, so a read over any link
+        answers the number the USB link would answer for the same watts.
+        """
+        top = _exact_scale_fraction(self.max_watts)
+        if top <= 0:
+            return max(0, min(255, wire))
+        stored = _exact_scale_fraction(self.stored_watts(wire))
+        return math.floor(stored * 255 / top)
+
+    def wire_raw_for_public(self, public: int) -> int:
+        """This link's wire byte storing the same watts as *public*.
+
+        The inverse of :meth:`public_raw_for_wire` through whole watts: the
+        public byte's stored watts on the profile-level map, written as this
+        link's smallest storing raw. A public byte below this link's floor
+        clamps to raw 0, the same clamping the write quantum applies.
+        """
+        top = _exact_scale_fraction(self.max_watts)
+        if top <= 0:
+            return max(0, min(255, public))
+        watts = math.floor(Fraction(public) * top / 255)
+        return self.smallest_raw_for_watts(watts)
+
+
+@dataclass(frozen=True)
+class PowerScaleByTransport:
+    """``[controls.rf_power].scale_by_transport`` per control transport.
+
+    A link whose entry is ``None`` keeps the profile-level (USB) storage
+    map; the transports with no entry (``remote``, ``unknown``) always keep
+    it, so profiles without the table behave exactly as before.
+
+    The typed contract the loader validates into — not raw dict keys.
+    """
+
+    serial: RfPowerScale | None = None
+    lan: RfPowerScale | None = None
+
+    def for_transport(self, transport: RadioTransport) -> RfPowerScale | None:
+        """The scale for *transport* (``None`` = profile-level map)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return None
 
 
 @dataclass(frozen=True, slots=True)

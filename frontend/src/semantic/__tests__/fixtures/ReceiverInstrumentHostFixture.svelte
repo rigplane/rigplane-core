@@ -76,6 +76,7 @@
       <section data-frequency-owner="MAIN" data-frequency-tunable={handles.frequencyTunable('MAIN')}>{@render handles.mainFrequency({ compact: true, vfoFreqHook: false })}</section>
       {#if handles.subFrequency}<section data-frequency-owner="SUB" data-frequency-tunable={handles.frequencyTunable('SUB')}>{@render handles.subFrequency({ compact: false, vfoFreqHook: false })}</section>{/if}
       <section data-meter-owner="MAIN">{@render handles.mainSMeter(mainMeter)}</section>
+      <section data-po-lower-scale={handles.powerLowerScaleFor?.('MAIN')?.label ?? ''}></section>
       {#if handles.subSMeter}<section data-meter-owner="SUB">{@render handles.subSMeter(subMeter)}</section>{/if}
       <aside data-operation-placement={layout}>{@render handles.vfoOperations(layout === 'grouped' ? 'semantic' : 'sdr')}</aside>
     </div>

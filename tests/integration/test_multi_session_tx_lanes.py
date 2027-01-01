@@ -1020,7 +1020,7 @@ async def test_path13_cat_clients_cannot_take_over_or_release_each_others_key(
         assert arena.holder() == owner
         before = list(arena.sim.ptt_set_writes)
         assert await arena.cat_line(sibling, r"\set_ptt 1") == _CAT_REFUSED
-        assert await arena.cat_line(sibling, r"\set_ptt 0") == _CAT_OK
+        assert await arena.cat_line(sibling, r"\set_ptt 0") == _CAT_REFUSED
         await sibling.close()
         await await_until(
             lambda: arena.stack.rigctld._client_count == 1,  # noqa: SLF001

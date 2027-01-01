@@ -198,6 +198,9 @@ class _ApiConnOnQueue(_Conn):
     def buffered_bytes(self) -> int:
         return self._link.buffered("api")
 
+    def accepted_bytes(self) -> int:
+        raise NotImplementedError
+
     def set_buffer_low_watermark(self, value: int) -> None:
         pass
 

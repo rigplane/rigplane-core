@@ -96,7 +96,11 @@ async def test_blocking_write_via_send_civ_succeeds_against_echo_radio(
             )
             assert result is not None
             assert parse_ack_nak(result) is True
-            assert await radio.get_rf_power() == 200
+            # The wire byte itself: ``get_rf_power`` converts it for a radio
+            # with its own LAN power scale (G7250, MOR-6506).
+            readback = await radio.send_civ(0x14, 0x0A)
+            assert readback is not None
+            assert readback.data == _bcd2(200)
         finally:
             await radio.disconnect()
     finally:
