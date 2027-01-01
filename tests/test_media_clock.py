@@ -324,26 +324,28 @@ async def test_lan_opus_loss_is_known_only_for_a_constant_length(
     assert last.start == ((sum(frames) + lost) * 48 if known else 0)
 
 
+@pytest.mark.parametrize("lengths", [(20, 40, 20, 20), (40, None, 20, 20)])
 @virtual_clock
 async def test_lan_opus_varied_lengths_forget_the_pattern(
-    clock: VirtualClock,
+    clock: VirtualClock, lengths: tuple[int | None, ...]
 ) -> None:
-    """20, 40, 20, 20 ms, one lost, 20 ms: the lost length is unknown for good."""
+    """Two lengths were seen, so a lost packet's length stays unknown."""
     packet = {20: b"\xf8\xff\xfe", 40: b"\xf9\xff\xfe\xff\xfe"}
     fake = LanAudioFake(clock)
     fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.OPUS_1CH)
     await fake.stream.start_rx(fake.record)
     try:
-        for index, ms in enumerate((20, 40, 20, 20)):
-            fake.send_payload(index, packet[ms])
-            await clock.elapse(ms / 1000)
-        await clock.elapse(20 / 1000)
+        for index, ms in enumerate(lengths):
+            if ms is not None:
+                fake.send_payload(index, packet[ms])
+            await clock.elapse((ms or 20) / 1000)
+        await clock.elapse(20 / 1000)  # packet 4 is lost
         fake.send_payload(5, packet[20])
         await clock.elapse(0.3)
     finally:
         await fake.stream.stop_rx()
-    first, *_, last = [_span(p) for _, p in fake.output if not p.concealed]
-    assert last.generation > first.generation
+    *_, previous, last = [_span(p) for _, p in fake.output if not p.concealed]
+    assert last.generation > previous.generation
     assert last.start == 0
 
 

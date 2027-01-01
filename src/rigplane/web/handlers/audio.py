@@ -1174,24 +1174,21 @@ class AudioBroadcaster:
                     and self._rx_start_failure[2].reason == "audio_library_missing"
                 ):
                     self.invalidate_rx_start_status()
-            carried_wire_seq: int | None = None
+            wire_seq = self._seq
             if identity is not None:
                 for old_id in [
                     cid
                     for cid, ident in self._client_identity.items()
                     if ident == identity
                 ]:
+                    # Wire frame numbers go on where the client left them.
+                    wire_seq = self._rx_wire_seq.get(old_id, wire_seq)
                     # Same-socket re-arm (MOR-4676: RX re-arm subscribes the
                     # new queue BEFORE unsubscribing the old one) is not a
                     # reconnect: never close our own socket here — the old
                     # queue is unsubscribed explicitly right after.
                     if self._client_ws.get(old_id) is ws:
                         continue
-                    # The old subscription counted wire frames; its counter
-                    # is read before the drop below removes it, so the new
-                    # subscription's numbers continue instead of repeating.
-                    if old_id in self._rx_wire_seq:
-                        carried_wire_seq = self._rx_wire_seq[old_id]
                     old_ws = self._drop_client(old_id)
                     if old_ws is not None:
                         stale_ws.append(old_ws)
@@ -1203,9 +1200,7 @@ class AudioBroadcaster:
                 self._client_identity[client_id] = identity
             if rx_opus_profile is not None:
                 self._rx_profiles[client_id] = rx_opus_profile
-                self._rx_wire_seq[client_id] = (
-                    carried_wire_seq if carried_wire_seq is not None else self._seq
-                )
+                self._rx_wire_seq[client_id] = wire_seq
                 self._client_rx_codec[client_id] = AUDIO_CODEC_OPUS
             elif preferred_rx_codec is not None:
                 self._client_rx_codec[client_id] = preferred_rx_codec
@@ -2359,9 +2354,9 @@ class AudioBroadcaster:
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
         if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
             # Opus-native passthrough: the radio's own packets go out
-            # unchanged. Only a subscriber with positions (a profile or a
-            # timeline) reads the header duration from the packet itself;
-            # anyone else keeps the frame_ms it always got, byte for byte.
+            # unchanged. ``frame_ms`` comes from a PCM length and is wrong for
+            # them; only clients that use a profile or positions get the real
+            # duration, so the bytes stay the same for all others.
             if client_id in self._rx_profiles or client_id in self._rx_timeline:
                 duration_s, _ = _opus_timing(pcm_data) if pcm_data else (0.0, b"")
                 header_ms = (
@@ -3865,8 +3860,7 @@ class AudioHandler:
         self._rx_active = False
         queue, self._frame_queue = self._frame_queue, asyncio.Queue()
         # Suppress pending listening acks before the shielded unsubscribe runs.
-        # This empties the queue when noise reduction was on, so the wake-up
-        # marker for a parked sender goes in after it, not before.
+        # With noise reduction on this empties the queue, so the wake-up follows.
         self._broadcaster.configure_client_listening(queue, requested=False)
         # Wake a sender parked in get() on the stopped queue, as in _start_rx.
         # A full queue needs no wakeup — its get() returns at once.

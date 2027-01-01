@@ -1419,8 +1419,6 @@ class YaesuCatRadio:
         positions = MediaClock()
 
         def _on_pcm_frame(pcm_frame: bytes) -> None:
-            # USB RX audio is mono here: a frame shorter than the labelled
-            # format has no position (span None).
             packet = AudioPacket(
                 ident=SYNTHETIC_RX_IDENT,
                 send_seq=self._audio_seq,
@@ -1428,7 +1426,7 @@ class YaesuCatRadio:
                 span=positions.take_frame(
                     getattr(self._audio_driver, "rx_capture", None),
                     self._audio_sample_rate,
-                    len(pcm_frame) // 2,
+                    len(pcm_frame) // 2,  # mono PCM16
                 ),
             )
             self._audio_seq = (self._audio_seq + 1) & 0xFFFF

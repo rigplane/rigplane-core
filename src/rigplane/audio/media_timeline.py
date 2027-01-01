@@ -285,10 +285,7 @@ class MediaTimeline:
             ):
                 return None
             if now - self._last_at > _OUTAGE_S:
-                # Nothing new arrived for longer than an outage: the waiting
-                # burst is stale. Forget it; the next audio of the same
-                # generation re-arms the wait above and plays at its usual
-                # delay.
+                # Nobody played it in time. The wait starts again with the next audio.
                 self._waiting.clear()
                 return None
             self._anchor(now)
