@@ -23,7 +23,7 @@
  * `__tests__/radio-view-model-adapter.test.ts` additionally runs every
  * emitted model through the real `validateRadioViewModel`.
  */
-import type { Capabilities, FreqRange } from '$lib/types/capabilities';
+import { VFO_EQUALIZE_DIRECTIONS, type Capabilities, type FreqRange } from '$lib/types/capabilities';
 import type { FieldStatusPublic, ServerState } from '$lib/types/state';
 import type {
   RadioViewModel, TxAuxField, TxAuxViewModel, AtuStatus,
@@ -2269,6 +2269,12 @@ function shareParts(previous: unknown, next: unknown, seen: Map<object, unknown>
   return result;
 }
 
+/** A served direction the page does not know is no fact: the key then claims none. */
+function equalizeDirectionFact(caps: Capabilities): Pick<RadioViewModel, 'vfoEqualizeDirection'> {
+  const known = VFO_EQUALIZE_DIRECTIONS.find((candidate) => candidate === caps.vfoEqualizeDirection);
+  return known ? { vfoEqualizeDirection: known } : {};
+}
+
 /**
  * `null` when there is nothing safe to render at all: capabilities have not
  * loaded, or they describe a topology that contradicts itself
@@ -2576,8 +2582,7 @@ function deriveRadioViewModel(
   return {
     topologyId: `${topology.structuralCount}/${topology.scheme}`,
     vfoScheme: topology.scheme,
-    ...(caps.vfoEqualizeDirection !== undefined
-      ? { vfoEqualizeDirection: caps.vfoEqualizeDirection } : {}),
+    ...equalizeDirectionFact(caps),
     activeReceiver,
     vfos,
     split,

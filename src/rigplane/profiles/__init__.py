@@ -668,9 +668,7 @@ VALID_FRONT_PANEL_VFO_CHANGE: frozenset[str] = frozenset({"unreported"})
 
 FrontPanelVfoChange: TypeAlias = Literal["unreported"]
 #: Which side ``vfo_equalize`` overwrites, as served to clients (MOR-6159).
-VfoEqualizeDirection: TypeAlias = Literal[
-    "selected_to_other", "a_to_b", "main_to_sub"
-]
+VfoEqualizeDirection: TypeAlias = Literal["selected_to_other", "a_to_b", "main_to_sub"]
 
 
 @dataclass(frozen=True)

@@ -377,9 +377,7 @@ class TestInfoEndpoint:
             ("X6100", None),
         ],
     )
-    async def test_vfo_equalize_direction_is_served_per_profile(
-        self, model, direction
-    ):
+    async def test_vfo_equalize_direction_is_served_per_profile(self, model, direction):
         """MOR-6159: the A=B / M=S hover text names the side this radio overwrites."""
         server = WebServer(_make_radio(model))
         info_writer = _FakeWriter()

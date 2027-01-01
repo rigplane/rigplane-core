@@ -1,5 +1,6 @@
 import { t } from './index';
 import type { MessageKey } from './types';
+import { VFO_EQUALIZE_DIRECTIONS, type VfoEqualizeDirection } from '../types/capabilities';
 
 type NameOf<Key> = Key extends `core.tooltips.desktop.${infer Name}` ? Name : never;
 
@@ -23,7 +24,7 @@ export function controlTooltip(
 }
 
 /** Server's `vfoEqualizeDirection` to the text that names that copy direction. */
-const VFO_EQUALIZE_TOOLTIPS: Readonly<Record<string, ControlTooltipName>> = {
+const VFO_EQUALIZE_TOOLTIPS: Readonly<Record<VfoEqualizeDirection, ControlTooltipName>> = {
   selected_to_other: 'vfoEqualizeSelected',
   a_to_b: 'vfoEqualizeAToB',
   main_to_sub: 'vfoEqualizeMainToSub',
@@ -31,5 +32,6 @@ const VFO_EQUALIZE_TOOLTIPS: Readonly<Record<string, ControlTooltipName>> = {
 
 /** The A=B / M=S text; a direction the page does not know claims none. */
 export function vfoEqualizeTooltip(direction: string | undefined, reason?: string | null): string {
-  return controlTooltip(VFO_EQUALIZE_TOOLTIPS[direction ?? ''] ?? 'vfoEqualize', reason);
+  const known = VFO_EQUALIZE_DIRECTIONS.find((candidate) => candidate === direction);
+  return controlTooltip(known ? VFO_EQUALIZE_TOOLTIPS[known] : 'vfoEqualize', reason);
 }

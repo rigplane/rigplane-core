@@ -194,6 +194,10 @@ export interface LookupControlDomain extends ControlDomainBase {
 
 export type ControlDomain = ScalarControlDomain | CenteredControlDomain | LookupControlDomain;
 
+/** Sides `vfo_equalize` can overwrite (MOR-6159); Core: `VfoEqualizeDirection`. */
+export const VFO_EQUALIZE_DIRECTIONS = ['selected_to_other', 'a_to_b', 'main_to_sub'] as const;
+export type VfoEqualizeDirection = (typeof VFO_EQUALIZE_DIRECTIONS)[number];
+
 export type VfoScheme = 'single' | 'ab' | 'ab_shared' | 'main_sub';
 export type VfoReadback = 'absolute' | 'selected_unselected' | 'none';
 
