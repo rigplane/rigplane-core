@@ -2139,6 +2139,9 @@ class RigctldHandler:
                 # BackgroundSendDropped, a local cap) stay on EINTERNAL.
                 logger.warning("rigctld: %s refused by the radio", cmd.long_cmd)
                 return _err(HamlibError.ERJCTED)
+            except tx_interlock.TxInterlockRefusal:
+                # The server logs the refusal and answers it.
+                raise
             except ReceiverNotSelectedError:
                 # MOR-3591: the target receiver is not the selected one and
                 # has no per-receiver address, so Core refused it before the
