@@ -1,4 +1,4 @@
-"""One browser receives from a simulated IC-7110 over USB (MOR-7005).
+"""One browser receives from a simulated IC-7110 over USB and Wi-Fi (MOR-7005, MOR-7006).
 
 The real server and the real serial radio run on the simulator, which is
 synthetic: no IC-7110 has been on the bench. While one browser holds the
@@ -19,6 +19,9 @@ from typing import Any
 import aiohttp
 import pytest
 
+from rigplane.backends.config import LanBackendConfig
+from rigplane.backends.factory import create_radio
+from rigplane.profiles import get_radio_profile
 from rigplane.scope.models import FollowView, Subscription
 from rigplane.testing.timing import await_until
 from rigplane.web.protocol import (
@@ -28,6 +31,7 @@ from rigplane.web.protocol import (
     decode_scope_frame_v2,
     encode_scope_subscription,
 )
+from rigplane_testkit.icom import MockIcomRadio
 from rigplane_testkit.usb_audio import SimulatedRadioUsbAudioBackend
 from tests.runtime.test_scope_session_review import web
 from tests.test_ic7110_usb_audio import (
@@ -176,3 +180,79 @@ async def test_one_browser_gets_state_meter_panorama_and_sound(
     ] == []
     assert not [body for body in bodies if body[:1] == b"\x17"]  # CW text
     assert fake.ptt is False
+
+
+async def test_one_browser_gets_the_same_over_wifi() -> None:
+    """State, S-meter, panorama and sound through the network backend.
+
+    The waves are the simulator's recorded IC-7610 sweeps with this radio's
+    address: they prove the one-part network framing, not this radio's picture.
+    """
+    sim = MockIcomRadio(
+        radio_addr=0xBA,
+        enable_audio=True,
+        scope_stream=True,
+        capture_civ_frames=True,
+        capture_tx_audio=True,
+    )
+    sim._scope_13 = 0x00  # noqa: SLF001 - one panorama, MAIN (27 13, 27 12)
+    await sim.start()
+    radio = create_radio(
+        LanBackendConfig(
+            host="127.0.0.1",
+            port=sim.control_port,
+            username="ic7110",
+            password="ic7110",
+            model="IC-7110",
+        )
+    )
+    await radio.connect()
+    try:
+        async with web(radio) as (_, client, base, protocols, _control):
+            async with (
+                client.ws_connect(base + "/api/v1/audio", protocols=protocols) as audio,
+                client.ws_connect(base + "/api/v1/scope", protocols=protocols) as scope,
+            ):
+                await audio.send_json(
+                    {
+                        "type": "audio_start",
+                        "direction": "rx",
+                        "preferred_rx_codec": "pcm16",
+                    }
+                )
+                await scope.send_str(
+                    encode_scope_subscription(
+                        Subscription("radio", 0, FollowView("vfo", 100_000), 475, 20, 1)
+                    )
+                )
+                sound = await _next_binary(audio)
+                assert sound[0] == MSG_TYPE_AUDIO_RX
+                assert sound[4:7] == b"\xe0\x01\x01"  # 480 x 100 Hz, one channel
+                seen = decode_scope_frame_v2(await _next_binary(scope))
+                assert seen.pixels
+                assert seen.coverage_start_hz < seen.coverage_end_hz
+                await _state_when(
+                    client,
+                    base,
+                    lambda state: (
+                        state["main"]["freqHz"] == _FREQ_MAIN
+                        and state["main"]["mode"] == "USB"
+                        and state["main"]["sMeter"] == 120
+                    ),
+                )
+                sim._frequency = _FREQ_LATER  # noqa: SLF001 - the dial moves
+                await _state_when(
+                    client, base, lambda state: state["main"]["freqHz"] == _FREQ_LATER
+                )
+            assert await await_until(
+                lambda: not radio.scope_session().active, timeout=_STUCK_S
+            )
+    finally:
+        await radio.disconnect()
+        await sim.stop()
+
+    allowed = get_radio_profile("IC-7110").receive_only_bodies
+    assert allowed is not None
+    other = {bytes(frame[4:-1]) for frame in sim.civ_frames_received} - allowed
+    assert other <= {b"\x1c\x00\x00"}, [body.hex() for body in other]
+    assert sim.audio_tx_frames == []
