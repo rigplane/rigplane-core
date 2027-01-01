@@ -2818,6 +2818,15 @@ class AudioBroadcaster:
                     span = None
                     if client_id in self._rx_timeline:
                         span = pkt.span
+                        if (
+                            span is not None
+                            and self._radio_codec
+                            not in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH)
+                            and len(processed) < span.samples * 2 * self._channels
+                        ):
+                            # Less PCM16 than the span says, e.g. 8 bit samples:
+                            # the place of this sound is not known.
+                            span = None
                         if span is None:  # nothing with a position continues this
                             self._rx_timeline[client_id] = (0, 0)
                     out_frames: Sequence[tuple[int, int, bytes, int | None]] = (

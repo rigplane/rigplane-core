@@ -1732,6 +1732,22 @@ class TestRxTimeline:
         finally:
             await handler._stop_rx()
 
+    async def test_sound_shorter_than_its_span_has_no_position(self) -> None:
+        """8 bit samples hold half the bytes, so their place would be wrong."""
+        radio, bus = _make_radio(codec=AudioCodec.PCM_1CH_8BIT)
+        handler = AudioHandler(_make_ws(), radio, AudioBroadcaster(radio))
+        await handler._handle_control(
+            {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
+        )
+        try:
+            await _inject_packets(
+                bus, handler._frame_queue, [_timed_payload(b"\x81" * 960, 960, 0)]
+            )
+            (frame,) = await _drain(handler._frame_queue, 1)
+            assert frame[0] == MSG_TYPE_AUDIO_RX
+        finally:
+            await handler._stop_rx()
+
     async def test_packet_longer_than_its_span_is_cut(self) -> None:
         """A concealed unit reaching into the next one is cut, never padded."""
         radio, bus = _make_radio()

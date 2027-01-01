@@ -14,10 +14,10 @@ offset type    meaning
 6      uint8   channels
 7      uint8   duration in ms, advisory
 8      uint32  incarnation: random, one per station process
-12     uint16  generation, wrapping
-14     uint16  flags; bit 0: the station made this sound up for a lost one
+12     uint32  generation
 16     uint64  position of the first sample per channel
-24             payload
+24     uint32  flags; bit 0: the station made this sound up for a lost one
+28             payload, never empty
 ====== ======= ==========================================================
 
 Receivers ignore flags and frame types they do not know.
@@ -38,7 +38,7 @@ __all__ = [
 ]
 
 MSG_TYPE_AUDIO_RX_TIMED = 0x12
-_HEADER = struct.Struct("<BBHHBBIHHQ")
+_HEADER = struct.Struct("<BBHHBBIIQI")
 _CONCEALED = 0x0001
 
 
@@ -47,7 +47,7 @@ class TimedRxFrame:
     """One frame as its receiver uses it.
 
     ``generation`` is the receiver's own count: a larger number is newer, over
-    wraps, reconnects and station restarts.
+    reconnects and station restarts.
     """
 
     codec: int
@@ -87,9 +87,9 @@ def encode_timed_rx_frame(
             channels,
             max(1, min(255, frame_ms)),
             incarnation,
-            generation & 0xFFFF,
-            _CONCEALED if concealed else 0,
+            generation,
             start,
+            _CONCEALED if concealed else 0,
         )
         + payload
     )
@@ -106,8 +106,9 @@ class TimedRxReader:
     def __init__(self) -> None:
         self._incarnation: int | None = None
         self._bound = False
-        self._wire_generation = 0
-        self._generation = 0
+        self._newest = 0
+        #: From the station's count to ours.
+        self._offset = 0
 
     def connected(self) -> None:
         """A new connection: its first timed frame says which station answers."""
@@ -115,7 +116,7 @@ class TimedRxReader:
 
     def read(self, data: bytes) -> TimedRxFrame | None:
         """The frame, or ``None`` for anything that is not one for this connection."""
-        if len(data) < _HEADER.size or data[0] != MSG_TYPE_AUDIO_RX_TIMED:
+        if len(data) <= _HEADER.size or data[0] != MSG_TYPE_AUDIO_RX_TIMED:
             return None
         (
             _type,
@@ -126,22 +127,18 @@ class TimedRxReader:
             _frame_ms,
             incarnation,
             wire_generation,
-            flags,
             start,
+            flags,
         ) = _HEADER.unpack_from(data)
         if not self._bound:
             self._bound = True
             if incarnation != self._incarnation:
                 self._incarnation = incarnation
-                self._wire_generation = wire_generation
-                self._generation += 1
+                self._offset = self._newest + 1 - wire_generation
         elif incarnation != self._incarnation:
             return None
-        step = (wire_generation - self._wire_generation + 0x8000) % 0x10000 - 0x8000
-        generation = self._generation + step
-        if step > 0:
-            self._wire_generation = wire_generation
-            self._generation = generation
+        generation = wire_generation + self._offset
+        self._newest = max(self._newest, generation)
         return TimedRxFrame(
             codec=codec,
             sequence=sequence,
