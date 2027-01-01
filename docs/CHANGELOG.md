@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- CW text or a tune that waited on the control channel during a network cut is refused instead of going on the air when the link returns, seconds after the operator saw it fail. The same requests and a latched `transmit_on` sent over HTTP are refused when they reach the server during the cut or in about 2 seconds after it; an HTTP request that arrives later is still accepted. The answer is `controller_not_ready`. A held PTT, every release and Stop, CAT programs and clients without a controller session work as before. (MOR-6805)
+- Remote access over WebRTC: after a network cut, frequency, mode, PTT and other commands that waited in it are refused instead of running all at once when the link returns. This needs a client that marks its commands with their send time (`sent_clock` on `control`, version 2 on `rigctl`, `sent_ms` on `api`); other clients work as before. Reads, releases and Stop always run, and a PTT held through the cut stays held. The answer is `controller_not_ready`, or `RPRT -9` for CAT. (MOR-6982)
+- Remote access over WebRTC: when the link is slow or loses packets, the station skips received-audio frames once a short backlog is waiting to be sent. Before, it queued every frame, and because the control channel shares that queue, control replies could arrive seconds late. (MOR-6858)
+- Remote access over WebRTC: on such a link the station also skips spectrum frames, and holds state updates back until it can send one current state. Before, both were queued without limit in front of control replies. (MOR-6805)
+- Remote access over WebRTC: when a link cannot carry both, received audio goes before spectrum. (MOR-6805)
+- Remote access over WebRTC: a client can ask for long control messages in compressed form (`text_deflate`). The full state of a radio then takes about an eighth of the bytes, so on a slow or lossy link received audio and control wait less behind it. (MOR-6805)
+- Remote access: subscribing to `events` alone no longer sends the full state a second time right after the connection opened. On a slow link the received audio of a new session waited behind it. (MOR-6805)
 - When a CAT program sends PTT off (`T 0`) while another program holds the transmission, it now gets a refusal (`RPRT -9`), and a following `t` answers what the radio last reported; before, both told it that the radio was in receive. The transmission goes on, as before. (MOR-6926)
 - A remote client that vanishes without closing its connection loses control, and the transmission it holds, 6 seconds after its last heartbeat; before, it could take almost 8. (MOR-6997)
 

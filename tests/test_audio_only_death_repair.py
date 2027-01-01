@@ -40,6 +40,7 @@ from rigplane.audio.session import (
     AudioSessionEvent,
     AudioSessionState,
 )
+import rigplane.audio.rx_repair as rx_repair
 from rigplane.core.exceptions import ConnectionError as CoreConnectionError
 from rigplane.runtime import _control_phase
 from rigplane.runtime._audio_recovery import AudioRecoveryState
@@ -1680,6 +1681,48 @@ async def test_frames_resumed_during_backoff_stop_repair_without_teardown() -> N
             raise CoreConnectionError("audio leg never returns")
 
         radio._ensure_audio_transport = _fail_ensure  # type: ignore[method-assign]
+        # The healing below must land strictly inside the repair's 1 s
+        # backoff on every runner (MOR-7040): on a loaded runner the
+        # wall-clock healing lands past the backoff, the repair runs a
+        # second round and tears down once more. The repair reads
+        # ``sleep`` off its own module, so a facade heals the leg at the
+        # start of the backoff sleep instead of racing it in wall time.
+        heal_started = False
+        healed = asyncio.Event()
+
+        async def _heal_during_backoff() -> None:
+            radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
+            await radio._teardown_audio_transport()
+            await radio._ensure_audio_transport()
+            await radio.audio_session.reestablish()
+            _drain(sub)
+            assert await _next_frame_or_none(sub, 2.0) is not None
+            healed.set()
+
+        _real_repair_asyncio = rx_repair.asyncio
+
+        class _HealDuringBackoffAsyncio:
+            """``asyncio`` facade for the repair module (MOR-7040).
+
+            Forwards everything except ``sleep``: the first backoff-length
+            sleep heals the audio leg first, so the healed frames always
+            predate the repair's wake-up.
+            """
+
+            def __init__(self, real: Any) -> None:
+                self._real = real
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._real, name)
+
+            async def sleep(self, delay: float) -> None:
+                nonlocal heal_started
+                if not heal_started and delay >= 0.5:
+                    heal_started = True
+                    await _heal_during_backoff()
+                await self._real.sleep(delay)
+
+        rx_repair.asyncio = _HealDuringBackoffAsyncio(_real_repair_asyncio)  # type: ignore[assignment]
         try:
             heartbeat = await await_rx_heartbeat(
                 radio.audio_bus, timeout=_SANITY_FIRST_FRAME_S
@@ -1687,18 +1730,19 @@ async def test_frames_resumed_during_backoff_stop_repair_without_teardown() -> N
             assert heartbeat is not None
             _kill_client_audio_only(radio)
             await _drive_rx_silent(radio, heartbeat)
-            # Round 1 fails; the task now sleeps the 1 s backoff.
+            # Round 1 fails; the task now sleeps the 1 s backoff, and the
+            # facade above heals the leg inside that sleep: frames flow
+            # again before the repair wakes up.
             assert await await_until(lambda: len(ensure_calls) >= 1, timeout=8.0)
             task = radio.audio_session._rx_repair._audio_silence_repair_task
             assert task is not None
-            # Another path heals audio mid-backoff: frames flow again well
-            # before the repair wakes up.
-            radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
-            await radio._teardown_audio_transport()
-            await radio._ensure_audio_transport()
-            await radio.audio_session.reestablish()
-            _drain(sub)
-            assert await _next_frame_or_none(sub, 2.0) is not None
+
+            # The healing runs inside the task's sleep and takes as long as the
+            # host needs; the bound on the task starts when it has finished.
+            assert await await_until(
+                lambda: healed.is_set() or task.done(), timeout=8.0
+            )
+            assert healed.is_set(), task
 
             # Past every backoff window the repair ran no second round: one
             # teardown from the repair, one from the healing path.
@@ -1706,6 +1750,7 @@ async def test_frames_resumed_during_backoff_stop_repair_without_teardown() -> N
             assert len(teardown_calls) == 2
             assert recovery == []
         finally:
+            rx_repair.asyncio = _real_repair_asyncio  # type: ignore[assignment]
             radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
             restore_teardown()
         await sub.release()

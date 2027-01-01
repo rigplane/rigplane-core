@@ -97,20 +97,22 @@ from typing import (
     Any,
     Final,
     Literal,
-    Protocol,
     cast,
     get_args,
     get_origin,
     get_type_hints,
-    runtime_checkable,
 )
 
 from ..ws import WS_OP_BINARY  # noqa: TID251
+from .transport import BackpressureSource  # noqa: TID251
+from .transport.peer_link import PeerLink  # noqa: TID251
 
 if TYPE_CHECKING:
+    from ..runtime.local_tx_work import ReceivedWork  # noqa: TID251
     from .channel_attach import DataChannelSpec  # noqa: TID251
     from .server import WebServer  # noqa: TID251
     from .transport.connection import Connection  # noqa: TID251
+    from .transport.peer_link import Arrival  # noqa: TID251
 
 __all__ = [
     "API_CHANNEL_VERSION",
@@ -270,6 +272,7 @@ _WIRE_FIELD_TYPES: Final[Mapping[str, str]] = {
     "ControllerRole": "string",
     "str | None": "string | null",
     "int": "integer",
+    "int | None": "integer | null",
     "bool": "boolean",
     "list[str]": "array of strings",
     "dict[str, str]": "object: name -> value",
@@ -360,7 +363,11 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
             ApiRequestHead,
             "REQ_HEAD frame payload (UTF-8 JSON object)",
             optional=frozenset({"query", "headers"}),
-            notes={"method": "non-empty HTTP method", "path": "origin-form, no query"},
+            notes={
+                "method": "non-empty HTTP method",
+                "path": "origin-form, no query",
+                "sent_ms": "client monotonic ms at send; absent or null when unstamped",
+            },
         ),
         "response_head": _payload_contract(
             ApiResponseHead,
@@ -392,6 +399,10 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
                 'null or absent only on the keyless "api" channel',
                 "role": '"primary" when absent',
                 "state_delta": "1 | 2; 2 (leaf deltas) when absent",
+                "text_deflate": "control only: long texts may come as binary "
+                "messages, zlib over UTF-8; false when absent",
+                "sent_clock": "control only: an 8-byte binary send mark "
+                "before each text; false when absent",
             },
         ),
         "attach_ack": _payload_contract(
@@ -501,19 +512,6 @@ def api_channel_wire_definition() -> ApiWireDefinition:
     )
 
 
-@runtime_checkable
-class _BackpressureSource(Protocol):
-    """A connection that reports its unsent send buffer (aiortc exposes it)."""
-
-    def buffered_bytes(self) -> int:
-        """Unsent bytes currently buffered by the transport."""
-        ...
-
-    def set_buffer_low_watermark(self, value: int) -> None:
-        """Ask the transport to mark the drain-resume level (best effort)."""
-        ...
-
-
 @dataclass(frozen=True, slots=True)
 class ApiRequestHead:
     """A parsed REQ_HEAD: the HTTP request line the channel carries."""
@@ -522,6 +520,10 @@ class ApiRequestHead:
     path: str
     query: dict[str, list[str]]
     headers: dict[str, str]
+    #: The client's monotonic milliseconds at send time (MOR-6982). A
+    #: mistyped value is malformed like any other field; absent means the
+    #: request carries no stamp and is never judged stale.
+    sent_ms: int | None = None
 
     @classmethod
     def parse(cls, payload: bytes) -> ApiRequestHead:
@@ -530,9 +532,9 @@ class ApiRequestHead:
         Raises :class:`ValueError` on anything malformed: undecodable or
         non-object JSON, a missing or mistyped ``method``/``path``, a
         ``path`` that is not an origin-form path (it must start with
-        ``/`` and carries no query — the query travels in ``query``), or
-        mistyped ``query``/``headers`` entries. Unknown fields are
-        ignored (forward compatibility).
+        ``/`` and carries no query — the query travels in ``query``),
+        mistyped ``query``/``headers`` entries, or a mistyped ``sent_ms``.
+        Unknown fields are ignored (forward compatibility).
         """
         try:
             obj = json.loads(payload.decode("utf-8"))
@@ -568,18 +570,24 @@ class ApiRequestHead:
             if type(key) is not str or type(value) is not str:
                 raise ValueError("api request head 'headers' maps strings to strings")
             headers[key] = value
-        return cls(method=method, path=path, query=query, headers=headers)
+        sent_ms = obj.get("sent_ms")
+        if sent_ms is not None and type(sent_ms) is not int:
+            raise ValueError("api request head 'sent_ms' must be an integer")
+        return cls(
+            method=method, path=path, query=query, headers=headers, sent_ms=sent_ms
+        )
 
     def encode(self) -> bytes:
         """Encode as the JSON payload of a REQ_HEAD frame (the client side)."""
-        return json.dumps(
-            {
-                "method": self.method,
-                "path": self.path,
-                "query": self.query,
-                "headers": self.headers,
-            }
-        ).encode("utf-8")
+        head: dict[str, Any] = {
+            "method": self.method,
+            "path": self.path,
+            "query": self.query,
+            "headers": self.headers,
+        }
+        if self.sent_ms is not None:
+            head["sent_ms"] = self.sent_ms
+        return json.dumps(head).encode("utf-8")
 
 
 class ApiPayloadError(ValueError):
@@ -799,6 +807,7 @@ async def _serve_one_http(
     headers: dict[str, str],
     body: bytes,
     peer: tuple[str, int],
+    received: ReceivedWork | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Run one request through the shared HTTP dispatch, in-process.
 
@@ -830,6 +839,7 @@ async def _serve_one_http(
             lowered,
             reader,
             query,
+            received,
         )
     except asyncio.CancelledError:
         raise
@@ -878,11 +888,13 @@ class _RequestState:
     """
 
     __slots__ = (
+        "arrival",
         "buf",
         "cancelled",
         "dispatched",
         "end_event",
         "head",
+        "received",
         "task",
     )
 
@@ -891,6 +903,8 @@ class _RequestState:
     end_event: asyncio.Event
     cancelled: bool
     dispatched: bool
+    received: ReceivedWork | None
+    arrival: Arrival | None
     task: asyncio.Task[None] | None
 
     def __init__(self, head: ApiRequestHead) -> None:
@@ -899,6 +913,8 @@ class _RequestState:
         self.end_event = asyncio.Event()
         self.cancelled = False
         self.dispatched = False
+        self.received = None
+        self.arrival = None
         self.task: asyncio.Task[None] | None = None
 
 
@@ -927,7 +943,7 @@ class ApiChannelHandler:
         self._highest_id = 0
         self._in_flight = 0
         self._done = False
-        source = conn if isinstance(conn, _BackpressureSource) else None
+        source = conn if isinstance(conn, BackpressureSource) else None
         if source is not None:
             with contextlib.suppress(Exception):
                 source.set_buffer_low_watermark(SEND_LOW_WATER_BYTES)
@@ -1031,9 +1047,16 @@ class ApiChannelHandler:
             return
         self._highest_id = request_id
         state = _RequestState(head)
+        state.arrival = self._judge(head)
         self._requests[request_id] = state
         self._in_flight += 1
         state.task = asyncio.ensure_future(self._serve_request(request_id, state))
+
+    def _judge(self, head: ApiRequestHead) -> Arrival | None:
+        link = getattr(self._conn, "peer_link", None)
+        if head.sent_ms is None or not isinstance(link, PeerLink):
+            return None
+        return link.judge(head.sent_ms)
 
     def _on_body(self, request_id: int, payload: bytes) -> None:
         """Append one body chunk; past 1 MB the request fails ``too_large``.
@@ -1064,6 +1087,22 @@ class ApiChannelHandler:
         if state is None or state.dispatched:
             return
         state.dispatched = True
+        # Now, not in the request's own task: a heartbeat or a forced release
+        # on another channel may be handled before that task runs.
+        state.received = self._server.note_received_work(
+            {name.lower(): value for name, value in state.head.headers.items()}.get(
+                "x-rigplane-controller"
+            )
+        )
+        # A break can part head and end. A stale head stays so, and its stamp is
+        # not shown to the link again: it would vouch for later requests.
+        judged = state.arrival is not None
+        if state.arrival is None or not state.arrival.stale:
+            state.arrival = self._judge(state.head)
+        # A stamp knows better than the heartbeats, but not the first one of a
+        # peer: the end would only be compared with its own head.
+        if judged:
+            state.received = state.received._replace(in_doubt=False)
         state.end_event.set()
 
     def _on_cancel(self, request_id: int) -> None:
@@ -1104,7 +1143,7 @@ class ApiChannelHandler:
                 if state.cancelled:
                     return
                 body = bytes(state.buf)
-                status, headers, resp_body = await self._dispatch(state.head, body)
+                status, headers, resp_body = await self._dispatch(state, body)
                 if state.cancelled:
                     return
                 await self._send_response(request_id, status, headers, resp_body)
@@ -1124,22 +1163,40 @@ class ApiChannelHandler:
             self._in_flight -= 1
 
     async def _dispatch(
-        self, head: ApiRequestHead, body: bytes
+        self, state: _RequestState, body: bytes
     ) -> tuple[int, dict[str, str], bytes]:
         """Answer one assembled request: 404 off-list, else shared HTTP.
 
-        The TX classifier refuses bodies before shared dispatch with 403
+        A command that crossed a break of the link is refused with 503
+        ``controller_not_ready`` (MOR-6982). The TX classifier refuses
+        bodies before shared dispatch with 403
         ``controller_tx_unsupported``. Dedicated CW send and transmission
         ends pass through to the shared dispatch.
         """
+        head, arrival = state.head, state.arrival
         if not api_path_allowed(head.method, head.path):
             return 404, {}, b"404 Not Found"
-        from .web_routing import api_channel_tx_refusal  # noqa: TID251
+        from .web_routing import api_channel_tx_refusal, api_runs_late  # noqa: TID251
 
         try:
             payload = json.loads(body) if body else None
         except (ValueError, RecursionError):
             payload = None
+        if (
+            arrival is not None
+            and arrival.stale
+            and not api_runs_late(head.method, head.path, payload)
+        ):
+            logger.warning(
+                "api: %s refused, %s ms old: it crossed a break of the link",
+                head.path,
+                arrival.age_ms,
+            )
+            return (
+                503,
+                {"Content-Type": "application/json"},
+                b'{"error":"controller_not_ready"}',
+            )
         refusal = api_channel_tx_refusal(head.method, head.path, payload)
         if refusal is not None:
             return (
@@ -1155,6 +1212,7 @@ class ApiChannelHandler:
             head.headers,
             body,
             self._peer,
+            state.received,
         )
 
     async def _send_response(
@@ -1207,7 +1265,7 @@ class ApiChannelHandler:
         the channel is closed as unwritable and the send raises
         :class:`TimeoutError`.
         """
-        source = self._conn if isinstance(self._conn, _BackpressureSource) else None
+        source = self._conn if isinstance(self._conn, BackpressureSource) else None
         if timeout is None:
             while (
                 source is not None and source.buffered_bytes() > SEND_HIGH_WATER_BYTES
