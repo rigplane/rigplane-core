@@ -1159,7 +1159,7 @@ async def test_late_allocation_renewal_keeps_the_session(
 ) -> None:
     double = await _double_with([])
     failures: list[TurnFailureReason] = []
-    async with _selected_relay(double, failures):
+    async with _selected_relay(double, failures) as (_, client):
         double.drop_refreshes = True
         await virtual_clock.elapse(500)
         await await_until(
@@ -1168,7 +1168,8 @@ async def test_late_allocation_renewal_keeps_the_session(
         await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S + 1)
         double.drop_refreshes = False
         await virtual_clock.elapse(1)
-        await await_until(lambda: double.refreshes == 1)
+        # The answer crosses a real socket: the clock must not pass it by.
+        await await_until(lambda: double.refreshes and not client.transactions)
         await virtual_clock.elapse(_TRANSACTION_S)
         assert failures == []
         assert double.deletions == 0
@@ -1208,7 +1209,10 @@ async def test_an_expired_channel_is_bound_again_before_anything_is_sent(
     async with _selected_relay(double, failures) as (connection, client):
         await connection.send(b"first")
         await await_until(lambda: double.channel_data == [b"first"])
-        await virtual_clock.elapse(ice_gathering.TURN_CHANNEL_LIFETIME_S)
+        # The allocation is renewed on the way; let its answer arrive.
+        await virtual_clock.elapse(500)
+        await await_until(lambda: double.refreshes == 1 and not client.transactions)
+        await virtual_clock.elapse(ice_gathering.TURN_CHANNEL_LIFETIME_S - 500)
         double.drop_binds = True
         client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
         await connection.send(b"second")
