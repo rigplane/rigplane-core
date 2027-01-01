@@ -481,6 +481,19 @@ describe('receiver frequency entry overlay', () => {
     expect(q('[role="dialog"]')).toBeNull();
   });
 
+  it('opens nothing on a receive-only radio and keeps the digits (MOR-7061)', () => {
+    h.state = receiverOverlayState();
+    h.caps = { ...receiverOverlayCaps(), receiveOnly: true } as Capabilities;
+    render({ vfoAppearance: 'standard' });
+    const digit = q<HTMLElement>('[data-vfo-receiver="MAIN"] .digit')!;
+    expect(digit).not.toBeNull();
+    digit.click();
+    flushSync();
+    expect(q('[data-testid="frequency-entry-dialog-panel"]')).toBeNull();
+    expect(q('[aria-label^="Set frequency"]')).toBeNull();
+    expect(setFreqCalls()).toEqual([]);
+  });
+
   it('keeps the clicked receiver target when active-receiver truth changes before submit', () => {
     h.state = receiverOverlayState();
     h.caps = receiverOverlayCaps();

@@ -707,6 +707,7 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "rttyTones",
             "preBandGroups",
             "memory",
+            "receiveOnly",
         ),
     },
     "/api/v1/managed-transmit": {

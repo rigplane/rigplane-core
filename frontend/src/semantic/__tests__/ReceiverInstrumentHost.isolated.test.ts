@@ -198,6 +198,19 @@ describe('ReceiverInstrumentHost', () => {
     expect(tune).toHaveBeenCalledExactlyOnceWith('MAIN', 14_250_001);
   });
 
+  it('without a tune handler the readout stays a reading: no digit selection, no wheel (MOR-7061)', () => {
+    const publisher = new Publisher(publication());
+    const root = mountFixture(publisher);
+    const readout = root.querySelector<HTMLElement>('[data-frequency-owner="MAIN"] [data-alternate-frequency-readout]')!;
+    expect(readout.dataset.source).toBe('display');
+    const main = retainedInteractions()[0];
+    expect(main.inert).toBe(true);
+    const digit = projectFrequencyReadout({ confirmedHz: 14_250_000 }).digits.find((item) => item.multiplier === 1)!;
+    const wheel = new WheelEvent('wheel', { deltaY: -1, cancelable: true });
+    main.handleWheel(digit, wheel);
+    expect(wheel.defaultPrevented).toBe(false);
+  });
+
   it.each(slotAuthorityChanges)('closes the unobserved %s A-B-A gap and steps confirmed Hz', (_name, middle) => {
     const publisher = new Publisher(publication({ receivers: 1, scheme: 'ab' })); const tune = vi.fn();
     const root = mountFixture(publisher, { pendingFrequencyHz: { MAIN: 14_300_000 }, onTuneFrequency: tune });
@@ -274,7 +287,7 @@ describe('ReceiverInstrumentHost', () => {
     });
 
   it('publishes exact per-receiver operational, authority, and value tunability', () => {
-    const publisher = new Publisher(publication()); const root = mountFixture(publisher);
+    const publisher = new Publisher(publication()); const root = mountFixture(publisher, { onTuneFrequency: vi.fn() });
     const tunable = (receiver: 'MAIN' | 'SUB') => root.querySelector(
       `[data-frequency-owner="${receiver}"]`,
     )?.getAttribute('data-frequency-tunable');
@@ -299,7 +312,7 @@ describe('ReceiverInstrumentHost', () => {
 
   it('retains owners across irrelevant publications and keyed grouped/independent replacement', () => {
     const publisher = new Publisher(publication()); const layout = writable('grouped'); const live = fromStore(layout);
-    const root = mountFixture(publisher, { get layout() { return live.current; }, get layoutKey() { return live.current; } });
+    const root = mountFixture(publisher, { onTuneFrequency: vi.fn(), get layout() { return live.current; }, get layoutKey() { return live.current; } });
     expect(motion.frames).toBe(4); expect(root.querySelectorAll('[data-vfo-operations]')).toHaveLength(1);
     const meterFrames = () => Array.from(root.querySelectorAll('[data-meter-frame]'))
       .map((node) => node.getAttribute('data-meter-frame'));

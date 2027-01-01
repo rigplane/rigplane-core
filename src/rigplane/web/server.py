@@ -273,6 +273,7 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    ReceiveOnlyCapable,
     attenuator_steps,
     provider_meter_calibrations,
     provider_mode_catalog,
@@ -6194,6 +6195,14 @@ class WebServer:
                     "hasRxAntenna": profile.antenna_has_rx_ant,
                 }
             )
+            # MOR-7061: a receive-only profile refuses every write -- the
+            # page offers no choice or tuning control for it. The key is
+            # present only then, so any other radio's payload is unchanged.
+            if (
+                isinstance(self._radio, ReceiveOnlyCapable)
+                and self._radio.is_receive_only
+            ):
+                payload["receiveOnly"] = True
             payload.update(_serialize_scope_ref_range(profile))
             if profile.controls:
                 payload["controls"] = profile.controls
