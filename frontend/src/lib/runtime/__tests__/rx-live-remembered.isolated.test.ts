@@ -601,7 +601,7 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
       await radioReturns(2);
     }
 
-    describe.each([[false, 'a new session'], [true, 'the open socket']] as const)('same socket %s: %s', (sameSocket) => {
+    describe.each([false, true])('on the open socket: %s', (sameSocket) => {
       it('a LIVE that started by itself ends when somebody muted that station, and sends nothing', async () => {
         station.remote = 'home';
         const page = await openPage();
