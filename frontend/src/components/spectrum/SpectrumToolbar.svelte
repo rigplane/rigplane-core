@@ -393,11 +393,16 @@
   {/if}
 {/snippet}
 
-{#snippet rowTail()}
+  {#snippet rowTail()}
   <!-- MOR-2545 PR3 — the host's row tail, placed by the surface between the
        receiver capsule and [MORE ▾]: STEP · BANDS · spacer · the wide-only
        AVG/PEAK quick keys (hidden FIRST by the container query, before the
-       receiver). BANDS keeps its lit state; its layers stay in More. -->
+       receiver). BANDS keeps its lit state; its layers stay in More.
+       MOR-7061: STEP is the tuning-step store — every consumer tunes
+       (click-snap, wheel, keyboard, media keys), all of it dropped on a
+       receive-only radio — so with the key the stepper is not drawn, in
+       either copy. It writes nothing itself. -->
+  {#if runtime.caps?.receiveOnly !== true}
   <span class="scope-stepper scope-capsule" data-overflow="step" data-testid="toolbar-row-step">
     <button type="button" class="scope-step-key" onclick={cycleStepDown}
       title="Decrease tuning step" aria-label="Decrease tuning step">&#8249;</button>
@@ -409,6 +414,7 @@
     <button type="button" class="scope-step-key" onclick={cycleStep}
       title="Increase tuning step" aria-label="Increase tuning step">&#8250;</button>
   </span>
+  {/if}
   <button type="button" class="scope-flat-key" data-lit={showBandPlan} aria-pressed={showBandPlan}
     onclick={() => (showBandPlan = !showBandPlan)} title="Show/hide band plan overlay">BANDS</button>
   <div class="toolbar-spacer"></div>
@@ -444,6 +450,7 @@
     </div>
   {/snippet}
   {#snippet tuning()}
+    {#if runtime.caps?.receiveOnly !== true}
     <div class="toolbar-group toolbar-step-copy more-screen-row" data-testid="scope-more-step">
       {@render moreCopy('step')}
       <span class="scope-stepper scope-capsule">
@@ -457,6 +464,7 @@
           title={moreText('step.hint')} aria-label={moreText('increase', { control: moreText('step') })}>{moreText('glyph.next')}</button>
       </span>
     </div>
+    {/if}
     {#if !hideAutoStepToggle}
       {@render displayKey('autoStep', '', autoStep, toggleAutoStep, true)}
     {/if}

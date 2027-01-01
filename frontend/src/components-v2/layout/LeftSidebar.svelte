@@ -114,8 +114,12 @@
        semantic choice authority beside the 16 broadcast presets. Other
        declared layouts keep the MOR-1367 suppression behavior; undeclared
        layouts keep the legacy HAM fallback. The panel remains unconditional
-       because no semantic vocabulary owns the broadcast presets. -->
-  {#if drag.order.includes('band')}
+       because no semantic vocabulary owns the broadcast presets.
+       MOR-7061: on a receive-only radio no band can be offered (the HAM
+       choice list is empty and every broadcast preset tunes, which Core
+       refuses), so the whole panel is not drawn — the same unconditional
+       drop the CW panel uses for a missing tag, keyed on the payload key. -->
+  {#if drag.order.includes('band') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="BANDS" panelId="band"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('band')}>
@@ -131,7 +135,10 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('scan') && !declared.has('ritXitScan')}
+  <!-- MOR-7061: on a receive-only radio nothing in the SCAN panel can ever
+       be used (START cannot start, STOP cannot fire, TYPE/SPAN/RESUME are
+       tag-gated away), so the panel is not drawn either — same key. -->
+  {#if drag.order.includes('scan') && !declared.has('ritXitScan') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="SCAN" panelId="scan"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('scan')}>

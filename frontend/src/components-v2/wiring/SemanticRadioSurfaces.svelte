@@ -3063,6 +3063,7 @@
         moreScreen={screenGroup}
         {rowTail}
         {moreAsSheet}
+        receiveOnly={runtime.caps?.receiveOnly === true}
         onToggleChange={(field, next) => SCOPE_TOGGLE_INTENT[field](next)}
         onChoiceChange={(field, value) => SCOPE_CHOICE_INTENT[field](value)}
         spanHz={runtime.scope?.spanControl?.spanHz ?? null}

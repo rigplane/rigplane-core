@@ -181,19 +181,41 @@ export interface RadioIntentDispatchResult {
 }
 
 /**
- * MOR-7061: the intents that retune or reselect what a receiver gets --
- * frequency, band, mode, filter, receiver/VFO selection and memory recall.
- * On a receive-only radio (`receiveOnly`, a `[receive_only]` profile) Core
- * refuses every one of them, and the page offers none of them, so a send
- * from any path (panorama drag, wheel, digit, dialog, keyboard, recall)
- * is dropped here, at the one funnel every path shares, with no message.
- * Unkey, emergency and release paths never use these names and are
- * unaffected, as is every intent not listed here.
+ * MOR-7061: on a receive-only radio (`receiveOnly`, a `[receive_only]`
+ * profile) Core refuses every radio-state write, and the page offers none
+ * of them — so a send from any path (panorama drag, wheel, digit, dialog,
+ * keyboard, recall) is dropped here, at the one funnel every path shares,
+ * with no message. Turned round in the second round: instead of naming the
+ * writes to drop, everything is dropped EXCEPT the intents that may still
+ * pass, decided below. Unkey, PTT and CW-key paths never enter this funnel
+ * (the TX controller sends them direct), so transmit keying is untouched
+ * and Core answers it as before.
+ *
+ * The pass set, established by reading Core and the server handlers:
+ * - `scan_stop`: a stop — stops are never swallowed. (Unreachable here: the
+ *   STOP key is inert without an observed `scanning`, and the server gates
+ *   the command on the `scan` tag the profile lacks.)
+ * - `set_monitor_mute`: server-owned process state (web/monitor_mute.py) —
+ *   on a profile without an addressable `set_af_level` route
+ *   (`_addressable_receivers`) it writes no radio frame at all, so the
+ *   browser MUTE control keeps working.
+ * - `set_tuner_status` with `value: 0`: the tuner-off release (radio.py:
+ *   `0=off, 1=on, 2=tune`); only the off actuation passes, the arming
+ *   values are writes like any other.
+ * The panorama stream on/off needs no entry: it rides the subscription
+ * demand (scope-controller `sendRaw`), never an intent, and the receive-only
+ * server grants the follow view without a radio write. Browser sound needs
+ * none either: live volume never leaves the page (panel-commands
+ * `onAfLevelChange` sets `runtime` volume without dispatching).
  */
-const RECEIVE_ONLY_SILENT_INTENTS: ReadonlySet<string> = new Set<RadioIntentName>([
-  'set_freq', 'set_vfo_freq', 'set_band', 'set_mode', 'set_filter',
-  'set_vfo', 'set_memory_mode', 'memory_to_vfo',
+const RECEIVE_ONLY_PASS_INTENTS: ReadonlySet<string> = new Set<RadioIntentName>([
+  'scan_stop', 'set_monitor_mute',
 ]);
+
+function receiveOnlyPasses(name: string, params: Record<PropertyKey, unknown>): boolean {
+  if (name === 'set_tuner_status') return params['value'] === 0;
+  return RECEIVE_ONLY_PASS_INTENTS.has(name);
+}
 
 export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentDispatchResult {
   if (typeof intent !== 'object' || intent === null || Array.isArray(intent)) throw new TypeError('Invalid radio intent envelope');
@@ -219,7 +241,7 @@ export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentD
   }
   const id = (candidate.id as string | undefined) ?? makeCommandId();
   const originalEpoch = getControlSession().epoch;
-  if (RECEIVE_ONLY_SILENT_INTENTS.has(name) && getCapabilities()?.receiveOnly === true) {
+  if (getCapabilities()?.receiveOnly === true && !receiveOnlyPasses(name, paramsRecord)) {
     // Not offered, so never sent: no lifecycle is begun (nothing observes
     // it) and the stillborn record below only satisfies the signatures the
     // tuning accumulator and the extension host read. `cancelled` with no

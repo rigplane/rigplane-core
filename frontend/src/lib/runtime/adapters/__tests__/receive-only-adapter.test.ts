@@ -5,6 +5,12 @@
  * their groups), while the current band, mode and filter stay readable
  * where they are shown as readings. Without the key the model is unchanged.
  * Every emitted model runs through the real `validateRadioViewModel`.
+ *
+ * Second round: the scope-control row (CTR/FIX, SPAN, MAIN/SUB, HOLD, REF —
+ * every leaf that dispatches a radio intent) draws nothing, the MAIN/SUB
+ * receiver buttons disable like an unselectable receiver while the active
+ * mark stays lit, and the scan group is absent. Without the key the model
+ * is unchanged.
  */
 import { describe, expect, it } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
@@ -95,5 +101,78 @@ describe('receive-only view model (MOR-7061)', () => {
     expect(main?.frequencyHz).toBe(14195000);
     expect(main?.mode).toBe('USB');
     expect(main?.filter).toBe('FIL1');
+  });
+});
+
+describe('receive-only scope, receivers and scan (MOR-7061 round 2)', () => {
+  function scopeState(): ServerState {
+    const state = bareState();
+    return {
+      ...state,
+      scanning: false,
+      scopeControls: {
+        receiver: 0, dual: false, mode: 0, span: 3, edge: 1, hold: false,
+        refDb: 0, speed: 1, duringTx: false, centerType: 0, vbwNarrow: false,
+        rbw: 0, fixedEdge: null,
+      },
+      fieldStatus: {
+        ...state.fieldStatus,
+        scanning: fresh,
+        'scopeControls.mode': fresh, 'scopeControls.edge': fresh,
+        'scopeControls.span': fresh, 'scopeControls.speed': fresh,
+        'scopeControls.hold': fresh, 'scopeControls.refDb': fresh,
+        'scopeControls.dual': fresh, 'scopeControls.receiver': fresh,
+        'scopeControls.duringTx': fresh, 'scopeControls.centerType': fresh,
+        'scopeControls.vbwNarrow': fresh, 'scopeControls.rbw': fresh,
+      },
+    } as ServerState;
+  }
+
+  it('keeps the scope row, receiver buttons and scan usable without the key', () => {
+    const view = model(scopeState(), caps());
+    const scope = view.scopeControls!;
+    // Every observed leaf is structural: CTR/FIX, SPAN, MAIN/SUB draw.
+    for (const leaf of ['mode', 'edge', 'span', 'receiver', 'dual'] as const) {
+      expect(scope[leaf].availability.structural).toBe(true);
+    }
+    // The receiver buttons select: structural and operational.
+    expect(view.radioWideIndicators?.actions.main).toEqual({ structural: true, operational: true });
+    expect(view.radioWideIndicators?.actions.sub).toEqual({ structural: true, operational: true });
+    expect(view.disabledReasons.filter((reason) => reason.field.startsWith('receiver.'))).toEqual([]);
+    // The scan group is present while the backend observes it.
+    expect(view.scan?.scanning.reading).toEqual({ status: 'known', value: false });
+  });
+
+  it('draws no scope-control leaf with the key but keeps their readings', () => {
+    const view = model(scopeState(), caps({ receiveOnly: true }));
+    const scope = view.scopeControls!;
+    for (const leaf of [
+      'mode', 'edge', 'span', 'speed', 'hold', 'refDb', 'dual',
+      'receiver', 'duringTx', 'centerType', 'vbwNarrow', 'rbw',
+    ] as const) {
+      expect(scope[leaf].availability.structural).toBe(false);
+    }
+    // The readings stay known for the stream mode and the native width.
+    expect(scope.mode.reading).toEqual({ status: 'known', value: 0 });
+    expect(scope.span.reading).toEqual({ status: 'known', value: 3 });
+    expect(scope.receiver.reading).toEqual({ status: 'known', value: 0 });
+  });
+
+  it('disables the receiver buttons with the key but keeps the active mark lit', () => {
+    const view = model(scopeState(), caps({ receiveOnly: true }));
+    // Structural stays true (the buttons stay drawn), operational goes
+    // false — the unselectable-receiver treatment, like dual watch.
+    expect(view.radioWideIndicators?.actions.main).toEqual({ structural: true, operational: false });
+    expect(view.radioWideIndicators?.actions.sub).toEqual({ structural: true, operational: false });
+    // The same reason the page uses for a receiver that cannot be selected.
+    expect(view.disabledReasons).toContainEqual({ field: 'receiver.MAIN', code: 'capability-unavailable' });
+    expect(view.disabledReasons).toContainEqual({ field: 'receiver.SUB', code: 'capability-unavailable' });
+    // The lit mark is a reading: the active receiver stays known.
+    expect(view.activeReceiver).toEqual({ status: 'known', receiver: 'MAIN' });
+  });
+
+  it('drops the scan group with the key', () => {
+    expect(model(scopeState(), caps()).scan).toBeDefined();
+    expect(model(scopeState(), caps({ receiveOnly: true })).scan).toBeUndefined();
   });
 });

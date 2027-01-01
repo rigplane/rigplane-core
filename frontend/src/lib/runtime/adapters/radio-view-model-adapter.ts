@@ -1348,9 +1348,14 @@ function deriveRadioWideIndicators(
   const hasVfoPair = caps.vfoScheme !== 'single';
   const equalizeStructural = hasVfoPair && hasCap(caps, 'vfo_equalize');
   const swapStructural = hasVfoPair && hasCap(caps, 'vfo_swap');
+  // MOR-7061: Core refuses the receiver select on a receive-only radio, so
+  // the MAIN/SUB buttons draw disabled like an unselectable receiver — the
+  // same treatment as dual watch beside them. Structural stays true, so the
+  // buttons stay drawn and the lit active-receiver mark (a reading) stays.
+  const receiveOnly = caps.receiveOnly === true;
   const actions: DualActionBlockViewModel = {
-    main: availability(dualReceiver, mainOperational),
-    sub: availability(dualReceiver, subOperational),
+    main: availability(dualReceiver, !receiveOnly && mainOperational),
+    sub: availability(dualReceiver, !receiveOnly && subOperational),
     equalize: availability(equalizeStructural, state !== null),
     swap: availability(swapStructural, state !== null),
   };
@@ -1729,7 +1734,14 @@ function deriveAntenna(state: ServerState | null, caps: Capabilities | null): An
  * like `deriveMeters` — evidence is per-field "was this ever reported",
  * not a capability check; see `ScanViewModel`'s doc comment.
  */
-function deriveScan(state: ServerState | null): ScanViewModel | undefined {
+function deriveScan(state: ServerState | null, caps: Capabilities | null): ScanViewModel | undefined {
+  // MOR-7061: on a receive-only radio nothing in the scan panel can ever be
+  // used — START cannot start (no `scan` tag, so the command-layer gate
+  // holds every scan intent), STOP cannot fire (scanning is never observed)
+  // and TYPE/SPAN/RESUME are already hidden for lack of the tag — so the
+  // group is absent and the panel is not drawn. No reading is lost: the
+  // backend never observes a scan leaf on such a profile.
+  if (caps?.receiveOnly === true) return undefined;
   const raw = [state?.scanning, state?.scanType, state?.scanResumeMode];
   if (!raw.some((v) => v !== undefined)) return undefined;
   const resumeRaw = numOrUndef(state?.scanResumeMode);
@@ -1880,12 +1892,32 @@ function deriveScopeControls(
 ): ScopeControlsViewModel | undefined {
   if (!hasCap(caps, 'scope')) return undefined;
   const hasReceiverSelect = hasCap(caps, 'dual_rx');
+  // MOR-7061: every scope-control leaf dispatches a radio intent — the
+  // SPAN steppers only move the follow subscription, which writes nothing
+  // on this profile, but the brief hides them anyway (no button-free span
+  // display exists). On a receive-only radio no leaf is offered, so the
+  // row and the radio-held More section draw nothing. The observed value
+  // stays a known reading: the scope stream mode and the native width are
+  // read off these facts (scope-adapter clones this group), so the panorama
+  // keeps working exactly as before. The browser-side row tail, screen
+  // groups and local waterfall offset live outside these leaves and stay.
+  const receiveOnly = caps?.receiveOnly === true;
   const sc = state?.scopeControls;
   function field<T>(leaf: keyof NonNullable<ServerState['scopeControls']>, value: T | undefined, structural = true) {
     const path = `scopeControls.${leaf}`;
     const availability = getFieldAvailability(state, path);
-    return txAuxField(structural && availability !== 'undeclared', availability === 'available',
-      value, fieldMessage(state, path));
+    if (!receiveOnly) {
+      return txAuxField(structural && availability !== 'undeclared', availability === 'available',
+        value, fieldMessage(state, path));
+    }
+    // Not offered — but an observed value stays a known reading, so the
+    // scope stream mode and the native width (read off these facts) keep
+    // working exactly as before; only the control is gone.
+    const observed = availability === 'available' && value !== undefined;
+    return {
+      reading: observed ? { status: 'known' as const, value } : { status: 'unknown' as const },
+      availability: { structural: false, operational: false },
+    };
   }
 
   return {
@@ -2479,6 +2511,16 @@ function deriveRadioViewModel(
       disabledReasons.push({ field: `receiver.${receiverId}`, code: 'capability-unavailable' });
     }
   }
+  // MOR-7061: on a receive-only radio Core refuses the receiver select, so
+  // both receivers read as unselectable — the same reason the page already
+  // uses for a receiver that cannot be selected. `receiverSelectDisabled`
+  // (VfoSurface) then holds the tile select buttons and identity selectors
+  // inert; the active-receiver reading and its lit mark are untouched.
+  if (caps?.receiveOnly === true) {
+    for (const receiverId of topology.structuralReceivers) {
+      disabledReasons.push({ field: `receiver.${receiverId}`, code: 'capability-unavailable' });
+    }
+  }
 
   // Conditional spread, not a plain `txAux: deriveTxAux(...)` property: an
   // object literal assigning a key to `undefined` still shows up in
@@ -2499,7 +2541,7 @@ function deriveRadioViewModel(
   const repeater = deriveRepeater(state, caps);
   const ritXit = deriveRitXit(state, caps);
   const antenna = deriveAntenna(state, caps);
-  const scan = deriveScan(state);
+  const scan = deriveScan(state, caps);
   const cwKeyer = deriveCwKeyer(state, caps);
   const scopeControls = deriveScopeControls(state, caps);
   const scopeDisplay = deriveScopeDisplay(caps, scopeDisplaySnapshot);
