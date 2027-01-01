@@ -1203,7 +1203,11 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
   }
 
   beforeEach(() => {
-    vi.useFakeTimers();
+    // Fake only the timers the renewal uses. With everything faked, an
+    // animation-frame loop left running by an earlier file in this worker moves
+    // into this clock and runs hundreds of frames inside each long advance,
+    // which times the test out on a loaded runner (MOR-6983).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     ctx.suspend = vi.fn().mockImplementation(() => {
       ctx.state = 'suspended';
       return Promise.resolve();
