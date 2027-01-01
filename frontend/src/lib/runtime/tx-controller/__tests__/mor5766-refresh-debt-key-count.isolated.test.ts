@@ -296,6 +296,52 @@ describe('MOR-5766 hole 1: a read started before the press and stop clears no de
   });
 });
 
+describe('MOR-7129: a repeated read that still owes the release keeps both stop debts', () => {
+  it('fresh rx with releaseRequired keeps the latch and the hold debt; the next press stops again', async () => {
+    // Latch half: stop unanswered, the repeated read owes the release.
+    // PTT reads off, so the owed release — not the observed keying — keeps the debt.
+    const latch = createRig();
+    latch.controller.transmitOn();
+    await flush();
+    const latchStop = deferred<Outcome>();
+    latch.hold('force_off', latchStop.promise);
+    void latch.controller.forceOff();
+    await flush();
+    expect(latch.submitCalls).toEqual(['transmit_on', 'force_off']);
+
+    latch.emitOnRefresh({ intent: 'rx', observedPtt: 'off', releaseRequired: true });
+    await latch.controller.refresh();
+    await flush();
+
+    latch.controller.pttOn();
+    await flush();
+    expect(latch.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+    expect(latch.pttCalls).toEqual([]);
+    latchStop.resolve('accepted');
+    await flush();
+
+    // Hold half: the same read, and the lifting finger repeats the stop.
+    const hold = createRig();
+    hold.controller.pttOn();
+    await flush();
+    const holdStop = deferred<Outcome>();
+    hold.hold('force_off', holdStop.promise);
+    void hold.controller.forceOff();
+    await flush();
+    expect(hold.submitCalls).toEqual(['force_off']);
+
+    hold.emitOnRefresh({ intent: 'rx', observedPtt: 'off', releaseRequired: true });
+    await hold.controller.refresh();
+    await flush();
+
+    await hold.controller.pttOff();
+    expect(hold.pttCalls).toEqual(['ptt_on', 'ptt_off']);
+    expect(hold.submitCalls).toEqual(['force_off']);
+    holdStop.resolve('accepted');
+    await flush();
+  });
+});
+
 describe('MOR-5766 hole 2: one claim for overlapping own keys', () => {
   it('refusal of 1 with 2 in flight on stale data: still uncertain', async () => {
     const rig = createRig();

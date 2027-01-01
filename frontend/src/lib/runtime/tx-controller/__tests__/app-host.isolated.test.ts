@@ -508,10 +508,12 @@ describe('managed App TX host', () => {
       h.state = { ...idle(), fresh: false };
       h.presentationTick!();
       await flush();
+      expect(vi.getTimerCount()).toBe(1);
       await vi.advanceTimersByTimeAsync(500);
       h.state = idle();
       h.presentationTick!();
       await flush();
+      expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(10_000);
       expect(h.refresh).toHaveBeenCalledTimes(1);
       host.dispose();
@@ -659,6 +661,50 @@ describe('managed App TX host', () => {
       await vi.advanceTimersByTimeAsync(2000);
       expect(h.refresh).toHaveBeenCalledTimes(3);
       await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.refresh).toHaveBeenCalledTimes(3);
+      host.dispose();
+      await flush();
+      // Leave no trace: the store module is shared with every later test.
+      receiveManagedTransmitSnapshot({
+        schemaVersion: 1,
+        sampledAt: '2026-12-25T00:00:00.000Z',
+        managedTransmit: {
+          status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
+          lastError: null, lastActuation: null, abortErrors: [],
+          tot: { configuredSeconds: null, active: false, remainingMs: null, expiresAt: null },
+        },
+        txObservation: { observedPtt: 'off' },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a retained unavailable of the previous radio does not stop the next radio\'s first retries (MOR-7129)', async () => {
+    vi.useFakeTimers();
+    try {
+      h.state = { ...idle(), fresh: false };
+      h.refresh.mockRejectedValue(new Error('link timeout'));
+      const host = provideManagedAppTxHost(bindings());
+      // The previous radio answered it has no transmit authority.
+      receiveManagedTransmitSnapshot({
+        schemaVersion: 1,
+        sampledAt: '2026-12-24T00:00:00.000Z',
+        managedTransmit: { status: 'unavailable', reason: 'authority_not_composed' },
+        txObservation: { observedPtt: 'unknown' },
+      });
+      host.refreshAuthority(3);
+      h.session!({ state: 'connected', epoch: 4 });
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+
+      // The next radio arrives; its first read fails too. The retained
+      // document belongs to the previous radio, so the read is repeated.
+      host.refreshAuthority(5);
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(1000);
       expect(h.refresh).toHaveBeenCalledTimes(3);
       host.dispose();
       await flush();

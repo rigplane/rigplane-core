@@ -2,7 +2,7 @@ import { getContext, setContext } from 'svelte';
 import { createManagedBrowserDependencies } from './browser-dependencies';
 import { ManagedTxController } from './managed-controller';
 import { controllerClient } from '$lib/transport/controller-client';
-import { managedTransmitSnapshot } from '$lib/stores/managed-transmit.svelte';
+import { managedTransmitAppliedRevision, managedTransmitSnapshot } from '$lib/stores/managed-transmit.svelte';
 import type { ManagedTxState } from './managed-state';
 
 type Listener = (state: Readonly<ManagedTxState>) => void;
@@ -51,6 +51,8 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   );
   let providerGeneration: number | null = null;
   let contextRevision = 0;
+  // Store revision at the last context change: an older answer is retained.
+  let contextAppliedRevision = managedTransmitAppliedRevision();
   let refreshInFlight: { revision: number; promise: Promise<void>; queued: boolean } | null = null;
   let sessionBoundaryRevision = 0;
   // MOR-7129: one re-read timer heals a stale document on its own.
@@ -62,9 +64,11 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   const clearRetryTimer = () => {
     if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
   };
-  // An answered no-authority document ends polling, not with a new read.
+  // An answered no-authority document ends polling, not with a new read —
+  // but only when answered in this context (MOR-7129).
   const authorityAnsweredUnavailable = () =>
-    managedTransmitSnapshot()?.managedTransmit.status === 'unavailable';
+    managedTransmitSnapshot()?.managedTransmit.status === 'unavailable'
+    && managedTransmitAppliedRevision() > contextAppliedRevision;
   const maybeArmStaleTimer = () => {
     if (disposed) return;
     if (controlSessionEpoch === null || providerGeneration === null) return;
@@ -123,6 +127,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
       const wasFresh = controller.snapshot().fresh;
       providerGeneration = next;
       contextRevision++;
+      contextAppliedRevision = managedTransmitAppliedRevision();
       // MOR-6111: a start still waiting for the microphone belongs to the
       // old provider — drop it before it can be sent on the new one.
       controller.dropUnsentStart();
@@ -166,12 +171,14 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
         if (controlSessionEpoch !== session.epoch) {
           controlSessionEpoch = session.epoch;
           contextRevision++;
+          contextAppliedRevision = managedTransmitAppliedRevision();
           controller.invalidate();
         }
         startRefresh();
       } else {
         controlSessionEpoch = null;
         contextRevision++;
+        contextAppliedRevision = managedTransmitAppliedRevision();
         controller.invalidate();
         clearRetryTimer();
         void controller.releaseSession().finally(() => {
