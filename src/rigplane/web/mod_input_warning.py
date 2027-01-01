@@ -102,7 +102,10 @@ def tx_voice_facts(
     snapshot = store.snapshot()
     split = _fresh(snapshot, FieldPath.global_("tx_state", "split"))
     if not isinstance(split, bool):
-        return None
+        if profile.supports_command("get_split"):
+            return None
+        # This radio cannot report split, so the selected VFO is the best answer.
+        split = False
     receiver_ids = primary_receiver_snapshot_ids()
     mode_path = FieldPath.unselected if split else FieldPath.active
     uses_ab = (
@@ -150,16 +153,20 @@ async def _check(server: ModInputWarningHost, radio: Radio, session_id: str) -> 
     profile = getattr(radio, "profile", None)
     if not isinstance(profile, RadioProfile):
         return
-    if resolve_audio_route(radio).tx_audio_source is not TxAudioSource.USB:
-        return
+    tx_audio = resolve_audio_route(radio).tx_audio_source
     transport = control_transport_of(radio)
+    needs_data = profile.computer_voice_needs_data_on(transport)
+    if tx_audio is not TxAudioSource.USB and not (
+        needs_data and tx_audio is TxAudioSource.LAN
+    ):
+        return
     facts = tx_voice_facts(server.command_state_store, profile, transport)
     if facts is None or facts.mode not in VOICE_MODES or facts.data_mode != 0:
         return
     model = profile.model
-    if profile.computer_voice_needs_data_on(transport):
+    if needs_data:
         logger.warning(
-            "mod-input: %s voice TX over USB with DATA off, but the "
+            "mod-input: %s voice TX with DATA off, but the "
             "computer's sound goes out on this link only with DATA on — "
             "the voice will not go out; turn DATA on (session=%s)",
             model,

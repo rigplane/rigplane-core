@@ -298,8 +298,12 @@ async def test_profile_without_mod_input_stays_silent(
 async def test_g7250_serial_data_off_warns_voice_needs_data_on(
     usb_getter: AsyncMock, mode: str
 ) -> None:
-    """MOR-4822: the G7250's USB sound needs DATA on; DATA off warns."""
-    ingress = _Ingress("G7250", getter=usb_getter, store=_seeded_store(mode=mode))
+    """MOR-4822: the G7250's USB sound needs DATA on; DATA off warns.
+
+    ``split=None`` is the real state: this radio cannot report split.
+    """
+    store = _seeded_store(mode=mode, split=None)
+    ingress = _Ingress("G7250", getter=usb_getter, store=store)
     assert await _ptt_on(ingress) == {"state": True}
     assert ingress.toasts.codes() == [VOICE_NEEDS_DATA_ON_CODE]
     usb_getter.assert_not_awaited()
@@ -323,7 +327,6 @@ async def test_g7250_second_press_without_release_stays_silent(
         {"mode": None},
         {"data_mode": None},
         {"stale": True},
-        {"split": None},
     ],
 )
 async def test_g7250_non_voice_or_unusable_state_stays_silent(
