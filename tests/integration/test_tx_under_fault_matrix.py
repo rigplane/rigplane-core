@@ -383,6 +383,7 @@ async def _stand_up_stack(
     unsolicited: bool,
     sim_options: dict[str, Any] | None = None,
     web_max_clients: int | None = None,
+    watchdog_timeout: float = _WATCHDOG_TIMEOUT_S,
 ) -> _Stack:
     """Build the production stack over the simulator, in the CLI's order."""
     config_path = tmp_path / "managed-tx.json"
@@ -409,7 +410,7 @@ async def _stand_up_stack(
             auto_reconnect=True,
             reconnect_delay=_RECONNECT_DELAY_S,
             reconnect_max_delay=_RECONNECT_MAX_DELAY_S,
-            watchdog_timeout=_WATCHDOG_TIMEOUT_S,
+            watchdog_timeout=watchdog_timeout,
         )
         return await _serve_radio(
             sim, radio, config_path, web_max_clients=web_max_clients

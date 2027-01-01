@@ -155,6 +155,8 @@ async def test_run_proxy_starts_and_stops(
     caplog.set_level(logging.INFO, logger="rigplane.runtime.proxy")
     ports = udp_ports.reserve(_RELAY_PORTS)
     base_port = ports[0]
+    # The sockets run_proxy takes over: releasing them is closing them.
+    sockets = [udp_ports.pending[(_LISTEN_HOST, port)] for port in ports]
 
     task = asyncio.create_task(run_proxy("192.168.1.100", _LISTEN_HOST, base_port))
     try:
@@ -187,7 +189,9 @@ async def test_run_proxy_starts_and_stops(
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
-    for port in ports:
-        assert _udp_bind_error(port) is None, (
+    # MOR-7101: a freed port can be taken by another process at once, so binding it
+    # again proves nothing about run_proxy; ask its own sockets.
+    for port, sock in zip(ports, sockets):
+        assert sock.fileno() == -1, (
             f"port {port} still bound after run_proxy was cancelled"
         )

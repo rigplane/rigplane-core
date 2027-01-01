@@ -70,7 +70,9 @@
   class="left-sidebar" class:shared-drag-owner={dragOwner !== undefined}
   class:cross-drop-target={drag.isDropTarget}
 >
-  {#if drag.order.includes('rf-front-end') && !declared.has('rfFrontEnd')}
+  <!-- MOR-7061: every control of the RF, AGC, RIT/XIT and DSP panels writes, which a
+       receive-only radio refuses, so their empty frames are not drawn. -->
+  {#if drag.order.includes('rf-front-end') && !declared.has('rfFrontEnd') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="RF FRONT END" panelId="rf-front-end" dataPanel="rf-frontend"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('rf-front-end')}>
@@ -78,7 +80,8 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('mode') && !declared.has('filter')}
+  <!-- MOR-7061: a receive-only radio refuses both choices; the readouts keep the values. -->
+  {#if drag.order.includes('mode') && !declared.has('filter') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="MODE" panelId="mode"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('mode')}>
@@ -86,7 +89,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('filter') && !declared.has('filter')}
+  {#if drag.order.includes('filter') && !declared.has('filter') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="FILTER" panelId="filter"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('filter')}>
@@ -94,7 +97,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('agc') && !declared.has('dsp')}
+  {#if drag.order.includes('agc') && !declared.has('dsp') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="AGC" panelId="agc"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('agc')}>
@@ -102,7 +105,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('rit-xit') && !declared.has('ritXitScan')}
+  {#if drag.order.includes('rit-xit') && !declared.has('ritXitScan') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="RIT / XIT" panelId="rit-xit"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('rit-xit')}>
@@ -114,8 +117,12 @@
        semantic choice authority beside the 16 broadcast presets. Other
        declared layouts keep the MOR-1367 suppression behavior; undeclared
        layouts keep the legacy HAM fallback. The panel remains unconditional
-       because no semantic vocabulary owns the broadcast presets. -->
-  {#if drag.order.includes('band')}
+       because no semantic vocabulary owns the broadcast presets.
+       MOR-7061: on a receive-only radio no band can be offered (the HAM
+       choice list is empty and every broadcast preset tunes, which Core
+       refuses), so the whole panel is not drawn — the same unconditional
+       drop the CW panel uses for a missing tag, keyed on the payload key. -->
+  {#if drag.order.includes('band') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="BANDS" panelId="band"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('band')}>
@@ -131,7 +138,10 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('scan') && !declared.has('ritXitScan')}
+  <!-- MOR-7061: on a receive-only radio nothing in the SCAN panel can ever
+       be used (START cannot start, STOP cannot fire, TYPE/SPAN/RESUME are
+       tag-gated away), so the panel is not drawn either — same key. -->
+  {#if drag.order.includes('scan') && !declared.has('ritXitScan') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="SCAN" panelId="scan"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('scan')}>
@@ -145,7 +155,7 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('dsp') && !declared.has('dsp')}
+  {#if drag.order.includes('dsp') && !declared.has('dsp') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="DSP" panelId="dsp" draggable onDragStart={drag.handleDragStart} style={drag.dragStyle('dsp')}>
       <DspPanel />
     </CollapsiblePanel>
@@ -163,7 +173,8 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('memory') && !declared.has('memory')}
+  <!-- MOR-7061: a stored channel exists to be tuned to, which a receive-only radio refuses. -->
+  {#if drag.order.includes('memory') && !declared.has('memory') && caps?.receiveOnly !== true}
     <CollapsiblePanel title="MEMORY" panelId="memory" draggable onDragStart={drag.handleDragStart} style={drag.dragStyle('memory')}>
       <!-- MOR-6204: the panel no longer lists channels — it opens the one
            Memory window through the shared opener. -->

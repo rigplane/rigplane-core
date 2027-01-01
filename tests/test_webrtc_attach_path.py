@@ -231,6 +231,12 @@ async def _stand_up_stack(
     await rigctld.start()
     web.attach_rigctl_channel(rigctld.open_channel)
     await asyncio.wait_for(web.start(), timeout=_GATE_TIMEOUT_S)
+    # MOR-7104: a controller is refused (503) until the station has seen the radio on
+    # receive; that is a real event, not something web.start() waits for.
+    await await_until(
+        web._controller_ready,  # noqa: SLF001
+        description="the station ready for a controller",
+    )
     rigctld_port = rigctld._server.sockets[0].getsockname()[1]  # noqa: SLF001
     return _Stack(sim, radio, composition, web, rigctld, rigctld_port)
 

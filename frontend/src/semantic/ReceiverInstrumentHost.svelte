@@ -200,6 +200,7 @@
     const record = activeRecord(model, receiver);
     const indicator = model?.receiverIndicators?.find((item) => item.receiver === receiver);
     return record === null
+      || onTuneFrequency === undefined
       || indicator?.availability.operational !== true
       || record.frequencyHz === null
       || !Number.isFinite(record.frequencyHz)

@@ -34,6 +34,8 @@ from rigplane.web.server import WebServer
 from rigplane_testkit.icom import MockIcomRadio
 from rigplane_testkit.transmit_side import TransmitRule
 
+from _g7250_absolute_profile import absolute_g7250  # MOR-4565
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["IC-7300", "IC-705", "G7250"])
@@ -201,7 +203,8 @@ def test_relative_receiver_roundtrip_does_not_use_cached_a() -> None:
 
 @pytest.mark.asyncio
 async def test_absolute_frequency_reads_remain_addressed_by_letter() -> None:
-    radio = IcomRadio("127.0.0.1", model="G7250")
+    # MOR-4565: no shipped G7250 link is absolute, so this covers the path on the synthetic profile.
+    radio = IcomRadio("127.0.0.1", model="G7250", profile=absolute_g7250())
     sim = MockIcomRadio(
         radio_addr=radio.profile.civ_addr, vfo_ab=True, absolute_vfo_selectors=True
     )

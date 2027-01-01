@@ -32,12 +32,23 @@ describe('fetchCapabilities', () => {
     };
   }
 
-  function mockCapabilities(payload: unknown) {
+  function mockCapabilities(payload: unknown, headers: Record<string, string> = {}) {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
+      headers: new Headers(headers),
       json: () => Promise.resolve(payload),
     }));
   }
+
+  it.each([
+    [{ 'X-RigPlane-Remote-Station': '5f1c' }, '5f1c'],
+    [{ 'X-RigPlane-Remote-Station': '' }, undefined],
+    [{}, undefined],
+  ])('takes the remote station from the host header only (MOR-7056) %j', async (headers, remoteStation) => {
+    mockCapabilities(makeCapabilities({ remoteStation: 'body' }), headers);
+    const { fetchCapabilities } = await import('../http-client');
+    expect((await fetchCapabilities()).remoteStation).toBe(remoteStation);
+  });
 
   it('returns the same validated raw object with additive extensions intact', async () => {
     const caps = makeCapabilities({ extension: { future: true } });
@@ -155,6 +166,26 @@ describe('fetchCapabilities', () => {
     await expect(fetchCapabilities()).resolves.not.toHaveProperty('vfoReadback');
   });
 
+  // MOR-4565: the VFO-change fact of the live link is an optional boolean
+  // (present only where the profile declares it, the G7250 over LAN). An
+  // older server sends no such key, and anything but a boolean is refused
+  // at its own path — never coerced into the tooltip's claim.
+  it('accepts the declared front-panel VFO-change fact and an older absent field', async () => {
+    const { fetchCapabilities } = await import('../http-client');
+    mockCapabilities(makeCapabilities({ frontPanelVfoChangeUnreported: true }));
+    await expect(fetchCapabilities()).resolves.toMatchObject({
+      frontPanelVfoChangeUnreported: true,
+    });
+    mockCapabilities(makeCapabilities({ frontPanelVfoChangeUnreported: false }));
+    await expect(fetchCapabilities()).resolves.toMatchObject({
+      frontPanelVfoChangeUnreported: false,
+    });
+
+    mockCapabilities(makeCapabilities());
+    const older = await fetchCapabilities();
+    expect(older).not.toHaveProperty('frontPanelVfoChangeUnreported');
+  });
+
   it.each([
     ['null', null],
     ['an explicit empty list', []],
@@ -191,6 +222,9 @@ describe('fetchCapabilities', () => {
     ['$.vfoScheme', { vfoScheme: 'unknown' }],
     ['$.vfoScheme', { vfoScheme: 'single', receivers: 2 }],
     ['$.vfoReadback', { vfoReadback: 'relative' }],
+    ['$.frontPanelVfoChangeUnreported', { frontPanelVfoChangeUnreported: 'true' }],
+    ['$.frontPanelVfoChangeUnreported', { frontPanelVfoChangeUnreported: 1 }],
+    ['$.frontPanelVfoChangeUnreported', { frontPanelVfoChangeUnreported: null }],
     ['$.freqRanges[0]', { freqRanges: [null] }],
     ['$.freqRanges[0].start', { freqRanges: [{}] }],
     ['$.freqRanges[0].start', { freqRanges: [{ start: true, end: 2, label: 'HF' }] }],

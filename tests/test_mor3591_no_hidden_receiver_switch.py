@@ -758,6 +758,7 @@ class TestSelectionCheckedAtWireDispatch:
     @pytest.mark.parametrize(
         ("receiver", "new_selection"), [(0, 1), (1, 0)], ids=["main", "sub"]
     )
+    @pytest.mark.parametrize("own_answered", [False, True])
     async def test_queued_selected_read_refused_when_selection_changes(
         self,
         virtual_clock: VirtualClock,
@@ -765,9 +766,12 @@ class TestSelectionCheckedAtWireDispatch:
         opcode: int,
         receiver: int,
         new_selection: int,
+        own_answered: bool,
     ) -> None:
         radio, transport = _commander_radio("IC-9700")
         _observe_selection(radio, receiver)  # the read is for the selected one
+        if own_answered:  # MAIN is then read by 25 00 / 26 00 (MOR-7005)
+            radio._selected_read_fallback._selected_answered.update((0x25, 0x26))
         radio._civ_runtime.start_worker()
         try:
             read = await _queued_behind_a_selection_change(

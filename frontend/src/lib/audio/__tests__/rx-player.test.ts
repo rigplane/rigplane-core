@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFailed } from 'vitest';
 import {
   RX_AF_LEVEL_MAX, RX_MAKEUP_GAIN_MAX, RxPlayer, WEBKITGTK_RENEWAL_INTERVAL_MS, afLevelToRxGain, softLimitCurve,
 } from '../rx-player';
@@ -1203,7 +1203,11 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
   }
 
   beforeEach(() => {
-    vi.useFakeTimers();
+    // Fake only the timers the renewal uses. With everything faked, an
+    // animation-frame loop left running by an earlier file in this worker moves
+    // into this clock and runs hundreds of frames inside each long advance,
+    // which times the test out on a loaded runner (MOR-6983).
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     ctx.suspend = vi.fn().mockImplementation(() => {
       ctx.state = 'suspended';
       return Promise.resolve();
@@ -1219,17 +1223,39 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
   });
 
   it('renews soon after playback starts and then every 300 s', async () => {
+    // Failure-only diagnostics (MOR-6983): the file runs under fake timers
+    // (which also fake the clock), so read the real clock explicitly and
+    // record the wall time each step took. Printed only when this test
+    // fails or times out, to tell a slow CI host apart from timers that
+    // never fired.
+    const wallStart = vi.getRealSystemTime();
+    const steps: string[] = [];
+    const mark = (label: string): void => {
+      steps.push(`${label}=${vi.getRealSystemTime() - wallStart}ms`);
+    };
+    onTestFailed(() => {
+      console.log(
+        `[rx-player renewal] wall elapsed per step: ${steps.join(' ')}; `
+        + `suspend=${ctx.suspend.mock.calls.length} `
+        + `resume=${ctx.resume.mock.calls.length}`,
+      );
+    });
     stubUserAgent(WEBKITGTK_UA);
     const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    mark('start');
     await vi.advanceTimersByTimeAsync(2_999);
+    mark('after-2999');
     expect(ctx.suspend).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
+    mark('after-3000');
     expect(ctx.suspend).toHaveBeenCalledTimes(1);
     expect(ctx.resume).toHaveBeenCalledTimes(1);
     expect(p.stats().playback.resumeOutcome).toBe('resolved');
     await vi.advanceTimersByTimeAsync(WEBKITGTK_RENEWAL_INTERVAL_MS - 1);
+    mark('after-interval-minus-1');
     expect(ctx.suspend).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
+    mark('after-interval');
     expect(ctx.suspend).toHaveBeenCalledTimes(2);
     expect(ctx.resume).toHaveBeenCalledTimes(2);
     p.stop();
