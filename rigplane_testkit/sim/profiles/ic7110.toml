@@ -3,8 +3,8 @@
 # recording and no oracle file, so this profile is declarations only. The
 # hand-written wire vectors that pin the fake live in
 # tests/test_ic7110_simulator.py (the profile's evidence). Anything the
-# capability profile does not declare is left out, not guessed: no
-# Wi-Fi. The scope is synthetic (see below), not recorded. The USB sound
+# capability profile does not declare is left out, not guessed. USB only:
+# tests play its network side with `rigplane_testkit.icom`. The scope is synthetic (see below), not recorded. The USB sound
 # device is not modelled here: tests use `rigplane_testkit/usb_audio.py:
 # SimulatedRadioUsbAudioBackend`, whose tone stands in for the radio's sound.
 #
@@ -41,7 +41,7 @@ gaps = [
     "SUB starts as a copy of MAIN, dualwatch off, squelch open on both receivers",
     "receive side only: Core refuses every write before the wire (receive_only) except the stop commands such as PTT off (1C 00 00); a key-down frame that did arrive would be recorded, ACKed and would set ptt, as on a real radio, so that a test sees it; other writes get a NAK or the shared fake's answer",
     "USB sound codec ids, its sample rate and what the two channels carry while Dualwatch is on are unknown",
-    "no Wi-Fi",
+    "USB only: the network side is not in this profile",
 ]
 
 [transport.serial]
