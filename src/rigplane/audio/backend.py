@@ -2966,8 +2966,11 @@ class FakeTimelineTxStream(FakeTxStream):
     takes :meth:`write_media`.
     """
 
+    async def write(self, frame: bytes) -> None:
+        raise RuntimeError("A timeline stream takes audio through write_media()")
+
     async def write_media(self, frame: bytes, span: MediaSpan) -> None:
-        await self.write(frame)
+        await super().write(frame)
         self.spans.append(span)
 
 
