@@ -3284,9 +3284,7 @@ def _parse_computer_voice_by_transport(
     if isinstance(data_mode_section, dict):
         raw = data_mode_section.get("computer_voice_by_transport", {})
     if not isinstance(raw, dict):
-        raise RigLoadError(
-            f"{where} must be a table keyed by transport (serial, lan)"
-        )
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
     if raw and not has_data_mode_feature:
         raise RigLoadError(f"{where} requires the data_mode feature")
     _reject_unknown_keys(

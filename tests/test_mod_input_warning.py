@@ -411,9 +411,7 @@ def _minimal_rig_toml(
 
 
 _DATA_MODE_SECTION = (
-    "\n[data_mode]\n"
-    "count = 1\n"
-    'labels = { "0" = "OFF", "1" = "DATA" }\n'
+    '\n[data_mode]\ncount = 1\nlabels = { "0" = "OFF", "1" = "DATA" }\n'
 )
 
 

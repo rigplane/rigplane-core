@@ -634,7 +634,7 @@ class ComputerVoiceByTransport:
     """``[data_mode].computer_voice_by_transport`` per control transport.
 
     MOR-4822: some firmware puts the computer's TX sound on the air only
-    with DATA on — the Xiegu G7250 V1.0.1 over USB serial (LIVE 2026-12-31:
+    with DATA on — the Xiegu G7250 over USB (LIVE, firmware 2.0.1, 2026-12-31:
     DATA off, 474 frames in, power meter 0 for 9 s; DATA on, the voice
     recorded on a second receiver). A field left ``None`` carries no claim
     for that transport; ``remote``/``unknown`` always carry none, so
