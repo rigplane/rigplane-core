@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When a CAT program sends PTT off (`T 0`) while another program holds the transmission, it now gets a refusal (`RPRT -9`), and a following `t` answers what the radio last reported; before, both told it that the radio was in receive. The transmission goes on, as before. (MOR-6926)
 - A remote client that vanishes without closing its connection loses control, and the transmission it holds, 6 seconds after its last heartbeat; before, it could take almost 8. (MOR-6997)
 - On a radio that confirms a command by repeating it, such as the Xiegu G7250 over the network, the end of a transmission is now shown when the radio itself reports receive, usually within half a second. Before, the repeated command alone was shown as receive, even if the radio had kept transmitting. (MOR-7035)
+- Remote access over WebRTC through a relay: on a slow or overloaded link the session no longer ends about every 8 minutes because the relay confirmed a renewal later than 2 seconds. The old relay binding is valid for a while longer, so the session now waits for the late answer, and audio and control go on meanwhile. A refusal by the relay still ends the session at once. (MOR-7092)
 
 ## [3.6.14] - 2026-12-31
 
