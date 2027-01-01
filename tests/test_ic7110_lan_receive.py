@@ -195,7 +195,9 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
                 assert excinfo.value.reason_code == "receive_only"
             assert radio.get_audio_stats()["state"] == "receiving"
             # The release is never refused, and it reaches the radio.
-            await radio.set_ptt(False)
+            # Driven like every other radio call here: the send waits out the
+            # CI-V gap on the virtual clock, which stands still unless driven.
+            await _bounded(clock, "set_ptt(False)", radio.set_ptt(False), 10.0)
 
             async def _released() -> None:
                 while b"\x1c\x00\x00" not in _bodies(sim):
