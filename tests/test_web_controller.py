@@ -30,17 +30,14 @@ from rigplane.runtime.controller_authority import (
     ControllerError,
     decode_controller_heartbeat_trace,
 )
+from rigplane.runtime.managed_tx_authority import TxChannel
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind, ManagedTxOutcome
 from rigplane.testing.timing import VirtualClock
 from rigplane.web import eibi as eibi_module
 from rigplane.web import server as server_module
 from rigplane.web.channel_attach import ClientChannelParams
 from rigplane.web.eibi import EiBiProvider
-from rigplane.web.handlers.audio import (
-    AudioHandler,
-    TX_TRANSMISSION_ENDED_MESSAGE,
-    TX_TRANSMISSION_ENDED_REASON,
-)
+from rigplane.web.handlers.audio import AudioHandler
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebConfig, WebServer, _HttpCommandExecutor
 from rigplane_testkit.realtime_guard import analyze_source, read_baseline
@@ -809,159 +806,201 @@ async def _start_tx_marked(handler, transmission):
     )
 
 
-def _returned_socket_handler(server, radio, key):
-    """A new handler for the returned socket, as production opens one."""
+def _session_key(server):
+    """An open local session: key plus its primary (the page's control)."""
+    key = server._controller.acquire("pro")["controller_key"]
+    return key, server._controller.attach(key, "primary", "page")
+
+
+def _audio_on_socket(server, radio, key):
+    """A new audio handler for a (possibly returned) socket, as production opens."""
     ticket = server._controller.attach(key, "auxiliary", "audio")
     return audio_handler(server, radio, ticket)
 
 
-def _tx_error_frames(handler):
-    return [
-        json.loads(call.args[0])
-        for call in handler._ws.send_text.await_args_list
-        if json.loads(call.args[0]).get("type") == "error"
-    ]
+async def _page_down(managed, controller, primary, owner):
+    with controller.bind(primary):
+        assert await managed.ptt_down(owner) is ManagedTxOutcome.ACCEPTED
 
 
-async def _wait_for_tx_error(handler):
-    """Wait for the ended-transmission refusal instead of sleeping blind."""
-    for _ in range(1000):
-        if {
-            "type": "error",
-            "message": TX_TRANSMISSION_ENDED_MESSAGE,
-            "reason": TX_TRANSMISSION_ENDED_REASON,
-        } in _tx_error_frames(handler):
-            return
-        await asyncio.sleep(0)
-    raise AssertionError("transmission_ended refusal never arrived")
+async def _page_up(managed, owner):
+    assert await managed.ptt_up(owner) is ManagedTxOutcome.ACCEPTED
 
 
-async def test_mor7091_bench_order_cat_key_refuses_resumed(station):
-    """Bench order (relay n02): served, lost, released, CAT key, resumed refused."""
+async def _cat_down(managed, controller, primary, owner):
+    """Key the same owner through a real CAT channel (MOR-7091)."""
+    with controller.bind(primary):
+        submission = await managed.start_ptt_submission(
+            True, owner, channel=TxChannel(owner, cat=True)
+        )
+    await submission.wait_settlement()
+    assert submission.outcome is ManagedTxOutcome.ACCEPTED
+
+
+async def test_mor7091_page_mic_stays_off_cat_key(station):
+    """Held button, cut, recovery: the page mic never feeds a CAT key."""
     server, managed = station
-    key, primary = await remote(server)
+    key, primary = _session_key(server)
+    owner = primary.tx_owner
     radio = _SessionLanRadio()
-    ticket = server._controller.attach(key, "auxiliary", "audio")
-    handler = audio_handler(server, radio, ticket)
+    handler = _audio_on_socket(server, radio, key)
     await _start_tx_marked(handler, "new")
-    with server._controller.bind(primary):
-        assert await managed.ptt_down("native") is ManagedTxOutcome.ACCEPTED
-    await handler._handle_tx_audio(_pcm_tx_frame(b"while-keyed"))
-    assert radio.pushed == [b"while-keyed"]
-    await handler._stop_tx(reason="disconnect")
-    server._controller.release_audio(ticket, handler._controller_audio_source)
-    await managed.ptt_up("native")
-    cat = server._controller.attach(key, "auxiliary", "cat")
-    server._controller.register_control(cat)
-    with server._controller.bind(primary):
-        assert await managed.ptt_down("cat") is ManagedTxOutcome.ACCEPTED
-    resumed = _returned_socket_handler(server, radio, key)
+    await _page_down(managed, server._controller, primary, owner)
+    await handler._handle_tx_audio(_pcm_tx_frame(b"page-held"))
+    assert radio.pushed == [b"page-held"]
+    await _page_up(managed, owner)
+    await _cat_down(managed, server._controller, primary, owner)
+    await handler._handle_tx_audio(_pcm_tx_frame(b"page-under-cat"))
+    assert radio.pushed == [b"page-held"]
+    await handler._stop_tx(reason="socket lost")
+    resumed = _audio_on_socket(server, radio, key)
     await _start_tx_marked(resumed, "resumed")
-    assert resumed._tx_active is False
-    assert resumed._tx_lease is None
-    assert server._controller.remote_tx_served_currency is not None
-    await _wait_for_tx_error(resumed)
     await resumed._handle_tx_audio(_pcm_tx_frame(b"page-late"))
-    assert radio.pushed == [b"while-keyed"]
-    await managed.ptt_up("cat")
+    assert radio.pushed == [b"page-held"]
     await resumed._stop_tx(reason="disconnect")
-
-
-async def test_mor7091_resumed_before_release_stays_with_old_transmission(station):
-    """Resumed beats the release: accepted, then pinned to the old transmission."""
-    server, managed = station
-    key, primary = await remote(server)
-    radio = _SessionLanRadio()
-    ticket = server._controller.attach(key, "auxiliary", "audio")
-    handler = audio_handler(server, radio, ticket)
+    await _page_up(managed, owner)
     await _start_tx_marked(handler, "new")
-    with server._controller.bind(primary):
-        assert await managed.ptt_down("native") is ManagedTxOutcome.ACCEPTED
-    await handler._handle_tx_audio(_pcm_tx_frame(b"first"))
-    assert radio.pushed == [b"first"]
+    await _page_down(managed, server._controller, primary, owner)
+    await handler._handle_tx_audio(_pcm_tx_frame(b"page-again"))
+    assert radio.pushed == [b"page-held", b"page-again"]
     await handler._stop_tx(reason="disconnect")
-    server._controller.release_audio(ticket, handler._controller_audio_source)
-    resumed = _returned_socket_handler(server, radio, key)
-    await _start_tx_marked(resumed, "resumed")
-    assert resumed._tx_active is True
-    assert server._controller.remote_tx_served_currency is not None
-    await managed.ptt_up("native")
-    cat = server._controller.attach(key, "auxiliary", "cat")
-    server._controller.register_control(cat)
-    with server._controller.bind(primary):
-        assert await managed.ptt_down("cat") is ManagedTxOutcome.ACCEPTED
-    await resumed._handle_tx_audio(_pcm_tx_frame(b"under-new-key"))
-    await resumed._handle_tx_audio(_pcm_tx_frame(b"and-later"))
-    assert radio.pushed == [b"first"]
-    assert resumed._tx_stream_finished is True
-    await resumed._stop_tx(reason="disconnect")
-    await managed.ptt_up("cat")
+    await _page_up(managed, owner)
 
 
-async def test_mor7091_resumed_while_key_held_keeps_feeding(station):
-    """Link returns in time: resumed on the new socket keeps feeding."""
+async def test_mor7091_remote_page_mic_stays_off_cat_key(station):
+    """The same order in the exclusive remote mode with a CAT channel."""
     server, managed = station
     key, primary = await remote(server)
     radio = _SessionLanRadio()
-    ticket = server._controller.attach(key, "auxiliary", "audio")
-    handler = audio_handler(server, radio, ticket)
+    handler = audio_handler(
+        server, radio, server._controller.attach(key, "auxiliary", "audio")
+    )
     await _start_tx_marked(handler, "new")
-    with server._controller.bind(primary):
-        assert await managed.ptt_down("native") is ManagedTxOutcome.ACCEPTED
-    await handler._handle_tx_audio(_pcm_tx_frame(b"first"))
+    await _page_down(managed, server._controller, primary, "native")
+    await handler._handle_tx_audio(_pcm_tx_frame(b"page-held"))
+    assert radio.pushed == [b"page-held"]
+    await _page_up(managed, "native")
+    await _cat_down(managed, server._controller, primary, "native")
+    await handler._handle_tx_audio(_pcm_tx_frame(b"page-under-cat"))
+    assert radio.pushed == [b"page-held"]
+    # The old socket is left alone: stopping it would fence-release this
+    # same-owner key. Only its stale audio claim is dropped so the new
+    # socket can claim.
+    server._controller.release_audio(
+        handler._controller_ticket, handler._controller_audio_source
+    )
+    resumed = audio_handler(
+        server, radio, server._controller.attach(key, "auxiliary", "audio")
+    )
+    await _start_tx_marked(resumed, "resumed")
+    await resumed._handle_tx_audio(_pcm_tx_frame(b"page-late"))
+    assert radio.pushed == [b"page-held"]
+    await _page_up(managed, "native")
+    await handler._stop_tx(reason="socket lost")
+    await resumed._stop_tx(reason="disconnect")
+    await _start_tx_marked(handler, "new")
+    await _page_down(managed, server._controller, primary, "native")
+    await handler._handle_tx_audio(_pcm_tx_frame(b"page-again"))
+    assert radio.pushed == [b"page-held", b"page-again"]
     await handler._stop_tx(reason="disconnect")
-    server._controller.release_audio(ticket, handler._controller_audio_source)
-    resumed = _returned_socket_handler(server, radio, key)
-    await _start_tx_marked(resumed, "resumed")
-    assert resumed._tx_active is True
-    assert server._controller.remote_tx_served_currency is not None
-    await resumed._handle_tx_audio(_pcm_tx_frame(b"second"))
-    assert radio.pushed == [b"first", b"second"]
-    await resumed._stop_tx(reason="disconnect")
-    await managed.ptt_up("native")
+    await _page_up(managed, "native")
 
 
-async def test_mor7091_pre_key_frames_do_not_finish_new_stream(station):
-    """Pre-key frames drop without finishing a ``new`` stream."""
+async def test_mor7091_new_during_cat_key_feeds_it(station):
+    """A ``new`` press sent while the CAT key is on feeds that key."""
     server, managed = station
-    key, primary = await remote(server)
-    ticket = server._controller.attach(key, "auxiliary", "audio")
+    key, primary = _session_key(server)
+    owner = primary.tx_owner
     radio = _SessionLanRadio()
-    handler = audio_handler(server, radio, ticket)
-    await _start_tx_marked(handler, "new")
-    await handler._handle_tx_audio(_pcm_tx_frame(b"before-key"))
-    await handler._handle_tx_audio(_pcm_tx_frame(b"also-before-key"))
+    old = _audio_on_socket(server, radio, key)
+    await _start_tx_marked(old, "new")
+    await _cat_down(managed, server._controller, primary, owner)
+    await old._handle_tx_audio(_pcm_tx_frame(b"old-before-cat"))
     assert radio.pushed == []
-    assert handler._tx_served_currency is None
-    assert handler._tx_stream_finished is False
-    with server._controller.bind(primary):
-        assert await managed.ptt_down("native") is ManagedTxOutcome.ACCEPTED
-    await handler._handle_tx_audio(_pcm_tx_frame(b"while-keyed"))
-    assert radio.pushed == [b"while-keyed"]
-    assert handler._tx_stream_finished is False
-    await handler._stop_tx(reason="disconnect")
-    await managed.ptt_up("native")
+    late = _audio_on_socket(server, radio, key)
+    await _start_tx_marked(late, "new")
+    assert late._tx_cat_epoch == managed.cat_tx_epoch_nowait()
+    await late._handle_tx_audio(_pcm_tx_frame(b"late-during-cat"))
+    assert radio.pushed == [b"late-during-cat"]
+    await old._stop_tx(reason="disconnect")
+    await late._stop_tx(reason="disconnect")
+    await _page_up(managed, owner)
 
 
-async def test_mor7091_unmarked_stream_feeds_successive_keys(station):
-    """Unmarked stream keeps serving key after key (the cable bridge)."""
+async def test_mor7091_unmarked_stream_feeds_cat_key(station):
+    """The unmarked cable-bridge stream keeps feeding a CAT key."""
     server, managed = station
-    key, primary = await remote(server)
-    ticket = server._controller.attach(key, "auxiliary", "audio")
+    key, primary = _session_key(server)
+    owner = primary.tx_owner
     radio = _SessionLanRadio()
-    handler = audio_handler(server, radio, ticket)
-    await _start_tx(handler)
-    assert handler._tx_transmission is None
+    marked = _audio_on_socket(server, radio, key)
+    await _start_tx_marked(marked, "new")
+    plain = _audio_on_socket(server, radio, key)
+    await _start_tx(plain)
+    assert plain._tx_transmission is None
+    await _cat_down(managed, server._controller, primary, owner)
+    await marked._handle_tx_audio(_pcm_tx_frame(b"marked-under-cat"))
+    await plain._handle_tx_audio(_pcm_tx_frame(b"bridge-under-cat"))
+    assert radio.pushed == [b"bridge-under-cat"]
+    await marked._stop_tx(reason="disconnect")
+    await plain._stop_tx(reason="disconnect")
+    await _page_up(managed, owner)
+
+
+async def test_mor7091_inflight_frame_withheld_when_cat_takes_over(
+    station, monkeypatch
+):
+    """A frame already pushing when the CAT key takes over never reaches the radio."""
+    server, managed = station
+    key, primary = _session_key(server)
+    owner = primary.tx_owner
+    radio = _SessionLanRadio()
+    handler = _audio_on_socket(server, radio, key)
+    await _start_tx_marked(handler, "new")
+    await _page_down(managed, server._controller, primary, owner)
+    await handler._handle_tx_audio(_pcm_tx_frame(b"first"))
+    assert radio.pushed == [b"first"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    converge = radio.audio_session._converge_for_push
+
+    async def delayed_converge():
+        entered.set()
+        await release.wait()
+        await converge()
+
+    monkeypatch.setattr(radio.audio_session, "_converge_for_push", delayed_converge)
+    frame = asyncio.create_task(handler._handle_tx_audio(_pcm_tx_frame(b"inflight")))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await _page_up(managed, owner)
+        await _cat_down(managed, server._controller, primary, owner)
+        release.set()
+        await asyncio.wait_for(frame, 2)
+        assert radio.pushed == [b"first"]
+    finally:
+        release.set()
+        await asyncio.gather(frame, return_exceptions=True)
+        await handler._stop_tx(reason="proof cleanup")
+        await managed.ptt_up(owner)
+
+
+async def test_mor7091_hold_then_latched_transmit_keeps_sound(station):
+    """One marked stream sounds across the hold and the latched transmit."""
+    server, managed = station
+    key, primary = _session_key(server)
+    owner = primary.tx_owner
+    radio = _SessionLanRadio()
+    handler = _audio_on_socket(server, radio, key)
+    await _start_tx_marked(handler, "new")
+    await _page_down(managed, server._controller, primary, owner)
+    await handler._handle_tx_audio(_pcm_tx_frame(b"hold"))
+    await _page_up(managed, owner)
     with server._controller.bind(primary):
-        assert await managed.ptt_down("native") is ManagedTxOutcome.ACCEPTED
-    await handler._handle_tx_audio(_pcm_tx_frame(b"first-key"))
-    await managed.ptt_up("native")
-    with server._controller.bind(primary):
-        assert await managed.ptt_down("native") is ManagedTxOutcome.ACCEPTED
-    await handler._handle_tx_audio(_pcm_tx_frame(b"second-key"))
-    assert radio.pushed == [b"first-key", b"second-key"]
+        assert await managed.transmit_on() is ManagedTxOutcome.ACCEPTED
+    await handler._handle_tx_audio(_pcm_tx_frame(b"latched"))
+    assert radio.pushed == [b"hold", b"latched"]
     await handler._stop_tx(reason="disconnect")
-    await managed.ptt_up("native")
+    await managed.force_off()
 
 
 async def test_audio_cleanup_timeout_retains_owner_and_late_success_releases_it(

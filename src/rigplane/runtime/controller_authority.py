@@ -242,9 +242,6 @@ class ControllerAuthority:
         self._controls: dict[str, ControllerTicket] = {}
         self._audio: tuple[ControllerTicket, object, str | None] | None = None
         self._audio_revoking = False
-        #: Last currency a marked remote-TX stream served; the tuple never
-        #: repeats, so the slot is never cleared.
-        self._remote_tx_served: tuple[int, int, str] | None = None
 
     def _expire(self) -> None:
         if self._key is not None and self._clock() >= self._deadline:
@@ -603,15 +600,6 @@ class ControllerAuthority:
         return list(
             dict.fromkeys(t.session_id for t in tickets if t.session_id is not None)
         )
-
-    @property
-    def remote_tx_served_currency(self) -> tuple[int, int, str] | None:
-        """Currency a marked remote-TX stream last served, if any."""
-        return self._remote_tx_served
-
-    @remote_tx_served_currency.setter
-    def remote_tx_served_currency(self, value: tuple[int, int, str]) -> None:
-        self._remote_tx_served = value
 
     def claim_audio(self, ticket: ControllerTicket, source: object) -> None:
         self.validate(ticket)

@@ -1989,18 +1989,14 @@ earlier handling (the socket closes).
 An `audio_start` with `direction: "tx"` may carry `transmission: "new" |
 "resumed"` (MOR-7091): `new` is the first start of one press, `resumed` is
 every later automatic start of the same press after its socket was lost and
-came back. On a remote ticket a marked stream serves one transmission: `new`
-binds the currency of the first frame it admits, `resumed` binds the currency
-live at its start and is refused unless it equals the currency the press
-served (kept in the controller past the lost socket), answered on the open
-socket with `{"type": "error", "message": "audio_start: the transmission has
-ended", "reason": "transmission_ended"}` while receive on it goes on. From the
-binding on, a frame whose currency is missing or different finishes the stream:
-it and every later frame are dropped until the next `audio_start`. Frames
-arriving before the key do not finish a `new` stream. Absent or any other value
-keeps the legacy stream, which serves whatever transmission is keyed while it
-is armed (the Pro cable bridge sends one unmarked start per connection over
-many keys); local tickets are unchanged.
+came back. A marked stream never feeds a transmission that a CAT channel
+started: its frames are dropped silently, in the audio path and in the push
+submission guard, so a frame already in flight is stopped too. One exception:
+a `new` start sent while that CAT transmission is already on is the operator
+pressing again, and it feeds that one. Absent or any other value keeps the
+legacy stream, which serves whatever transmission is keyed while it is armed
+(the Pro cable bridge sends one unmarked start per connection over many keys).
+Local and remote tickets follow the same rule.
 
 ### `/api/v1/ws` command envelope
 

@@ -863,11 +863,6 @@ def _is_benign_tx_restart(exc: RuntimeError) -> bool:
 
 TX_DEVICE_REFUSAL_PREFIX = "audio_start: TX audio failed to start: "
 
-#: MOR-7091: a ``resumed`` start refused — its transmission already ended.
-#: Answered on the open socket while receive on it goes on.
-TX_TRANSMISSION_ENDED_MESSAGE = "audio_start: the transmission has ended"
-TX_TRANSMISSION_ENDED_REASON = "transmission_ended"
-
 
 def tx_device_refusal(exc: BaseException) -> dict[str, str] | None:
     """The error frame for a TX start refused for want of its own device.
@@ -3026,11 +3021,9 @@ class AudioHandler:
         self._controller_claimed = False
         self._rx_active = False
         self._tx_active = False
-        # One-transmission stream (MOR-7091): ``None`` is the legacy stream;
-        # a marked remote stream serves one currency only (see ``remote_tx_served_currency``).
+        # Marked page stream (MOR-7091): ``None`` is the legacy stream.
         self._tx_transmission: AudioTxTransmission | None = None
-        self._tx_served_currency: tuple[int, int, str] | None = None
-        self._tx_stream_finished = False
+        self._tx_cat_epoch: int | None = None
         # TX lease on the radio-owned AudioSession singleton (MOR-580,
         # ADR §3.3). None when the radio lacks a session (legacy direct
         # path) or when TX is not active.
@@ -3207,38 +3200,11 @@ class AudioHandler:
                 was_active = self._tx_active or self._tx_lease is not None
                 previous_facts = self._tx_facts
                 transmission = parse_audio_tx_transmission(msg)
-                ticket = self._controller_ticket
-                binds_transmission: AudioTxTransmission | None = (
-                    transmission
-                    if transmission is not None and ticket is not None and ticket.remote
-                    else None
-                )
-                resumed_currency = (
-                    self._remote_tx_currency()
-                    if binds_transmission == "resumed"
-                    else None
-                )
-                served_currency = (
-                    self._controller.remote_tx_served_currency
-                    if binds_transmission == "resumed" and self._controller is not None
-                    else None
-                )
-                if binds_transmission == "resumed" and (
-                    resumed_currency is None
-                    or served_currency is None
-                    or resumed_currency != served_currency
-                ):
-                    # MOR-7091: resumed only while the served transmission is
-                    # still keyed; otherwise the abort path refuses it openly.
-                    await self._abort_tx_start(previous_facts, was_active)
-                    await self._send_json(
-                        {
-                            "type": "error",
-                            "message": TX_TRANSMISSION_ENDED_MESSAGE,
-                            "reason": TX_TRANSMISSION_ENDED_REASON,
-                        }
-                    )
-                    return
+                cat_epoch: int | None = None
+                if transmission == "new":
+                    authority = self._managed_tx_authority
+                    if authority is not None:
+                        cat_epoch = authority.cat_tx_epoch_nowait()
                 try:
                     facts = browser_tx_audio_facts(self._radio)
                     transcoder_ready = facts.codec != AudioCodec.PCM_1CH_16BIT or (
@@ -3314,16 +3280,8 @@ class AudioHandler:
                     # same transmission, not a new one.
                     self._reset_tx_frame_accounting()
                 self._tx_active = True
-                self._tx_transmission = binds_transmission
-                self._tx_stream_finished = False
-                self._tx_served_currency = resumed_currency
-                if (
-                    binds_transmission == "resumed"
-                    and resumed_currency is not None
-                    and self._controller is not None
-                ):
-                    # The admitted resume re-binds the served transmission.
-                    self._controller.remote_tx_served_currency = resumed_currency
+                self._tx_transmission = transmission
+                self._tx_cat_epoch = cat_epoch
                 logger.info("audio: TX active")
                 await self._send_tx_format(transcoder_ready)
         elif msg_type == "audio_stop":
@@ -3817,6 +3775,21 @@ class AudioHandler:
         except Exception:
             return None
 
+    def _marked_blocked_by_cat(self) -> bool:
+        # A marked page stream never feeds a CAT-started transmission,
+        # except a ``new`` press sent while that same transmission is on.
+        if self._tx_transmission is None:
+            return False
+        authority = self._managed_tx_authority
+        if authority is None:
+            return False
+        current = authority.cat_tx_epoch_nowait()
+        if current is None:
+            return False
+        return not (
+            self._tx_transmission == "new" and self._tx_cat_epoch == current
+        )
+
     async def _push_tx(
         self,
         data: bytes,
@@ -3836,6 +3809,8 @@ class AudioHandler:
         remote = ticket is not None and ticket.remote
 
         async def submission_guard() -> bool:
+            if self._marked_blocked_by_cat():
+                return False
             if self._tx_gate is None:
                 return not remote
             if await self._tx_gate() is not True:
@@ -4239,24 +4214,10 @@ class AudioHandler:
         ticket = self._controller_ticket
         if ticket is not None and ticket.remote:
             tx_currency = self._remote_tx_currency()
-            if self._tx_transmission is not None:
-                # MOR-7091: a marked stream serves one currency; pre-key frames
-                # drop without binding, a later currency finishes the stream.
-                if self._tx_stream_finished:
-                    return
-                if tx_currency is None:
-                    if self._tx_served_currency is not None:
-                        self._tx_stream_finished = True
-                    return
-                if self._tx_served_currency is None:
-                    self._tx_served_currency = tx_currency
-                    if self._controller is not None:
-                        self._controller.remote_tx_served_currency = tx_currency
-                elif tx_currency != self._tx_served_currency:
-                    self._tx_stream_finished = True
-                    return
-            elif tx_currency is None:
+            if tx_currency is None:
                 return
+        if self._marked_blocked_by_cat():
+            return
         # MOR-2870: the web path gets the bridge's fail-closed rule — a
         # frame reaches the rig only while the managed intent is keyed or a
         # fresh ObservedPtt.ON says the radio transmits, whoever keyed it

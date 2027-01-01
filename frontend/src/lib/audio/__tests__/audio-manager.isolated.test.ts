@@ -1771,25 +1771,4 @@ describe('TX transmission marker (MOR-7091)', () => {
     ]);
   });
 
-  it('a `transmission_ended` refusal ends the microphone once, notifies once, and starts nothing further', async () => {
-    const { audioManager, socket } = await pressedWithOpenSocket();
-    const refusal = {
-      type: 'error',
-      message: 'audio_start: the transmission has ended',
-      reason: 'transmission_ended',
-    };
-    socket.onmessage?.({ data: JSON.stringify(refusal) });
-    socket.onmessage?.({ data: JSON.stringify(refusal) });
-    expect(audioManager.txEnabled).toBe(false);
-    expect(txStop).toHaveBeenCalledTimes(1);
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify).toHaveBeenCalledWith('error', expect.any(String), 'txAudioStopped');
-    // A reconnect for the still-demanded RX carries no TX start: nothing loops.
-    socket.serverClose();
-    await vi.advanceTimersByTimeAsync(1000);
-    const next = FakeWebSocket.instances[1];
-    next.open();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(txStarts(next)).toEqual([]);
-  });
 });

@@ -1515,6 +1515,21 @@ class ManagedTxAuthority:
             return self._transmit_owner
         return intent.owner_token
 
+    def cat_tx_epoch_nowait(self) -> int | None:
+        """Effect epoch of the live PTT transmission if a CAT channel keyed it."""
+        started = self._started_by
+        if started is None:
+            return None
+        key, epoch = started
+        if not key.channel.cat or epoch != self._state.effect_epoch:
+            return None
+        intent = self._state.intent
+        if intent.kind is not ManagedTxIntentKind.PTT:
+            return None
+        if intent.owner_token != key.channel.owner:
+            return None
+        return epoch
+
     def held_by_other(self, owner: str | None) -> bool:
         """Whether the transmitter is held by an owner other than ``owner``."""
         return (

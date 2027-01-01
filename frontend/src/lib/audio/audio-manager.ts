@@ -87,10 +87,6 @@ const SERVER_TX_REFUSAL = 'audio_start: TX audio unavailable';
 // the server refused the transmit start alone; receive on the same socket
 // goes on.
 const SERVER_TX_DEVICE_REFUSAL_PREFIX = 'audio_start: TX audio failed to start:';
-// MOR-7091: a `resumed` start refused — the press's transmission already
-// ended. Ends the mic once via `_failTxAudio`; never loops.
-const SERVER_TX_TRANSMISSION_ENDED_MESSAGE = 'audio_start: the transmission has ended';
-const SERVER_TX_TRANSMISSION_ENDED_REASON = 'transmission_ended';
 const SERVER_RX_REFUSAL_PREFIX = 'audio_start: RX audio failed to start:';
 // The publishable RX-start failure categories (src/rigplane/audio/
 // usb_driver.py: audio_start_failure_reason) that mean the radio's USB
@@ -1116,12 +1112,7 @@ class AudioManager {
       return;
     }
     if (msg?.type === 'error') {
-      if (msg.reason === SERVER_TX_TRANSMISSION_ENDED_REASON) {
-        // MOR-7091: the resumed press is over; end the mic once, no new start.
-        this._failTxAudio(typeof msg.message === 'string'
-          ? msg.message
-          : SERVER_TX_TRANSMISSION_ENDED_MESSAGE);
-      } else if (msg.message === SERVER_TX_REFUSAL
+      if (msg.message === SERVER_TX_REFUSAL
         || (this.controller?.remote()
           && (msg.message === 'controller_audio_busy' || msg.message === 'controller_invalid'))) {
         this._failTxAudio(msg.message);
