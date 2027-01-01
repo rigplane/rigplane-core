@@ -71,7 +71,7 @@ from rigplane.runtime._civ_rx import (
 )
 from rigplane.runtime._dual_rx_runtime import DualRxRuntimeMixin
 from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
-from rigplane.runtime.callable_support import main_has_own_read, supports_callable
+from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
@@ -2629,11 +2629,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
         A read never switches the selection (MOR-3591). SUB is read through
         selector 01 where profile data make that the physical SUB, and MAIN
-        through selector 00 where that is its own read
-        (``main_has_own_read``; no cached value stands in there). Otherwise
-        the plain command is used only while ``receiver`` is the selected
-        receiver; for a receiver that is not selected the value last
-        observed while it was selected is returned, and with none
+        through selector 00 where that addresses it and the radio answers it
+        (``_read_main``). Otherwise the plain command is used only while
+        ``receiver`` is the selected receiver; for a receiver that is not
+        selected the value last observed for it is returned, and with none
         :class:`ReceiverNotSelectedError` is raised. While the selection is
         not known yet (never established in this CI-V generation) the answer
         is the retriable :class:`RadioNotReadyError`: no receiver can be
@@ -2645,12 +2644,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             return await self._get_unselected_freq()
         # MAIN's own read does not need the selection, but the meters' answers
         # are filed by it and nothing else asks for it on a plain connection.
-        selected = await self._establish_receiver_selection()
-        if receiver == RECEIVER_MAIN and main_has_own_read(
-            self._profile, control_transport_of(self)
-        ):
-            return await self._get_selected_freq()
-        if selected == receiver:
+        await self._establish_receiver_selection()
+
+        async def plain() -> int:
+            return await self._get_freq_plain(receiver, bypass_cache=bypass_cache)
+
+        if receiver != RECEIVER_MAIN:
+            return await plain()
+        return await self._read_main(
+            "get_selected_freq",
+            own=lambda: self._get_frequency_main(bypass_cache=bypass_cache, own=True),
+            plain=plain,
+        )
+
+    async def _get_freq_plain(self, receiver: int, *, bypass_cache: bool) -> int:
+        """The plain 03 read of the selected receiver, else its last value."""
+        if self._selected_receiver() == receiver:
             # The plain read answers for the selected receiver: admitted for
             # it and re-checked at wire dispatch like a guarded write.
             self._require_cmd29_route(
@@ -2785,12 +2794,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_mode_info")
         if self._sub_direct_route(receiver, "get_unselected_mode"):
             return await self._get_unselected_mode()
-        selected = await self._establish_receiver_selection()
-        if receiver == RECEIVER_MAIN and main_has_own_read(
-            self._profile, control_transport_of(self)
-        ):
-            return await self._get_selected_mode()
-        if selected == receiver:
+        await self._establish_receiver_selection()
+
+        async def plain() -> tuple[Mode, int | None]:
+            return await self._get_mode_info_plain(receiver)
+
+        if receiver != RECEIVER_MAIN:
+            return await plain()
+        return await self._read_main(
+            "get_selected_mode",
+            own=lambda: self._get_mode_info_main(own=True),
+            plain=plain,
+        )
+
+    async def _get_mode_info_plain(self, receiver: int) -> tuple[Mode, int | None]:
+        """The plain 04 read of the selected receiver, else its last value."""
+        if self._selected_receiver() == receiver:
             # As in get_freq: admitted for the selected receiver and
             # re-checked at wire dispatch.
             self._require_cmd29_route(

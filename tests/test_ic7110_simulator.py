@@ -53,7 +53,7 @@ from rigplane.runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     wire_parts_for_query,
 )
-from rigplane.runtime.callable_support import main_has_own_read
+from rigplane.runtime.callable_support import main_has_own_read, selector_zero_is_main
 from rigplane.runtime.radio_scope_source import RadioScopeSource
 from rigplane.runtime.tx_interlock import TxInterlockRefusal, check_receive_only_frame
 from rigplane.scope.models import View
@@ -655,12 +655,12 @@ async def test_unasked_selected_frames_do_not_reach_main(
             assert radio.radio_state.main.freq == _FREQ_MAIN
             assert radio.radio_state.main.mode == "USB"
             # Nor do they reach the values that stand in for a MAIN answer: a
-            # 26 00 answer without a filter gives no filter, not SUB's.
+            # 26 00 answer without a filter leaves MAIN's last one, not SUB's.
             assert radio.state_cache.freq != _FREQ_SUB
             assert radio.state_cache.mode != "CW"
             fake.hold(b"\x26\x00", b"\x01\x00")
             assert await _read(clock, radio.get_mode(0)) == ("USB", None)
-            assert await _read(clock, radio.get_filter(0)) is None
+            assert await _read(clock, radio.get_filter(0)) == 1
             # Such a frame is still a sign of life.
             heard = radio.last_valid_frame_monotonic
             await clock.elapse(1.0)
@@ -826,12 +826,19 @@ async def test_scope_refusal_skips_only_that_read(
         assert sent == [meter_body]
 
 
-def test_only_this_profile_reads_main_by_its_own_address() -> None:
-    """The rule is profile data; the IC-7610 and the IC-9700 read as before."""
+def test_which_profiles_address_main() -> None:
+    """Both rules are profile data. 25 00 / 26 00 address MAIN on every radio
+    with two receivers; only here is a plain frame never filed as MAIN's."""
     rigs = discover_rigs(REPO_ROOT / "rigs")
     assert {
         model for model, rig in rigs.items() if main_has_own_read(rig.to_profile())
     } == {"IC-7110"}
+    assert {
+        model
+        for model, rig in rigs.items()
+        if rig.to_profile().protocol_type == "civ"
+        and selector_zero_is_main(rig.to_profile())
+    } == {"IC-7110", "IC-7610", "IC-9700"}
 
 
 # ---------------------------------------------------------------------------

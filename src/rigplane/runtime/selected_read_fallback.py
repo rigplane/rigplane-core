@@ -115,6 +115,8 @@ class SelectedReadFallback:
         #: Selected-VFO commands (25, 26) the radio answered with selector 00
         #: in this generation: their paths never fall back again.
         self._selected_answered: set[int] = set()
+        #: Commands a direct read already tried once in this generation.
+        self._tried: set[int] = set()
 
     def reset(self) -> None:
         """A new CI-V generation: forget every attempt and label."""
@@ -123,6 +125,7 @@ class SelectedReadFallback:
         self._used.clear()
         self._answered_by.clear()
         self._selected_answered.clear()
+        self._tried.clear()
 
     # -- profile data ---------------------------------------------------------
 
@@ -192,6 +195,34 @@ class SelectedReadFallback:
             )
         self._used[path] = fallback
         return fallback
+
+    def answers(self, command_name: str) -> bool:
+        """Whether the radio can be asked *command_name* and waited for.
+
+        True where the profile declares no fallback for it, or once this
+        radio answered it in this generation. Otherwise the firmware may be
+        one that never answers, and nothing should wait for it.
+        """
+
+        cmd_map = self._host._profile.command_map
+        if cmd_map is None or not cmd_map.has(command_name):
+            return False
+        query = acquisition_query_from_wire_tuple(cmd_map.get(command_name))
+        return (
+            self.fallback_for(query) is None or query.command in self._selected_answered
+        )
+
+    def first_try(self, command_name: str) -> bool:
+        """True once per generation: try *command_name* without waiting for it."""
+
+        cmd_map = self._host._profile.command_map
+        if cmd_map is None or not cmd_map.has(command_name):
+            return False
+        command = acquisition_query_from_wire_tuple(cmd_map.get(command_name)).command
+        if command in self._tried:
+            return False
+        self._tried.add(command)
+        return True
 
     def _observed_since(self, path: FieldPath, since: float) -> bool:
         snapshot = self._host._state_store.snapshot()

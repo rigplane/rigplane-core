@@ -96,6 +96,22 @@ def _nak_response() -> bytes:
     return _wrap_civ_in_udp(civ)
 
 
+def _selected_freq_response(freq_hz: int) -> bytes:
+    """A 25 00 reply (MAIN by its own address) wrapped in UDP."""
+    civ = build_civ_frame(
+        CONTROLLER_ADDR, IC_7610_ADDR, 0x25, data=b"\x00" + bcd_encode(freq_hz)
+    )
+    return _wrap_civ_in_udp(civ)
+
+
+def _selected_mode_response(mode: Mode, filt: int = 1) -> bytes:
+    """A 26 00 reply (MAIN by its own address, DATA off) wrapped in UDP."""
+    civ = build_civ_frame(
+        CONTROLLER_ADDR, IC_7610_ADDR, 0x26, data=bytes([0x00, mode, 0x00, filt])
+    )
+    return _wrap_civ_in_udp(civ)
+
+
 def _power_response(level: int) -> bytes:
     """Build a CI-V power level response wrapped in UDP."""
     d = f"{level:04d}"
@@ -1857,8 +1873,11 @@ class TestAckSinkRobustness:
             # reports it again (MOR-3591).
             observe_selected_receiver(radio, 0)
 
-            mock_transport.queue_response_on_send(1, _freq_response(14_074_000))
-            mock_transport.queue_response_on_send(2, _mode_response(Mode.USB))
+            # Each read is the unawaited 07 D2, then MAIN's own read.
+            mock_transport.queue_response_on_send(
+                2, _selected_freq_response(14_074_000)
+            )
+            mock_transport.queue_response_on_send(4, _selected_mode_response(Mode.USB))
 
             assert await radio.get_freq() == 14_074_000
             assert await radio.get_mode_info() == (Mode.USB, 1)
@@ -2991,6 +3010,12 @@ class TestPskModeEnumValues:
 # ---------------------------------------------------------------------------
 
 
+def _blocking_waiters(radio: IcomRadio) -> int:
+    """Waiters a caller blocks on; a lost unawaited read's sink ages out."""
+    tracker = radio._civ_request_tracker
+    return tracker.pending_count - tracker.ack_sink_count
+
+
 class TestCivTimeoutIsolation:
     """A CI-V timeout must not corrupt state for subsequent commands (#48)."""
 
@@ -3010,10 +3035,13 @@ class TestCivTimeoutIsolation:
             await radio.get_freq()
 
         # Tracker must be clean — no stale waiters
-        assert radio._civ_request_tracker.pending_count == 0
+        assert _blocking_waiters(radio) == 0
 
-        # Second command: queue response before calling
-        mock_transport.queue_response(_freq_response(7_074_000))
+        # Second command: answered
+        mock_transport.queue_response_on_send(
+            mock_transport.send_seq + 2,  # the unawaited 07 D2, then the read
+            _selected_freq_response(7_074_000),
+        )
         freq = await radio.get_freq()
         assert freq == 7_074_000
 
@@ -3033,10 +3061,13 @@ class TestCivTimeoutIsolation:
             with pytest.raises(TimeoutError):
                 await radio.get_freq()
 
-        assert radio._civ_request_tracker.pending_count == 0
+        assert _blocking_waiters(radio) == 0
 
         # Then a successful command
-        mock_transport.queue_response(_freq_response(14_074_000))
+        mock_transport.queue_response_on_send(
+            mock_transport.send_seq + 2,  # the unawaited 07 D2, then the read
+            _selected_freq_response(14_074_000),
+        )
         freq = await radio.get_freq()
         assert freq == 14_074_000
 
@@ -3055,7 +3086,7 @@ class TestCivTimeoutIsolation:
         with pytest.raises(TimeoutError):
             await radio.get_freq()
 
-        assert radio._civ_request_tracker.pending_count == 0
+        assert _blocking_waiters(radio) == 0
 
         # The timed-out read does not block a subsequent set_frequency:
         # its waiter is gone and the set completes on its own ACK.

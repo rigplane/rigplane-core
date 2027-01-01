@@ -3333,30 +3333,17 @@ class CivRuntime:
                         frame=frame,
                     )
                 )
-                # MOR-2503: a fixed-width mode has no width readback (the
-                # CI-V 1A 03 table has no FM row), but the profile declares
-                # each slot's width. Publishing the declared slot width here
-                # — marked ``declared``, never ``confirmed`` — lets the
-                # passband draw without inventing a width for modes that
-                # declare none.
-                profile = getattr(self._host, "_profile", None)
-                declared = (
-                    profile.declared_filter_width(mode_name, int(filt))
-                    if profile is not None
-                    else None
-                )
-                if declared is not None:
-                    observations.append(
-                        self._observation(
-                            self._freq_mode_path(
-                                receiver_id=receiver_id,
-                                name="filter_width",
-                            ),
-                            declared,
-                            frame=frame,
-                            quality=("declared",),
-                        )
+                observations.extend(
+                    self._declared_width_observation(
+                        self._freq_mode_path(
+                            receiver_id=receiver_id,
+                            name="filter_width",
+                        ),
+                        mode_name,
+                        int(filt),
+                        frame=frame,
                     )
+                )
         elif frame.command == 0x25 and len(frame.data) >= 6 and frame.data[0] in (0, 1):
             if self._absolute_vfo_readback():
                 return (
@@ -3393,12 +3380,9 @@ class CivRuntime:
                     "1" if frame.data[0] else "0", "freq_mode", name
                 )
 
+            mode_name = self._observed_mode(frame.data[1])
             observations.append(
-                self._observation(
-                    path_for("mode"),
-                    self._observed_mode(frame.data[1]),
-                    frame=frame,
-                )
+                self._observation(path_for("mode"), mode_name, frame=frame)
             )
             if len(frame.data) >= 3:
                 # MOR-334 regression fix: the 0x26 answer carries the DATA-mode
@@ -3420,6 +3404,15 @@ class CivRuntime:
                         frame=frame,
                     )
                 )
+                if frame.data[0] == 0x00:
+                    observations.extend(
+                        self._declared_width_observation(
+                            path_for("filter_width"),
+                            mode_name,
+                            int(frame.data[3]),
+                            frame=frame,
+                        )
+                    )
         elif frame.command == 0x14 and len(frame.data) >= 2:
             sub14 = frame.sub or 0
             if sub14 == _OBSERVABLE_CMD14_CW_PITCH_SUB:
@@ -4206,6 +4199,27 @@ class CivRuntime:
         name: str,
     ) -> FieldPath:
         return FieldPath.active(receiver_id, "freq_mode", name)
+
+    def _declared_width_observation(
+        self, path: FieldPath, mode_name: str, filter_num: int, *, frame: CivFrame
+    ) -> tuple[Observation, ...]:
+        """The profile's width of a fixed-width mode's filter slot, if declared.
+
+        MOR-2503: a fixed-width mode has no width readback (the CI-V 1A 03
+        table has no FM row), but the profile declares each slot's width.
+        Publishing the declared slot width — marked ``declared``, never
+        ``confirmed`` — lets the passband draw without inventing a width for
+        modes that declare none.
+        """
+        profile = getattr(self._host, "_profile", None)
+        declared = (
+            profile.declared_filter_width(mode_name, filter_num)
+            if profile is not None
+            else None
+        )
+        if declared is None:
+            return ()
+        return (self._observation(path, declared, frame=frame, quality=("declared",)),)
 
     def _observation(
         self,

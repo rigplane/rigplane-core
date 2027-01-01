@@ -1,0 +1,268 @@
+"""MOR-7005: a direct MAIN read on the IC-7610 and the IC-9700 (simulated).
+
+25 00 / 26 00 name MAIN whatever the panel selects, so the operator pressing
+SUB unseen does not turn SUB's values into MAIN's. Firmware and modes that do
+not answer them keep the plain 03 / 04 read, no slower than before. The
+receive-only IC-7110 has its own file, ``test_ic7110_simulator.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator, Coroutine
+from typing import Any
+
+import pytest
+
+from rigplane.backends import _icom_serial_base
+from rigplane.backends.ic9700.serial import Ic9700SerialRadio
+from rigplane.backends.icom7610.drivers import serial_civ_link
+from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
+from rigplane.backends.icom7610.serial import Icom7610SerialRadio
+from rigplane.core import civ as civ_module
+from rigplane.core.exceptions import ReceiverNotSelectedError, TimeoutError
+from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.runtime import _civ_rx, _dual_rx_runtime
+from rigplane.testing.timing import VirtualClock, virtual_clock
+from rigplane_testkit.serial import CivSerialFake, civ_serial
+
+_DEVICE = "civ-serial-fake"  # synthetic node name; no real path is opened
+_MAIN_HZ = 14_074_000
+_SUB_HZ = 7_074_000
+_ANSWER_WINDOW_S = 2.0  # the shipped default; a wait for it would show
+
+_MODELS = pytest.mark.parametrize(
+    ("model", "addr", "radio_cls"),
+    [("IC-7610", 0x98, Icom7610SerialRadio), ("IC-9700", 0xA2, Ic9700SerialRadio)],
+)
+
+
+@contextlib.asynccontextmanager
+async def _connected(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+    *,
+    silent: tuple[int, ...] = (),
+) -> AsyncIterator[tuple[Any, CivSerialFake]]:
+    """A connected radio on virtual time; ``silent`` reads are never answered."""
+    with monkeypatch.context() as scoped:
+        for module in (
+            _icom_serial_base,
+            serial_civ_link,
+            _civ_rx,
+            _dual_rx_runtime,
+            civ_module,
+            civ_serial,
+        ):
+            clock.scope_to(scoped, module)
+            scoped.setattr(module, "asyncio", asyncio)
+        fake = CivSerialFake(
+            model=model, model_id=bytes((addr,)), echo=False, synthesize_main_sub=True
+        )
+        fake.sub_frequency_hz = _SUB_HZ
+        fake.sub_mode = 0x03
+        fake.sub_filter_width = 2
+        for command in silent:
+            for _ in range(50):
+                fake.lose_next_answer(command)
+        radio = radio_cls(
+            device=_DEVICE,
+            model=model,
+            civ_link=SerialCivLink(
+                device=_DEVICE, open_serial_connection=fake.open_serial_connection
+            ),
+            _enumerate_serial_ports_fn=lambda: [],  # no real OS port enumeration
+        )
+        radio._civ_get_timeout = _ANSWER_WINDOW_S
+        await _run(clock, radio.connect())
+        try:
+            yield radio, fake
+        finally:
+            await radio.disconnect()
+
+
+async def _run(clock: VirtualClock, call: Coroutine[Any, Any, Any]) -> Any:
+    task = asyncio.create_task(call)
+    await clock.elapse_until(task.done, limit=20.0, description="radio call")
+    return await task
+
+
+def _bodies(fake: CivSerialFake, start: int) -> list[str]:
+    return [raw[4:-1].hex() for raw in fake.wire_frames[start:]]
+
+
+def _main_field(radio: Any, name: str) -> Any:
+    return (
+        radio._state_store.snapshot().field(FieldPath.active("0", "freq_mode", name))
+    ).value
+
+
+@virtual_clock
+@_MODELS
+async def test_sub_pressed_unseen_does_not_become_main(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        # From the very first read after the connect on.
+        fake.select_sub()
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        start = len(fake.wire_frames)
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        assert _bodies(fake, start) == ["07d2", "2500", "07d2", "2600"]
+        assert _main_field(radio, "freq_hz") == _MAIN_HZ
+        assert _main_field(radio, "mode") == "USB"
+
+
+@virtual_clock
+@_MODELS
+async def test_mains_value_is_not_written_back_to_sub(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """A read-modify-write learns from its own read that SUB is selected."""
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        fake.select_sub()
+        with pytest.raises(ReceiverNotSelectedError):
+            await _run(clock, radio.set_filter(2, receiver=0))
+        assert not any(frame.command in (0x05, 0x06) for frame in fake.commands)
+        # On MAIN the same call still writes.
+        fake.select_main()
+        await _run(clock, radio.get_mode(0))
+        await _run(clock, radio.set_filter(2, receiver=0))
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 2)
+
+
+@virtual_clock
+@_MODELS
+async def test_lost_answer_is_replaced_by_mains_last_value(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        for _ in range(2):  # the second time with SUB selected
+            assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+            assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+            fake.lose_next_answer(0x25)
+            assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+            fake.lose_next_answer(0x26)
+            assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+            fake.select_sub()
+
+
+@virtual_clock
+@_MODELS
+async def test_fixed_filter_width_is_published_by_mains_own_read(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """FM has no width readback: 26 00 publishes the declared one, as 04 does."""
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        fake.mode = 0x05
+        fake.filter_width = 2
+        await _run(clock, radio.get_mode(0))
+        start = len(fake.wire_frames)
+        assert await _run(clock, radio.get_mode(0)) == ("FM", 2)
+        assert "04" not in _bodies(fake, start)
+        assert _main_field(radio, "filter_width") == 10_000
+
+
+@virtual_clock
+async def test_old_ic9700_firmware_is_read_plainly_without_a_wait(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before firmware 1.10 the IC-9700 never answers 25 / 26."""
+    async with _connected(
+        clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio, silent=(0x25, 0x26)
+    ) as (radio, fake):
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2"))  # MAIN is selected
+        start, began = len(fake.wire_frames), clock.now
+        for _ in range(2):
+            assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+            assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        assert clock.now - began < 0.5
+        # Each own read is tried once, never waited for.
+        assert _bodies(fake, start) == ["2500", "03", "2600", "04", "03", "04"]
+        # SUB selected for long: MAIN's last value, nothing sent.
+        fake.select_sub()
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
+        await clock.elapse(60.0)
+        start = len(fake.wire_frames)
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        assert not {"03", "04"} & set(_bodies(fake, start))
+
+
+@virtual_clock
+async def test_old_ic9700_read_does_not_hold_a_ptt_release(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _connected(
+        clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio, silent=(0x25, 0x26)
+    ) as (radio, fake):
+        await _run(clock, radio.set_ptt(True))
+        assert fake.ptt is True
+        read = asyncio.create_task(radio.get_freq(0))
+        await clock.elapse(0.001)
+        release = asyncio.create_task(radio.set_ptt(False))
+        await clock.elapse_until(
+            lambda: not fake.ptt, limit=0.3, description="key up on the wire"
+        )
+        await clock.elapse_until(
+            lambda: read.done() and release.done(), limit=5.0, description="both"
+        )
+        assert await read == _MAIN_HZ
+        await release
+
+
+@virtual_clock
+async def test_ic9700_refusal_in_satellite_mode_reads_plainly(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """25 / 26 answered before; in satellite mode the radio refuses them."""
+    async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (
+        radio,
+        fake,
+    ):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        fake.refuse_next(0x25)
+        fake.refuse_next(0x26)
+        start = len(fake.wire_frames)
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        assert _bodies(fake, start) == ["07d2", "2500", "03", "07d2", "2600", "04"]
+
+
+@virtual_clock
+async def test_silent_radio_still_times_out(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _connected(
+        clock, monkeypatch, "IC-7610", 0x98, Icom7610SerialRadio, silent=(0x25, 0x26)
+    ) as (radio, _fake):
+        radio._state_cache.invalidate_freq()
+        radio._state_cache.invalidate_mode()
+        with pytest.raises(TimeoutError):
+            await _run(clock, radio.get_freq(0))
+        with pytest.raises(TimeoutError):
+            await _run(clock, radio.get_mode(0))

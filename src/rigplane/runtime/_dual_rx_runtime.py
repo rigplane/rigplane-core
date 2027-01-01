@@ -12,12 +12,12 @@ import time
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from rigplane.audio.route import profile_data_mode_count
 
 if TYPE_CHECKING:
-    from typing import Any, Callable, Iterator
+    from typing import Any, Awaitable, Callable, Iterator
 
     from rigplane.core.types import CivFrame
     from rigplane.commands.command_map import CommandMap
@@ -60,6 +60,8 @@ from rigplane.profiles import RadioProfile
 from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
+    main_has_own_read,
+    selector_zero_is_main,
     split_tx_routes_unselected_selector,
     unselected_selector_is_sub,
 )
@@ -72,6 +74,8 @@ _CMD_VFO = 0x07
 _SELECTION_READ_TIMEOUT_S = 1.0
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 def _relative_vfo_routing_available(
@@ -374,6 +378,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             or not cmd_map.has("get_main_sub_band")
         ):
             return selected
+        return await self._read_receiver_selection()
+
+    async def _read_receiver_selection(self) -> int | None:
+        """One bounded 0x07 0xD2 read; its failure changes nothing."""
         civ = self._commands.get_main_sub_band(to_addr=self._radio_addr)
         try:
             resp = await self._send_civ_expect(
@@ -423,12 +431,92 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             and all(cmd_map.has(name) for name in command_names)
         )
 
-    async def _get_frequency_main(
-        self, *, bypass_cache: bool = False, update_cache: bool = True
-    ) -> int:
-        """Read MAIN receiver frequency with optional cache updates."""
-        civ = self._commands.get_freq(to_addr=self._radio_addr)
+    async def _read_main(
+        self,
+        command_name: str,
+        own: Callable[[], Awaitable[_T]],
+        plain: Callable[[], Awaitable[_T]],
+    ) -> _T:
+        """Read MAIN by its own address (25 00 / 26 00), else plainly (03 / 04).
+
+        A plain read answers for the receiver selected on the panel, which may
+        have changed unseen (MOR-7005). MAIN's own read is used where the
+        profile addresses MAIN that way and the radio is known to answer it.
+        Firmware that may stay silent is tried once without waiting, so
+        nothing is held up: the plain read follows at once, and the radio
+        answers in order.
+        """
+        transport = control_transport_of(self)
+        if not selector_zero_is_main(self._profile, transport):
+            return await plain()
+        if self._selected_receiver() is None and self._never_answered_since_connect():
+            raise radio_not_ready(command_name, self._profile.model)
+        fallback = self._selected_read_fallback
+        if not fallback.answers(command_name):
+            first = fallback.first_try(command_name)
+            if first:
+                await self._ask_unawaited(command_name)
+            try:
+                value = await plain()
+            except ReceiverNotSelectedError:
+                # SUB is selected and MAIN was never observed: nothing was
+                # sent after the try, so let one sure answer follow it.
+                if first:
+                    await self._read_receiver_selection()
+                if not fallback.answers(command_name):
+                    raise
+            else:
+                if not fallback.answers(command_name):
+                    return value
+        # MAIN's read does not need the selection, but a caller may write the
+        # value back through the selected receiver, and plain answers are
+        # filed by it. The answer to this precedes MAIN's.
+        await self._ask_unawaited("get_main_sub_band")
         try:
+            return await own()
+        except CommandRejectedError:
+            # The IC-9700 refuses 25 / 26 in satellite mode.
+            if main_has_own_read(self._profile, transport):
+                raise
+            return await plain()
+        except TimeoutError:
+            if self._selected_receiver() == RECEIVER_MAIN:
+                raise
+            # Nothing more is sent: the value last observed for MAIN while SUB
+            # is selected, or "not ready" while the selection is unknown.
+            return await plain()
+
+    async def _ask_unawaited(self, command_name: str) -> None:
+        """Send one declared read; its answer is filed when it arrives."""
+        cmd_map = self._profile.command_map
+        if cmd_map is None or not cmd_map.has(command_name):
+            return
+        civ = getattr(self._commands, command_name)(to_addr=self._radio_addr)
+        await self._send_civ_raw(civ, wait_response=False)
+
+    def _main_cache_stands_in(self, name: str, ttl: float, *, own: bool) -> bool:
+        """Whether a MAIN read without an answer may return the cached value."""
+        if own and self._selected_receiver() != RECEIVER_MAIN:
+            return False  # plain frames of SUB may have been the last ones
+        return bool(self._state_cache.is_fresh(name, ttl))
+
+    async def _get_frequency_main(
+        self,
+        *,
+        bypass_cache: bool = False,
+        update_cache: bool = True,
+        own: bool = False,
+    ) -> int:
+        """Read MAIN receiver frequency with optional cache updates.
+
+        ``own``: by MAIN's own address instead of the plain read.
+        """
+        try:
+            if own:
+                freq = await self._get_selected_freq(dedupe=not bypass_cache)
+                self._state_cache.update_freq(freq)
+                return freq
+            civ = self._commands.get_freq(to_addr=self._radio_addr)
             resp = await self._send_civ_expect(
                 civ,
                 key="get_frequency",
@@ -443,8 +531,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 self._state_cache.update_freq(freq)
             return freq
         except TimeoutError:
-            if update_cache and self._state_cache.is_fresh(
-                "freq", self._cache_ttl_freq
+            if update_cache and self._main_cache_stands_in(
+                "freq", self._cache_ttl_freq, own=own
             ):
                 logger.debug(
                     "get_frequency: timeout, returning cached %d Hz",
@@ -768,21 +856,27 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             raise
 
     async def _get_mode_info_main(
-        self, *, update_cache: bool = True
+        self, *, update_cache: bool = True, own: bool = False
     ) -> tuple[Mode, int | None]:
-        """Read MAIN receiver mode/filter with optional cache updates."""
-        civ = self._commands.get_mode(to_addr=self._radio_addr)
+        """Read MAIN receiver mode/filter with optional cache updates.
+
+        ``own``: by MAIN's own address instead of the plain read.
+        """
         try:
-            resp = await self._send_civ_expect(civ, label="get_mode_info_main")
-            mode, filt = parse_mode_response(resp)
+            if own:
+                mode, filt = await self._get_selected_mode()
+            else:
+                civ = self._commands.get_mode(to_addr=self._radio_addr)
+                resp = await self._send_civ_expect(civ, label="get_mode_info_main")
+                mode, filt = parse_mode_response(resp)
             if update_cache:
                 if filt is not None:
                     self._filter_width = filt
                 self._state_cache.update_mode(mode.name, filt)
             return mode, filt
         except TimeoutError:
-            if update_cache and self._state_cache.is_fresh(
-                "mode", self._cache_ttl_mode
+            if update_cache and self._main_cache_stands_in(
+                "mode", self._cache_ttl_mode, own=own
             ):
                 logger.debug(
                     "get_mode_info: timeout, returning cached %s",
@@ -852,10 +946,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     # Selected / Unselected receiver freq & mode (0x25 / 0x26)
     # ------------------------------------------------------------------
 
-    async def _get_selected_freq(self) -> int:
+    async def _get_selected_freq(self, *, dedupe: bool = False) -> int:
         """Read the selected (active) receiver frequency via CI-V 0x25 0x00."""
         civ = self._commands.get_selected_freq(to_addr=self._radio_addr)
-        resp = await self._send_civ_expect(civ, label="get_selected_freq")
+        resp = await self._send_civ_expect(
+            civ, key="get_selected_freq", dedupe=dedupe, label="get_selected_freq"
+        )
         _rcvr, freq = _parse_selected_freq_response(resp)
         return freq
 
