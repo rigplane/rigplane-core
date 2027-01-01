@@ -125,7 +125,6 @@ from rigplane.runtime._state_queries import (
 )
 from rigplane.runtime.meter_cal import interpolate_meter
 from rigplane.runtime.tx_interlock import (
-    check_receive_only_frame,
     classify_raw_civ_frame_tx_family,
     is_exact_raw_dekey_frame,
 )
@@ -830,29 +829,14 @@ class CivRuntime:
             is_current.entry = entry
         return entry
 
-    def _admit_receive_only_frame(self, civ_frame: bytes) -> None:
-        """Refuse *civ_frame* on a receive-only profile, else pass.
-
-        One call at every raw-send seat, beside the TX-interlock policy;
-        profiles without the table cost one ``None`` test inside
-        :func:`check_receive_only_frame`.
-        """
-        check_receive_only_frame(
-            self._host._profile.receive_only_bodies,
-            self._host._radio_addr,
-            civ_frame,
-        )
-
     async def _send_ptt_accounted(
         self,
         transport: Any,
         pkt: bytes,
         frame: CivFrame,
-        civ_frame: bytes,
         is_current: Callable[[], bool] | None = None,
         write_guard: Callable[[], bool] | None = None,
     ) -> None:
-        self._admit_receive_only_frame(civ_frame)
         entry = self._note_ptt_dispatch(frame, is_current)
         watch = self._commanded_memory()
         if watch is not None:
@@ -1106,7 +1090,6 @@ class CivRuntime:
         *,
         is_current: Callable[[], bool] | None = None,
     ) -> None:
-        self._admit_receive_only_frame(civ_frame)
         token = self._managed_tx_ports.get(provider_generation)
         if token is None or not self._managed_tx_port_is_current(token):
             raise ConnectionError("managed TX physical port is stale")
@@ -1347,7 +1330,6 @@ class CivRuntime:
         request no longer ends it — it runs out ``timeout`` and fails as a
         timeout instead.
         """
-        self._admit_receive_only_frame(civ_frame)
         assert self._host._civ_transport is not None
         self._ensure_civ_runtime()
 
@@ -1598,7 +1580,6 @@ class CivRuntime:
                 transport,
                 pkt,
                 parse_civ_frame(civ_frame),
-                civ_frame,
                 write_guard=is_current,
             )
 
@@ -5199,7 +5180,6 @@ class CivRuntime:
         is_current: Callable[[], bool] | None = None,
     ) -> "CivFrame | None":
         """Enqueue a CI-V command and wait for its response."""
-        self._admit_receive_only_frame(civ_frame)
         transport = self._host._civ_transport
         composition = getattr(self._host, "_managed_tx_composition", None)
         retiring_release = (
@@ -5343,9 +5323,6 @@ class CivRuntime:
     async def read_civ_after_dispatch(self, civ_frame: bytes) -> CivFrame:
         """Queue a read's send, then collect its tracked answer off the worker."""
         self._check_connected()
-        # Refuse before the receipt exists or anything is queued: a refused
-        # read must leave no waiter behind for a later answer to settle.
-        self._admit_receive_only_frame(civ_frame)
         if self._host._civ_transport is None or not self._host._connected:
             await self._wait_for_civ_transport_recovery()
         self._ensure_civ_runtime()
@@ -5421,7 +5398,6 @@ class CivRuntime:
         (``register_ack(wait=True)``) and the raw transaction path's
         ``nak_terminal=True`` default already carry.
         """
-        self._admit_receive_only_frame(civ_frame)
         if self._host._civ_transport is None:
             raise StaleBeforeWireError("Not connected to radio")
         self._ensure_civ_runtime()
@@ -5524,7 +5500,6 @@ class CivRuntime:
                         transport,
                         pkt,
                         parsed_frame,
-                        civ_frame,
                         is_current,
                         guard.get("is_current"),
                     )
@@ -5613,7 +5588,6 @@ class CivRuntime:
                     transport,
                     pkt,
                     parsed_frame,
-                    civ_frame,
                     is_current,
                     guard.get("is_current"),
                 )

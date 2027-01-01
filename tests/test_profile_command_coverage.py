@@ -281,10 +281,6 @@ def _report() -> _Report:
     gaps: dict[str, set[str]] = defaultdict(set)
     total_pairs = 0
     for model, config in sorted(_civ_rigs().items()):
-        if config.receive_only is not None:
-            # A [receive_only] profile names its few reads by hand, so every
-            # other omission is the design, not a gap.
-            continue
         profile = config.to_profile()
         command_map = profile.command_map or CommandMap({})
         keys = {

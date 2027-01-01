@@ -78,7 +78,7 @@ async def _collect(
 @pytest.mark.timeout(240)
 async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
     """Connect by name, hear MAIN, survive a drop, key and unkey: transmit
-    works like on any other Icom now (the receive-only table is gone)."""
+    works like on any other Icom."""
     clock = virtual_clock
     sim = MockIcomRadio(
         radio_addr=_ADDR,

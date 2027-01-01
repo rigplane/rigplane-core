@@ -67,7 +67,6 @@ from .notifier import (
     modulation_line,
     profile_cw_mode_target,
     project_state,
-    radio_is_receive_only,
     store_power_to_percent,
     supports_data_mode,
     tx_frequency,
@@ -586,10 +585,7 @@ class TciAdapterHandler:
         return self._reply(f"{key}:0,{state.rit_freq};")
 
     async def _read_tx_enable(self) -> CommandOutcome:
-        enabled = self._notifier.managed_present and not radio_is_receive_only(
-            self._radio
-        )
-        return self._reply(f"tx_enable:0,{_tf(enabled)};")
+        return self._reply(f"tx_enable:0,{_tf(self._notifier.managed_present)};")
 
     async def _read_tx_frequency(self) -> CommandOutcome:
         state = await self._state()

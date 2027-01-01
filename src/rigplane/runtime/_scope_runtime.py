@@ -66,7 +66,6 @@ from rigplane.runtime.scope_session import (
     ScopeSetting,
     ScopeValue,
 )
-from rigplane.runtime.tx_interlock import check_receive_only_frame
 
 logger = logging.getLogger(__name__)
 
@@ -252,11 +251,6 @@ class ScopeRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 else self._commands.scope_set_edge
             )
             frame = builder(value, receiver=receiver, to_addr=self._radio_addr)
-        # The session validates a setting with this frame before it keeps it:
-        # a receive-only radio's refusal leaves nothing to apply or restore.
-        check_receive_only_frame(
-            self._profile.receive_only_bodies, self._radio_addr, frame
-        )
         return frame
 
     async def _write_scope_setting(

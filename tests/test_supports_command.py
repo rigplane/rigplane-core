@@ -69,8 +69,8 @@ _EXPECTED_COUNTS = {
     # MOR-3678: send_cw_text is unsupported while [cw_text].supported = false.
     "FTX-1": (13, 23),
     "IC-705": (29, 7),
-    # IC-7110 (MOR-7138): full control from the maker's paper (no
-    # [receive_only] table); get_scope_dual is the seventh unsupported one:
+    # IC-7110 (MOR-7138): full control from the maker's paper;
+    # get_scope_dual is the seventh unsupported one:
     # the radio has no dual scope (27 13 knows only Single).
     "IC-7110": (29, 7),
     "IC-7300": (26, 10),
