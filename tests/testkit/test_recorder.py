@@ -139,14 +139,14 @@ async def _record_session(
     out = tmp_path / "session.jsonl"
     recorder = IcomSessionRecorder("127.0.0.1", mock.control_port, out)
     await recorder.start()
+    radio = IcomRadio(
+        host="127.0.0.1",
+        port=recorder.control_port,
+        username=_USER,
+        password=_PASS,
+        model="IC-7610",
+    )
     try:
-        radio = IcomRadio(
-            host="127.0.0.1",
-            port=recorder.control_port,
-            username=_USER,
-            password=_PASS,
-            model="IC-7610",
-        )
         with fast_connect():
             await radio.connect()
         assert radio.connected
@@ -167,8 +167,8 @@ async def _record_session(
                 lambda: _directions_and_ports_present(_read_rows(out)),
                 description="both directions and ports appear in the recording",
             )
-        await radio.disconnect()
     finally:
+        await radio.disconnect()
         await recorder.stop()
         await mock.stop()
     rows = [json.loads(line) for line in out.read_text().splitlines()]

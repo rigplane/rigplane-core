@@ -432,6 +432,13 @@ class ManagedTransmitBlockRecord(TypedDict):
     intent: NotRequired[ManagedTxIntentRecord]
     releaseRequired: NotRequired[bool]
     lastError: NotRequired[str | None]
+    # Notice-only codes, never a failed state: ``radio_not_transmitting``
+    # (MOR-5433), ``tx_state_unknown`` (MOR-5433 round 2),
+    # ``release_unconfirmed`` (MOR-6189) and
+    # ``computer_sound_needs_data_on`` (MOR-4822: the DATA switch for a key
+    # carrying the computer's sound failed). A notice survives the release
+    # that follows and the next accepted key clears it; receivers tolerate
+    # unknown codes as before.
     notice: NotRequired[str | None]
     txReadback: NotRequired[Literal["supported", "unsupported"]]
     lastActuation: NotRequired[ManagedTxActuationRecord | None]

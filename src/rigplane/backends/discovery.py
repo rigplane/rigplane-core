@@ -7,6 +7,7 @@ import errno
 import logging
 import struct
 import threading
+import zlib
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, NotRequired, TypedDict, cast
@@ -78,6 +79,22 @@ __all__ = [
 #: port. A radio found by :func:`discover_lan_radios` answered on it, so
 #: ``discover`` pins it in the commands it prints (MOR-3859).
 LAN_DISCOVERY_PORT = 50001
+
+#: The "Are You There" of LAN scans and liveness probes leave from this local
+#: port with one sender id (:func:`_lan_sender_id`), whichever process of this
+#: computer asks (best effort, see below). An Icom radio keeps a sender whose question was
+#: followed neither by a session nor by a goodbye for about 90 s. With a second
+#: one it stops answering questions and connects until the first has expired.
+#: Measured on an IC-705 (2026-12-31, MOR-6463, MOR-7093): a connect after a
+#: scan took 84 s, and 2 s once port and id were the same; the same port or the
+#: same id alone did not help. Connects need no such care: a session's own
+#: question is followed by the session, and a start 5 s after quitting took 2 s.
+#: A second sender can still appear, with the old wait: another process holds
+#: the port (:func:`_bind_lan_sender`), the computer's address has changed, or
+#: two of its addresses reach the same radio.
+#: The port is below the usual ephemeral ranges. A reply to an earlier question
+#: can reach the next one: it comes from a radio that was alive a moment ago.
+_LAN_SENDER_PORT = 28613
 
 #: Re-send the LAN "Are You There" probe periodically across the listen
 #: window so a single dropped UDP packet (or brief control-port contention)
@@ -982,6 +999,31 @@ def enumerate_serial_ports() -> list[SerialPortCandidate]:
     return candidates
 
 
+#: TEST-NET-1 (RFC 5737, documentation only): no real host is behind it.
+_DEFAULT_ROUTE_PROBE = ("192.0.2.1", 9)
+
+
+def _source_address(destination: tuple[str, int]) -> str | None:
+    """The local IPv4 address the OS sends from to *destination*.
+
+    Sends nothing: a UDP ``connect`` only records the routing decision, which
+    ``getsockname()`` then reports. ``None`` when there is no such route.
+    """
+    import socket
+
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.connect(destination)
+            address = str(sock.getsockname()[0])
+        finally:
+            sock.close()
+    except OSError:
+        return None
+    return None if address.startswith("127.") or address == "0.0.0.0" else address
+
+
 def _local_ipv4_addresses() -> list[str]:
     """Return a best-effort subset of the host's local IPv4 addresses.
 
@@ -995,25 +1037,15 @@ def _local_ipv4_addresses() -> list[str]:
 
     addresses: list[str] = []
 
-    # UDP connect() transmits nothing; it just records the routing decision,
-    # so getsockname() reports the default-route interface's address. The
-    # target is TEST-NET-1 (RFC 5737, documentation only), so no real
-    # traffic can leave the host.
-    try:
-        probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            probe_sock.connect(("192.0.2.1", 9))
-            addresses.append(probe_sock.getsockname()[0])
-        finally:
-            probe_sock.close()
-    except OSError:
-        pass
+    default = _source_address(_DEFAULT_ROUTE_PROBE)
+    if default is not None:
+        addresses.append(default)
 
     # Windows-only: there the hostname resolves locally to every adapter's
     # address, and Windows is where the single-adapter broadcast problem is;
     # elsewhere getaddrinfo(gethostname()) can stall for seconds on a name
     # that does not resolve locally (e.g. .local) before the scan's clock
-    # even starts. The UDP-connect probe above runs on every platform.
+    # even starts. The default-route lookup above runs on every platform.
     if sys.platform == "win32":
         try:
             for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
@@ -1027,6 +1059,44 @@ def _local_ipv4_addresses() -> list[str]:
             continue
         unique.append(address)
     return unique
+
+
+def _lan_scan_addresses() -> list[str | None]:
+    """The addresses a LAN scan asks from, one socket each.
+
+    First the one the OS broadcasts from, or ``None`` (an unbound socket) when
+    it does not say; then every other local address. Asking from an unbound
+    socket and from that same address as well would make two senders of one.
+    """
+    addresses = [_source_address(("255.255.255.255", LAN_DISCOVERY_PORT))]
+    return addresses + [a for a in _local_ipv4_addresses() if a != addresses[0]]
+
+
+def _lan_sender_id() -> int:
+    """This computer's sender id in every LAN "Are You There", never zero.
+
+    Made from the host name and the default-route address, so that two
+    computers do not share it, and the same in every process.
+    """
+    import socket
+
+    name = f"{socket.gethostname()} {_source_address(_DEFAULT_ROUTE_PROBE)}"
+    return zlib.crc32(name.encode()) or 1
+
+
+def _bind_lan_sender(sock: Any, address: str | None = None) -> None:
+    """Make *sock* ask from :data:`_LAN_SENDER_PORT`, on *address* if given.
+
+    Another process may be asking at this moment and hold the port: then any
+    port serves, as an answer matters more than the radio's list of senders.
+    Raises ``OSError`` when *address* itself cannot be bound.
+    """
+    try:
+        sock.bind((address or "", _LAN_SENDER_PORT))
+    except OSError as exc:
+        logger.debug("LAN probe: port %d not used: %s", _LAN_SENDER_PORT, exc)
+        if address is not None:
+            sock.bind((address, 0))
 
 
 def _are_you_there_packet(sender_id: int) -> bytes:
@@ -1125,12 +1195,12 @@ async def discover_lan_radios(
 ) -> list[dict[str, object]]:
     """Discover Icom radios on LAN via UDP broadcast ("Are You There").
 
-    The probe is sent from one unbound socket and from one socket bound to
-    each enumerated local IPv4 address (best-effort). On Windows an unbound
-    socket sends the limited broadcast (255.255.255.255) out of a single
-    interface only, while a socket bound to an adapter's address sends it
-    through that adapter; on other platforms the extra bound sockets are
-    harmless duplicates. Per-socket receive errors (including the
+    The probe is sent from the local IPv4 address the OS broadcasts from and
+    from each other enumerated one, a socket each (best-effort). On Windows
+    the limited broadcast (255.255.255.255) leaves through a single interface
+    unless the socket is bound to another adapter's address. Every socket uses
+    the one port and sender id of all LAN probes of this computer
+    (:data:`_LAN_SENDER_PORT`). Per-socket receive errors (including the
     WSAECONNRESET Windows raises after an ICMP port-unreachable) are
     tolerated.
 
@@ -1173,30 +1243,26 @@ async def discover_lan_radios(
     stop = threading.Event()
 
     def _scan() -> list[dict[str, object]]:
-        import random
-
         # Cancelled before the worker started: nothing is sent.
         if stop.is_set():
             return []
 
-        # Build "Are You There" packet with random sender_id
-        # IC-7610 ignores packets with sender_id=0
-        my_id = random.randint(1, 0xFFFFFFFF)
+        my_id = _lan_sender_id()
         pkt = _are_you_there_packet(my_id)
 
         # Enumeration is best-effort: any exception (a chroot without routing,
         # exotic resolver errors) falls back to the unbound socket alone.
+        local_addresses: list[str | None]
         try:
-            local_addresses = _local_ipv4_addresses()
+            local_addresses = _lan_scan_addresses()
         except Exception:
-            local_addresses = []
+            local_addresses = [None]
 
         def _open_probe_socket(address: str | None) -> socket.socket:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                if address is not None:
-                    sock.bind((address, 0))
+                _bind_lan_sender(sock, address)
                 sock.settimeout(_LAN_RECV_POLL_INTERVAL)
             except BaseException:
                 sock.close()
@@ -1252,27 +1318,19 @@ async def discover_lan_radios(
             return True
 
         try:
-            # One unbound socket as before, plus one per local address so
-            # that, on Windows, the limited broadcast also leaves through
-            # each bound adapter; on other platforms the bound sockets are
-            # harmless duplicates (coverage is best-effort). A socket that
-            # fails to create/bind (address vanished, adapter removed) is
-            # logged and skipped; the remaining adapters still get probed.
-            try:
-                sock = _open_probe_socket(None)
-            except OSError as exc:
-                logger.debug("discover: could not open unbound socket: %s", exc)
-            else:
-                sockets.append(sock)
-                labels[sock] = "unbound"
-            for address in local_addresses:
+            # A socket that fails to create/bind (address vanished, adapter
+            # removed) is logged and skipped; the remaining adapters still get
+            # probed, and when none of them opens the unbound socket is used.
+            for address in (*local_addresses, None):
+                if address is None and sockets:
+                    continue
                 try:
                     sock = _open_probe_socket(address)
                 except OSError as exc:
                     logger.debug("discover: could not bind %s: %s", address, exc)
                 else:
                     sockets.append(sock)
-                    labels[sock] = address
+                    labels[sock] = address or "unbound"
 
             # Broadcast on the Icom discovery port. Returns False only if
             # the very first send fails on every socket (no usable socket);
@@ -1437,7 +1495,6 @@ async def probe_lan_radio(
         (no route, host down, ICMP port unreachable, unresolvable name).
         Never raises for an unreachable host; programming errors raise.
     """
-    import random
     import socket
     import time
 
@@ -1457,7 +1514,7 @@ async def probe_lan_radio(
     target = infos[0][4]
 
     def _probe() -> bool:
-        my_id = random.randint(1, 0xFFFFFFFF)
+        my_id = _lan_sender_id()
         pkt = _are_you_there_packet(my_id)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         said_goodbye = False
@@ -1490,6 +1547,7 @@ async def probe_lan_radio(
             )
 
         try:
+            _bind_lan_sender(sock)
             sock.settimeout(_LAN_RECV_POLL_INTERVAL)
 
             def _send() -> bool:

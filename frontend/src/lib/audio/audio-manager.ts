@@ -184,6 +184,9 @@ const RX_FAILURE_DETAIL_REASON = /^[a-z][a-z0-9_]{0,31}$/;
 // MOR-5389: how long the read behind an unclassified refusal may take before
 // the advice is shown without its reason.
 const RX_FAILURE_DETAIL_READ_MS = 5_000;
+/** How long a press waits for the station to take its TX sound. Later than
+ *  this the key would surprise the operator, so the start fails instead. */
+const TX_ADMISSION_MS = 5_000;
 // Typed capture-failure code → toast reason code. English failure text is
 // never matched: the code classifies, the `reason` is display-only.
 const TX_FAILURE_TOAST_CODES: Readonly<Record<TxCaptureFailureCode, string>> = {
@@ -732,10 +735,21 @@ class AudioManager {
     }
     if (!this.txMic.active) return 'TX MIC: capture stopped before start completed';
     let admission: Promise<string | null> | null = null;
-    if (this.controller?.remote()) {
-      let resolve!: (error: string | null) => void;
-      admission = new Promise((settle) => { resolve = settle; });
-      this.txAdmission = { promise: admission, resolve };
+    // The key travels on another socket. Where the radio needs DATA on for
+    // this sound, the station must know the sound before the key (MOR-4822).
+    if (this.controller?.remote() || getCapabilities()?.computerVoiceNeedsData) {
+      let settle!: (error: string | null) => void;
+      const pending = new Promise<string | null>((done) => { settle = done; });
+      const expiry = setTimeout(() => {
+        if (this.txAdmission?.promise === pending) {
+          this._failTxAudio('TX MIC: the station did not take the sound in time');
+        }
+      }, TX_ADMISSION_MS);
+      admission = pending;
+      this.txAdmission = {
+        promise: pending,
+        resolve: (error) => { clearTimeout(expiry); settle(error); },
+      };
     }
     this._txEnabled = true;
     this.txControllerEpoch = epoch;
