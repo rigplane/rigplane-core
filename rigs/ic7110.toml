@@ -216,6 +216,9 @@ polling_only = [
     "global.tx_state.ptt",
     "global.operator_controls.tuner_status",
     "global.tx_state.split",
+    # The radio's own answer to 1C 03 (G p.19), as on the IC-7610: it holds
+    # with split, DUP and SUB selected.
+    "global.tx_state.tx_target",
     # Read by the same 0F query as split (G p.5).
     "receiver.main.operator_controls.repeater_shift",
     "receiver.main.operator_controls.repeater_offset_hz",
@@ -278,6 +281,7 @@ command_response_observable = [
     "global.operator_controls.tuner_status",
     "receiver.main.operator_controls.repeater_shift",
     "global.tx_state.split",
+    "global.tx_state.tx_target",
     "global.tx_state.vox_on",
     "global.tx_state.monitor_on",
     "global.operator_controls.vox_delay",
@@ -373,6 +377,12 @@ tx_only = true
 available_when = [
     { field = "global.tx_state.ptt", equals = true },
 ]
+
+[state_acquisition.field_policies."global.tx_state.tx_target"]
+reason = "TUNE fails closed while tx_target is not FRESH, so the 1C 03 reading is renewed well inside its TTL (same numbers as the IC-7610)"
+cadence_seconds = 1.0
+freshness_ttl_seconds = 4.0
+adaptive_decay = false
 
 # On-demand (command-response) reads below keep the never TTL so the value
 # does not expire between reads; each carries the test's required reason.
@@ -487,9 +497,9 @@ adaptive_decay = false
 
 [attenuator]
 # CI-V 0x11 (G p.5): 00 OFF, 10 = 10 dB in the VHF/UHF bands, 20 = 20 dB in
-# the HF/50/70 MHz bands. Both steps are declared; the radio NAKs the step
-# outside its band (unverified).
-values = [0, 10, 20]
+# the HF/50/70 MHz bands. The 20 dB step is the declared one, as on the
+# IC-705: a second step would be offered in bands that do not have it.
+values = [0, 20]
 
 [preamp]
 # CI-V 0x16 0x02 (G p.6): 00 OFF, 01 P.AMP1, 02 P.AMP2; in the 144/430 MHz
@@ -1247,6 +1257,7 @@ get_tuner_status = [0x1C, 0x01]
 set_tuner_status = [0x1C, 0x01]
 get_xfc_status = [0x1C, 0x02]
 set_xfc_status = [0x1C, 0x02]
+get_tx_target = [0x1C, 0x03]  # the transmit frequency (G p.19, format p.21)
 get_civ_output_ant = [0x1C, 0x04]
 set_civ_output_ant = [0x1C, 0x04]
 

@@ -3942,9 +3942,6 @@ class RadioPoller:
 
     def _tx_target_receiver(self) -> tuple[int, TxReceiver]:
         """Resolve the receiver index + MAIN/SUB label carrying TX."""
-        if self._profile.split_tx_target == "main_unselected":
-            # Both transmit VFOs are MAIN's, whichever receiver is selected.
-            return 0, "MAIN"
         receiver = 1 if self._current_active().upper() == "SUB" else 0
         label: TxReceiver = "SUB" if receiver == 1 else "MAIN"
         return receiver, label
@@ -4128,7 +4125,7 @@ class RadioPoller:
         the just-read snapshot with no ``await`` in between, so it always
         stamps the store's current provider generation.
         """
-        # The native-read profile (IC-7610's own 1C 03 answer, MOR-2540)
+        # A native-read profile (the radio's own 1C 03 answer, MOR-2540)
         # publishes through the CI-V observation path instead, and this
         # method must not become a second writer for it: only a profile
         # that declares the native ``get_tx_target`` source keeps the
@@ -4139,10 +4136,7 @@ class RadioPoller:
         # publishes ``_compute_tx_target()``'s sticky ``unsupported`` —
         # never nothing — so the projection can tell "no source" apart
         # from "not yet read" (MOR-4433).
-        if (
-            self._vfo_readback() != "selected_unselected"
-            and self._profile.supports_command("get_tx_target")
-        ):
+        if self._profile.supports_command("get_tx_target"):
             return
 
         target = self._compute_tx_target()

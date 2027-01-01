@@ -2714,7 +2714,9 @@ _TX_TARGET_UNSUPPORTED: dict[str, str] = {
 def _declared_tx_target_source(profile: Any) -> str | None:
     """Name the mechanism that produces ``global.tx_state.tx_target``, if any."""
 
-    if profile.vfo_readback == "selected_unselected":
+    if profile.vfo_readback == "selected_unselected" and not profile.supports_command(
+        "get_tx_target"
+    ):
         return "RadioPoller selected/unselected derivation (MOR-1496)"
     acquisition = profile.state_acquisition
     if acquisition is None:
@@ -2801,6 +2803,7 @@ def test_every_tx_capable_profile_declares_a_tx_target_source() -> None:
     # The MOR-2540 regression subject is sourced by the radio's own read;
     # IC-9700 stays unsupported (see its entry above).
     assert sourced.get("IC-7610") == "CI-V get_tx_target read"
+    assert sourced.get("IC-7110") == "CI-V get_tx_target read"
 
 
 # ── MOR-2590 / MOR-2593 (MOR-2574 steps 4-5): overrides state their reason ───

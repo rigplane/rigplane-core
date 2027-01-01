@@ -232,7 +232,7 @@ async def test_selection_dualwatch_and_meters(clock: VirtualClock) -> None:
 async def test_identity_status_and_key_release(clock: VirtualClock) -> None:
     """19 00 answers the placeholder; 1C 00 reads the key state; 1C 00 01
     keys and 1C 00 00 unkeys, ptt following both, as on a radio. An
-    undeclared write (07 00: no VFO A here) gets a NAK (FA). Every frame
+    selector the guide does not list (07 C2, p.5) gets a NAK (FA). Every frame
     is recorded."""
     fake = _profile_fake()
     assert await _ask(fake, "FEFEBAE01900FD") == _literal("FEFEE0BA190000FD")
@@ -244,7 +244,7 @@ async def test_identity_status_and_key_release(clock: VirtualClock) -> None:
     assert await _ask(fake, "FEFEBAE01C0000FD") == _literal("FEFEE0BAFBFD")
     assert fake.ptt is False
     assert await _ask(fake, "FEFEBAE01C00FD") == _literal("FEFEE0BA1C0000FD")
-    assert await _ask(fake, "FEFEBAE00700FD") == _literal("FEFEE0BAFAFD")
+    assert await _ask(fake, "FEFEBAE007C2FD") == _literal("FEFEE0BAFAFD")
     assert await _ask(fake, "FEFEBAE01C01FD") == _literal("FEFEE0BAFAFD")
     bodies = [(frame.command, frame.sub, bytes(frame.data)) for frame in fake.commands]
     assert bodies == [
@@ -254,7 +254,7 @@ async def test_identity_status_and_key_release(clock: VirtualClock) -> None:
         (0x1C, 0x00, b""),
         (0x1C, 0x00, b"\x00"),
         (0x1C, 0x00, b""),
-        (0x07, None, b"\x00"),
+        (0x07, None, b"\xc2"),
         (0x1C, 0x01, b""),
     ]
 

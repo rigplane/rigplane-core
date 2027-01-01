@@ -138,6 +138,7 @@ _CMD_CTL_MEM = 0x1A
 _SUB_DATA_MODE = 0x06
 _CMD_PTT = 0x1C  # transceiver status
 _SUB_PTT = 0x00
+_SUB_TX_FREQ = 0x03  # read the transmit frequency
 _CMD_DUAL_WATCH = 0x16  # dual watch read; the 07 C2 shape is not modelled
 _SUB_DUAL_WATCH = 0x59  # IC-9700/IC-7110 shape ([0x16, 0x59])
 _SUB_SQUELCH = 0x01  # 15 01 squelch state (15 02 is the S-meter)
@@ -393,6 +394,7 @@ class CivSerialFake(UsbPresenceListeners):
             command_map.has("set_vfo") and profile.supports_command("set_vfo")
         )
         self._data_mode_count = profile.data_mode_count
+        self._reads_tx_frequency = profile.supports_command("get_tx_target")
         self._can_read_data_mode = profile.supports_command("get_data_mode")
         self._can_write_data_mode = profile.supports_command("set_data_mode")
         if model_id is None:
@@ -1219,6 +1221,20 @@ class CivSerialFake(UsbPresenceListeners):
                 self._schedule_ptt_switch(bool(parsed.data[0]))
                 return self._ack()
             return self._nak()
+        if (
+            cmd == _CMD_PTT
+            and parsed.sub == _SUB_TX_FREQ
+            and not parsed.data
+            and self._reads_tx_frequency
+        ):
+            # No split or duplex is modelled, so MAIN's dial is transmitted.
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_PTT,
+                sub=_SUB_TX_FREQ,
+                data=bcd_encode(self._frequency_hz),
+            )
         if (
             cmd == _CMD_DUAL_WATCH
             and parsed.sub == _SUB_DUAL_WATCH

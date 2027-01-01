@@ -6497,33 +6497,6 @@ async def test_tx_target_known_from_unselected_freq_when_split_on() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("active", ["MAIN", "SUB"])
-@pytest.mark.parametrize(
-    ("split", "expected_hz"), [(False, 14_250_000), (True, 7_150_000)]
-)
-async def test_tx_target_is_mains_while_sub_is_selected(
-    active: str, split: bool, expected_hz: int
-) -> None:
-    """The IC-7110 transmits on MAIN's VFO pair whichever receiver is
-    selected (Basic Manual p. 24), so SUB's dial is never the TX target."""
-
-    radio = _make_radio(model="IC-7110", active=active)
-    store = StateStore()
-    generation = store.begin_provider_generation()
-    _seed_tx_target_ready(store, generation=generation, split=split)
-    for path, value in (
-        (FieldPath.active("1", "freq_mode", "freq_hz"), 145_500_000),
-        (FieldPath.receiver("0", "operator_controls", "repeater_shift"), 0),
-    ):
-        _apply_tx_target_input(store, path, value, generation=generation)
-    poller = RadioPoller(radio, CommandQueue(), state_store=store)
-
-    target = poller._compute_tx_target()  # noqa: SLF001
-
-    assert target == KnownTxTarget(receiver="MAIN", slot=None, frequency_hz=expected_hz)
-
-
-@pytest.mark.asyncio
 async def test_tx_target_follows_split_flip() -> None:
     """Flipping split alone must flip the target on the next re-derivation."""
 

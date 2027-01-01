@@ -87,7 +87,6 @@ READ_FRAMES = {
     "scope_on": _req("2710"),
     "scope_data_output": _req("2711"),
     "get_scope_main_sub": _req("2712"),
-    "get_scope_single_dual": _req("2713"),
     "get_scope_mode": _req("2714"),
     "get_scope_span": _req("2715"),
     "get_scope_edge": _req("2716"),
@@ -112,7 +111,7 @@ SUB_SELECT_FRAME = _req("07D1")
 MODE_WRITE_FRAME = _req("060102")
 # 14.074 MHz tuning: 00 40 07 14 00 is its little-endian BCD.
 FREQ_SET_FRAME = _req("050040071400")
-ATT_10_FRAME = _req("1110")
+ATT_OFF_FRAME = _req("1100")
 ATT_20_FRAME = _req("1120")
 
 # 14.074 MHz, the BCD vector pinned by tests/test_commands.py.
@@ -340,10 +339,10 @@ class TestFullControlSeats:
         transport.queue_response(wrap_civ_in_udp(REPLY_FREQ))
         await radio.send_civ(0x03)
         observe_selected_receiver(radio, 0)
-        await radio.set_attenuator_level(10)
-        assert transport.sent_packets[-1].endswith(ATT_10_FRAME)
         await radio.set_attenuator_level(20)
         assert transport.sent_packets[-1].endswith(ATT_20_FRAME)
+        await radio.set_attenuator_level(0)
+        assert transport.sent_packets[-1].endswith(ATT_OFF_FRAME)
 
     async def test_reads_pass(self) -> None:
         radio, transport = _connected_radio()
