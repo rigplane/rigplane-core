@@ -46,12 +46,7 @@
     tx: TxAuthoritySnapshot;
     standard?: boolean;
     momentary?: boolean;
-    /**
-     * MOR-7061: whether the loaded capabilities offer transmit. `null`
-     * (the default) means the capabilities are still loading — render
-     * exactly as before. `false` hides the key button (both the click
-     * and the hold-to-talk variants). UNKEY is never affected.
-     */
+    /** The radio's `tx` capability; `null` while it is not known yet. */
     hasTx?: boolean | null;
     onPttDown?: () => void;
     onPttUp?: (options?: { automatic?: boolean }) => void;
@@ -129,14 +124,8 @@
   const unkeyButton = unkeyPress.attach;
   onDestroy(() => { alive = false; pttHold.destroy(); unkeyPress.destroy(); });
   let pressed = $derived(tx.phase !== 'idle' && tx.phase !== 'failed');
-  /**
-   * MOR-7061: a radio whose loaded capabilities carry no `tx` offers no
-   * key — neither the click one nor the hold-to-talk one. `null`
-   * (capabilities still loading) and every radio with `tx` render as
-   * before. A key press of ours that is still pending (`pressed` from
-   * the authority phase, `held` from the local pointer hold) keeps the
-   * button until it ends.
-   */
+  /** MOR-7061: no key button for a radio known to have no `tx`. A press of
+      ours that is still pending keeps the button until it ends. */
   let showKey = $derived(hasTx !== false || pressed || held);
   let showTxState = $derived(
     tx.phase !== 'idle' || rf === 'transmitting' || rf === 'uncertain' || tx.fault !== null || tx.notice != null,
@@ -226,9 +215,6 @@
          the shared `control-button.css` vocabulary, applied to this existing
          button; they add no gate and change no handler. `data-active` restates
          `pressed`, the same value `aria-pressed` already carries. -->
-    <!-- MOR-7061: no key button at all for a radio whose loaded
-         capabilities carry no `tx` — neither the click one nor the
-         hold-to-talk one. UNKEY below stays unconditional. -->
     {#if showKey}
     {#if momentary}
     {@const holdLabel = t('core.rxTx.holdToTalk')}
