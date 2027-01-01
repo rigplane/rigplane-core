@@ -564,6 +564,27 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     await quit(page);
   });
 
+  it.each([
+    ['LIVE that started by itself ends', false, 'while the link was lost'],
+    ['LIVE that started by itself ends', false, 'on the open link'],
+    ['LIVE chosen by hand goes on, as it always did', true, 'while the link was lost'],
+  ] as const)('%s (by hand: %s) when somebody else mutes the station %s', async (_what, byHand, when) => {
+    station.remote = 'home';
+    const page = await openPage();
+    if (byHand) {
+      page.choose('live');
+      await settle();
+    }
+    const asked = rxStarts();
+    serverMute = { on: true, savedAf: { main: 50 / 255 } };
+    if (when === 'on the open link') await radioReturns(2);
+    else await linkLost();
+    expect(page.runtime.rxEnabled).toBe(byHand);
+    if (!byHand) expect(rxStarts()).toBe(asked);
+    expect(commands('set_monitor_mute')).toEqual([]);
+    await quit(page);
+  });
+
   it('starts LIVE on a remote station whose radio answers only after the link was lost once', async () => {
     station.remote = 'home';
     const page = await openPage(false);

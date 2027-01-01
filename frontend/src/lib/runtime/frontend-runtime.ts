@@ -639,8 +639,9 @@ class FrontendRuntime {
    *
    * MOR-7056: a remote station nobody has chosen a listening mode for starts on
    * LIVE: its own speaker is at the station, not where the operator sits. Such a
-   * LIVE ends when this page is served another radio or the same model at another
-   * station, and that one is then looked at anew, its server mute included.
+   * LIVE ends when somebody mutes the station, and when this page is served another
+   * radio or the same model at another station; that one is then looked at anew,
+   * its server mute included.
    */
   private _restoreRememberedMonitor(): void {
     if (this._bootstrapCleanup === null
@@ -649,7 +650,11 @@ class FrontendRuntime {
     const choiceKey = currentMonitorKey();
     if (choiceKey === null) return;
     const key = `${choiceKey}@${caps?.remoteStation ?? ''}`;
-    if (this._monitorChoiceKey === key) return;
+    if (this._monitorChoiceKey === key) {
+      // Somebody muted the station since, perhaps while the link was lost.
+      if (this._defaultLive && radio.current?.monitorMute?.on === true) this.setRxLive(false);
+      return;
+    }
     this._monitorChoiceKey = key;
     if (this._defaultLive) this.setRxLive(false);
     const remembered = readRememberedMonitorChoice();
