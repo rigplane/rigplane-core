@@ -177,7 +177,9 @@ class FrontendRuntime {
           return audioManager;
         },
         stop: () => {
-          audioManager.stopRx({ automatic: true });
+          // MOR-7168: keep while LIVE is still wanted (lease held); close
+          // once LIVE is off (the lease is null when the release drives this).
+          audioManager.stopRx({ automatic: true, keepContext: this._rxAudioLease !== null });
         },
       },
     });
@@ -459,6 +461,9 @@ class FrontendRuntime {
         // registration can exist.
         this._bootstrapCleanup = null;
         this._rxAudioLease = null;
+        // MOR-7168: receive already stopped means teardown runs no driver
+        // stop — close a kept context here. A live one closes via teardown.
+        if (!audioManager.rxEnabled) audioManager.stopRx({ automatic: true });
         this._dxSubscribers.clear();
         const unsubscribeDx = this._dxControlUnsubscribe;
         this._dxControlUnsubscribe = null;
@@ -701,7 +706,13 @@ class FrontendRuntime {
     setRxError(false);
     const lease = this._rxAudioLease;
     this._rxAudioLease = null;
-    if (lease) presentationResources.release(lease);
+    if (lease) {
+      // MOR-7168: with receive already stopped no driver stop follows the
+      // release — close a kept context. A live one closes via the release.
+      const running = audioManager.rxEnabled;
+      presentationResources.release(lease);
+      if (!running) audioManager.stopRx({ automatic: true });
+    }
   }
 
   get rxEnabled(): boolean {
