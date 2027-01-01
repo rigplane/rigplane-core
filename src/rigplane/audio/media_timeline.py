@@ -90,6 +90,7 @@ class MediaTimeline:
         self._filled[:] = False
         self._cursor: float | None = None
         self._first_at = 0.0
+        self._last_at = 0.0
         self._waiting: dict[int, Any] = {}
         self._newest = 0
         self._rendered_to = 0
@@ -142,8 +143,11 @@ class MediaTimeline:
             self.late_samples += len(pcm)
             return
         if self._cursor is None:
+            if not self._waiting:
+                self._first_at = now
             self._newest = max(self._newest, span.start + len(pcm))
             self._waiting[span.start] = pcm
+            self._last_at = now
             # The cursor will start a target behind the newest: no use for the rest.
             oldest = self._newest - self._target
             self._waiting = {
@@ -279,6 +283,13 @@ class MediaTimeline:
                 not self._waiting
                 or now - self._first_at < TARGET_S - frames / self._rate
             ):
+                return None
+            if now - self._last_at > _OUTAGE_S:
+                # Nothing new arrived for longer than an outage: the waiting
+                # burst is stale. Forget it; the next audio of the same
+                # generation re-arms the wait above and plays at its usual
+                # delay.
+                self._waiting.clear()
                 return None
             self._anchor(now)
             waiting, self._waiting = self._waiting, {}

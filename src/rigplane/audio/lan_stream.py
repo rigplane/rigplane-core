@@ -465,6 +465,9 @@ class _RxPlayoutBuffer:
         # flag the first fragment of a block (G7250, Opus).
         self._run: deque[float] = deque(maxlen=2 * _RX_MAX_FRAGMENTS)
         self._run_next = 0
+        # An Opus stream whose received packets once had different durations:
+        # a lost packet's length is then unknown for good.
+        self._opus_varied = False
         # A lost datagram's duration was only a guess.
         self._gap_unknown = False
         self._buffer: dict[int, _RxDatagram] = {}
@@ -692,6 +695,17 @@ class _RxPlayoutBuffer:
             self._run.clear()
         self._run.append(duration)
         run = list(self._run)
+        if not self._frame_bytes:
+            # Opus packets are not fragments: once two received packets of
+            # this stream had different durations, the length of a lost
+            # packet is unknown for good. Learn no pattern and clear an
+            # existing one, so the packet after a loss starts a new
+            # generation. PCM keeps its block repetition below.
+            if len(set(run)) > 1:
+                self._fragment_pattern = ()
+                self._opus_varied = True
+            if self._opus_varied:
+                return
         # Opus packets are not fragments: only a constant length is a layout.
         for count in range(1, (len(run) // 2 if self._frame_bytes else 1) + 1):
             blocks = sum(run[-count:]) / _RX_BLOCK

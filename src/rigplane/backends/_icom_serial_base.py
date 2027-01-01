@@ -2050,9 +2050,13 @@ class _IcomSerialRadioBase(CoreRadio):
         def _deliver_rx_frame(pcm_frame: bytes) -> None:
             if self._serial_rx_delivery is not _deliver_rx_frame:
                 return
-            # Before the encoder: a frame it refuses leaves a gap.
+            # Before the encoder: a frame it refuses leaves a gap. A frame
+            # shorter than the labelled format has no position (span None:
+            # the client then hears today's 0x10 frames for it).
             span = positions.take_frame(
-                getattr(self._serial_audio_driver, "rx_capture", None), sample_rate
+                getattr(self._serial_audio_driver, "rx_capture", None),
+                sample_rate,
+                len(pcm_frame) // (2 * channels),
             )
             payload = pcm_frame
             if transcoder is not None:

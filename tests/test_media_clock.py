@@ -82,9 +82,13 @@ def test_two_clocks_never_share_a_generation() -> None:
 def test_clock_restarts_only_when_the_capture_stream_changes() -> None:
     clock = MediaClock()
     spans = []
-    for generation, frame_ms in ((4, 20), (4, 20), (5, 40), (5, 40)):
+    for (generation, frame_ms), samples in zip(
+        ((4, 20), (4, 20), (5, 40), (5, 40)), (960, 960, 1920, 1920), strict=True
+    ):
         stream = CaptureStream(generation, frame_ms)
-        spans.append(clock.take_frame(stream, 48_000))
+        span = clock.take_frame(stream, 48_000, samples)
+        assert span is not None
+        spans.append(span)
     assert [(span.start, span.samples) for span in spans] == [
         (0, 960),
         (960, 960),
@@ -94,30 +98,24 @@ def test_clock_restarts_only_when_the_capture_stream_changes() -> None:
     assert spans[1].generation < spans[2].generation
 
 
-def test_fractional_frame_starts_follow_the_elapsed_time() -> None:
-    """5 ms at 44100 Hz is 220.5 samples: starts are N*rate*ms/1000 rounded."""
+def test_fractional_rate_frames_are_exact() -> None:
+    """5 ms at 44100 Hz is 220 samples a frame: the driver delivers 220."""
     clock = MediaClock()
     stream = CaptureStream(7, 5)
-    spans = [clock.take_frame(stream, 44_100) for _ in range(8)]
+    spans = []
+    for _ in range(8):
+        span = clock.take_frame(stream, 44_100, 220)
+        assert span is not None
+        spans.append(span)
     assert [(span.start, span.samples) for span in spans] == [
-        (0, 220),
-        (220, 221),
-        (441, 221),
-        (662, 220),
-        (882, 220),
-        (1102, 221),
-        (1323, 221),
-        (1544, 220),
+        (index * 220, 220) for index in range(8)
     ]
-    for before, after in zip(spans, spans[1:]):
-        assert after.start == before.start + before.samples
-    assert spans[0].start == round(0 * 44_100 * 5 / 1000)
-    assert spans[-1].start + spans[-1].samples == round(8 * 44_100 * 5 / 1000)
     assert len({span.generation for span in spans}) == 1
 
-    clock.take_frame(CaptureStream(8, 5), 44_100)
-    restarted = clock.take_frame(CaptureStream(8, 5), 44_100)
-    assert (restarted.start, restarted.samples) == (220, 221)
+    assert clock.take_frame(CaptureStream(8, 5), 44_100, 220) is not None
+    restarted = clock.take_frame(CaptureStream(8, 5), 44_100, 220)
+    assert restarted is not None
+    assert (restarted.start, restarted.samples) == (220, 220)
 
 
 async def _play(clock: VirtualClock, seconds: int, **feed: Any) -> LanAudioFake:
@@ -327,6 +325,29 @@ async def test_lan_opus_loss_is_known_only_for_a_constant_length(
 
 
 @virtual_clock
+async def test_lan_opus_varied_lengths_forget_the_pattern(
+    clock: VirtualClock,
+) -> None:
+    """20, 40, 20, 20 ms, one lost, 20 ms: the lost length is unknown for good."""
+    packet = {20: b"\xf8\xff\xfe", 40: b"\xf9\xff\xfe\xff\xfe"}
+    fake = LanAudioFake(clock)
+    fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.OPUS_1CH)
+    await fake.stream.start_rx(fake.record)
+    try:
+        for index, ms in enumerate((20, 40, 20, 20)):
+            fake.send_payload(index, packet[ms])
+            await clock.elapse(ms / 1000)
+        await clock.elapse(20 / 1000)
+        fake.send_payload(5, packet[20])
+        await clock.elapse(0.3)
+    finally:
+        await fake.stream.stop_rx()
+    first, *_, last = [_span(p) for _, p in fake.output if not p.concealed]
+    assert last.generation > first.generation
+    assert last.start == 0
+
+
+@virtual_clock
 async def test_lan_loss_at_a_layout_change_starts_a_new_generation(
     clock: VirtualClock,
 ) -> None:
@@ -440,7 +461,7 @@ async def test_usb_capture_counts_frames_until_the_stream_is_replaced(
         emit(frame)
         # E.g. the duplex handoff around TX, which brings its own frame length.
         driver.rx_capture = CaptureStream(2, 40)
-        emit(frame)
+        emit(b"\x01\x02" * 1920)
     finally:
         await radio.stop_rx()
         await radio.disconnect()
@@ -451,6 +472,31 @@ async def test_usb_capture_counts_frames_until_the_stream_is_replaced(
         (0, 1920),
     ]
     assert spans[0].generation == spans[1].generation < spans[2].generation
+
+
+@pytest.mark.parametrize("source", [_icom_usb, _yaesu_usb], ids=["icom", "yaesu"])
+async def test_short_usb_frame_has_no_position_and_restarts_the_next(
+    source: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A capture that fell back to another rate has no honest position."""
+    radio, driver, emit = await source(monkeypatch)
+    driver.rx_capture = CaptureStream(1, 20)
+    packets: list[AudioPacket] = []
+    await radio.connect()
+    await radio.start_rx(packets.append)
+    try:
+        emit(b"\x01\x02" * 960)
+        emit(b"\x01\x02" * 480)
+        emit(b"\x01\x02" * 960)
+    finally:
+        await radio.stop_rx()
+        await radio.disconnect()
+    first = _span(packets[0])
+    assert (first.start, first.samples) == (0, 960)
+    assert packets[1].span is None
+    third = _span(packets[2])
+    assert third.start == 0
+    assert third.generation > first.generation
 
 
 async def test_frame_the_encoder_refuses_leaves_a_gap(

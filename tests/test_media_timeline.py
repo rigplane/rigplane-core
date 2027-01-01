@@ -124,6 +124,40 @@ def test_an_old_first_burst_does_not_set_the_delay() -> None:
     assert played.delay_ms(2)[1] <= clean.delay_ms(2)[1] + 1
 
 
+def test_audio_that_waited_through_an_outage_is_forgotten() -> None:
+    """A burst nobody read, then silence past the outage: it never plays.
+
+    The first read after the outage returns nothing and forgets the burst,
+    so playback starts with the next audio of the same generation at its
+    usual delay.
+    """
+    timeline = MediaTimeline(np, RATE, 1)
+    for index in range(10):
+        timeline.write(
+            index * 0.02,
+            MediaSpan(1, index * FRAME, FRAME),
+            _sound(index * FRAME, FRAME).reshape(-1, 1),
+        )
+    assert timeline.read(1.5, FRAME) is None
+    heard: list[int] = []
+    for block in range(75):
+        now = 1.5 + (block + 1) * 0.02
+        index = 10 + block
+        timeline.write(
+            now,
+            MediaSpan(1, index * FRAME, FRAME),
+            _sound(index * FRAME, FRAME).reshape(-1, 1),
+        )
+        out = timeline.read(now, FRAME)
+        heard.append(0 if out is None else int(out[MS // 2, 0]))
+    first = next(block for block, mark in enumerate(heard) if mark)
+    # The usual delay: about fifteen 20 ms blocks after the audio resumes.
+    assert first <= 20
+    # Only the audio after the outage plays; the stale burst never does.
+    assert all(mark == 0 or mark >= 201 for mark in heard)
+    assert timeline.anchors == 1
+
+
 def test_sound_held_back_by_a_cut_is_not_played_afterwards() -> None:
     """Lead D's rows: today's player starts with 0.3-0.5 s of sound that is 5 s old."""
     arrivals = [

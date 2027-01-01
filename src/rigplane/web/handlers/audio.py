@@ -1174,6 +1174,7 @@ class AudioBroadcaster:
                     and self._rx_start_failure[2].reason == "audio_library_missing"
                 ):
                     self.invalidate_rx_start_status()
+            carried_wire_seq: int | None = None
             if identity is not None:
                 for old_id in [
                     cid
@@ -1186,6 +1187,11 @@ class AudioBroadcaster:
                     # queue is unsubscribed explicitly right after.
                     if self._client_ws.get(old_id) is ws:
                         continue
+                    # The old subscription counted wire frames; its counter
+                    # is read before the drop below removes it, so the new
+                    # subscription's numbers continue instead of repeating.
+                    if old_id in self._rx_wire_seq:
+                        carried_wire_seq = self._rx_wire_seq[old_id]
                     old_ws = self._drop_client(old_id)
                     if old_ws is not None:
                         stale_ws.append(old_ws)
@@ -1197,7 +1203,9 @@ class AudioBroadcaster:
                 self._client_identity[client_id] = identity
             if rx_opus_profile is not None:
                 self._rx_profiles[client_id] = rx_opus_profile
-                self._rx_wire_seq[client_id] = self._seq
+                self._rx_wire_seq[client_id] = (
+                    carried_wire_seq if carried_wire_seq is not None else self._seq
+                )
                 self._client_rx_codec[client_id] = AUDIO_CODEC_OPUS
             elif preferred_rx_codec is not None:
                 self._client_rx_codec[client_id] = preferred_rx_codec
@@ -2351,17 +2359,18 @@ class AudioBroadcaster:
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
         if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
             # Opus-native passthrough: the radio's own packets go out
-            # unchanged — also for profiled subscribers (the profile only
-            # retunes the PCM→Opus encoder below). The PCM-byte-length
-            # frame_ms does not apply here; read the header duration from
-            # the packet itself.
-            duration_s, _ = _opus_timing(pcm_data) if pcm_data else (0.0, b"")
-            header_ms = (
-                max(1, min(round(duration_s * 1000), 255))
-                if duration_s > 0
-                else frame_ms
-            )
-            return [(AUDIO_CODEC_OPUS, header_ms, pcm_data)]
+            # unchanged. Only a subscriber with positions (a profile or a
+            # timeline) reads the header duration from the packet itself;
+            # anyone else keeps the frame_ms it always got, byte for byte.
+            if client_id in self._rx_profiles or client_id in self._rx_timeline:
+                duration_s, _ = _opus_timing(pcm_data) if pcm_data else (0.0, b"")
+                header_ms = (
+                    max(1, min(round(duration_s * 1000), 255))
+                    if duration_s > 0
+                    else frame_ms
+                )
+                return [(AUDIO_CODEC_OPUS, header_ms, pcm_data)]
+            return [(AUDIO_CODEC_OPUS, frame_ms, pcm_data)]
 
         key = (self._sample_rate, self._channels, OPUS_EGRESS_FRAME_MS)
         frame_bytes = (
@@ -2447,8 +2456,6 @@ class AudioBroadcaster:
             if pending:
                 pending.clear()
         start = span.start - len(pending or b"") // sample_bytes
-        # The span says what comes next: a USB capture that fell back to another
-        # rate has fewer samples than its span.
         self._rx_timeline[client_id] = (span.generation, span.start + span.samples)
         frames = self._encode_client_rx_frame(client_id, pcm_data, frame_ms)
         if frames and frames[0][0] == AUDIO_CODEC_PCM16:
@@ -3857,12 +3864,14 @@ class AudioHandler:
             self._tx_output_underruns.observe(self._tx_output_readings())
         self._rx_active = False
         queue, self._frame_queue = self._frame_queue, asyncio.Queue()
+        # Suppress pending listening acks before the shielded unsubscribe runs.
+        # This empties the queue when noise reduction was on, so the wake-up
+        # marker for a parked sender goes in after it, not before.
+        self._broadcaster.configure_client_listening(queue, requested=False)
         # Wake a sender parked in get() on the stopped queue, as in _start_rx.
         # A full queue needs no wakeup — its get() returns at once.
         with contextlib.suppress(asyncio.QueueFull):
             queue.put_nowait(b"")
-        # Suppress pending listening acks before the shielded unsubscribe runs.
-        self._broadcaster.configure_client_listening(queue, requested=False)
         await asyncio.shield(self._broadcaster.unsubscribe(queue))
         logger.info("audio: unsubscribed from RX broadcast")
 

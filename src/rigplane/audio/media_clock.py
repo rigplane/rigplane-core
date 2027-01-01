@@ -48,8 +48,8 @@ class MediaClock:
     def __init__(self) -> None:
         self._generation = next(_generations)
         self._next = 0
-        self._frames = 0
         self._stream: CaptureStream | None = None
+        self._broken = False
 
     def take(self, samples: int) -> MediaSpan:
         """Position of the next ``samples`` emitted samples."""
@@ -65,24 +65,27 @@ class MediaClock:
         """A gap of unknown length: start a new generation."""
         self._generation = next(_generations)
         self._next = 0
-        self._frames = 0
+        self._broken = False
 
-    def take_frame(self, stream: CaptureStream | None, sample_rate: int) -> MediaSpan:
+    def take_frame(
+        self, stream: CaptureStream | None, sample_rate: int, samples: int
+    ) -> MediaSpan | None:
         """Position of one frame of a USB capture.
 
-        The driver delivers whole frames, so the duration counts: the device can
-        have fewer channels, or another rate, than the radio labels the audio
-        with. A replaced stream restarts the clock, since nobody knows how long
-        the device was closed. A duration that is no whole number of samples (5 ms
-        at 44.1 kHz) gives frames of 220 and 221 samples, so nothing drifts.
+        ``samples`` is what the frame really holds per channel at the labelled
+        channel count. The driver cuts frames of ``sample_rate * frame_ms //
+        1000`` samples (220 at 44.1 kHz and 5 ms), so that count is exact. A
+        frame of any other length has no honest position: it gets none, and
+        the next honest frame starts a new generation. A replaced stream
+        restarts the clock, since nobody knows how long the device was closed.
         """
         if self._stream is not None and stream != self._stream:
             self.restart()
         self._stream = stream
         frame_ms = 20 if stream is None else stream.frame_ms
-        index = self._frames
-        samples = round((index + 1) * sample_rate * frame_ms / 1000) - round(
-            index * sample_rate * frame_ms / 1000
-        )
-        self._frames += 1
+        if samples != sample_rate * frame_ms // 1000:
+            self._broken = True
+            return None
+        if self._broken:
+            self.restart()
         return self.take(samples)

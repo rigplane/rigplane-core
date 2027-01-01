@@ -1283,6 +1283,47 @@ class TestRxOpusProfiles:
                 await handler._stop_rx()
         assert not source._rx_wire_seq
 
+    async def test_wire_sequence_continues_across_same_identity_resubscribe(
+        self,
+    ) -> None:
+        """A reconnect with the same identity keeps counting wire frames.
+
+        One radio packet can yield several wire frames (Opus reframing), so
+        the per-client counter runs ahead of the source sequence: starting it
+        again from the source sequence would repeat numbers (0, 1, then 1).
+        """
+        radio, bus = _make_radio()
+        source = AudioBroadcaster(radio)
+        with patch(
+            "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+            return_value=_FakeTranscoder(),
+        ):
+            first = await source.subscribe(
+                preferred_rx_codec=AUDIO_CODEC_PCM16,
+                rx_opus_profile="digital",
+                identity="browser-1",
+            )
+            try:
+                await _inject(bus, first, payload=PCM_PAYLOAD * 2)
+                assert [
+                    struct.unpack_from("<H", first.get_nowait(), 2)[0] for _ in range(2)
+                ] == [0, 1]
+                second = await source.subscribe(
+                    preferred_rx_codec=AUDIO_CODEC_PCM16,
+                    rx_opus_profile="digital",
+                    identity="browser-1",
+                )
+                try:
+                    await _inject(bus, second, payload=PCM_PAYLOAD * 2)
+                    assert [
+                        struct.unpack_from("<H", second.get_nowait(), 2)[0]
+                        for _ in range(2)
+                    ] == [2, 3]
+                finally:
+                    await source.unsubscribe(second)
+            finally:
+                await source.unsubscribe(first)
+
     async def test_partial_frame_is_retained_on_fallback(self) -> None:
         radio, _ = _make_radio()
         source = AudioBroadcaster(radio)
@@ -1457,6 +1498,37 @@ class TestDigitalRxReviewFindings:
             assert source._client_opus_transcoders == {}
         finally:
             await handler._stop_rx()
+
+    async def test_opus_native_passthrough_legacy_client_keeps_frame_ms(
+        self,
+    ) -> None:
+        """A client with neither profile nor timeline gets the bytes it got
+        before the duration branch: the header duration stays frame_ms."""
+        radio, bus = _make_radio(codec=AudioCodec.OPUS_1CH)
+        source = AudioBroadcaster(radio)
+        plain = AudioHandler(_make_ws(), radio, source)
+        positioned = AudioHandler(_make_ws(), radio, source)
+        await plain._start_rx()
+        await positioned._start_rx(
+            preferred_rx_codec=AUDIO_CODEC_PCM16, rx_opus_profile="digital"
+        )
+        try:
+            payload = b"\xf8" + bytes(59)  # one 20 ms Opus frame
+            await _inject(
+                bus, plain._frame_queue, positioned._frame_queue, payload=payload
+            )
+            plain_frame = plain._frame_queue.get_nowait()
+            positioned_frame = positioned._frame_queue.get_nowait()
+            assert positioned_frame[1] == AUDIO_CODEC_OPUS
+            assert positioned_frame[AUDIO_HEADER_SIZE:] == payload
+            assert positioned_frame[7] == 20
+            frame_ms = max(1, len(payload) * 1000 // (48000 * 1 * 2))
+            assert plain_frame == encode_audio_frame(
+                MSG_TYPE_AUDIO_RX, AUDIO_CODEC_OPUS, 0, 480, 1, frame_ms, payload
+            )
+        finally:
+            await positioned._stop_rx()
+            await plain._stop_rx()
 
 
 async def _inject_packets(
@@ -1747,8 +1819,12 @@ class TestRxTimeline:
         finally:
             await handler._stop_rx()
 
-    async def test_capture_shorter_than_its_span_is_still_heard(self) -> None:
-        """A USB capture that fell back to 16 kHz: 320 samples in a span of 960."""
+    async def test_spanless_capture_is_heard_as_plain_frames(self) -> None:
+        """A USB capture that fell back to another rate carries no position.
+
+        Its packets arrive with span None, so even a timed subscriber hears
+        today's 0x10 frames for them: the audio stays audible.
+        """
         radio, bus = _make_radio()
         broadcaster = AudioBroadcaster(radio)
         handler = AudioHandler(_make_ws(), radio, broadcaster)
@@ -1760,14 +1836,23 @@ class TestRxTimeline:
                 "rx_timeline": 1,
             }
         )
-        packets = [_timed_payload(bytes(640), 960, index * 960) for index in range(6)]
+        packets = [
+            AudioPacket(ident=0x80, send_seq=index, data=b"\x02\x02" * 960)
+            for index in range(2)
+        ]
         try:
             with patch(
                 "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
                 return_value=_FakeTranscoder(),
             ):
                 await _inject_packets(bus, handler._frame_queue, packets)
-                assert len(await _drain(handler._frame_queue, 2)) == 2
+                frames = await _drain(handler._frame_queue, 2)
+            assert [frame[0] for frame in frames] == [MSG_TYPE_AUDIO_RX] * 2
+            assert all(TimedRxReader().read(frame) is None for frame in frames)
+            assert [frame[AUDIO_HEADER_SIZE:] for frame in frames] == [
+                b"opus-frame",
+                b"opus-frame",
+            ]
         finally:
             await handler._stop_rx()
 
