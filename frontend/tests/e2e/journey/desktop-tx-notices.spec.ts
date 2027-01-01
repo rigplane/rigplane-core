@@ -52,7 +52,15 @@ for (const [layout, owner] of [
     const column = page.locator(owner);
     const key = column.getByTestId('rx-tx-key');
     const unkey = column.getByTestId('rx-tx-unkey');
-    const positions = async () => ({ key: await center(key), unkey: await center(unkey) });
+    // Both buttons are read in one frame: read one after the other, a 2 px move of the
+    // column between the reads looked like KEY moving on its own (MOR-7068).
+    const positions = () => column.evaluate((el) => {
+      const centre = (id: string) => {
+        const box = el.querySelector(`[data-testid="${id}"]`)!.getBoundingClientRect();
+        return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      };
+      return { key: centre('rx-tx-key'), unkey: centre('rx-tx-unkey') };
+    });
     const warning = page.getByTestId('mod-input-tx-warning');
     await expect(key).toBeEnabled();
     expect((await simState()).ptt_on).toBe(false);
@@ -80,8 +88,10 @@ for (const [layout, owner] of [
     expect(await hitAtCenter(setLan)).toBe(true);
     expect(await hitAtCenter(unkey)).toBe(true);
 
+    // Keying itself shifts both buttons by 2 px, so compare only while keyed, after the
+    // station confirmed it and the status row has its final height.
+    await expect(column.getByTestId('rx-tx-state')).toHaveAttribute('data-rf', 'transmitting');
     if (layout === 'right last') await scrollToEnd();
-    // Keying itself shifts both buttons by 2 px, so compare only while keyed.
     const shown = await positions();
     await warning.getByTestId('mod-input-dismiss').click({ timeout: 10_000 });
     await expect(warning).toHaveCount(0);
