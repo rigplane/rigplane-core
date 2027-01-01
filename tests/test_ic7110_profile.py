@@ -481,7 +481,7 @@ class TestModelsMarksExperimental:
         ic7300 = by_model["IC-7300"]
         assert ic7300["name"] == "Icom IC-7300"
         assert ic7300["experimental"] is False
-        assert ic7300["transports"] == ["LAN", "USB CI-V"]
+        assert ic7300["transports"] == ["USB CI-V"]
         assert " (experimental)" not in ic7300["name"]
 
         rigs = discover_rigs(RIGS_DIR)

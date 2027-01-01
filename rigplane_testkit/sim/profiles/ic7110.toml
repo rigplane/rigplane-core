@@ -4,9 +4,11 @@
 # hand-written wire vectors that pin the fake live in
 # tests/test_ic7110_simulator.py (the profile's evidence). Anything the
 # capability profile does not declare is left out, not guessed. USB only:
-# tests play its network side with `rigplane_testkit.icom`. The scope is synthetic (see below), not recorded. The USB sound
-# device is not modelled here: tests use `rigplane_testkit/usb_audio.py:
-# SimulatedRadioUsbAudioBackend`, whose tone stands in for the radio's sound.
+# tests play its network side with `rigplane_testkit.icom`. The scope is
+# synthetic (see below), not recorded. The USB sound device is not modelled
+# here: tests use
+# `rigplane_testkit/usb_audio.py:SimulatedRadioUsbAudioBackend`, whose tone
+# stands in for the radio's sound.
 #
 # The 19 00 identity answer is the shared unverified placeholder
 # (rigplane_testkit/sim/identity.py: neither the CI-V address 0xBA nor any
