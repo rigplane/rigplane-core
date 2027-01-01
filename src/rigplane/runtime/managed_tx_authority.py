@@ -16,6 +16,7 @@ from rigplane.runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
+    received_in_doubt,
 )
 from rigplane.runtime.managed_tx_config import (
     ManagedTxTotConfig,
@@ -725,6 +726,10 @@ class ManagedTxAuthority:
                 raise received
             controller_ticket = received or self._controller.capture()
             self._controller.validate_positive(controller_ticket)
+            if action == "transmit_on" and received_in_doubt.get():
+                # Nobody holds it, so its release would not follow (MOR-6805).
+                logger.warning("transmit_on refused: sent before or in a link gap")
+                raise ControllerError("controller_not_ready", 503)
             if controller_ticket.remote and (
                 action != "ptt_down" or controller_ticket.session_id != owner
             ):

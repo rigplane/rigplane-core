@@ -47,13 +47,15 @@ async def _scenario(
             for op, index in step:
                 name = names[index % session_count]
                 if op == "expire" and name in live:
-                    # Every other session renews now; this one stops renewing
-                    # and the clock reaches its deadline, which is strictly
-                    # earlier: the clock moved on since it last renewed.
+                    # Every other session goes on renewing every 2 s, as a
+                    # client does; this one stops, and the clock reaches its
+                    # deadline, which is strictly earlier than theirs.
                     owner = str(tickets[name].tx_owner)
-                    for other in live - {name}:
-                        controller.heartbeat(tickets[other])
-                    clock.now = controller._sessions[owner].deadline  # noqa: SLF001
+                    deadline = controller._sessions[owner].deadline  # noqa: SLF001
+                    while clock.now < deadline:
+                        for other in live - {name}:
+                            controller.heartbeat(tickets[other])
+                        clock.now = min(clock.now + 2.0, deadline)
                     controller.status()
                     live.discard(name)
                     expired_owners.add(owner)
