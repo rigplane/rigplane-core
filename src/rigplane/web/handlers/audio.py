@@ -73,6 +73,7 @@ from ..api_contract import (  # noqa: TID251
     AudioDeviceCandidateRecord,
     AudioReceiveFailureRecord,
     AudioReceiveRecord,
+    parse_audio_tx_source,
 )
 from ...runtime.computer_sound_data import VOICE_MODES
 from ..protocol import (  # noqa: TID251
@@ -3019,6 +3020,8 @@ class AudioHandler:
         self._controller_claimed = False
         self._rx_active = False
         self._tx_active = False
+        # Page microphone stream (MOR-7091): False is the legacy stream.
+        self._tx_from_mic: bool = False
         # TX lease on the radio-owned AudioSession singleton (MOR-580,
         # ADR §3.3). None when the radio lacks a session (legacy direct
         # path) or when TX is not active.
@@ -3194,6 +3197,7 @@ class AudioHandler:
                         return
                 was_active = self._tx_active or self._tx_lease is not None
                 previous_facts = self._tx_facts
+                from_mic = parse_audio_tx_source(msg) is not None
                 try:
                     facts = browser_tx_audio_facts(self._radio)
                     transcoder_ready = facts.codec != AudioCodec.PCM_1CH_16BIT or (
@@ -3269,6 +3273,7 @@ class AudioHandler:
                     # same transmission, not a new one.
                     self._reset_tx_frame_accounting()
                 self._tx_active = True
+                self._tx_from_mic = from_mic
                 logger.info("audio: TX active")
                 await self._send_tx_format(transcoder_ready)
         elif msg_type == "audio_stop":
@@ -3762,6 +3767,27 @@ class AudioHandler:
         except Exception:
             return None
 
+    def _mic_may_feed(self) -> bool:
+        """Whether the page microphone may feed the held station transmission."""
+        if not self._tx_from_mic:
+            return True
+        authority = self._managed_tx_authority
+        if authority is None:
+            return True
+        return authority.microphone_may_feed_nowait() is True
+
+    def _mic_drop_is_cat_tx(self) -> bool:
+        """Whether a withheld mic frame fell under a CAT transmission."""
+        authority = self._managed_tx_authority
+        if authority is None:
+            return False
+        try:
+            return (
+                authority.snapshot_nowait().state.intent.kind is ManagedTxIntentKind.PTT
+            )
+        except Exception:
+            return False
+
     async def _push_tx(
         self,
         data: bytes,
@@ -3781,6 +3807,19 @@ class AudioHandler:
         remote = ticket is not None and ticket.remote
 
         async def submission_guard() -> bool:
+            if not self._mic_may_feed():
+                if self._mic_drop_is_cat_tx():
+                    self._warn_tx_throttled(
+                        "mic_may_not_feed",
+                        "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                        len(data),
+                    )
+                else:
+                    logger.debug(
+                        "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                        len(data),
+                    )
+                return False
             if self._tx_gate is None:
                 return not remote
             if await self._tx_gate() is not True:
@@ -4186,6 +4225,19 @@ class AudioHandler:
             tx_currency = self._remote_tx_currency()
             if tx_currency is None:
                 return
+        if not self._mic_may_feed():
+            if self._mic_drop_is_cat_tx():
+                self._warn_tx_throttled(
+                    "mic_may_not_feed",
+                    "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                    len(payload),
+                )
+            else:
+                logger.debug(
+                    "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                    len(payload),
+                )
+            return
         # MOR-2870: the web path gets the bridge's fail-closed rule — a
         # frame reaches the rig only while the managed intent is keyed or a
         # fresh ObservedPtt.ON says the radio transmits, whoever keyed it
