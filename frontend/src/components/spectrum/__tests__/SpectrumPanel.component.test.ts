@@ -2880,6 +2880,18 @@ describe('SpectrumPanel component', () => {
     expect(scopeCommandHarness.dispatch).not.toHaveBeenCalled();
   });
 
+  it('offers no CTR key at the fixed edges of a receive-only radio (MOR-7061)', async () => {
+    radio.current = structuredClone(IC7300_STATE);
+    expect(setCapabilities(structuredClone(IC7300_CAPABILITIES))).toBe(true);
+    runtimeHarness.state.currentCaps = { ...structuredClone(IC7300_CAPABILITIES), receiveOnly: true };
+    authorityHarness.state.current = authority({ frequencyHz: 14_050_000, scopeControls: testScopeControls(1) });
+    const target = mountPanel();
+    emitFrame({ mode: 1 }); await flushWaterfallPaint();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-out"]')!.click();
+    flushSync();
+    expect(target.querySelector('[data-testid="zoom-fixed-ctr"]')).toBeNull();
+  });
+
   it('explains a ZOOM− no-op at the fixed edges and offers one-tap CTR (MOR-4387 owner b4)', async () => {
     radio.current = structuredClone(IC7300_STATE);
     expect(setCapabilities(structuredClone(IC7300_CAPABILITIES))).toBe(true);

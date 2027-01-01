@@ -164,6 +164,8 @@
 
   const vfoHandlers = getVfoHandlers();
   const filterHandlers = getFilterHandlers();
+  /** MOR-7061: Core refuses the scope mode write too, so no key offers CTR. */
+  let ctrOffered = $derived(runtime.caps?.receiveOnly !== true);
   const scopeHandlers = bindSemanticSurfaceHandlers().scopeControls;
   // This lifecycle is presentation-only: it never replaces radio-confirmed
   // state. It preserves the release target while the existing command
@@ -2365,8 +2367,8 @@
         <span>{t('core.overlay.scopeOutOfRange', {
           start: (startFreq / 1e6).toFixed(3), end: (endFreq / 1e6).toFixed(3),
         })}</span>
-        <button type="button" onpointerdown={(event) => event.stopPropagation()}
-          onclick={() => scopeHandlers.onModeChange(0)}>{t('core.overlay.scopeSwitchToCtr')}</button>
+        {#if ctrOffered}<button type="button" onpointerdown={(event) => event.stopPropagation()}
+          onclick={() => scopeHandlers.onModeChange(0)}>{t('core.overlay.scopeSwitchToCtr')}</button>{/if}
       </div>
     {/if}
   {/snippet}
@@ -2576,7 +2578,7 @@
       <!-- MOR-4387 (owner build-4): a ZOOM− that is a no-op at the fixed
            edges says why and offers the one-tap CTR return — the same
            reason the disabled SPAN keys carry in FIX. -->
-      {#if zoomFixedHint && isSpanDisabledScope(scopeMode)}
+      {#if zoomFixedHint && ctrOffered && isSpanDisabledScope(scopeMode)}
         <div class="passband-unknown scope-zoom-hint" data-testid="zoom-fixed-hint" role="status">
           <span>{t('core.scope.spanWorksInCtr')}</span>
           <button

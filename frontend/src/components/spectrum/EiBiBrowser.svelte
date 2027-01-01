@@ -4,6 +4,7 @@
   } from '$lib/runtime/adapters/panel-adapters';
   import { getAuthHeaders } from '$lib/auth';
   import { apiFetch } from '$lib/api/api-fetch';
+  import { getCapabilities } from '$lib/stores/capabilities.svelte';
   import { activeTuneReceiver } from '../../components-v2/wiring/dual-receiver-strips';
 
   const vfoHandlers = getVfoHandlers();
@@ -372,9 +373,12 @@
                           <span class="detail-label">Schedule:</span>
                           <span>{s.time_str} UTC {s.days || '(daily)'}</span>
                         </div>
+                        <!-- MOR-7061: a receive-only radio is tuned at the radio. -->
+                        {#if getCapabilities()?.receiveOnly !== true}
                         <button class="tune-btn" onclick={() => tuneToStation(s)}>
                           📻 Tune to {s.freq_khz} kHz
                         </button>
+                        {/if}
                       </div>
                     </td>
                   </tr>
