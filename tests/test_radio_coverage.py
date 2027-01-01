@@ -2226,9 +2226,15 @@ async def test_get_filter_returns_filter_width(
     radio: IcomRadio, mock_transport: MockTransport
 ) -> None:
     """get_filter() returns filter width from mode response (lines 1117-1118)."""
-    from test_radio import _answer_main_read, _selected_mode_response
+    from rigplane.commands import _CMD_MODE_GET
 
-    _answer_main_read(mock_transport, _selected_mode_response(Mode.USB, 2))
+    mode_civ = build_civ_frame(
+        CONTROLLER_ADDR,
+        IC_7610_ADDR,
+        _CMD_MODE_GET,
+        data=bytes([Mode.USB.value, 2]),
+    )
+    mock_transport.queue_response(_wrap_civ_in_udp(mode_civ))
     result = await radio.get_filter()
     assert result == 2
 
@@ -2237,9 +2243,15 @@ async def test_set_filter_reads_mode_then_sets(
     radio: IcomRadio, mock_transport: MockTransport
 ) -> None:
     """set_filter() reads current mode then calls set_mode (lines 1122-1123)."""
-    from test_radio import _answer_main_read, _selected_mode_response
+    from rigplane.commands import _CMD_MODE_GET
 
-    _answer_main_read(mock_transport, _selected_mode_response(Mode.USB, 1))
+    mode_civ = build_civ_frame(
+        CONTROLLER_ADDR,
+        IC_7610_ADDR,
+        _CMD_MODE_GET,
+        data=bytes([Mode.USB.value, 1]),
+    )
+    mock_transport.queue_response(_wrap_civ_in_udp(mode_civ))
 
     with patch.object(radio, "set_mode", new=AsyncMock()) as mock_set:
         await radio.set_filter(2)

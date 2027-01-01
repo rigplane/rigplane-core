@@ -730,18 +730,14 @@ async def test_icom_get_filter_accepts_receiver_param() -> None:
 
 
 @pytest.mark.asyncio
-async def test_icom_get_filter_cache_stands_in_for_a_single_receiver_only() -> None:
-    """With two receivers ``_filter_width`` may hold the other one's filter."""
-    single = _connected_icom(model="IC-7300")
-    single.get_mode_info = AsyncMock(return_value=("USB", None))  # type: ignore[method-assign]
-    single._filter_width = 2
-    assert await single.get_filter(receiver=0) == 2
-
+async def test_icom_get_filter_sub_no_fallback_to_main_cache() -> None:
+    """SUB never returns MAIN's legacy ``_filter_width`` cache."""
     radio = _connected_icom()
     radio.get_mode_info = AsyncMock(return_value=("USB", None))  # type: ignore[method-assign]
-    radio._filter_width = 2
-    assert await radio.get_filter(receiver=0) is None
-    assert await radio.get_filter(receiver=1) is None
+    radio._filter_width = 2  # MAIN-only legacy cache
+
+    assert await radio.get_filter(receiver=0) == 2  # MAIN fallback OK
+    assert await radio.get_filter(receiver=1) is None  # SUB does not borrow MAIN
 
 
 # ---------------------------------------------------------------------------

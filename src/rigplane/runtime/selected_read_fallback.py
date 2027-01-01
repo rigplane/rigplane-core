@@ -193,27 +193,6 @@ class SelectedReadFallback:
         self._used[path] = fallback
         return fallback
 
-    def read_query(self, command_name: str) -> AcquisitionQuery | None:
-        """The declared read *command_name* as a query, or ``None``."""
-
-        cmd_map = self._host._profile.command_map
-        if cmd_map is None or not cmd_map.has(command_name):
-            return None
-        return acquisition_query_from_wire_tuple(cmd_map.get(command_name))
-
-    def answers(self, command_name: str) -> bool:
-        """Whether the radio can be asked *command_name* and waited for.
-
-        True where the profile declares no fallback for it, or once this
-        radio answered it in this generation. Otherwise the firmware may be
-        one that never answers, and nothing should wait for it.
-        """
-
-        query = self.read_query(command_name)
-        return query is not None and (
-            self.fallback_for(query) is None or query.command in self._selected_answered
-        )
-
     def _observed_since(self, path: FieldPath, since: float) -> bool:
         snapshot = self._host._state_store.snapshot()
         for candidate in (path, path.receiver_alias()):
@@ -283,6 +262,11 @@ class SelectedReadFallback:
                 if path not in self._answered_by:
                     logger.info("%s answered by the plain read %s", path, command)
                 self._answered_by[path] = command
+
+    def selected_answered(self, command: int) -> bool:
+        """Whether the radio answered 25 00 / 26 00 (*command*) in this generation."""
+
+        return command in self._selected_answered
 
     def answered_by(self, path: FieldPath) -> str | None:
         """The plain command that answered *path* in this generation, if any."""

@@ -27,7 +27,7 @@ import time
 
 import pytest
 
-from rigplane.core.exceptions import RadioNotReadyError, StaleBeforeWireError
+from rigplane.core.exceptions import ReceiverNotSelectedError, StaleBeforeWireError
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.testing.timing import await_until
@@ -194,11 +194,12 @@ async def test_command_in_the_release_window_does_not_strand_the_session(
             "lifecycle recovery started during watchdog release\n"
             + _report(radio, sim, command)
         )
-        # MAIN's own-address read (MOR-7005) does not depend on the selection
-        # the release clears: it reports the lost link itself, in the words of
-        # a selection still known or already cleared when it started.
-        with pytest.raises((RadioNotReadyError, StaleBeforeWireError)):
+        # Release clears receiver selection before the wait sees the control socket close.
+        with pytest.raises(
+            ReceiverNotSelectedError, match="selection changed"
+        ) as refused:
             command.result()
+        assert isinstance(refused.value.__cause__, StaleBeforeWireError)
 
         # The recovered session holds: one login, CONNECTED from here on.
         assert sim.login_count == 2, _report(radio, sim, command)

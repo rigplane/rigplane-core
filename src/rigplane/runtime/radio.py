@@ -20,7 +20,7 @@ import socket as _socket
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace as _replace_dataclass
-from typing import TYPE_CHECKING, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar, cast
 
 if TYPE_CHECKING:
     from typing import Any
@@ -72,6 +72,7 @@ from rigplane.runtime._civ_rx import (
 from rigplane.runtime._dual_rx_runtime import DualRxRuntimeMixin
 from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
 from rigplane.runtime.callable_support import (
+    main_has_own_read,
     selector_zero_is_main,
     supports_callable,
 )
@@ -304,6 +305,8 @@ __all__ = [
 
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 _AUDIO_CAPABILITIES = get_audio_capabilities()
@@ -2293,12 +2296,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         reply_timeout: float | None = None,
         wait_dispatch: bool = True,
         is_current: "Callable[[], bool] | None" = None,
-        read_after_dispatch: bool = False,
     ) -> CivFrame | None:
         """Delegate to CI-V runtime (keeps existing call sites unchanged).
-
-        ``read_after_dispatch`` waits for a read's answer outside the command
-        queue (``CivRuntime.read_civ_after_dispatch``).
 
         A receiver admission recorded by ``_require_cmd29_route`` for this
         task is consumed here: when the frame is that admitted plain command,
@@ -2320,20 +2319,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 frame.command, frame.sub
             ):
                 admission = None
-        receiver = None if admission is None else admission.receiver
-
-        def still_selected() -> bool:
-            return receiver is None or self._selected_receiver() == receiver
-
-        def admitted_is_current() -> bool:
-            return still_selected() and (is_current is None or is_current())
-
-        check = is_current if admission is None else admitted_is_current
-        try:
-            if read_after_dispatch:
-                return await self._civ_runtime.read_civ_after_dispatch(
-                    civ_frame, is_current=check
-                )
+        if admission is None:
             return await self._civ_runtime.send_civ_raw(
                 civ_frame,
                 priority=priority,
@@ -2343,17 +2329,37 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 timeout=timeout,
                 reply_timeout=reply_timeout,
                 wait_dispatch=wait_dispatch,
-                is_current=check,
+                is_current=is_current,
+            )
+        receiver = admission.receiver
+
+        def still_selected() -> bool:
+            return self._selected_receiver() == receiver
+
+        def admitted_is_current() -> bool:
+            return still_selected() and (is_current is None or is_current())
+
+        try:
+            return await self._civ_runtime.send_civ_raw(
+                civ_frame,
+                priority=priority,
+                key=key,
+                dedupe=dedupe,
+                wait_response=wait_response,
+                timeout=timeout,
+                reply_timeout=reply_timeout,
+                wait_dispatch=wait_dispatch,
+                is_current=admitted_is_current,
             )
         except StaleBeforeWireError as exc:
             # Only a refusal proven before the wire is a receiver refusal; a
             # currency failure after the send keeps its ConnectionError (the
             # frame may already be applied).
-            if admission is None or still_selected():
+            if still_selected():
                 raise
             raise receiver_not_selected(
                 admission.operation,
-                admission.receiver,
+                receiver,
                 self._profile.model,
                 "the selection changed before the command reached the wire; ",
             ) from exc
@@ -2368,7 +2374,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         dedupe: bool = False,
         timeout: float | None = None,
         is_current: "Callable[[], bool] | None" = None,
-        read_after_dispatch: bool = False,
     ) -> CivFrame:
         """Send a CIV frame and raise CommandError if no response."""
         resp = await self._send_civ_raw(
@@ -2378,7 +2383,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             dedupe=dedupe,
             timeout=timeout,
             is_current=is_current,
-            **({"read_after_dispatch": True} if read_after_dispatch else {}),
         )
         if resp is None:
             raise CommandError(f"No response for {label}")
@@ -2631,8 +2635,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
         A read never switches the selection (MOR-3591). SUB is read through
         selector 01 where profile data make that the physical SUB, and MAIN
-        through selector 00 where that addresses it and the radio answers it
-        (``_read_main``). Otherwise
+        through selector 00 where that is its own read
+        (``main_has_own_read``; no cached value stands in there) or where
+        this radio is known to answer it (``_read_answered_main``). Otherwise
         the plain command is used only while ``receiver`` is the selected
         receiver; for a receiver that is not selected the value last
         observed while it was selected is returned, and with none
@@ -2645,26 +2650,28 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_freq")
         if self._sub_direct_route(receiver, "get_unselected_freq"):
             return await self._get_unselected_freq()
-        if receiver == RECEIVER_MAIN and selector_zero_is_main(
+        # MAIN's own read does not need the selection, but the meters' answers
+        # are filed by it and nothing else asks for it on a plain connection.
+        selected = await self._establish_receiver_selection()
+        if receiver == RECEIVER_MAIN and main_has_own_read(
             self._profile, control_transport_of(self)
         ):
-            return await self._read_main(
-                "get_selected_freq",
-                0x03,
-                "get_freq",
-                own=self._get_selected_freq,
-                plain=lambda: self._get_frequency_main(read_after_dispatch=True),
-                last=lambda max_age: int(
+            return await self._get_selected_freq()
+        if receiver == RECEIVER_MAIN:
+            main_freq = await self._read_answered_main(
+                0x25,
+                self._get_selected_freq,
+                lambda: int(
                     cast(
                         int,
                         self._observed_freq_mode(
-                            receiver, "freq_hz", "get_freq", max_age
+                            receiver, "freq_hz", "get_freq", self._cache_ttl_freq
                         ),
                     )
                 ),
-                ttl=self._cache_ttl_freq,
             )
-        selected = await self._establish_receiver_selection()
+            if main_freq is not None:
+                return main_freq
         if selected == receiver:
             # The plain read answers for the selected receiver: admitted for
             # it and re-checked at wire dispatch like a guarded write.
@@ -2677,6 +2684,35 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             resp = await self._send_civ_expect(civ, label="get_frequency_selected")
             return parse_frequency_response(resp)
         return int(cast(int, self._observed_freq_mode(receiver, "freq_hz", "get_freq")))
+
+    async def _read_answered_main(
+        self, command: int, read: Callable[[], Awaitable[_T]], last: Callable[[], _T]
+    ) -> _T | None:
+        """Read MAIN by 25 00 / 26 00, or ``None``: read it plainly as before.
+
+        A plain 03 / 04 answers for the receiver selected on the panel, which
+        may have changed unseen (MOR-7005). MAIN's own address is used only
+        where the profile says that selector 00 is MAIN and this radio already
+        answered *command* in this CI-V generation (the state poll asks it), so
+        firmware that never answers it costs no wait. A refusal (IC-9700 in
+        satellite mode) means a plain read; after a lost answer ``last`` gives
+        the value last observed for MAIN.
+        """
+        if not (
+            selector_zero_is_main(self._profile, control_transport_of(self))
+            and self._selected_read_fallback.selected_answered(command)
+        ):
+            return None
+        try:
+            return await read()
+        except CommandRejectedError:
+            return None
+        except TimeoutError:
+            try:
+                return last()
+            except ReceiverNotSelectedError:
+                pass  # nothing recent was observed for MAIN
+            raise
 
     def _observed_freq_mode(
         self,
@@ -2810,19 +2846,19 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_mode_info")
         if self._sub_direct_route(receiver, "get_unselected_mode"):
             return await self._get_unselected_mode()
-        if receiver == RECEIVER_MAIN and selector_zero_is_main(
+        selected = await self._establish_receiver_selection()
+        if receiver == RECEIVER_MAIN and main_has_own_read(
             self._profile, control_transport_of(self)
         ):
-            return await self._read_main(
-                "get_selected_mode",
-                0x04,
-                "get_mode_info",
-                own=self._get_selected_mode,
-                plain=lambda: self._get_mode_info_main(read_after_dispatch=True),
-                last=lambda max_age: self._observed_mode_info(receiver, max_age),
-                ttl=self._cache_ttl_mode,
+            return await self._get_selected_mode()
+        if receiver == RECEIVER_MAIN:
+            main_mode = await self._read_answered_main(
+                0x26,
+                self._get_selected_mode,
+                lambda: self._observed_mode_info(receiver, self._cache_ttl_mode),
             )
-        selected = await self._establish_receiver_selection()
+            if main_mode is not None:
+                return main_mode
         if selected == receiver:
             # As in get_freq: admitted for the selected receiver and
             # re-checked at wire dispatch.
@@ -2860,9 +2896,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         _, filt = await self.get_mode_info(receiver=receiver)
         if filt is not None:
             return filt
-        # Fallback: only a single receiver has the legacy ``_filter_width``
-        # cache; with two, the last plain answer may have been the other's.
-        if self._profile.receiver_count == 1:
+        # Fallback: only MAIN has the legacy ``_filter_width`` cache; SUB
+        # falls back to ``None`` rather than returning MAIN's cached value.
+        if receiver == RECEIVER_MAIN:
             return self._filter_width
         return None
 

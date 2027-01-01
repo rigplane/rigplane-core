@@ -39,6 +39,7 @@ from rigplane.core.acquisition_scheduler import (
     civ_route_for_query,
 )
 from rigplane.core.exceptions import (
+    CommandRejectedError,
     TimeoutError,
 )
 from rigplane.core.radio_protocol import RadioIdentityStatus
@@ -52,7 +53,7 @@ from rigplane.runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     wire_parts_for_query,
 )
-from rigplane.runtime.callable_support import main_has_own_read, selector_zero_is_main
+from rigplane.runtime.callable_support import main_has_own_read
 from rigplane.runtime.radio_scope_source import RadioScopeSource
 from rigplane.runtime.tx_interlock import TxInterlockRefusal, check_receive_only_frame
 from rigplane.scope.models import View
@@ -441,21 +442,18 @@ async def test_end_to_end_with_echo_on_and_off(
 async def test_lost_answer_then_frequency_returns(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One lost 25 00 answer does not fail the read, as on every MAIN/SUB
-    Icom; the next read gives the new value."""
+    """One lost 03 answer times the read out; the retry reads MAIN again."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
         radio = _radio_for(fake)
         try:
             await _connect(clock, radio)
-            assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
             fake.lose_next_answer(0x25)
+            task = asyncio.create_task(radio.get_freq(bypass_cache=True))
+            await clock.elapse_until(task.done, limit=2.0, description="lost read")
+            with pytest.raises(TimeoutError):
+                await task
             assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
-            fake.frequency_hz = _FREQ_MAIN + 1_000
-            assert (
-                await _read(clock, radio.get_freq(bypass_cache=True))
-                == _FREQ_MAIN + 1_000
-            )
 
             _assert_only_reads(fake)
             await _assert_ptt_refused(radio, fake)
@@ -550,14 +548,15 @@ async def test_noise_between_question_and_answer(
 async def test_nak_then_frequency_returns(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One NAK refuses 25 00: MAIN is selected, so 03 answers for it."""
+    """One NAK refuses the read; the retry reads MAIN again."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
         radio = _radio_for(fake)
         try:
             await _connect(clock, radio)
             fake.refuse_next(0x25)
-            assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
+            with pytest.raises(CommandRejectedError):
+                await _read(clock, radio.get_freq(bypass_cache=True))
             assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
 
             _assert_only_reads(fake)
@@ -827,19 +826,12 @@ async def test_scope_refusal_skips_only_that_read(
         assert sent == [meter_body]
 
 
-def test_which_profiles_address_main() -> None:
-    """Both rules are profile data. 25 00 / 26 00 address MAIN on every radio
-    with two receivers; only here is a plain frame never filed as MAIN's."""
+def test_only_this_profile_reads_main_by_its_own_address() -> None:
+    """The rule is profile data; the IC-7610 and the IC-9700 read as before."""
     rigs = discover_rigs(REPO_ROOT / "rigs")
     assert {
         model for model, rig in rigs.items() if main_has_own_read(rig.to_profile())
     } == {"IC-7110"}
-    assert {
-        model
-        for model, rig in rigs.items()
-        if rig.to_profile().protocol_type == "civ"
-        and selector_zero_is_main(rig.to_profile())
-    } == {"IC-7110", "IC-7610", "IC-9700"}
 
 
 # ---------------------------------------------------------------------------

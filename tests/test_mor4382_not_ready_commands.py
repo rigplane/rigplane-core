@@ -137,15 +137,14 @@ class TestSelectionRefusalSurvives:
 
     @pytest.mark.asyncio
     async def test_unselected_receiver_read_still_refused(self) -> None:
-        radio = _unit_radio("IC-9700")
+        radio = _unit_radio("IC-7610")
         radio._civ_runtime.start_worker()
         try:
             # The radio talked (the answer stamps CI-V liveness) and reports
-            # MAIN selected; SUB, which has no address of its own on this
-            # radio, was never observed in this window.
-            observe_selected_receiver(radio, 0)
+            # SUB selected; MAIN's mode was never observed in this window.
+            observe_selected_receiver(radio, 1)
             with pytest.raises(ReceiverNotSelectedError):
-                await asyncio.wait_for(radio.get_mode_info(receiver=1), 10)
+                await asyncio.wait_for(radio.get_mode_info(receiver=0), 10)
         finally:
             await radio._civ_runtime.stop_worker()
             radio._connected = False

@@ -136,9 +136,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_ReadReceipt = asyncio.Future[
-    tuple[asyncio.Future[CivFrame], asyncio.Future[CivFrame] | None]
-]
+_ReadReceipt = asyncio.Future[tuple[asyncio.Future[CivFrame], asyncio.Future[CivFrame]]]
 
 
 def _response_key(
@@ -3335,17 +3333,30 @@ class CivRuntime:
                         frame=frame,
                     )
                 )
-                observations.extend(
-                    self._declared_width_observation(
-                        self._freq_mode_path(
-                            receiver_id=receiver_id,
-                            name="filter_width",
-                        ),
-                        mode_name,
-                        int(filt),
-                        frame=frame,
-                    )
+                # MOR-2503: a fixed-width mode has no width readback (the
+                # CI-V 1A 03 table has no FM row), but the profile declares
+                # each slot's width. Publishing the declared slot width here
+                # — marked ``declared``, never ``confirmed`` — lets the
+                # passband draw without inventing a width for modes that
+                # declare none.
+                profile = getattr(self._host, "_profile", None)
+                declared = (
+                    profile.declared_filter_width(mode_name, int(filt))
+                    if profile is not None
+                    else None
                 )
+                if declared is not None:
+                    observations.append(
+                        self._observation(
+                            self._freq_mode_path(
+                                receiver_id=receiver_id,
+                                name="filter_width",
+                            ),
+                            declared,
+                            frame=frame,
+                            quality=("declared",),
+                        )
+                    )
         elif frame.command == 0x25 and len(frame.data) >= 6 and frame.data[0] in (0, 1):
             if self._absolute_vfo_readback():
                 return (
@@ -3382,9 +3393,12 @@ class CivRuntime:
                     "1" if frame.data[0] else "0", "freq_mode", name
                 )
 
-            mode_name = self._observed_mode(frame.data[1])
             observations.append(
-                self._observation(path_for("mode"), mode_name, frame=frame)
+                self._observation(
+                    path_for("mode"),
+                    self._observed_mode(frame.data[1]),
+                    frame=frame,
+                )
             )
             if len(frame.data) >= 3:
                 # MOR-334 regression fix: the 0x26 answer carries the DATA-mode
@@ -3406,15 +3420,6 @@ class CivRuntime:
                         frame=frame,
                     )
                 )
-                if frame.data[0] == 0x00:
-                    observations.extend(
-                        self._declared_width_observation(
-                            path_for("filter_width"),
-                            mode_name,
-                            int(frame.data[3]),
-                            frame=frame,
-                        )
-                    )
         elif frame.command == 0x14 and len(frame.data) >= 2:
             sub14 = frame.sub or 0
             if sub14 == _OBSERVABLE_CMD14_CW_PITCH_SUB:
@@ -4201,27 +4206,6 @@ class CivRuntime:
         name: str,
     ) -> FieldPath:
         return FieldPath.active(receiver_id, "freq_mode", name)
-
-    def _declared_width_observation(
-        self, path: FieldPath, mode_name: str, filter_num: int, *, frame: CivFrame
-    ) -> tuple[Observation, ...]:
-        """The profile's width of a fixed-width mode's filter slot, if declared.
-
-        MOR-2503: a fixed-width mode has no width readback (the CI-V 1A 03
-        table has no FM row), but the profile declares each slot's width.
-        Publishing the declared slot width — marked ``declared``, never
-        ``confirmed`` — lets the passband draw without inventing a width for
-        modes that declare none.
-        """
-        profile = getattr(self._host, "_profile", None)
-        declared = (
-            profile.declared_filter_width(mode_name, filter_num)
-            if profile is not None
-            else None
-        )
-        if declared is None:
-            return ()
-        return (self._observation(path, declared, frame=frame, quality=("declared",)),)
 
     def _observation(
         self,
@@ -5353,20 +5337,8 @@ class CivRuntime:
             return len(frame.data) == 0
         return len(frame.data) == 0
 
-    async def read_civ_after_dispatch(
-        self,
-        civ_frame: bytes,
-        *,
-        is_current: Callable[[], bool] | None = None,
-        refusable: bool = True,
-    ) -> CivFrame:
-        """Queue a read's send, then collect its tracked answer off the worker.
-
-        ``is_current`` is asked before the write, where False refuses the
-        frame with :class:`StaleBeforeWireError`, and again for the answer. ``refusable=False`` is
-        for a read the radio never refuses: a refusal names no command, and
-        while the answer is open this read would take another command's.
-        """
+    async def read_civ_after_dispatch(self, civ_frame: bytes) -> CivFrame:
+        """Queue a read's send, then collect its tracked answer off the worker."""
         self._check_connected()
         # Refuse before the receipt exists or anything is queued: a refused
         # read must leave no waiter behind for a later answer to settle.
@@ -5386,15 +5358,9 @@ class CivRuntime:
                 and self._host._civ_epoch == epoch
             )
 
-        def wanted() -> bool:
-            return current() and (is_current is None or is_current())
-
         async def dispatch() -> CivFrame | None:
             return await self._execute_civ_raw(
-                civ_frame,
-                is_current=wanted,
-                deferred_read=receipt,
-                refusable=refusable,
+                civ_frame, is_current=current, deferred_read=receipt
             )
 
         try:
@@ -5405,18 +5371,15 @@ class CivRuntime:
                 await commander.send(civ_frame, dispatch=dispatch)
             pending, nak = receipt.result()
             done, _ = await asyncio.wait(
-                (pending,) if nak is None else (pending, nak),
+                (pending, nak),
                 timeout=self._host._civ_get_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if not wanted():
-                raise ConnectionError("CI-V read is no longer current")
+            if not current():
+                raise ConnectionError("CI-V read belongs to a retired session")
             if pending in done:
-                try:
-                    return pending.result()
-                except asyncio.TimeoutError as exc:  # passed by a later answer
-                    raise TimeoutError("CI-V response timed out") from exc
-            if nak is not None and nak in done:
+                return pending.result()
+            if nak in done:
                 nak.result()
                 raise CommandRejectedError("CI-V read refused (NAK)")
             tracker.note_timeout()
@@ -5425,7 +5388,7 @@ class CivRuntime:
             active = False
             # Before handoff the dispatch still owns the waiters.
             if not receipt.cancel():
-                for waiter in filter(None, receipt.result()):
+                for waiter in receipt.result():
                     tracker.unregister(waiter)
                     if not waiter.done():
                         waiter.cancel()
@@ -5439,7 +5402,6 @@ class CivRuntime:
         *,
         is_current: Callable[[], bool] | None = None,
         deferred_read: _ReadReceipt | None = None,
-        refusable: bool = True,
         reply_timeout: float | None = None,
     ) -> "CivFrame | None":
         """Execute one CI-V command via request tracker (serialized by worker).
@@ -5589,9 +5551,7 @@ class CivRuntime:
         sent = False
         try:
             if expects_response:
-                pending = tracker.register_response(
-                    request_key, ends_when_passed=deferred_read is not None
-                )
+                pending = tracker.register_response(request_key)
                 # A refusal is a bare 0xFA that names no command, and
                 # ``CivRequestTracker.resolve`` hands ACK/NAK frames to ACK
                 # waiters only, so without a waiter here the refusal parked
@@ -5600,18 +5560,15 @@ class CivRuntime:
                 # transaction path's ``nak_terminal=True`` default
                 # (``_register_civ_data_transaction``); ``consume_backlog=False``
                 # because anything already parked belongs to another command.
-                if refusable:
-                    nak_or_token = tracker.register_ack(
-                        wait=True,
-                        consume_backlog=False,
-                        nak_only=True,
-                        paired_with=pending,
-                    )
-                    if isinstance(nak_or_token, int):
-                        raise RuntimeError(
-                            "ACK waiter registration returned sink token"
-                        )
-                    nak_pending = nak_or_token
+                nak_or_token = tracker.register_ack(
+                    wait=True,
+                    consume_backlog=False,
+                    nak_only=True,
+                    paired_with=pending,
+                )
+                if isinstance(nak_or_token, int):
+                    raise RuntimeError("ACK waiter registration returned sink token")
+                nak_pending = nak_or_token
             else:
                 # ``consume_backlog=False``: this waiter is registered before
                 # the frame is sent, so anything already in the orphan ACK/NAK
@@ -5676,6 +5633,7 @@ class CivRuntime:
             # ``tests/test_radio.py:
             # TestResponseDeadlineOpensAtSend`` fails on that mis-charge.
             if deferred_read is not None:
+                assert nak_pending is not None
                 deferred_read.set_result((pending, nak_pending))
                 pending = nak_pending = None  # The reader now owns cleanup.
                 return None

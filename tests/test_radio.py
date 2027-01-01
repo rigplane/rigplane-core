@@ -96,35 +96,6 @@ def _nak_response() -> bytes:
     return _wrap_civ_in_udp(civ)
 
 
-def _selected_freq_response(freq_hz: int) -> bytes:
-    """A 25 00 reply (MAIN by its own address) wrapped in UDP."""
-    civ = build_civ_frame(
-        CONTROLLER_ADDR, IC_7610_ADDR, 0x25, data=b"\x00" + bcd_encode(freq_hz)
-    )
-    return _wrap_civ_in_udp(civ)
-
-
-def _selected_mode_response(mode: Mode, filt: int = 1) -> bytes:
-    """A 26 00 reply (MAIN by its own address, DATA off) wrapped in UDP."""
-    civ = build_civ_frame(
-        CONTROLLER_ADDR, IC_7610_ADDR, 0x26, data=bytes([0x00, mode, 0x00, filt])
-    )
-    return _wrap_civ_in_udp(civ)
-
-
-def _main_selected_response() -> bytes:
-    """A 07 D2 reply, MAIN selected, wrapped in UDP."""
-    return _wrap_civ_in_udp(
-        build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x07, data=b"\xd2\x00")
-    )
-
-
-def _answer_main_read(transport: "MockTransport", response: bytes) -> None:
-    """Answer the next MAIN read: the read itself, then 07 D2 sent with it."""
-    transport.queue_response_on_send(transport.send_seq + 1, response)
-    transport.queue_response_on_send(transport.send_seq + 2, _main_selected_response())
-
-
 def _power_response(level: int) -> bytes:
     """Build a CI-V power level response wrapped in UDP."""
     d = f"{level:04d}"
@@ -410,9 +381,6 @@ def radio(mock_transport: MockTransport):
     r._civ_transport = mock_transport
     r._ctrl_transport = mock_transport
     r._connected = True
-    # No commander here, so nothing but the order of the calls orders the sends:
-    # a pacing gap would let a later question overtake MAIN's read (MOR-7005).
-    r._civ_min_interval = 0.0
     observe_selected_receiver(r, 0)
     yield r
     r._connected = False  # reset _conn_state so __del__ stays quiet
@@ -455,7 +423,7 @@ class TestFrequency:
     async def test_get_frequency(
         self, radio: IcomRadio, mock_transport: MockTransport
     ) -> None:
-        _answer_main_read(mock_transport, _selected_freq_response(14_074_000))
+        mock_transport.queue_response(_freq_response(14_074_000))
         freq = await radio.get_freq()
         assert freq == 14_074_000
 
@@ -475,7 +443,7 @@ class TestMode:
     async def test_get_mode(
         self, radio: IcomRadio, mock_transport: MockTransport
     ) -> None:
-        _answer_main_read(mock_transport, _selected_mode_response(Mode.USB))
+        mock_transport.queue_response(_mode_response(Mode.USB))
         mode_name, _filt = await radio.get_mode()
         assert mode_name == "USB"
 
@@ -523,15 +491,11 @@ class TestMode:
         self, radio: IcomRadio, mock_transport: MockTransport
     ) -> None:
         # Raw mode read cmd 0x04 answering data ``12 02`` = PSK, FIL2, as
-        # captured from a real IC-7610 over LAN on 2026-09-17. The plain read
-        # follows a refused 26 00.
+        # captured from a real IC-7610 over LAN on 2026-09-17.
         civ = build_civ_frame(
             CONTROLLER_ADDR, IC_7610_ADDR, _CMD_MODE_GET, data=bytes([0x12, 0x02])
         )
-        _answer_main_read(mock_transport, _nak_response())
-        mock_transport.queue_response_on_send(
-            mock_transport.send_seq + 3, _wrap_civ_in_udp(civ)
-        )
+        mock_transport.queue_response(_wrap_civ_in_udp(civ))
         mode_name, filt = await radio.get_mode()
         assert mode_name == "PSK"
         assert filt == 2
@@ -1893,9 +1857,10 @@ class TestAckSinkRobustness:
             # reports it again (MOR-3591).
             observe_selected_receiver(radio, 0)
 
-            _answer_main_read(mock_transport, _selected_freq_response(14_074_000))
+            mock_transport.queue_response_on_send(1, _freq_response(14_074_000))
+            mock_transport.queue_response_on_send(2, _mode_response(Mode.USB))
+
             assert await radio.get_freq() == 14_074_000
-            _answer_main_read(mock_transport, _selected_mode_response(Mode.USB))
             assert await radio.get_mode_info() == (Mode.USB, 1)
             assert radio._civ_request_tracker.timeout_count == 0
         finally:
@@ -3026,12 +2991,6 @@ class TestPskModeEnumValues:
 # ---------------------------------------------------------------------------
 
 
-def _blocking_waiters(radio: IcomRadio) -> int:
-    """Waiters a caller blocks on; a lost unawaited read's sink ages out."""
-    tracker = radio._civ_request_tracker
-    return tracker.pending_count - tracker.ack_sink_count
-
-
 class TestCivTimeoutIsolation:
     """A CI-V timeout must not corrupt state for subsequent commands (#48)."""
 
@@ -3051,10 +3010,10 @@ class TestCivTimeoutIsolation:
             await radio.get_freq()
 
         # Tracker must be clean — no stale waiters
-        assert _blocking_waiters(radio) == 0
+        assert radio._civ_request_tracker.pending_count == 0
 
-        # Second command: answered
-        _answer_main_read(mock_transport, _selected_freq_response(7_074_000))
+        # Second command: queue response before calling
+        mock_transport.queue_response(_freq_response(7_074_000))
         freq = await radio.get_freq()
         assert freq == 7_074_000
 
@@ -3074,10 +3033,10 @@ class TestCivTimeoutIsolation:
             with pytest.raises(TimeoutError):
                 await radio.get_freq()
 
-        assert _blocking_waiters(radio) == 0
+        assert radio._civ_request_tracker.pending_count == 0
 
         # Then a successful command
-        _answer_main_read(mock_transport, _selected_freq_response(14_074_000))
+        mock_transport.queue_response(_freq_response(14_074_000))
         freq = await radio.get_freq()
         assert freq == 14_074_000
 
@@ -3096,17 +3055,11 @@ class TestCivTimeoutIsolation:
         with pytest.raises(TimeoutError):
             await radio.get_freq()
 
-        assert _blocking_waiters(radio) == 0
+        assert radio._civ_request_tracker.pending_count == 0
 
         # The timed-out read does not block a subsequent set_frequency:
-        # its waiter is gone and the set completes on its own ACK. The silence
-        # left the selection in doubt, so the set asks for it first.
-        mock_transport.queue_response_on_send(
-            mock_transport.send_seq + 1, _main_selected_response()
-        )
-        mock_transport.queue_response_on_send(
-            mock_transport.send_seq + 2, _ack_response()
-        )
+        # its waiter is gone and the set completes on its own ACK.
+        mock_transport.queue_response(_ack_response())
         await radio.set_freq(14_074_000)  # must not raise
 
 
@@ -3366,18 +3319,14 @@ class TestStateCacheFromUnsolicitedFrames:
 
 
 class TestGetFallbackToCache:
-    """GET commands return cached values instead of raising on timeout.
-
-    The plain 03 / 04 path; MAIN's own read on a radio with two receivers has
-    its tests in ``test_main_own_read.py``.
-    """
+    """GET commands return cached values instead of raising on timeout."""
 
     @pytest.mark.asyncio
     async def test_get_frequency_returns_cache_on_timeout(
         self, mock_transport: MockTransport
     ) -> None:
         """get_frequency returns cached freq when radio is silent."""
-        radio = IcomRadio("192.168.1.100", timeout=0.05, model="IC-7300")
+        radio = IcomRadio("192.168.1.100", timeout=0.05, model="IC-7610")
         radio._ctrl_transport = mock_transport
         radio._civ_transport = mock_transport
         fake_connected(radio)
@@ -3392,7 +3341,7 @@ class TestGetFallbackToCache:
         self, mock_transport: MockTransport
     ) -> None:
         """get_frequency raises TimeoutError when cache is empty and radio is silent."""
-        radio = IcomRadio("192.168.1.100", timeout=0.05, model="IC-7300")
+        radio = IcomRadio("192.168.1.100", timeout=0.05, model="IC-7610")
         radio._ctrl_transport = mock_transport
         radio._civ_transport = mock_transport
         fake_connected(radio)
@@ -3406,7 +3355,7 @@ class TestGetFallbackToCache:
         self, mock_transport: MockTransport
     ) -> None:
         """get_mode_info returns cached mode/filter when radio is silent."""
-        radio = IcomRadio("192.168.1.100", timeout=0.05, model="IC-7300")
+        radio = IcomRadio("192.168.1.100", timeout=0.05, model="IC-7610")
         radio._ctrl_transport = mock_transport
         radio._civ_transport = mock_transport
         fake_connected(radio)
@@ -3422,7 +3371,7 @@ class TestGetFallbackToCache:
         self, mock_transport: MockTransport
     ) -> None:
         """get_mode_info raises TimeoutError when cache is empty and radio is silent."""
-        radio = IcomRadio("192.168.1.100", timeout=0.05, model="IC-7300")
+        radio = IcomRadio("192.168.1.100", timeout=0.05, model="IC-7610")
         radio._ctrl_transport = mock_transport
         radio._civ_transport = mock_transport
         fake_connected(radio)
@@ -3446,7 +3395,7 @@ class TestGetFallbackCacheTTL:
     ) -> None:
         """get_frequency raises TimeoutError when cached value is older than TTL."""
         radio = IcomRadio(
-            "192.168.1.100", timeout=0.05, cache_ttl_s={"freq": 10.0}, model="IC-7300"
+            "192.168.1.100", timeout=0.05, cache_ttl_s={"freq": 10.0}, model="IC-7610"
         )
         radio._ctrl_transport = mock_transport
         radio._civ_transport = mock_transport
@@ -3465,7 +3414,7 @@ class TestGetFallbackCacheTTL:
     ) -> None:
         """get_frequency returns cached value when it is within TTL."""
         radio = IcomRadio(
-            "192.168.1.100", timeout=0.05, cache_ttl_s={"freq": 10.0}, model="IC-7300"
+            "192.168.1.100", timeout=0.05, cache_ttl_s={"freq": 10.0}, model="IC-7610"
         )
         radio._ctrl_transport = mock_transport
         radio._civ_transport = mock_transport
@@ -3482,7 +3431,7 @@ class TestGetFallbackCacheTTL:
     ) -> None:
         """get_mode_info raises TimeoutError when cached value is older than TTL."""
         radio = IcomRadio(
-            "192.168.1.100", timeout=0.05, cache_ttl_s={"mode": 10.0}, model="IC-7300"
+            "192.168.1.100", timeout=0.05, cache_ttl_s={"mode": 10.0}, model="IC-7610"
         )
         radio._ctrl_transport = mock_transport
         radio._civ_transport = mock_transport
@@ -3500,7 +3449,7 @@ class TestGetFallbackCacheTTL:
     ) -> None:
         """get_mode_info returns cached value when it is within TTL."""
         radio = IcomRadio(
-            "192.168.1.100", timeout=0.05, cache_ttl_s={"mode": 10.0}, model="IC-7300"
+            "192.168.1.100", timeout=0.05, cache_ttl_s={"mode": 10.0}, model="IC-7610"
         )
         radio._ctrl_transport = mock_transport
         radio._civ_transport = mock_transport
@@ -3643,7 +3592,7 @@ class TestSetterTargetsNotCached:
     ) -> None:
         """A read cached F1, then set(F2), then a timed-out read returns F1."""
         radio = self._make_radio(mock_transport, {"freq": 10.0})
-        _answer_main_read(mock_transport, _selected_freq_response(14_074_000))
+        mock_transport.queue_response(_freq_response(14_074_000))
         assert await radio.get_freq() == 14_074_000
         mock_transport.queue_response_on_send(
             mock_transport.send_seq + 1, _ack_response()
@@ -3668,7 +3617,7 @@ class TestSetterTargetsNotCached:
     ) -> None:
         """A mode read cached (USB, 2), then set(CW); timed-out read keeps USB."""
         radio = self._make_radio(mock_transport, {"mode": 10.0})
-        _answer_main_read(mock_transport, _selected_mode_response(Mode.USB, 2))
+        mock_transport.queue_response(_mode_response(Mode.USB, 2))
         assert await radio.get_mode_info() == (Mode.USB, 2)
         await radio.set_mode(Mode.CW)
         assert await radio.get_mode_info() == (Mode.USB, 2)
@@ -3703,7 +3652,7 @@ class TestSetterTargetsNotCached:
         mock_transport.queue_response(_ack_response())
         await radio.set_freq(14_200_000)
         assert radio.state_cache.freq_ts == 0.0
-        _answer_main_read(mock_transport, _selected_freq_response(14_074_000))
+        mock_transport.queue_response(_freq_response(14_074_000))
         assert await radio.get_freq() == 14_074_000
         assert radio.state_cache.freq == 14_074_000
 
