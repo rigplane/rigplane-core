@@ -1,6 +1,3 @@
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { availableParallelism, loadavg } from 'node:os';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { journeyPort, startJourneyServer, type JourneyServerHandle } from './server-process';
 
@@ -50,85 +47,11 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  *   even with stored channels listed.
  */
 
-// MOR-6803: on CI runners the IC-705 rows take 16-37 s of the 60 s limit (2-3 s
-// on a Mac); the cause is not known. A slow test prints where its time went,
-// including the page's setup before the first step and its close after the last.
-const SLOW_TEST_MS = 10_000;
-let trail: string[] = [];
-let trailStart = 0;
-
-function lap(label: string): void {
-  trail.push(`${label}@${Date.now() - trailStart}ms`);
-}
-
-// EXPERIMENT (MOR-6803): this file needs no WebGL. Without the config's
-// SwiftShader flags the browser draws in plain software.
-test.use({ launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] } });
-
-let stallProbe: ReturnType<typeof setTimeout> | undefined;
-
-/** CPU ticks (user + system) and the Chrome process type of a Linux process. */
-function processFacts(pid: string): { ticks: number; type: string } {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    // Only the --type= switch is read from the command line, nothing else.
-    const type = /--type=([a-z-]+)/.exec(readFileSync(`/proc/${pid}/cmdline`, 'utf8'))?.[1] ?? '';
-    return { ticks: Number(fields[11]) + Number(fields[12]), type };
-  } catch {
-    return { ticks: 0, type: '' };
-  }
-}
-
-/** What the host is busy with: load and the busiest programs over the next second. */
-function hostSnapshot(): string {
-  const listed = execFileSync('ps', ['-A', '-o', 'pid=,pcpu=,comm='], { encoding: 'utf8' })
-    .split('\n')
-    .map((line) => line.trim().split(/\s+/))
-    .filter((fields) => fields.length >= 3)
-    .sort((a, b) => Number(b[1]) - Number(a[1]))
-    .slice(0, 8)
-    .map(([pid, average, ...name]) => ({ pid, average, name: name.join(' ').split('/').pop(), before: processFacts(pid) }));
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
-  const busiest = listed.map((entry) => {
-    const now = processFacts(entry.pid).ticks - entry.before.ticks; // 100 ticks a second
-    return `${entry.name}${entry.before.type ? `(${entry.before.type})` : ''} now ${now}% average ${entry.average}%`;
-  });
-  return `load ${loadavg().map((n) => n.toFixed(1)).join('/')} on ${availableParallelism()} cpus; ${busiest.join(' | ')}`;
-}
-
-// No fixtures here, so the clock starts before the page exists.
-test.beforeEach(() => {
-  trail = [];
-  trailStart = Date.now();
-  stallProbe = setTimeout(() => lap(`still no page [${hostSnapshot()}]`), 8_000);
-});
-
-test.beforeEach(({ context: _context }) => {
-  lap('context ready');
-});
-
-test.beforeEach(({ page }) => {
-  clearTimeout(stallProbe);
-  lap('page ready');
-  page.on('requestfinished', (request) => {
-    const took = Math.round(request.timing().responseEnd);
-    if (took > 1_000) lap(`slow ${new URL(request.url()).pathname} (${took}ms)`);
-  });
-  page.on('websocket', (socket) => {
-    const name = new URL(socket.url()).pathname;
-    lap(`ws ${name}`);
-    socket.on('close', () => lap(`ws closed ${name}`));
-  });
-});
-
-test.afterEach(async ({ context }) => {
-  lap('steps done');
-  await context.close();
-  lap('page closed');
-  if (Date.now() - trailStart > SLOW_TEST_MS) {
-    console.log(`[memory-journey] slow test: ${trail.join(', ')}`);
-  }
+// MOR-6803: nothing here needs WebGL, so run without the config's SwiftShader
+// flags. With them the IC-705 rows took 16-38 s on CI: Chrome burned 2.5-4 cores
+// and creating the next browser context waited 14-35 s. Without them, 2-5 s.
+test.use({
+  launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] },
 });
 
 interface WsCommandRecord {
@@ -240,17 +163,12 @@ async function closeMemory(page: Page): Promise<void> {
 
 async function openMemorySurface(page: Page) {
   await installWebSocketInterceptor(page);
-  lap('goto');
   await page.goto('/?ui=v2', { waitUntil: 'domcontentloaded' });
-  lap('loaded');
   await expect(page.locator('[role="status"][title="Control WebSocket: connected"]')).toBeVisible();
-  lap('connected');
   // The window is not inline: only the Memory button is on the page.
   await expect(page.getByTestId('memory-open')).toBeVisible();
   await expect(page.getByTestId('memory-window')).toHaveCount(0);
-  const memoryWindow = await openMemory(page);
-  lap('memory open');
-  return memoryWindow;
+  return openMemory(page);
 }
 
 /**
