@@ -80,9 +80,9 @@ __all__ = [
 #: ``discover`` pins it in the commands it prints (MOR-3859).
 LAN_DISCOVERY_PORT = 50001
 
-#: Every LAN "Are You There" of this computer leaves from this local port with
-#: one sender id (:func:`_lan_sender_id`), whichever process asks: a scan, the
-#: next scan, a liveness probe. An Icom radio keeps a sender whose question was
+#: The "Are You There" of LAN scans and liveness probes leave from this local
+#: port with one sender id (:func:`_lan_sender_id`), whichever process of this
+#: computer asks (best effort, see below). An Icom radio keeps a sender whose question was
 #: followed neither by a session nor by a goodbye for about 90 s. With a second
 #: one it stops answering questions and connects until the first has expired.
 #: Measured on an IC-705 (2026-12-31, MOR-6463, MOR-7093): a connect after a
