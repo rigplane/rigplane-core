@@ -465,8 +465,8 @@ class _RxPlayoutBuffer:
         # flag the first fragment of a block (G7250, Opus).
         self._run: deque[float] = deque(maxlen=2 * _RX_MAX_FRAGMENTS)
         self._run_next = 0
-        # Opus packets of this stream have had different durations.
-        self._opus_varied = False
+        # Every duration an Opus packet of this stream has had.
+        self._opus_durations: set[float] = set()
         # A lost datagram's duration was only a guess.
         self._gap_unknown = False
         self._buffer: dict[int, _RxDatagram] = {}
@@ -690,10 +690,7 @@ class _RxPlayoutBuffer:
 
     def _learn_repetition(self, seq: int, duration: float) -> None:
         """Without a flag: take whole blocks whose sizes came twice in a row."""
-        if not self._frame_bytes and self._run and duration != self._run[-1]:
-            self._opus_varied = True
-        if self._opus_varied:  # nobody can tell how long a lost packet was
-            self._fragment_pattern = ()
+        if len(self._opus_durations) > 1:  # a lost packet can have any of them
             return
         if seq != self._run_next:
             self._run.clear()
@@ -723,6 +720,15 @@ class _RxPlayoutBuffer:
         if self._next_seq is None:
             self._next_seq = packet.send_seq
             self._media_at = self._covered = now
+        if not self._frame_bytes and duration not in self._opus_durations:
+            # Learnt on arrival: the packet may never be played.
+            self._opus_durations.add(duration)
+            if len(self._opus_durations) > 1:
+                self._fragment_pattern = ()
+                # Slots passed since the last played packet had the old length.
+                self._gap_unknown |= (
+                    self._committed and self._run_next != self._next_seq
+                )
         delta = ((packet.send_seq - self._next_seq + 0x8000) & 0xFFFF) - 0x8000
         seq = self._next_seq + delta
         # Whether the datagram shows the radio further than ever before.
@@ -757,9 +763,7 @@ class _RxPlayoutBuffer:
             missed_at = self._missed.pop(seq, None)
             if missed_at is not None and not self._frame_bytes:
                 # Its slot was given the length of its neighbours.
-                if duration != self._guess_duration(seq):
-                    self._gap_unknown = self._opus_varied = True
-                    self._fragment_pattern = ()
+                self._gap_unknown |= duration != self._guess_duration(seq)
             if (
                 missed_at is not None
                 and now - missed_at <= 2 * _RX_MAX_DELAY
