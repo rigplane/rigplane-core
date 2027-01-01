@@ -3942,6 +3942,9 @@ class RadioPoller:
 
     def _tx_target_receiver(self) -> tuple[int, TxReceiver]:
         """Resolve the receiver index + MAIN/SUB label carrying TX."""
+        if self._profile.split_tx_target == "main_unselected":
+            # Both transmit VFOs are MAIN's, whichever receiver is selected.
+            return 0, "MAIN"
         receiver = 1 if self._current_active().upper() == "SUB" else 0
         label: TxReceiver = "SUB" if receiver == 1 else "MAIN"
         return receiver, label

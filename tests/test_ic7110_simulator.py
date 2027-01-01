@@ -778,6 +778,17 @@ async def test_sub_mode_and_filter_writes_leave_main_alone(
             await _read(clock, radio.set_filter(3, receiver=1))
             assert await _read(clock, radio.get_mode(receiver=1)) == ("FM", 3)
             assert (fake.sub_mode, fake.sub_filter_width) == (0x05, 3)
+            # DATA goes out with its filter byte (guide p. 27), to SUB too.
+            await _read(clock, radio.set_data_mode(True, receiver=1))
+            assert (fake._sub_data_mode, fake._data_mode) == (1, 0)
+            await _read(clock, radio.set_data_mode(False, receiver=1))
+            assert (fake._sub_data_mode, fake._data_mode) == (0, 0)
+            bodies = [raw[4:-1] for raw in fake.wire_frames]
+            writes = [body for body in bodies if body[:2] == b"\x1a\x06"]
+            assert [body for body in writes if len(body) > 2] == [
+                bytes.fromhex("1A060101"),
+                bytes.fromhex("1A060000"),
+            ]
             assert (fake.mode, fake.filter_width) == (0x01, 1)
         finally:
             await radio.disconnect()
