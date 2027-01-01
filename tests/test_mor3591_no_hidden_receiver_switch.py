@@ -52,8 +52,8 @@ _SELECT_CODES = frozenset({0xD0, 0xD1})
 _FREQ = 145_500_000
 _ACK = 0xFB
 # MAIN's own reads (MOR-7005). The Wire's answers reach only the caller, so an
-# IC-9700 on it is one whose firmware was not yet heard to answer them: it is
-# tried once, unawaited, and then read plainly.
+# IC-9700 on it is one whose firmware was not heard to answer them: it is asked
+# once, unawaited, and read plainly.
 _MAIN_OWN = {"get_freq": b"\x25\x00", "get_mode_info": b"\x26\x00"}
 
 # Reads whose reply carries a value; anything else is answered with an ACK.
@@ -129,10 +129,10 @@ class Wire:
         reply = bytes([0xFE, 0xFE, CONTROLLER_ADDR, addr]) + prefix + inner + extra
         return parse_civ_frame(reply + b"\xfd")
 
-    def drop_own_try(self, op_name: str) -> None:
-        """Forget the one unawaited try of MAIN's own read, if it was sent."""
-        if self.frames and _inner(self.frames[0])[2] == _MAIN_OWN.get(op_name):
-            del self.frames[0]
+    def drop_own_reads(self) -> None:
+        """Forget the unawaited first questions for MAIN's own reads."""
+        own = _MAIN_OWN.values()
+        self.frames = [f for f in self.frames if _inner(f)[2] not in own]
 
     def selection_frames(self) -> list[bytes]:
         return [
@@ -398,16 +398,16 @@ class TestNoHiddenSelectionSwitch:
             with pytest.raises(ReceiverNotSelectedError) as excinfo:
                 await op.call(radio, receiver)
             assert excinfo.value.reason_code == "receiver_not_selected"
-            if receiver == 0:
-                wire.drop_own_try(op.name)
+            if op.name in _MAIN_OWN:
+                wire.drop_own_reads()
             assert wire.frames == []
         elif expected == "not_ready":
             with pytest.raises(TimeoutError) as excinfo:
                 await op.call(radio, receiver)
             assert isinstance(excinfo.value, RadioNotReadyError)
             assert not isinstance(excinfo.value, ReceiverNotSelectedError)
-            if receiver == 0:
-                wire.drop_own_try(op.name)
+            if op.name in _MAIN_OWN:
+                wire.drop_own_reads()
             assert wire.frames == []
         else:
             await op.call(radio, receiver)
@@ -793,8 +793,11 @@ class TestSelectionCheckedAtWireDispatch:
         radio, transport = _commander_radio("IC-9700")
         _observe_selection(radio, receiver)  # the read is for the selected one
         # Old IC-9700 firmware: MAIN's own reads were tried and not answered.
+        reads = radio._selected_read_fallback
         for name in ("get_selected_freq", "get_selected_mode"):
-            assert radio._selected_read_fallback.try_due(name)
+            query = reads.read_query(name)
+            assert query is not None
+            reads.note_asked(query)
         radio._civ_runtime.start_worker()
         try:
             read = await _queued_behind_a_selection_change(
@@ -1085,9 +1088,12 @@ class TestSelectionEstablishedByReading:
         radio, wire = _radio("IC-9700")
         wire.d2_answer = 0
         assert await radio.get_freq() == _FREQ
-        # Once to establish it, once to order the unanswered try of 25 00.
-        assert len(wire.selection_reads) == 2
-        assert [_inner(f)[2] for f in wire.frames] == [b"\x25\x00", b"\x03"]
+        assert len(wire.selection_reads) == 1
+        assert [_inner(f)[2] for f in wire.frames] == [
+            b"\x25\x00",
+            b"\x26\x00",
+            b"\x03",
+        ]
         assert radio._selected_receiver() == 0
         assert wire.selection_frames() == []
 

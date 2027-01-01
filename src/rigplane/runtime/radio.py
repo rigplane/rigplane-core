@@ -616,7 +616,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._preamp_level: int | None = None
         self._last_split: bool | None = None
         self._last_vfo: str | None = None
-        self._selection_reports = 0
+        self._own_read_lock = asyncio.Lock()
         # MOR-3591: receiver selects in flight (their outcome is unknown, so
         # the selection is too), and when the selection first became known
         # in this CI-V generation (receiver-owned observations start there).
@@ -2647,20 +2647,20 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_freq")
         if self._sub_direct_route(receiver, "get_unselected_freq"):
             return await self._get_unselected_freq()
-        # MAIN's own read does not need the selection, but the meters' answers
-        # are filed by it and nothing else asks for it on a plain connection.
-        await self._establish_receiver_selection()
 
         async def plain() -> int:
             return await self._get_freq_plain(receiver, bypass_cache=bypass_cache)
 
         transport = control_transport_of(self)
-        if receiver != RECEIVER_MAIN or not selector_zero_is_main(
+        own_address = receiver == RECEIVER_MAIN and selector_zero_is_main(
             self._profile, transport
-        ):
-            return await plain()
-        if main_has_own_read(self._profile, transport):
-            return await self._get_selected_freq()
+        )
+        if not own_address or main_has_own_read(self._profile, transport):
+            # MAIN's own read does not need the selection, but the meters'
+            # answers are filed by it and nothing else asks for it on a plain
+            # connection.
+            await self._establish_receiver_selection()
+            return await (self._get_selected_freq() if own_address else plain())
         return await self._read_main(
             "get_selected_freq",
             own=self._get_main_freq_own,
@@ -2825,18 +2825,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_mode_info")
         if self._sub_direct_route(receiver, "get_unselected_mode"):
             return await self._get_unselected_mode()
-        await self._establish_receiver_selection()
 
         async def plain() -> tuple[Mode, int | None]:
             return await self._get_mode_info_plain(receiver)
 
         transport = control_transport_of(self)
-        if receiver != RECEIVER_MAIN or not selector_zero_is_main(
+        own_address = receiver == RECEIVER_MAIN and selector_zero_is_main(
             self._profile, transport
-        ):
-            return await plain()
-        if main_has_own_read(self._profile, transport):
-            return await self._get_selected_mode()
+        )
+        if not own_address or main_has_own_read(self._profile, transport):
+            await self._establish_receiver_selection()
+            return await (self._get_selected_mode() if own_address else plain())
         return await self._read_main(
             "get_selected_mode",
             own=self._get_main_mode_own,
@@ -2885,9 +2884,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         _, filt = await self.get_mode_info(receiver=receiver)
         if filt is not None:
             return filt
-        # Fallback: only MAIN has the legacy ``_filter_width`` cache; SUB
-        # falls back to ``None`` rather than returning MAIN's cached value.
-        if receiver == RECEIVER_MAIN:
+        # Fallback: only a single receiver has the legacy ``_filter_width``
+        # cache; with two, the last plain answer may have been the other's.
+        if self._profile.receiver_count == 1:
             return self._filter_width
         return None
 

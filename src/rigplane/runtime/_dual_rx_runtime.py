@@ -203,7 +203,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     _last_vfo: str | None
     _receiver_select_inflight: int
     _selection_known_since: float | None
-    _selection_reports: int
+    _own_read_lock: asyncio.Lock
     # CI-V liveness, owned by CoreRadio and declared by the Radio protocol:
     # cleared on every generation advance, stamped on every valid
     # radio-originated frame (see ``_never_answered_since_connect``).
@@ -356,7 +356,6 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         """
         if self._receiver_select_inflight or name not in ("MAIN", "SUB"):
             return
-        self._selection_reports += 1
         self._last_vfo = name
         if self._selection_known_since is None:
             self._selection_known_since = time.monotonic()
@@ -378,10 +377,11 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             or not cmd_map.has("get_main_sub_band")
         ):
             return selected
-        return await self._read_receiver_selection()
+        await self._read_receiver_selection()
+        return self._selected_receiver()
 
-    async def _read_receiver_selection(self) -> int | None:
-        """Ask 0x07 0xD2 once; the answer is waited for outside the queue."""
+    async def _read_receiver_selection(self) -> bool:
+        """Ask 0x07 0xD2 once, waiting outside the queue; whether it answered."""
         civ = self._commands.get_main_sub_band(to_addr=self._radio_addr)
         try:
             resp = await asyncio.wait_for(
@@ -390,12 +390,13 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             )
         except Exception:
             logger.debug("receiver selection read failed", exc_info=True)
-            return self._selected_receiver()
+            return False
         data = resp.data if resp.sub is None else bytes([resp.sub]) + resp.data
         if resp.command == _CMD_VFO and len(data) >= 2 and data[0] == 0xD2:
             if data[1] in (0, 1):
                 self._record_selection("SUB" if data[1] else "MAIN")
-        return self._selected_receiver()
+                return True
+        return False
 
     def _forget_selection(self) -> None:
         """A new CI-V generation: selection and its ownership window reset."""
@@ -442,61 +443,67 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         A plain read answers for the receiver selected on the panel, which may
         have changed unseen (MOR-7005). MAIN's own read is used where the
         profile addresses MAIN that way and the radio is known to answer it.
-        Firmware that may stay silent is only tried: the radio answers in
-        order, so the answer to the 07 D2 sent next tells whether it did.
         ``last`` gives the value last observed for MAIN; with True only a
         fresh one.
+
+        The selection is asked for together with the read: a caller may write
+        the value back through the selected receiver, and plain answers are
+        filed by it. Both are waited for outside the command queue.
         """
+        fallback = self._selected_read_fallback
+        if fallback.answers(command_name) or not await self._learn_own_reads():
+            await self._establish_receiver_selection()
         if self._selected_receiver() is None and self._never_answered_since_connect():
             raise radio_not_ready(command_name, self._profile.model)
-        fallback = self._selected_read_fallback
         if not fallback.answers(command_name):
-            if fallback.try_due(command_name):
-                await self._ask_unawaited(command_name)
-                if self._selected_receiver() is not None:
-                    await self._read_receiver_selection()
-            if not fallback.answers(command_name):
-                return await plain()
-        # MAIN's read does not need the selection, but a caller may write the
-        # value back through the selected receiver, and plain answers are
-        # filed by it. The answer to this precedes MAIN's.
-        reports, heard = self._selection_reports, self.last_reply_monotonic
-        await self._ask_unawaited("get_main_sub_band")
-        try:
-            value = await own()
-        except CommandRejectedError:
+            if fallback.ask_due(command_name):
+                await self._ask_unawaited(command_name)  # for a later read
+            return await plain()
+        value, asked = await asyncio.gather(
+            own(), self._read_receiver_selection(), return_exceptions=True
+        )
+        if asked is not True and not isinstance(value, TimeoutError):
+            # Only that answer was lost: ask once more.
+            asked = await self._read_receiver_selection()
+        if asked is not True:
+            self._last_vfo = None  # what was known may be over
+        if isinstance(value, CommandRejectedError):
             # The IC-9700 refuses 25 / 26 in satellite mode.
             return await plain()
-        except TimeoutError:
-            if (
-                self._selection_reports == reports
-                and self.last_reply_monotonic != heard
-            ):
-                # The radio does speak. A refusal names no command, so the
-                # unanswered 07 D2 may have taken the one meant for MAIN's read.
-                await self._read_receiver_selection()
-            if self._selected_receiver() != RECEIVER_MAIN:
+        if isinstance(value, TimeoutError):
+            if self._selected_receiver() == 1:
                 return last(False)
             with suppress(ReceiverNotSelectedError, KeyError):
                 return last(True)
-            if self._selection_reports == reports:
-                raise
-            # MAIN is selected, the radio just said so: 03 / 04 are MAIN's.
-            return await plain()
-        if self._selection_reports == reports:
-            # That answer was lost: ask again, and trust nothing older.
-            await self._read_receiver_selection()
-            if self._selection_reports == reports:
-                self._last_vfo = None
+        if isinstance(value, BaseException):
+            raise value
         return value
+
+    async def _learn_own_reads(self) -> bool:
+        """Ask 25 00 and 26 00 once per CI-V generation; old firmware is silent.
+
+        The radio answers in order, so the answer to the 07 D2 that follows
+        tells whether it answered them. Concurrent first reads wait here.
+        Returns whether it asked now, the selection included.
+        """
+        names = ("get_selected_freq", "get_selected_mode")
+        fallback = self._selected_read_fallback
+        async with self._own_read_lock:
+            if all(fallback.asked(name) for name in names):
+                return False
+            for name in names:
+                await self._ask_unawaited(name)
+            await self._read_receiver_selection()
+            return True
 
     async def _ask_unawaited(self, command_name: str) -> None:
         """Send one declared read; its answer is filed when it arrives."""
-        cmd_map = self._profile.command_map
-        if cmd_map is None or not cmd_map.has(command_name):
+        query = self._selected_read_fallback.read_query(command_name)
+        if query is None:
             return
         civ = getattr(self._commands, command_name)(to_addr=self._radio_addr)
         await self._send_civ_raw(civ, wait_response=False)
+        self._selected_read_fallback.note_asked(query)
 
     async def _get_main_freq_own(self) -> int:
         """MAIN's frequency by 25 00, waited for outside the command queue."""

@@ -23,7 +23,6 @@ from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.icom7610.serial import Icom7610SerialRadio
 from rigplane.core import civ as civ_module
 from rigplane.core.exceptions import (
-    ConnectionError,
     ReceiverNotSelectedError,
     TimeoutError,
 )
@@ -136,7 +135,7 @@ async def test_sub_pressed_unseen_does_not_become_main(
         start = len(fake.wire_frames)
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
-        assert _bodies(fake, start) == ["07d2", "2500", "07d2", "2600"]
+        assert _bodies(fake, start) == ["2500", "07d2", "2600", "07d2"]
         assert _main_field(radio, "freq_hz") == _MAIN_HZ
         assert _main_field(radio, "mode") == "USB"
 
@@ -227,11 +226,10 @@ async def test_old_ic9700_firmware_is_read_plainly_without_a_wait(
             assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
             assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         assert clock.now - began < 0.5
-        # Each own read is tried, never waited for, and not every time.
+        # The own reads are asked once, never waited for.
         assert _bodies(fake, start) == [
-            *("2500", "07d2", "03"),
-            *("2600", "07d2", "04"),
-            *("03", "04"),
+            *("2500", "2600", "07d2", "03"),
+            *("04", "03", "04"),
         ]
         # SUB selected for long: MAIN's last value, nothing sent.
         fake.select_sub()
@@ -331,6 +329,8 @@ async def test_ic9700_is_tried_again_after_satellite_mode(
         fake.refuse_next(0x25)
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         await clock.elapse(11.0)
+        # This read is still plain; the question sent with it is answered.
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         fake.select_sub()
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
 
@@ -351,7 +351,10 @@ async def test_ic9700_refusal_in_satellite_mode_reads_plainly(
         start = len(fake.wire_frames)
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
-        assert _bodies(fake, start) == ["07d2", "2500", "03", "07d2", "2600", "04"]
+        assert _bodies(fake, start) == [
+            *("2500", "07d2", "03"),
+            *("2600", "07d2", "04"),
+        ]
 
 
 @virtual_clock
@@ -367,26 +370,21 @@ async def test_an_old_value_of_main_does_not_stand_in(
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         await clock.elapse(11.0)
-        # MAIN is confirmed selected: the plain read answers for it.
-        fake.frequency_hz = 14_100_000
         fake.lose_next_answer(0x25)
-        assert await _run(clock, radio.get_freq(0)) == 14_100_000
-        await clock.elapse(11.0)
-        # Nothing answers any more (the link watchdog may end the session).
-        for command in (0x03, 0x04, 0x07, 0x25, 0x26):
-            for _ in range(5):
-                fake.lose_next_answer(command)
-        with pytest.raises((TimeoutError, ConnectionError)):
+        with pytest.raises(TimeoutError):
             await _run(clock, radio.get_freq(0))
-        with pytest.raises((TimeoutError, ConnectionError)):
+        fake.lose_next_answer(0x26)
+        with pytest.raises(TimeoutError):
             await _run(clock, radio.get_mode(0))
+        fake.frequency_hz = 14_100_000
+        assert await _run(clock, radio.get_freq(0)) == 14_100_000
 
 
 @virtual_clock
-async def test_ic9700_satellite_refusal_taken_by_a_lost_selection_answer(
+async def test_ic9700_satellite_refusal_with_a_lost_selection_answer(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A refusal names no command: the unanswered 07 D2 before it takes it."""
+    """A refusal names no command: it must end the read it answers."""
     async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (
         radio,
         fake,
@@ -428,6 +426,60 @@ async def test_lost_selection_answers_do_not_hold_a_ptt_release(
         )
         assert await read == _MAIN_HZ
         await release
+
+
+@virtual_clock
+@_MODELS
+async def test_silence_leaves_no_trust_in_the_selection(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """Both answers lost: MAIN's last value is given, and not written to SUB."""
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        fake.select_sub()
+        fake.lose_next_answer(0x07)
+        fake.lose_next_answer(0x26)
+        with pytest.raises(ReceiverNotSelectedError):
+            await _run(clock, radio.set_filter(2, receiver=0))
+        assert not any(frame.command in (0x05, 0x06) for frame in fake.commands)
+
+
+@virtual_clock
+async def test_concurrent_first_reads_wait_for_the_same_answer(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (
+        radio,
+        fake,
+    ):
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2"))  # MAIN is selected
+        fake.select_sub()
+        start = len(fake.wire_frames)
+        reads = [asyncio.create_task(radio.get_mode(0)) for _ in range(3)]
+        await clock.elapse_until(
+            lambda: all(read.done() for read in reads), limit=5.0, description="reads"
+        )
+        assert [await read for read in reads] == [("USB", 1)] * 3
+        assert "04" not in _bodies(fake, start)
+
+
+@virtual_clock
+async def test_filter_without_a_number_is_not_subs(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (
+        radio,
+        fake,
+    ):
+        fake.select_sub()
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
+        assert await _run(clock, radio.get_filter(1)) == 2
+        fake.hold(b"\x26\x00", b"\x01\x00")
+        assert await _run(clock, radio.get_filter(0)) is None
 
 
 @virtual_clock

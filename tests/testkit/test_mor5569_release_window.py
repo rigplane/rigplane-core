@@ -27,7 +27,7 @@ import time
 
 import pytest
 
-from rigplane.core.exceptions import StaleBeforeWireError
+from rigplane.core.exceptions import RadioNotReadyError
 from rigplane.radio import IcomRadio
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.testing.timing import await_until
@@ -196,7 +196,7 @@ async def test_command_in_the_release_window_does_not_strand_the_session(
         )
         # MAIN's own-address read (MOR-7005) does not depend on the selection
         # the release clears: it reports the lost link itself.
-        with pytest.raises(StaleBeforeWireError, match="transport unavailable"):
+        with pytest.raises(RadioNotReadyError, match="not ready yet"):
             command.result()
 
         # The recovered session holds: one login, CONNECTED from here on.

@@ -112,13 +112,17 @@ def _selected_mode_response(mode: Mode, filt: int = 1) -> bytes:
     return _wrap_civ_in_udp(civ)
 
 
-def _answer_main_read(transport: "MockTransport", response: bytes) -> None:
-    """Answer the next MAIN read: 07 D2 (MAIN selected), then the read itself."""
-    selection = build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x07, data=b"\xd2\x00")
-    transport.queue_response_on_send(
-        transport.send_seq + 1, _wrap_civ_in_udp(selection)
+def _main_selected_response() -> bytes:
+    """A 07 D2 reply, MAIN selected, wrapped in UDP."""
+    return _wrap_civ_in_udp(
+        build_civ_frame(CONTROLLER_ADDR, IC_7610_ADDR, 0x07, data=b"\xd2\x00")
     )
-    transport.queue_response_on_send(transport.send_seq + 2, response)
+
+
+def _answer_main_read(transport: "MockTransport", response: bytes) -> None:
+    """Answer the next MAIN read: the read itself, then 07 D2 sent with it."""
+    transport.queue_response_on_send(transport.send_seq + 1, response)
+    transport.queue_response_on_send(transport.send_seq + 2, _main_selected_response())
 
 
 def _power_response(level: int) -> bytes:
@@ -3092,8 +3096,14 @@ class TestCivTimeoutIsolation:
         assert _blocking_waiters(radio) == 0
 
         # The timed-out read does not block a subsequent set_frequency:
-        # its waiter is gone and the set completes on its own ACK.
-        mock_transport.queue_response(_ack_response())
+        # its waiter is gone and the set completes on its own ACK. The silence
+        # left the selection in doubt, so the set asks for it first.
+        mock_transport.queue_response_on_send(
+            mock_transport.send_seq + 1, _main_selected_response()
+        )
+        mock_transport.queue_response_on_send(
+            mock_transport.send_seq + 2, _ack_response()
+        )
         await radio.set_freq(14_074_000)  # must not raise
 
 
