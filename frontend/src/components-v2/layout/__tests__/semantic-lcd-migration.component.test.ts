@@ -337,12 +337,15 @@ describe('the canonical skin loader reaches the migrated entrypoint (MOR-2425)',
 });
 
 describe('the migrated LCD entrypoints own VFO/TX through the semantic surfaces', () => {
-  it.each(VARIANTS)('mounts both surfaces in the %s variant\'s control column', (variant) => {
+  it.each(VARIANTS)('mounts VFO in the %s variant\'s control column and RX/TX in the centre bar', (variant) => {
     const t = render(variant);
     const column = t.querySelector('.content-right')!;
     expect(column.querySelector('[data-testid="semantic-radio-surfaces"]')).not.toBeNull();
     expect(column.querySelector('[data-testid="vfo-surface"]')).not.toBeNull();
-    expect(column.querySelector('[data-testid="rx-tx-surface"]')).not.toBeNull();
+    // MOR-6666: the Key control moved to the centre-column bar — moved, not
+    // copied — so the scrolling column keeps VFO but no RX/TX surface.
+    expect(column.querySelector('[data-testid="rx-tx-surface"]')).toBeNull();
+    expect(t.querySelector('[data-testid="lcd-tx-bar"] [data-testid="rx-tx-surface"]')).not.toBeNull();
   });
 
   // MOR-1413: the retained radio-operation menu is the first top-right block;
@@ -420,6 +423,57 @@ describe('the migrated LCD entrypoints own VFO/TX through the semantic surfaces'
     expect(t.querySelector('.lcd-frame')).not.toBeNull();
     expect(t.querySelector('[data-testid="vfo-surface"]')).toBeNull();
     expect(t.querySelector('[data-testid="rx-tx-surface"]')).toBeNull();
+  });
+});
+
+describe('the LCD transmit bar (MOR-6666)', () => {
+  // MUTATION KILLED: rendering the bar as a second Key/Unkey pair beside the
+  // column's. The bar moves the single RX/TX authority — one Key, one Unkey,
+  // both in the bar, none left in the scrolling column.
+  it.each(VARIANTS)('the %s variant keeps exactly one Key and one Unkey, both in the bar', (variant) => {
+    const t = render(variant);
+    expect(t.querySelectorAll('[data-testid="rx-tx-key"]')).toHaveLength(1);
+    expect(t.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);
+    const bar = t.querySelector('[data-testid="lcd-tx-bar"]')!;
+    expect(bar.querySelector('[data-testid="rx-tx-key"]')).not.toBeNull();
+    expect(bar.querySelector('[data-testid="rx-tx-unkey"]')).not.toBeNull();
+    // The bar sits in the centre column, under the glass and its toolbar.
+    expect(bar.closest('.content-center')).not.toBeNull();
+    const glass = t.querySelector('.content-center .lcd-slot')!;
+    const strip = t.querySelector('.content-center .lcd-control-strip')!;
+    expect(glass.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(strip.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    // Nothing key/unkey remains in the scrolling right column.
+    const column = t.querySelector('.content-right')!;
+    expect(column.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
+    expect(column.querySelector('[data-testid="rx-tx-unkey"]')).toBeNull();
+    // The right column keeps its other controls.
+    expect(column.querySelector('[data-testid="vfo-surface"]')).not.toBeNull();
+  });
+
+  // The bar is shared LCD chrome, not per-topology: one- and two-receiver
+  // radios key through the same single control.
+  it.each(['1/single', '1/ab', '2/ab_shared', '2/main_sub'] as const)(
+    'one Key and one Unkey in the bar on the %s topology', (id) => {
+      h.caps = capsFor(id);
+      const t = render();
+      expect(t.querySelectorAll('[data-testid="rx-tx-key"]')).toHaveLength(1);
+      expect(t.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);
+      const bar = t.querySelector('[data-testid="lcd-tx-bar"]')!;
+      expect(bar.querySelector('[data-testid="rx-tx-key"]')).not.toBeNull();
+      expect(bar.querySelector('[data-testid="rx-tx-unkey"]')).not.toBeNull();
+    },
+  );
+
+  // A radio without transmit keeps the bar's emergency stop: Unkey is never
+  // gated, while the Key button stays absent.
+  it('a radio without transmit keeps Unkey, and only Unkey, in the bar', () => {
+    h.caps = { ...capsFor('1/single'), tx: false } as unknown as Capabilities;
+    const t = render();
+    expect(t.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
+    expect(t.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);
+    const bar = t.querySelector('[data-testid="lcd-tx-bar"]')!;
+    expect(bar.querySelector('[data-testid="rx-tx-unkey"]')).not.toBeNull();
   });
 });
 

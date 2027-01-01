@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import '../theme/index';
   import { setTheme, getTheme, hasExplicitTheme } from '../theme/theme-switcher';
 
@@ -27,6 +27,7 @@
   import { getLcdDisplayMode } from '$lib/stores/lcd-display-mode.svelte';
   import '../panels/lcd/lcd-vintage.css';
   import VfoControlPanel from '../panels/lcd/VfoControlPanel.svelte';
+  import CollapsiblePanel from '../controls/CollapsiblePanel.svelte';
   import LeftSidebar from './LeftSidebar.svelte';
   import RightSidebar from './RightSidebar.svelte';
   import KeyboardHandler from './KeyboardHandler.svelte';
@@ -106,6 +107,12 @@
 
   const keyboardHandlers = getKeyboardHandlers();
 
+  // MOR-6666 — transmit bar. The semantic RX/TX surface renders here, in the
+  // centre column under the glass, instead of the scrolling right column.
+  // One mount and one key/unkey authority: the right column below passes
+  // `deferRxTx`, so a saved panel or zone order cannot move the control back.
+  let deferredRxTx = $state<Snippet | undefined>(undefined);
+
   // MOR-1486 (owner ruling, session 19): an earlier round of this PR
   // removed this $effect on the premise that amber-lcd has "no STEP
   // control anywhere". That premise was false. Neither AmberCockpit nor
@@ -172,11 +179,20 @@
         <LcdContrastControl />
         <LcdDisplayModeControl />
       </div>
+      {#if !segmentlineStage}
+        <section class="tx-bar" data-testid="lcd-tx-bar" aria-label="Transmit">
+          <CollapsiblePanel title="TX" panelId="lcd-tx-bar" collapsible={false}>
+            {#if deferredRxTx}{@render deferredRxTx()}{/if}
+          </CollapsiblePanel>
+        </section>
+      {/if}
     </main>
 
     <!-- MOR-1092: the LCD's VFO facts and TX action are owned by the semantic
          surfaces (MOR-1063/1064). For `cockpit`/`scope`, wired exactly once
-         here by SemanticRadioSurfaces — no new TX path. MOR-6575: the
+         here by SemanticRadioSurfaces — no new TX path. MOR-6666: the TX half
+         renders in the centre-column bar above through `deferRxTx` — the same
+         mount and authority, moved not copied. MOR-6575: the
          segmentline glass is read-only (`readonlyDisplay`), so this slot
          stays suppressed while it mounts (`segmentlineStage`) and both
          sidebars keep `hideTxPanel`. -->
@@ -184,7 +200,7 @@
       <VfoControlPanel hideVfoFacts />
       {#if !segmentlineStage}
         <div class="semantic-slot">
-          <SemanticRadioSurfaces />
+          <SemanticRadioSurfaces deferRxTx bind:deferredRxTx />
         </div>
       {/if}
       <RightSidebar hideTxPanel />
@@ -284,11 +300,34 @@
     min-height: 0;
   }
 
+  /* MOR-6666 — transmit bar: the single Key/Unkey authority, moved out of
+     the scrolling right column into the empty lower half of the centre
+     column, in ordinary panel chrome (not amber). Content-sized, about
+     140 px high with its state, fault and blocked lines. */
+  .tx-bar {
+    flex: 0 0 auto;
+    min-height: 0;
+  }
+
+  /* The key stays the bar's dominant control, UNKEY beside it. The surface
+     keeps its own presentation; this only sizes the bar's two buttons. */
+  .tx-bar :global(.rx-tx-actions) {
+    flex-wrap: nowrap;
+  }
+  .tx-bar :global(.rx-tx-key) {
+    flex: 1 1 auto;
+    min-height: 56px;
+    font-size: 1.125rem;
+  }
+  .tx-bar :global(.rx-tx-unkey) {
+    flex: 0 0 auto;
+    align-self: stretch;
+  }
+
   /* These facts and actions share the fixed sidebar's available width. */
   .semantic-slot :global(.vfo-list),
   .semantic-slot :global(.vfo-tile),
-  .semantic-slot :global(.receiver-indicators),
-  .semantic-slot :global(.rx-tx-actions) {
+  .semantic-slot :global(.receiver-indicators) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     min-width: 0;

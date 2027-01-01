@@ -371,3 +371,42 @@ test.describe('MOR-3280 per-skin reachability matrix', () => {
     expect(await skinReachCommands(page), 'display-only skin emits no command').toEqual([]);
   });
 });
+
+/**
+ * MOR-6666 — the LCD transmit bar. LCD Cockpit and LCD Scope render the one
+ * Key/Unkey authority in a TX bar under the glass instead of the scrolling
+ * right column, so the stop button stays on screen while transmitting.
+ * These rows never click: a click would emit a transmit frame, and the
+ * matrix above forbids those. They assert each button is inside the viewport
+ * and that a click at its centre would hit it (no overlay, no clipping).
+ */
+test.describe('MOR-6666 LCD transmit bar stays on screen', () => {
+  for (const skin of ['lcd-cockpit', 'lcd-scope'] as const) {
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 1100, height: 800 }] as const) {
+      test(`${skin} keeps Key and Unkey clickable at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+        await bootSkinReach(page, { layout: skin, viewport });
+        const bar = page.getByTestId('lcd-tx-bar');
+        await expect(bar, 'the transmit bar mounts').toBeVisible();
+        await expect(page.getByTestId('rx-tx-key')).toHaveCount(1);
+        await expect(page.getByTestId('rx-tx-unkey')).toHaveCount(1);
+        for (const testId of ['rx-tx-key', 'rx-tx-unkey'] as const) {
+          const button = bar.getByTestId(testId);
+          await expect(button, `${testId} renders in the bar`).toBeVisible();
+          const box = await button.boundingBox();
+          expect(box, `${testId} has a box`).not.toBeNull();
+          expect(box!.x, `${testId} left`).toBeGreaterThanOrEqual(0);
+          expect(box!.y, `${testId} top`).toBeGreaterThanOrEqual(0);
+          expect(box!.x + box!.width, `${testId} right`).toBeLessThanOrEqual(viewport.width);
+          expect(box!.y + box!.height, `${testId} bottom`).toBeLessThanOrEqual(viewport.height);
+          const hit = await button.evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            const at = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+            return at === element || (at instanceof Element && element.contains(at));
+          });
+          expect(hit, `a click at the ${testId} centre hits it`).toBe(true);
+        }
+        expect(await skinReachCommands(page), 'nothing was clicked, nothing emitted').toEqual([]);
+      });
+    }
+  }
+});
