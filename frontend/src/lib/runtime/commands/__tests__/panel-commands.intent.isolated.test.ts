@@ -464,6 +464,67 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
       expect(h.setRxDigitalVoice).not.toHaveBeenCalled();
       expect(h.setRxLive).not.toHaveBeenCalled();
     });
+
+    it('pressing another mode while the enable is still pending switches off first', () => {
+      withDigitalVoice();
+      _resetModeFilterMemory();
+      makeModeHandlers().onModeChange('FreeDV');
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: true, receiver: 0 }],
+      ]);
+      // The enabled state has not arrived — the decoder must still be
+      // switched off before the mode write, or it keeps running.
+      makeModeHandlers().onModeChange('CW');
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: true, receiver: 0 }],
+        ['set_digital_voice', { enabled: false, receiver: 0 }],
+        ['set_mode', { mode: 'CW', receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).toHaveBeenNthCalledWith(1, true);
+      expect(h.setRxDigitalVoice).toHaveBeenNthCalledWith(2, false);
+    });
+
+    it('a preset while on switches the decoder off before its mode write', () => {
+      withDigitalVoice();
+      _resetModeFilterMemory();
+      h.state = { ...state(), digitalVoice: dvRecord(true) } as unknown as ServerState;
+      makePresetHandlers().onPresetSelect(14_074_000, 'USB', 2);
+      expect(exactCalls()).toEqual([
+        ['set_freq', { freq: 14_074_000, receiver: 0 }],
+        ['set_digital_voice', { enabled: false, receiver: 0 }],
+        ['set_mode', { mode: 'USB', filter: 2, receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).toHaveBeenCalledExactlyOnceWith(false);
+    });
+
+    it('a preset while the enable is still pending switches off before its mode write', () => {
+      withDigitalVoice();
+      _resetModeFilterMemory();
+      makeModeHandlers().onModeChange('FreeDV');
+      makePresetHandlers().onPresetSelect(14_074_000, 'USB', 2);
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: true, receiver: 0 }],
+        ['set_freq', { freq: 14_074_000, receiver: 0 }],
+        ['set_digital_voice', { enabled: false, receiver: 0 }],
+        ['set_mode', { mode: 'USB', filter: 2, receiver: 0 }],
+      ]);
+      expectIntentTransport();
+    });
+
+    it('a VFO mode change while on switches the decoder off before its mode write', () => {
+      withDigitalVoice();
+      _resetModeFilterMemory();
+      h.state = { ...state(), digitalVoice: dvRecord(true) } as unknown as ServerState;
+      makeVfoHandlers().onModeChange('CW', 0);
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: false, receiver: 0 }],
+        ['set_mode', { mode: 'CW', receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).toHaveBeenCalledExactlyOnceWith(false);
+    });
   });
 
   it('routes both preset callbacks through exact frequency-then-mode lifecycle records', () => {

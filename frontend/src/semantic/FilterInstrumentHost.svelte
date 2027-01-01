@@ -86,6 +86,12 @@
     return choice === FREEDV_MODE_LABEL ? t('core.freedv.modeTitle') : (fallback ?? undefined);
   }
 
+  // MOR-7151: ONE capability-filtered mode list for rendering AND
+  // invocation — the semantic row, the Standard grid order, the seat
+  // options and `modeBehavior` below all read this same membership, so a
+  // rendered cell can never be dropped by `invoke`'s choice check.
+  let dvModeChoices = $derived(withFreeDvMode(modeFilter?.modeChoices ?? [], dvHas));
+
   const STANDARD_MODE_ORDER = [
     'USB', 'LSB',
     'CW', 'CW-R', 'CW-U', 'CW-L',
@@ -96,7 +102,7 @@
     'C4FM-DN', 'C4FM-VW',
   ] as const;
   let standardModeChoices = $derived.by(() => {
-    const choices = modeFilter?.modeChoices ?? [];
+    const choices = dvModeChoices.filter(mode => mode !== FREEDV_MODE_LABEL);
     return [
       ...STANDARD_MODE_ORDER.filter(mode => choices.includes(mode)),
       ...choices.filter(mode => !(STANDARD_MODE_ORDER as readonly string[]).includes(mode)),
@@ -104,7 +110,7 @@
   });
 
   const modeBehavior = bindChoiceInstrument(() => ({
-    field: modeFilter?.currentMode, choices: modeFilter?.modeChoices ?? [],
+    field: modeFilter?.currentMode, choices: dvModeChoices,
     invoke: (value) => onModeChange?.(value),
   }));
   // Same hint hosts ModePanel/FilterPanel expose (MOR-2793): the Standard
@@ -139,9 +145,9 @@
 
   const modeSeat = createChoiceRendererSeat<FilterFiniteChoiceValue>(() => ({
     context: rendererContext ?? null, title: disabledFieldReasonText(modeFilter?.currentMode), field: modeFilter?.currentMode, label: 'Mode',
-    // MOR-3139: skins rendering the choice seat list FreeDV from the same
-    // shared helper; the press routes through the same onModeChange.
-    options: withFreeDvMode(modeFilter?.modeChoices ?? [], dvHas).map(value => ({ value, label: value, disabledReason: disabledFieldReasonText(modeFilter?.currentMode) })),
+    // MOR-3139: skins rendering the choice seat list FreeDV from the one
+    // shared list above; the press routes through the same onModeChange.
+    options: dvModeChoices.map(value => ({ value, label: value, disabledReason: disabledFieldReasonText(modeFilter?.currentMode) })),
     requested: requested(pendingMode),
     invoke: value => onModeChange?.(value as string),
   }), { selectionRequiresAvailability: true });
@@ -221,7 +227,7 @@
 {#snippet mode()}
   {#if modeFilter?.currentMode.availability.structural}
     {#if finiteAppearance}{@render external(modeSeat)}{:else}
-      {@const dvModes = withFreeDvMode(modeFilter.modeChoices, dvHas)}
+      {@const dvModes = dvModeChoices}
       <div class="filter-choice-group" data-testid="filter-mode" data-disabled-reason={reason(modeFilter.currentMode)}>
         {#each dvModes as choice (choice)}<button type="button" class="filter-choice"
           data-testid={`filter-mode-${choice}`} aria-pressed={dvPressed(choice, modeBehavior.available && modeBehavior.isSelected(choice))}

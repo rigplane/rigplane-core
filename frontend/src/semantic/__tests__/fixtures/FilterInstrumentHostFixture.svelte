@@ -24,6 +24,8 @@
     onFilterChange?: (filter: number) => void;
     onDataModeChange?: (mode: number) => void;
     onModInputChange?: (source: number) => void;
+    digitalVoiceAvailable?: boolean;
+    digitalVoiceOn?: boolean;
     onFilterWidthChange?: (width: number) => void;
     onFilterShapeChange?: (shape: number) => void;
     onIfShiftChange?: (value: number) => void;
@@ -36,7 +38,8 @@
     view, presentation = 'grouped', renderSurface = false,
     pendingFilter = null, pendingMode = null, pendingDataMode = null, pendingModInput = null, filterWidthFeedback,
     ifShiftFeedback, pbtInnerFeedback, pbtOuterFeedback,
-    finiteAppearance, rendererContext = null, onModeChange, onFilterChange,
+    finiteAppearance, rendererContext = null, digitalVoiceAvailable = false, digitalVoiceOn = false,
+    onModeChange, onFilterChange,
     onDataModeChange, onModInputChange, onFilterWidthChange, onFilterShapeChange,
     onIfShiftChange, onPbtInnerChange, onPbtOuterChange, onNarrowToggle, pendingNarrow = null,
   }: Props = $props();
@@ -51,7 +54,7 @@
 {/snippet}
 
 <FilterInstrumentHost {view} {pendingFilter} {pendingMode} {pendingDataMode} {pendingModInput} {onModeChange} {onFilterChange}
-  {onFilterShapeChange} {onDataModeChange} {onModInputChange} {...selection}>
+  {onFilterShapeChange} {onDataModeChange} {onModInputChange} {digitalVoiceAvailable} {digitalVoiceOn} {...selection}>
   {#snippet children(handles: FilterInstrumentHandles)}
     {#if renderSurface && view !== null}
       <FilterSurface

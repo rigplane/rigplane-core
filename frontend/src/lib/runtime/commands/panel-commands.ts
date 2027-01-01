@@ -49,7 +49,7 @@ import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
 import {
   currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel, notifyOperator,
 } from './radio-intents';
-import { getCommandLifecycle, getCommandLifecycles, type CommandLifecycle } from '$lib/stores/commands.svelte';
+import { getCommandLifecycle, getCommandLifecycles, isCommandLifecycleSuperseded, type CommandLifecycle } from '$lib/stores/commands.svelte';
 import { messageFromReasonCode } from '$lib/i18n';
 import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
 import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
@@ -668,6 +668,39 @@ export function makeAgcHandlers() {
 
 /* ── Mode Handlers ───────────────────────────────────────────────── */
 
+/**
+ * MOR-7151: the ONE step every browser mode change runs before its
+ * `set_mode` write. While the station decoder is on — or its enable is
+ * still in flight — the press first switches it off, so a mode chosen
+ * mid-flight (before the enabled state arrives, or through a path that
+ * writes `set_mode` directly like a preset) never leaves the decoder
+ * running. Deliberately no USB-readback wait and no transition state
+ * machine: a USB refusal surfaces through the mode command's own refusal
+ * message and the panel's "Radio is not in USB" line.
+ */
+function switchDigitalVoiceOffBeforeModeWrite(receiver: Receiver): void {
+  const enablePending = getCommandLifecycles().some((command) =>
+    command.name === 'set_digital_voice'
+    && (command.params.receiver ?? 0) === receiver
+    && (command.status === 'pending' || command.status === 'acknowledged')
+    && !isCommandLifecycleSuperseded(command)
+    && command.params.enabled === true);
+  if (!isDigitalVoiceOn(getRadioState()) && !enablePending) return;
+  audioManager.setRxDigitalVoice(false);
+  dispatchRadioIntent({ name: 'set_digital_voice', params: { enabled: false, receiver } });
+}
+
+/** The remembered-filter `set_mode` write every browser mode change ends in. */
+function dispatchModeWrite(target: string, receiver: Receiver): void {
+  switchDigitalVoiceOffBeforeModeWrite(receiver);
+  const filter = getModeFilter(target);
+  if (filter !== undefined) {
+    dispatchRadioIntent({ name: 'set_mode', params: { mode: target, filter, receiver } });
+  } else {
+    dispatchRadioIntent({ name: 'set_mode', params: { mode: target, receiver } });
+  }
+}
+
 export function makeModeHandlers() {
   const onModInputChange = (source: number) => {
     // MOR-616: route the new source to the active receiver's DATA group
@@ -699,14 +732,8 @@ export function makeModeHandlers() {
       // MOR-495: recall the destination mode's remembered filter so the web
       // mirrors the front panel (mode-only 0x06 would force the radio's
       // mode-default filter, e.g. USB → FIL2).  Unseen mode → mode-only.
-      const sendMode = (target: string): void => {
-        const filter = getModeFilter(target);
-        if (filter !== undefined) {
-          dispatchRadioIntent({ name: 'set_mode', params: { mode: target, filter, receiver } });
-        } else {
-          dispatchRadioIntent({ name: 'set_mode', params: { mode: target, receiver } });
-        }
-      };
+      // MOR-7151: the shared step below (remembered filter included).
+      const sendMode = (target: string): void => dispatchModeWrite(target, receiver);
       // MOR-3139: FreeDV is a station switch, not a radio mode. Choosing it
       // turns the station decoder on for the active receiver and switches
       // listening to LIVE (decoded speech exists only in browser playback).
@@ -727,10 +754,8 @@ export function makeModeHandlers() {
         selectLiveMonitor();
         return;
       }
-      if (isDigitalVoiceOn(getRadioState())) {
-        audioManager.setRxDigitalVoice(false);
-        dispatchRadioIntent({ name: 'set_digital_voice', params: { enabled: false, receiver } });
-      }
+      // MOR-7151: `sendMode` runs the shared decoder switch-off step
+      // (on or enable still pending) before the mode write.
       sendMode(mode);
     },
     onDataModeChange: (mode: number) => {
@@ -1657,6 +1682,9 @@ export function makePresetHandlers() {
     // MOR-1435: an absolute preset target — jump (clears burst state,
     // emits unpaced) instead of a direct write.
     tuningAccumulator().jump(receiver, freq);
+    // MOR-7151: every browser mode change switches the decoder off first
+    // (on or enable still pending), presets included.
+    switchDigitalVoiceOffBeforeModeWrite(receiver);
     dispatchRadioIntent({ name: 'set_mode', params: { mode, filter, receiver } });
   };
   return {
@@ -2126,6 +2154,10 @@ export function makeVfoHandlers() {
       const target = receiver === 0 ? 'MAIN' : receiver === 1 ? 'SUB' : null;
       if (!context || target === null || knownA03cReceiver(context, target, 'mode') !== receiver
         || typeof mode !== 'string' || mode.length === 0) return;
+      // MOR-7151: every browser mode change switches the decoder off first
+      // (on or enable still pending) — the VFO write is a browser mode
+      // change like any other.
+      switchDigitalVoiceOffBeforeModeWrite(receiver);
       dispatchRadioIntent({ name: 'set_mode', params: { mode, receiver } });
     },
     onFilterChange: (filter: number, receiver?: Receiver) => {
