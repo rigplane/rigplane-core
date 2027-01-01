@@ -121,6 +121,7 @@ from rigplane.web.radio_poller import (
 )
 from _acquisition_query_helpers import acquisition_query, send_state_query
 from rigplane.core.capabilities import CAP_AUDIO
+from rigplane.core.tx_observation import TxStateReading
 from rigplane.web.runtime_helpers import build_public_state_payload_from_snapshot
 from rigplane.web.web_startup import _SHUTDOWN_SCOPE_RESTORE_TIMEOUT_S, stop_web_server
 
@@ -6015,6 +6016,7 @@ def _shutdown_server(
         else None,
         _scope_enabled=scope_enabled,
         _scope_enable_failed=scope_enable_failed,
+        reread_managed_tx_keyed=AsyncMock(),
     )
 
 
@@ -6147,8 +6149,8 @@ async def test_shutdown_scope_restore_failure_never_delays_final_unkey(
 async def _stale_tx_scope_poller(read_transmit_state):
     """A panorama to restore while the last PTT reading still says transmit.
 
-    ``read_transmit_state`` gets a function that stores the radio's answer, as
-    the receive path does for a solicited read.
+    ``read_transmit_state`` gets a function that changes what the session sees
+    as the radio's last answer, as the receive path does for a solicited read.
     """
     from rigplane.runtime.scope_session import ScopeSession, ScopeState
 
@@ -6173,8 +6175,8 @@ async def _stale_tx_scope_poller(read_transmit_state):
     await session.set_output(True)
     answered(True)
 
-    async def solicited_read() -> None:
-        await read_transmit_state(answered)
+    async def solicited_read() -> TxStateReading:
+        return await read_transmit_state(answered)
 
     radio.read_transmit_state = AsyncMock(side_effect=solicited_read)
     radio.calls.clear()
@@ -6186,10 +6188,15 @@ async def _stale_tx_scope_poller(read_transmit_state):
 
 @pytest.mark.asyncio
 async def test_a_release_and_a_close_at_once_still_restore_the_panorama() -> None:
-    async def receive(answered) -> None:
+    async def receive(answered) -> TxStateReading:
+        # The session may write nothing before this answer, not even through
+        # a grace that runs out meanwhile.
+        assert not server._radio_scope_session._ready  # noqa: SLF001
         answered(False)
+        return TxStateReading(value=False, verified_readback=True)
 
     server, radio = await _stale_tx_scope_poller(receive)
+    server._radio_scope_session.suspend()  # as WebServer.stop() does first
 
     await stop_web_server(server)  # type: ignore[arg-type]
 
@@ -6199,18 +6206,22 @@ async def test_a_release_and_a_close_at_once_still_restore_the_panorama() -> Non
     assert not server._radio_scope_session.active
 
 
-@pytest.mark.parametrize("answer", ["transmit", "none", "error", "never"])
+@pytest.mark.parametrize("answer", ["transmit", "none", "expired", "error", "never"])
 @pytest.mark.asyncio
 async def test_without_a_receive_answer_the_shutdown_writes_no_panorama_setting(
     answer: str, caplog: pytest.LogCaptureFixture, virtual_clock: VirtualClock
 ) -> None:
-    async def read(answered) -> None:
+    async def read(answered) -> TxStateReading:
         if answer == "transmit":
-            answered(True)
-        elif answer == "error":
+            return TxStateReading(value=True, verified_readback=True)
+        if answer == "error":
             raise RadioConnectionError("link down")
-        elif answer == "never":
+        if answer == "never":
             await asyncio.Event().wait()
+        if answer == "expired":
+            # The old transmit reading ran out while the radio kept silent.
+            answered(False)
+        return TxStateReading(value=None, failure="timeout")
 
     server, radio = await _stale_tx_scope_poller(read)
 
@@ -6224,6 +6235,22 @@ async def test_without_a_receive_answer_the_shutdown_writes_no_panorama_setting(
     assert radio.calls == ["set_ptt(False)", *_TEARDOWN]
     assert server._radio_scope_session.restoring
     assert "pending" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_shutdown_does_not_read_transmit_over_an_external_cat_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, radio = await _stale_tx_scope_poller(AsyncMock())
+    radio.external_cat_session_active = True
+
+    with caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"):
+        await stop_web_server(server)  # type: ignore[arg-type]
+
+    radio.read_transmit_state.assert_not_awaited()
+    radio.restore_scope_session_state.assert_not_awaited()
+    assert server._radio_scope_session.restoring
+    assert "external CAT session owns the wire" in caplog.text
 
 
 # ---------------------------------------------------------------------------

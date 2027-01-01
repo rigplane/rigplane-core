@@ -107,6 +107,7 @@ from ..core.radio_protocol import (
     ManagedTxApi,
     RelativeVfoFrequencyWritable,
     RelativeVfoReadbackCapable,
+    TransmitStateReadable,
 )
 from ..core.radio_transport import RadioTransport, control_transport_of
 from ..core.state_diagnostics import StateDiagnosticsRecorder
@@ -2043,19 +2044,34 @@ class RadioPoller:
         once here, before the radio link goes away with the caller.
 
         The poll loop has stopped, so after a release the last PTT reading can
-        still say transmit, and the session would refuse. One solicited read
-        brings the radio's own answer into the state the session asks
-        (MOR-7062); without an answer the refusal stands.
+        still say transmit. One solicited read asks the radio itself
+        (MOR-7062), and only its answer "receive" lets the restore go on: an
+        old transmit reading that merely expires is no such answer. The
+        session stays suspended until then, so its grace task cannot start
+        the restore outside the caller's time limit.
         """
         session = self._radio.scope_session()
         await session.set_demand(ScopeDemand(0, 0))
+        if session.tx_probe is not None and session.tx_probe():
+            await self._require_receive_for_scope_restore()
         await session.set_inputs(ready=True, tx=False)
-        read = getattr(self._radio, "read_transmit_state", None)
-        if read is not None and session.tx_probe is not None and session.tx_probe():
-            await read()
         await session.flush_pending_restore()
         if session.restoring:
             raise CommandError("scope restore did not settle")
+
+    async def _require_receive_for_scope_restore(self) -> None:
+        """Raise unless the radio itself answers now that it receives."""
+        if getattr(self._radio, "external_cat_session_active", False) is True:
+            raise CommandError(
+                "scope restore deferred while an external CAT session owns the wire"
+            )
+        if not isinstance(self._radio, TransmitStateReadable):
+            raise CommandError("scope restore deferred: transmit state is not readable")
+        reading = await self._radio.read_transmit_state()
+        if reading.value is not False:
+            raise CommandError(
+                "scope restore deferred: the radio did not answer that it receives"
+            )
 
     def _managed_tx(
         self, source: CommandSource, session_id: str | None

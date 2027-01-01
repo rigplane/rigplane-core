@@ -1195,6 +1195,13 @@ async def _start_web_server(
         await server._discovery.start()
 
 
+async def _restore_scope_after_release(
+    server: WebServer, radio_poller: RadioPoller
+) -> None:
+    await server.reread_managed_tx_keyed()
+    await radio_poller.restore_scope_after_shutdown()
+
+
 async def stop_web_server(server: WebServer) -> None:
     await _stop_web_server(server)
 
@@ -1368,7 +1375,7 @@ async def _stop_web_server(server: WebServer) -> None:
         else:
             try:
                 await asyncio.wait_for(
-                    radio_poller.restore_scope_after_shutdown(),
+                    _restore_scope_after_release(server, radio_poller),
                     timeout=_SHUTDOWN_SCOPE_RESTORE_TIMEOUT_S,
                 )
             except TimeoutError:
