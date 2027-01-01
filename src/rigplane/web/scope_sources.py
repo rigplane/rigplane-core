@@ -10,6 +10,7 @@ from rigplane.audio.bus import STAGE_RX_POST_DSP
 from rigplane.dsp.tap_registry import TapHandle
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateSnapshot
+from rigplane.profiles import RTTY_MODE_NAMES
 from .runtime_helpers import primary_receiver_snapshot_ids  # noqa: TID251
 
 
@@ -26,10 +27,10 @@ _AUDIO_MODE_ALIASES = {
 }
 _CW_SIDED_MODES = frozenset({"CW-U", "CW-L"})
 _CW_MODES = _CW_SIDED_MODES | frozenset({"CW", "CW-R"})
-# MOR-5865: RTTY modes. Their tones and dial reference come from the profile
-# (``[rtty]``); the sideband they demodulate on is not observed, so nothing is
-# mirrored and the frame is placed by its audio frequencies alone.
-_RTTY_MODES = frozenset({"RTTY", "RTTY-R", "RTTY-L", "RTTY-U"})
+# MOR-5865: RTTY modes (``RTTY_MODE_NAMES`` in rigplane.profiles). Their tones
+# and dial reference come from the profile (``[rtty]``); the sideband they
+# demodulate on is not observed, so nothing is mirrored and the frame is
+# placed by its audio frequencies alone.
 # Double-sideband modes: the audio range is the whole PCM range. An IF width
 # is never an audio range (MOR-5865, R5); the state carries no RX audio cuts.
 _SYMMETRIC_AUDIO_MODES = frozenset({"AM", "FM", "WFM", "DV"})
@@ -143,7 +144,7 @@ class WebScopePcmTap:
             else:
                 audio = None
             lower = mode == "CW-L"
-        elif mode in _RTTY_MODES:
+        elif mode in RTTY_MODE_NAMES:
             # MOR-5865: nothing is cropped or zoomed to the profile's RTTY
             # tones. They are the manual's documented defaults, not observed
             # settings: an operator may run another mark tone (1275 Hz on an

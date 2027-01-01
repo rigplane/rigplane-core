@@ -22,7 +22,7 @@ import rxTxSurfaceSource from '../RxTxSurface.svelte?raw';
 import { topologyFixtures, withAudioOnlyScope, type TopologyFixtureId } from '../fixtures/topologies';
 import type { DisabledReason, RadioViewModel } from '../radio-view-model';
 import {
-  FAULT_REASON_CODES, UNKNOWN_TX_STATE_FAULT, blockedLabel, faultMessage, faultReasonLabel, keyBlockedReasons,
+  COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE, FAULT_REASON_CODES, UNKNOWN_TX_STATE_FAULT, blockedLabel, faultMessage, faultReasonLabel, keyBlockedReasons,
   targetUnknownMessage, txClaim, unconfirmedTxLabel, viewBlockedLabel,
   type KeyBlockedReason, type TxAuthoritySnapshot,
 } from '../rx-tx-surface';
@@ -291,6 +291,33 @@ describe('MOR-5433 round 2 — the indicator follows the readback, not the comma
         // The notice never lights the badge: the RF mark stays blank, never TX.
         expect(s.state().querySelector('[data-testid="rx-tx-rf-label"]')?.textContent).toBe('');
         expect(s.state().textContent).not.toContain('TX');
+      });
+    } finally { setLocale(previous); }
+  });
+
+  it.each([
+    ['en-US', 'DATA is off — your voice from the computer will not go out. Turn DATA on.'],
+    ['ru-RU', 'DATA выключен — голос с компьютера не выйдет в эфир. Включите DATA.'],
+    ['ja-JP', 'DATA がオフのためコンピューターからの音声は送信されません。DATA をオンにしてください。'],
+  ] as const)('the computer-sound DATA notice reads as its sentence in %s — never as a transmit failure', (locale, message) => {
+    // Kill-mutation: drop the `computer_sound_needs_data_on` branch so the
+    // notice falls through to the generic fault/refusal wording. It is
+    // notice-only: the fault line carries it, nothing refuses, nothing
+    // disables, nothing claims the air.
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      const tx = snap({ phase: 'failed', intent: null, radioTx: 'unknown', notice: COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE });
+      expect(faultMessage(tx)).toBe(message);
+      expect(faultMessage(tx)).not.toBe(t('core.toast.txRadioRefused'));
+      expect(keyBlockedReasons(topologyFixtures['1/single'], tx)).not.toContain('tx-fault');
+      withSurface(topologyFixtures['1/single'], tx, (s) => {
+        const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;
+        expect(fault.textContent).toBe(message);
+        expect(fault.dataset.fault).toBe('computer_sound_needs_data_on');
+        // The notice never lights the badge and never disables the key.
+        expect(s.state().querySelector('[data-testid="rx-tx-rf-label"]')?.textContent).toBe('');
+        expect(s.key().disabled).toBe(false);
       });
     } finally { setLocale(previous); }
   });

@@ -976,6 +976,18 @@ def _serialize_agc_s_meter_stop(profile: "RadioProfile") -> dict[str, int]:
     return {} if mode is None else {"agcSMeterStopsMode": mode}
 
 
+def _serialize_computer_voice(
+    profile: "RadioProfile", transport: RadioTransport
+) -> dict[str, bool]:
+    """Said only for a link that carries the computer's voice with DATA on.
+
+    The page then keys after its TX sound has started, so the key is known to
+    carry it and DATA is switched on before the key (MOR-4822).
+    """
+    needed = profile.computer_voice_needs_data_on(transport)
+    return {"computerVoiceNeedsData": True} if needed else {}
+
+
 def _serialize_scan_domains(profile: "RadioProfile") -> dict[str, object]:
     payload: dict[str, object] = {
         "scanTypeValues": list(profile.scan_type_values or ()),
@@ -2673,6 +2685,18 @@ class WebServer:
         except RuntimeError:
             return
         self._spawn(self._read_managed_tx_keyed(authority))
+
+    async def reread_managed_tx_keyed(self) -> None:
+        """Take ``tx_active_hint`` from the authority now.
+
+        For the end of :meth:`stop`, which detaches the change listener before
+        the last release: without this the hint keeps the old key (MOR-7062).
+        """
+        authority = self._managed_tx_authority()
+        if authority is None:
+            self._managed_tx_keyed = False
+            return
+        await self._read_managed_tx_keyed(authority)
 
     async def _read_managed_tx_keyed(self, authority: object) -> None:
         try:
@@ -6160,6 +6184,9 @@ class WebServer:
                         profile.data_mode_labels if profile.data_mode_labels else {}
                     ),
                     "dataModeInputs": _serialize_mod_inputs(
+                        profile, control_transport_of(self._radio)
+                    ),
+                    **_serialize_computer_voice(
                         profile, control_transport_of(self._radio)
                     ),
                     "keyboard": _serialize_keyboard_config(profile),

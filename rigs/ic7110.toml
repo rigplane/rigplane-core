@@ -21,10 +21,9 @@ default_baud = 115200
 # Two receivers; 25 00 / 26 00 always read MAIN's selected VFO, whatever
 # band the panel has selected (G pp.20, 32).
 receiver_count = 2
-# Wi-Fi only, no Ethernet jack. has_lan stays false: nothing in the loader
-# needs it for a later Wi-Fi ticket, and true would offer a LAN backend no
-# hardware has verified.
-has_lan = false
+# Wi-Fi only, no Ethernet jack: the same network control as the IC-705
+# (Basic Manual pp.76-77), proven on the simulator only (MOR-7006).
+has_lan = true
 has_wifi = true
 # Hardware unverified: explicit-name-only selection (MOR-7003).
 experimental = true
@@ -62,7 +61,8 @@ features = [
     # device, so there is no `[usb]` section: the operator's own choice or
     # the shared pairing by USB port and device name finds it. The radio's
     # menu can send a 12 kHz IF signal there instead of sound (`1A 05 01 11`,
-    # G p.10); Core neither reads nor changes that. Wi-Fi sound is MOR-7006.
+    # G p.10), and the same over Wi-Fi (`1A 05 01 22`); Core neither
+    # reads nor changes that.
     "audio",
     # Two receivers with a panel-selected band (G p.5).
     "dual_rx",

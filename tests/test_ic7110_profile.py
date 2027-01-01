@@ -160,7 +160,7 @@ class TestProfileLoads:
         assert config.id == "icom_ic7110"
         assert config.civ_addr == ADDR
         assert config.receiver_count == 2
-        assert config.has_lan is False
+        assert config.has_lan is True
         assert config.has_wifi is True
         assert config.experimental is True
         profile = config.to_profile()
@@ -466,8 +466,8 @@ class TestModelsMarksExperimental:
         assert entry["name"] == "Icom IC-7110 (experimental)"
         assert entry["experimental"] is True
         assert entry["protocol"] == "civ"
-        assert entry["transports"] == ["USB CI-V"]
-        assert entry["backends"] == ["serial"]
+        assert entry["transports"] == ["LAN", "USB CI-V"]
+        assert entry["backends"] == ["lan", "serial"]
         assert entry["profile_only"] is False
 
     def test_models_text_marks_ic7110(self, capsys) -> None:
