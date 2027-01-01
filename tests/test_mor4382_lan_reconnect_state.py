@@ -67,7 +67,7 @@ async def _wait_state(
         if time.monotonic() >= deadline:
             raise AssertionError(
                 f"timed out after {deadline_s}s waiting for: {what}; "
-                f"freq={state['main']['vfoA']['freqHz']!r} "
+                f"freq={state['main']['freqHz']!r} "
                 f"mode={state['main']['mode']!r} "
                 f"connection={state.get('connection')!r}"
             )
@@ -182,10 +182,7 @@ def _ic705() -> contextlib.AbstractAsyncContextManager[Any]:
 
 
 def _has_freq_and_mode(state: dict[str, Any]) -> bool:
-    return (
-        state["main"]["vfoA"]["freqHz"] is not None
-        and state["main"]["mode"] is not None
-    )
+    return state["main"]["freqHz"] is not None and state["main"]["mode"] is not None
 
 
 def _ready_with_freq_and_mode(state: dict[str, Any]) -> bool:
@@ -194,24 +191,6 @@ def _ready_with_freq_and_mode(state: dict[str, Any]) -> bool:
         conn["rigConnected"] is True
         and conn["radioReady"] is True
         and _has_freq_and_mode(state)
-    )
-
-
-def _ready_with_top_freq_and_mode(state: dict[str, Any]) -> bool:
-    """The silent-smoke oracle: top-level ``main.freqHz`` + ``main.mode``.
-
-    The personality sims answer every radio-level read (the fetch populates
-    ``radio_state`` fully), but the per-VFO ``vfoA`` projection the recorded
-    fakes satisfy is not what the smoke waits on; the smoke waits on the
-    top-level fields, so the count test does too.
-    """
-    conn = state["connection"]
-    main = state.get("main") or {}
-    return (
-        conn["rigConnected"] is True
-        and conn["radioReady"] is True
-        and main.get("freqHz") is not None
-        and main.get("mode") is not None
     )
 
 
@@ -228,7 +207,7 @@ async def _assert_recovered(web: WebServer, freq_hz: int) -> None:
     assert result["ok"] is True
     await _wait_state(
         web,
-        lambda s: s["main"]["vfoA"]["freqHz"] == freq_hz,
+        lambda s: s["main"]["freqHz"] == freq_hz,
         deadline_s=10.0,
         what="the commanded frequency is published",
     )
@@ -312,7 +291,7 @@ async def test_late_first_answer_fetches_initial_state_exactly_once(
     async with _counting_stack(sim, model=model) as (web, _radio, _sim, fetch_at):
         await _wait_state(
             web,
-            _ready_with_top_freq_and_mode,
+            _ready_with_freq_and_mode,
             deadline_s=_DEADLINE_S,
             what="ready, with freq and mode after the late first answer",
         )
@@ -338,7 +317,7 @@ async def test_instant_first_answer_fetches_initial_state_exactly_once(
     async with _counting_stack(sim, model=model) as (web, _radio, _sim, fetch_at):
         await _wait_state(
             web,
-            _ready_with_top_freq_and_mode,
+            _ready_with_freq_and_mode,
             deadline_s=_DEADLINE_S,
             what="ready, with freq and mode after an instant answer",
         )

@@ -10,7 +10,7 @@ it ships in `rigplane_testkit`, not in the published `rigplane` wheel.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--radio` | (required) | Model to simulate. Choices: `ic7610`, `ic9700`, `ic7300mk2` (Icom LAN), `ic7300`, `ftx1` (serial). |
+| `--radio` | (required) | Model to simulate. Choices: `ic7610`, `ic9700`, `ic7300mk2` (Icom LAN), `ic7300`, `ic7110`, `ftx1` (serial). |
 | `--seed` | `0` | `FaultPlan(seed=...)` for the simulator; makes fault decisions reproducible. |
 | `--bind` | `127.0.0.1` | Simulator bind address. `0.0.0.0` is an explicit opt-in to be reachable from another machine. For `ic7300`: the serial fake's TCP listener bind. |
 | `--control` | `127.0.0.1:0` | Control endpoint `HOST:PORT`; IPv6 literals bracketed as `[host]:port` (a bare literal is a CLI error). Port 0 = ephemeral, reported on stdout. |
@@ -172,6 +172,16 @@ it always answers and always carries the scope. Where a test passes a baud to
 did (`tests/fixtures/ic7300/evidence.json`). The profile's `gaps` list what is not modelled.
 
 `GET /state` → `{"frequency_hz":int,"mode":int,"ptt":bool,"s_meter":int,"open_count":int,"vanished":bool}`.
+
+### Synthetic radios (`--radio ic7110`, MOR-7004)
+
+The IC-7110 is served the same way as the IC-7300 above — the stateful
+serial CI-V fake built from its simulation profile
+(`rigplane_testkit/sim/profiles/ic7110.toml`, tier C: no recording, every
+reply from the capability profile's declarations plus the assumptions in
+the profile's `gaps`). The `19 00` identity answer is the explicit
+unverified placeholder (`00`), never verified. `GET /state` keeps the
+serial shape; the profile's `gaps` list what is not modelled.
 
 ### Events (all take effect immediately)
 

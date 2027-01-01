@@ -2117,6 +2117,7 @@ class _IcomSerialRadioBase(CoreRadio):
 
     async def start_tx(self) -> None:
         """Arm the USB CODEC TX path (``AudioTransport.start_tx``)."""
+        self.refuse_tx_if_receive_only("start_tx")
         self._check_connected()
         await self._serial_audio_driver.start_tx(
             sample_rate=self.audio_sample_rate,
@@ -2242,6 +2243,7 @@ class _IcomSerialRadioBase(CoreRadio):
         # Signature mirrors the base ``AudioRuntimeMixin`` contract (``int |
         # None``) so subclassing does not violate the Liskov substitution
         # principle; ``None`` resolves to the serial-path defaults.
+        self.refuse_tx_if_receive_only("start_audio_tx_pcm")
         if sample_rate is None:
             sample_rate = 48000
         if channels is None:

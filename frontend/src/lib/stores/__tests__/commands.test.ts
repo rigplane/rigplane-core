@@ -318,6 +318,34 @@ describe('command lifecycle store', () => {
       },
     } as unknown as ServerState);
 
+    it.each(['selected', 'unselected'] as const)('confirms only a fresh %s reading', (slot) => {
+      const relative = (selected: number, unselected: number, at: number): ServerState => {
+        const state = radio(7_075_000, 7_075_000, at, at);
+        return {
+          ...state,
+          main: {
+            ...state.main!, activeSlot: null, freqHz: selected,
+            unselectedVfo: { freqHz: unselected, mode: null, filterNum: null, dataMode: null },
+          },
+          fieldStatus: {
+            ...state.fieldStatus,
+            'main.freqHz': state.fieldStatus!['main.vfoA.freqHz'],
+            'main.unselectedVfo.freqHz': state.fieldStatus!['main.vfoB.freqHz'],
+          },
+        };
+      };
+      acceptedState = relative(14_074_000, 7_074_000, 1);
+      const command = store.beginCommand({
+        id: slot, name: 'set_vfo_freq', originalEpoch: 7,
+        params: { ...params('A', 7_075_000), slot, expected_active_slot: 'selected' },
+      });
+      store.acknowledgeCommand(command.id, 7, 7);
+      emitState(slot === 'selected' ? relative(14_074_000, 7_075_000, 2) : relative(7_075_000, 7_074_000, 2));
+      expect(store.getCommandLifecycle(command.id, 7)?.status).toBe('acknowledged');
+      emitState(relative(7_075_000, 7_075_000, 3));
+      expect(store.getCommandLifecycle(command.id, 7)?.status).toBe('confirmed');
+    });
+
     it('keys supersession and confirmation by exact receiver slot', () => {
       acceptedState = radio(14_074_000, 7_074_000, 1, 1);
       const a = store.beginCommand({ id: 'a', name: 'set_vfo_freq', params: params('A', 14_075_000), originalEpoch: 7 });

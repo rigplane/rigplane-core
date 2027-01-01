@@ -14,6 +14,7 @@ from rigplane.audio.route import (
     resolve_audio_route,
 )
 from rigplane.core.radio_protocol import Radio
+from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import FreshnessState, StateSnapshot, StateStore
 from rigplane.profiles import RadioProfile, selector_one_is_sub
@@ -83,7 +84,11 @@ def _fresh(snapshot: StateSnapshot, path: FieldPath) -> object:
     return field.value
 
 
-def tx_voice_facts(store: StateStore, profile: RadioProfile) -> _TxFacts | None:
+def tx_voice_facts(
+    store: StateStore,
+    profile: RadioProfile,
+    transport: RadioTransport = RadioTransport.UNKNOWN,
+) -> _TxFacts | None:
     """Read fresh TX mode and DATA from the profile's active or split path."""
     snapshot = store.snapshot()
     split = _fresh(snapshot, FieldPath.global_("tx_state", "split"))
@@ -91,7 +96,10 @@ def tx_voice_facts(store: StateStore, profile: RadioProfile) -> _TxFacts | None:
         return None
     receiver_ids = primary_receiver_snapshot_ids()
     mode_path = FieldPath.unselected if split else FieldPath.active
-    uses_ab = profile.vfo_scheme == "ab"
+    uses_ab = (
+        profile.vfo_scheme == "ab"
+        and profile.vfo_readback_for_transport(transport) != "selected_unselected"
+    )
     if split and profile.vfo_scheme == "main_sub":
         if selector_one_is_sub(profile.receiver_count, profile.split_tx_target):
             receiver_ids = ("1", "sub")
@@ -136,7 +144,9 @@ async def _check(server: ModInputWarningHost, radio: Radio, session_id: str) -> 
     ):
         return
     names = dict(profile.data_mode_inputs or ())
-    facts = tx_voice_facts(server.command_state_store, profile)
+    facts = tx_voice_facts(
+        server.command_state_store, profile, control_transport_of(radio)
+    )
     if facts is None or facts.mode not in VOICE_MODES or facts.data_mode != 0:
         return
     model = profile.model

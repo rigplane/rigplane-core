@@ -41,6 +41,7 @@ from rigplane.core.state_acquisition_policy import (
     UnavailableReason,
 )
 from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.tx_interlock_contract import civ_body_starts_or_arms_transmission
 from rigplane.core.types import (
     ScopeFixedEdgeRange,
     MEMORY_WRITE_CLEAR_FORMS,
@@ -56,7 +57,7 @@ from rigplane.profiles.control_domain import (
     _public_decimal,
     validate_control_raw_value,
 )
-from rigplane.profiles.probe_checks import RadioFacts, parse_probe_checks
+from rigplane.profiles.probe_checks import RadioFacts, parse_probe_section
 
 __all__ = [
     "RigConfig",
@@ -96,8 +97,11 @@ from rigplane.profiles import (
     ModeEntry,
     PowerOnByCommand,
     PowerOnByCommandByTransport,
+    PowerScaleByTransport,
     PowerWriteQuantum,
     RadioProfile,
+    RfPowerScale,
+    ReceiveOnlySpec,
     RuleSpec,
     SelectedVfoReadFallback,
     SpanPresetSemantics,
@@ -147,6 +151,7 @@ _CONTROL_KEYS = {
     "decode_quantum",
     "encode_rounding",
     "write_quantum_w",
+    "scale_by_transport",
     "mapping",
     "quantization",
     "restoration",
@@ -478,6 +483,28 @@ def _parse_control_spec(
                 f"{prefix}.write_quantum_w requires the declared raw band "
                 f"(raw_min/raw_max); missing {missing_band!r}"
             )
+    # MOR-6506: the per-transport RF power storage map. Validated here next
+    # to the quantum it refines; the typed fact is parsed after [power]
+    # (it composes the link span with [power].max_watts), and the key is
+    # stripped from the published control entry — consumers read
+    # normalized levels only and never learn about scales.
+    if "scale_by_transport" in raw:
+        if control_name != "rf_power":
+            raise RigLoadError(
+                f"{prefix}.scale_by_transport is only valid on [controls.rf_power]"
+            )
+        if "write_quantum_w" not in raw:
+            raise RigLoadError(f"{prefix}.scale_by_transport requires write_quantum_w")
+        if set(raw) & _EXPLICIT_CONTROL_DOMAIN_KEYS:
+            raise RigLoadError(
+                f"{prefix}.scale_by_transport is a legacy-band key and cannot be "
+                "combined with an explicit domain"
+            )
+        if not isinstance(raw["scale_by_transport"], dict):
+            raise RigLoadError(
+                f"{prefix}.scale_by_transport must be a table keyed by "
+                "transport (serial, lan)"
+            )
 
     for first, last, integer in (
         ("range_min", "range_max", True),
@@ -568,7 +595,12 @@ def _parse_control_spec(
 
     explicit = bool(set(raw) & _EXPLICIT_CONTROL_DOMAIN_KEYS)
     if not explicit:
-        return cast(ControlSpec, dict(raw)), None
+        # MOR-6506: the per-transport power scale is a typed loader fact,
+        # not a published control entry — consumers read normalized levels
+        # and never learn about scales.
+        public = dict(raw)
+        public.pop("scale_by_transport", None)
+        return cast(ControlSpec, public), None
     if "mapping" not in raw:
         raise RigLoadError(f"{prefix}.mapping is required for an explicit domain")
 
@@ -950,6 +982,12 @@ class RigConfig:
     # MOR-4352: ``[controls.rf_power].write_quantum_w`` lifted beside the
     # other power facts. ``None`` for every radio that declares none.
     power_write_quantum: PowerWriteQuantum | None = None
+    # MOR-6506: ``[controls.rf_power].scale_by_transport`` lifted beside
+    # the other power facts. All-``None`` for every radio that declares
+    # no table.
+    power_scale_by_transport: PowerScaleByTransport = field(
+        default_factory=PowerScaleByTransport
+    )
     # MOR-5021: ``[power].power_on_by_command``; see ``PowerOnByCommand``.
     power_on_by_command: PowerOnByCommandByTransport = field(
         default_factory=PowerOnByCommandByTransport
@@ -1055,7 +1093,13 @@ class RigConfig:
     # Typed ``[[probe.checks]]`` write checks (MOR-4464 B1), from the
     # optional top-level ``[probe]`` section. Empty when not declared.
     # Keyword-only so no positional argument shifts.
+    probe_declared_only: bool = field(default=False, kw_only=True)
     probe_checks: tuple[ProbeCheck, ...] = field(default=(), kw_only=True)
+    # MOR-7003: ``[radio].experimental`` — an explicit-name-only profile
+    # whose hardware is unverified. Implies the declared-only probe limit
+    # and keeps the profile out of address/discovery/default selection.
+    # Keyword-only so no positional argument shifts.
+    experimental: bool = field(default=False, kw_only=True)
     # MOR-4437: per-transport capability gaps
     # (``[capabilities.transport_gaps]``). All-empty (the default) keeps
     # the declared capability set on every transport. Keyword-only so no
@@ -1063,6 +1107,9 @@ class RigConfig:
     transport_capability_gaps: TransportCapabilityGaps = field(
         default_factory=TransportCapabilityGaps, kw_only=True
     )
+    # MOR-7002: the optional top-level ``[receive_only]`` table (``None``
+    # when absent). Keyword-only so no positional argument shifts.
+    receive_only: ReceiveOnlySpec | None = field(default=None, kw_only=True)
     radio_owned_modes: tuple[RadioOwnedModeDefinition, ...] = field(
         default=(), kw_only=True
     )
@@ -1234,6 +1281,7 @@ class RigConfig:
             max_watts=self.max_watts,
             min_watts=self.min_watts,
             power_write_quantum=self.power_write_quantum,
+            power_scale_by_transport=self.power_scale_by_transport,
             power_on_by_command=self.power_on_by_command,
             selected_vfo_read_fallback=self.selected_vfo_read_fallback,
             att_values=self.att_values,
@@ -1328,6 +1376,8 @@ class RigConfig:
             xiegu_model_id=self.xiegu_model_id,
             iq_lan=self.iq_lan,
             transport_capability_gaps=self.transport_capability_gaps,
+            receive_only=self.receive_only,
+            experimental=self.experimental,
         )
 
     def to_command_map(self) -> CommandMap:
@@ -3201,6 +3251,75 @@ def _parse_vfo_readback_by_transport(
     return VfoReadbackByTransport(serial=values["serial"], lan=values["lan"])
 
 
+_POWER_SCALE_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_power_scale_by_transport(
+    filename: str,
+    rf_power: dict[str, Any] | None,
+    *,
+    max_watts: int | float | None,
+    has_lan: bool,
+) -> PowerScaleByTransport:
+    """Parse ``[controls.rf_power].scale_by_transport`` (MOR-6506).
+
+    An inline table keyed by control transport (``serial``, ``lan``); each
+    entry is a table holding the stored watts of raw 0 on that link
+    (``min_watts``), whose span runs to ``[power].max_watts`` — the same
+    top both links share. A transport left out keeps the profile-level
+    (USB) storage map, and so does the whole table when absent. A closed
+    key set: an unknown transport, an unknown entry key, or a non-table
+    entry is a load error, exactly as for the sibling transport tables. A
+    ``lan`` entry needs ``[radio].has_lan = true``. The scale refines the
+    whole-watt write quantum, so an entry without ``write_quantum_w``
+    (checked in ``_parse_control_spec``) or without ``[power].max_watts``
+    is a load error rather than a second, unquantized storage model.
+    """
+    where = f"{filename}: [controls.rf_power].scale_by_transport"
+    raw: Any = (rf_power or {}).get("scale_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[controls.rf_power].scale_by_transport",
+        raw,
+        frozenset(_POWER_SCALE_TRANSPORTS),
+    )
+    if not raw:
+        return PowerScaleByTransport()
+    if max_watts is None:
+        raise RigLoadError(f"{where} requires [power].max_watts")
+    values: dict[str, RfPowerScale | None] = {}
+    for transport in _POWER_SCALE_TRANSPORTS:
+        entry = raw.get(transport)
+        key = f"{where}.{transport}"
+        if entry is None:
+            values[transport] = None
+            continue
+        if not isinstance(entry, dict):
+            raise RigLoadError(f"{key} must be a table holding min_watts")
+        _reject_unknown_keys(
+            filename,
+            f"[controls.rf_power].scale_by_transport.{transport}",
+            entry,
+            frozenset({"min_watts"}),
+        )
+        if "min_watts" not in entry:
+            raise RigLoadError(f"{key} requires min_watts")
+        min_watts = _control_number(entry["min_watts"], f"{key}.min_watts")
+        if not 0 <= min_watts < max_watts:
+            raise RigLoadError(
+                f"{key}.min_watts must satisfy 0 <= min_watts < "
+                f"[power].max_watts ({max_watts!r}), got {min_watts!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} requires [radio].has_lan = true")
+        values[transport] = RfPowerScale(
+            min_watts=float(min_watts), max_watts=float(max_watts)
+        )
+    return PowerScaleByTransport(serial=values["serial"], lan=values["lan"])
+
+
 _SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
 
 
@@ -3755,6 +3874,139 @@ def _tx_readback_declared(
     return False
 
 
+#: The only release-command declarations a receive-only profile admits
+#: (MOR-7002): ``ptt_off`` is required; ``stop_cw`` and ``set_tuner_status``
+#: only when the rig declares them. Each maps to its exact CI-V body with no
+#: value variants — a variant on ``ptt_off`` once loaded and then raised when
+#: PTT off was built, so any other declaration of these three is a load error.
+_RECEIVE_ONLY_RELEASE_DECLARATIONS: dict[str, bytes] = {
+    "ptt_off": b"\x1c\x00\x00",
+    "stop_cw": b"\x17",
+    "set_tuner_status": b"\x1c\x01",
+}
+
+
+def _parse_receive_only(
+    filename: str,
+    raw: Any | None,
+    *,
+    protocol_type: str,
+    features: list[str],
+    commands: dict[str, CommandSpec],
+    has_cmd29: bool,
+) -> ReceiveOnlySpec | None:
+    """Parse the optional top-level ``[receive_only]`` table (MOR-7002).
+
+    Its presence makes the profile receive only: Core admits only the exact
+    CI-V bodies in ``allowed`` — reads and writes alike, nothing derived
+    from ``get_*`` names — plus the four stops. Validation mirrors the
+    neighbouring table loaders: unknown keys, a missing or mistyped
+    ``allowed``, empty bodies, bytes outside 0x00-0xFF, and frame markers
+    (FE/FD/FC) inside a body are load errors. A profile with this table
+    that also lists the ``tx`` capability is a load error, as is the table
+    on a non-CI-V protocol.
+
+    A wrong profile must not key the radio: an ``allowed`` entry whose bare
+    body starts or arms a transmission, or that begins with ``0x29``, is a
+    load error. Release must always work: the table above is the only
+    accepted declaration of the three release commands.
+
+    A profile must not contradict itself: Core polls what a profile
+    declares, and a read refused at every turn would stall the connection
+    or its poll group. So every declared ``get_*`` command must be listed,
+    and ``[cmd29]`` routes, whose wrapped reads can never leave, must be
+    absent.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{filename}: [receive_only] must be a table")
+    unknown = sorted(set(raw) - {"allowed"})
+    if unknown:
+        raise RigLoadError(f"{filename}: [receive_only] unknown key(s): {unknown!r}")
+    if "allowed" not in raw:
+        raise RigLoadError(f"{filename}: [receive_only].allowed is required")
+    if protocol_type != "civ":
+        raise RigLoadError(
+            f"{filename}: [receive_only] is CI-V protocol only, "
+            f"got protocol {protocol_type!r}"
+        )
+    if "tx" in features:
+        raise RigLoadError(
+            f"{filename}: [receive_only] conflicts with the tx capability: "
+            "a receive-only profile must not list tx in [capabilities].features"
+        )
+    entries = raw["allowed"]
+    if not isinstance(entries, list):
+        raise RigLoadError(
+            f"{filename}: [receive_only].allowed must be a list of exact command bodies"
+        )
+    bodies: list[bytes] = []
+    for index, entry in enumerate(entries):
+        where = f"{filename}: [receive_only].allowed[{index}]"
+        if not isinstance(entry, list) or not entry:
+            raise RigLoadError(f"{where} must be a non-empty byte array")
+        if any(isinstance(byte, bool) or not isinstance(byte, int) for byte in entry):
+            raise RigLoadError(f"{where} must contain only integers")
+        if any(not 0x00 <= byte <= 0xFF for byte in entry):
+            raise RigLoadError(f"{where} bytes must be 0x00–0xFF, got {entry!r}")
+        if any(byte in (0xFE, 0xFD, 0xFC) for byte in entry):
+            raise RigLoadError(
+                f"{where} must not contain frame markers FE/FD/FC, got {entry!r}"
+            )
+        bodies.append(bytes(entry))
+    for index, body in enumerate(bodies):
+        if body[0] == 0x29:
+            raise RigLoadError(
+                f"{filename}: [receive_only].allowed[{index}] "
+                f"{body.hex(' ')} begins with 0x29: list the bare body instead"
+            )
+        if civ_body_starts_or_arms_transmission(body):
+            raise RigLoadError(
+                f"{filename}: [receive_only].allowed[{index}] "
+                f"{body.hex(' ')} starts or arms a transmission: a receive-only "
+                "profile must not admit it"
+            )
+    for name, exact in _RECEIVE_ONLY_RELEASE_DECLARATIONS.items():
+        spec = commands.get(name)
+        if spec is None or isinstance(spec, AbsentCommandSpec):
+            if name == "ptt_off":
+                raise RigLoadError(
+                    f"{filename}: [receive_only] requires ptt_off = [0x1C, 0x00, 0x00] "
+                    "with no value_variants so release always works"
+                )
+            continue
+        if (
+            not isinstance(spec, CivCommandSpec)
+            or bytes(spec.bytes) != exact
+            or spec.value_variants
+        ):
+            raise RigLoadError(
+                f"{filename}: [receive_only] admits only {name} = "
+                f"[{', '.join(f'0x{byte:02X}' for byte in exact)}] "
+                "with no value_variants"
+            )
+    if has_cmd29:
+        raise RigLoadError(
+            f"{filename}: [receive_only] conflicts with [cmd29] routes: a wrapped read "
+            "can never leave a receive-only profile"
+        )
+    for name, spec in commands.items():
+        if not name.startswith("get_") or isinstance(spec, AbsentCommandSpec):
+            continue
+        if not isinstance(spec, CivCommandSpec) or bytes(spec.bytes) not in bodies:
+            raise RigLoadError(
+                f"{filename}: [receive_only].allowed does not list the declared "
+                f"command {name}: list its body or remove the command"
+            )
+        if spec.value_variants:
+            raise RigLoadError(
+                f"{filename}: [receive_only] does not accept value_variants on the "
+                f"read {name}: a variant is a body the list does not name"
+            )
+    return ReceiveOnlySpec(allowed=frozenset(bodies))
+
+
 def load_rig(path: Path) -> RigConfig:
     """Load and validate a rig TOML file.
 
@@ -3812,6 +4064,15 @@ def load_rig(path: Path) -> RigConfig:
             )
     else:
         civ_addr = 0
+
+    # MOR-7003: [radio].experimental marks an explicit-name-only profile
+    # whose hardware is unverified. Strict boolean, default false: an
+    # integer 0/1 must not opt a profile in or out by accident.
+    experimental = radio.get("experimental", False)
+    if not isinstance(experimental, bool):
+        raise RigLoadError(
+            f"{filename}: [radio].experimental must be a boolean, got {experimental!r}"
+        )
 
     # [radio].xiegu_model_id (MOR-4352): optional integer whose big-endian
     # bytes are the radio's 0x1D 0x19 reply (0x7250 -> b"\x72\x50").
@@ -4109,6 +4370,14 @@ def load_rig(path: Path) -> RigConfig:
             commands[key] = _parse_command_value(filename, key, value)
     transport_capability_gaps = _parse_transport_capability_gaps(
         filename, data["capabilities"], features, commands
+    )
+    receive_only = _parse_receive_only(
+        filename,
+        data.get("receive_only"),
+        protocol_type=protocol_type,
+        features=features,
+        commands=commands,
+        has_cmd29=bool(data.get("cmd29", {}).get("routes")),
     )
     # The FT answer/write map and its commands come as a pair, either way:
     # a command without the map has no declared meaning, and a map with no
@@ -4944,6 +5213,15 @@ def load_rig(path: Path) -> RigConfig:
             f"{filename}: [controls.rf_power].write_quantum_w requires "
             "[power].max_watts"
         )
+    # MOR-6506: the per-transport RF power storage map, from the raw
+    # control table (the published entry no longer carries the key).
+    rf_power_raw = (controls_raw or {}).get("rf_power")
+    power_scale_by_transport = _parse_power_scale_by_transport(
+        filename,
+        rf_power_raw if isinstance(rf_power_raw, dict) else None,
+        max_watts=max_watts,
+        has_lan=bool(radio["has_lan"]),
+    )
     _validate_band_max_power(filename, freq_ranges_data, max_watts)
 
     state_acquisition = _parse_state_acquisition(
@@ -5037,6 +5315,23 @@ def load_rig(path: Path) -> RigConfig:
         filter_config,
     )
 
+    probe_section = parse_probe_section(
+        filename,
+        data.get("probe"),
+        facts=RadioFacts(
+            protocol=protocol_type,
+            commands=commands,
+            modes=tuple(modes),
+            mode_codes=None if mode_codes is None else tuple(mode_codes),
+            cmd29_routes=frozenset(cmd29_routes),
+            swap_ab=vfo_swap_ab,
+            swap_main_sub=vfo_swap_main_sub,
+            unselected_is_sub=selector_one_is_sub(receiver_count, split_tx_target),
+            data_modes=data_mode_count,
+            freq_ranges=tuple((r["start_hz"], r["end_hz"]) for r in freq_ranges_data),
+        ),
+    )
+
     return RigConfig(
         id=radio["id"],
         radio_owned_modes=parse_radio_owned_modes(data.get("radio_owned_modes", [])),
@@ -5065,6 +5360,7 @@ def load_rig(path: Path) -> RigConfig:
         max_watts=max_watts,
         min_watts=min_watts,
         power_write_quantum=power_write_quantum,
+        power_scale_by_transport=power_scale_by_transport,
         power_on_by_command=power_on_by_command,
         selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
@@ -5156,25 +5452,14 @@ def load_rig(path: Path) -> RigConfig:
         cw_text=cw_text,
         usb_identity=usb_identity,
         iq_lan=iq_lan,
-        probe_checks=parse_probe_checks(
-            filename,
-            data.get("probe"),
-            facts=RadioFacts(
-                protocol=protocol_type,
-                commands=commands,
-                modes=tuple(modes),
-                mode_codes=None if mode_codes is None else tuple(mode_codes),
-                cmd29_routes=frozenset(cmd29_routes),
-                swap_ab=vfo_swap_ab,
-                swap_main_sub=vfo_swap_main_sub,
-                unselected_is_sub=selector_one_is_sub(receiver_count, split_tx_target),
-                data_modes=data_mode_count,
-                freq_ranges=tuple(
-                    (r["start_hz"], r["end_hz"]) for r in freq_ranges_data
-                ),
-            ),
-        ),
+        probe_checks=probe_section.checks,
+        # MOR-7003: an experimental profile is probed declared-only even
+        # without its own [probe] section — its hardware is unverified, so
+        # the probe stays limited to the declared identity/freq/mode reads.
+        probe_declared_only=probe_section.declared_only or experimental,
+        experimental=experimental,
         transport_capability_gaps=transport_capability_gaps,
+        receive_only=receive_only,
     )
 
 

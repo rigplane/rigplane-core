@@ -1324,6 +1324,8 @@ class MockIcomRadio(AudioPortMixin):
         """The simulator's own values for *receiver*, whichever is selected."""
         if receiver == "SUB" and not self._dual_receiver:
             raise ValueError("this simulated radio has no SUB receiver")
+        if receiver == "MAIN_UNSELECTED" and self._dual_receiver:
+            raise ValueError("MAIN_UNSELECTED is for a radio without SUB")
         if receiver == self.selected_receiver:
             frequency, mode = self._frequency, self._mode
         else:
@@ -3706,7 +3708,10 @@ class MockIcomRadio(AudioPortMixin):
 
         Same ``(cmd, sub|None)`` matching as :meth:`_civ_refused`; a
         matched frame is confirmed without running any handler (MOR-4436).
+        A bare ``1C xx`` carries no value, so it is a read and is answered.
         """
+        if cmd == _CMD_PTT and len(payload) == 1:
+            return False
         return self._hook_matches(self.ignored_civ_commands, cmd, payload)
 
     def _civ_frame(

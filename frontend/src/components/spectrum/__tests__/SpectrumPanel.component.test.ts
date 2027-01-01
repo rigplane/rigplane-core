@@ -934,6 +934,16 @@ function prepareGeometry(target: HTMLElement, width = 200): {
   return { spectrum, waterfall };
 }
 
+function wheelAt(target: Element, time: number, init: WheelEventInit & { momentum?: boolean } = {}): boolean {
+  const event = new WheelEvent('wheel', {
+    bubbles: true, cancelable: true, clientX: 100, clientY: 50, deltaY: -100, ...init,
+  });
+  Object.defineProperty(event, 'timeStamp', { value: time });
+  Object.defineProperty(event, 'momentum', { value: init.momentum });
+  target.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
 function mountPanel(props: Record<string, unknown> = {}) {
   const target = document.createElement('div');
   document.body.appendChild(target);
@@ -1004,6 +1014,396 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+describe('Panorama wheel pan (MOR-6998)', () => {
+  function setup(mode = 1) {
+    runtimeHarness.state.currentCaps = validateCapabilities({ ...IC7300_CAPABILITIES, ...spanCapabilities, model: 'IC-7300' });
+    function confirm(frequencyHz: number, nextMode = mode) {
+      authorityHarness.state.current = authority({ frequencyHz, scopeControls: testScopeControls(nextMode) });
+      refreshSpectrumAuthority();
+      flushSync();
+    }
+    confirm(14_050_000);
+    const target = mountPanel();
+    emitFrame({ mode });
+    const panel = target.querySelector('.spectrum-panel')!;
+    const gates = () => JSON.parse(panel.getAttribute('data-passband-gates')!) as ScopePassbandDiagnostics;
+    const subscription = () => panel.getAttribute('data-scope-subscription');
+    const { spectrum, waterfall } = prepareGeometry(target, 500);
+    for (const plot of [spectrum, waterfall]) Object.defineProperty(plot, 'clientWidth', { value: 1_000 });
+    const zoom = (direction = 'in') => {
+      target.querySelector<HTMLButtonElement>(`[data-testid="scope-zoom-${direction}"]`)!.click();
+      flushSync();
+    };
+    function pan(dx: number, plot = spectrum, time = 0) {
+      expect(wheelAt(plot, time, { deltaX: dx, deltaY: 0 })).toBe(true);
+      flushSync();
+    }
+    return { target, spectrum, waterfall, confirm, gates, subscription, zoom, pan };
+  }
+
+  it.each([1, 2, 3])('moves both edges inside live data in mode %i and tunes through the crop', async mode => {
+    const { target, spectrum, waterfall, gates, subscription, zoom, pan } = setup(mode);
+    const before = subscription();
+    pan(50);
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+    zoom(); zoom(); zoom();
+    await flushWaterfallPaint();
+    const sent = (harnessChannels.scope.sendRaw as unknown as Mock).mock.calls.length;
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+    const push = vi.spyOn(WaterfallRenderer.prototype, 'pushRow');
+    const clear = vi.spyOn(WaterfallRenderer.prototype, 'clear');
+    try {
+      pan(50, spectrum, 300);
+      await flushWaterfallPaint();
+      expect(gates()).toMatchObject({ viewStartHz: 14_044_375, viewEndHz: 14_056_875, freqHz: 14_050_000 });
+      const projected = { centerHz: 14_050_625, spanHz: 12_500, sampleSpanHz: 100_000, panoramaShiftHz: 625 };
+      expect(spectrumRendererHarness.lastOptions).toMatchObject(projected);
+      expect(update.mock.calls.at(-1)?.[0]).toMatchObject(projected);
+      expect(push).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      expect(target.querySelector<HTMLElement>('.waterfall-content .tune-line')!.style.left).toBe('45%');
+    } finally {
+      update.mockRestore(); push.mockRestore(); clear.mockRestore();
+    }
+    pan(-100, waterfall, 600);
+    emitFrame({ mode, sequence: 2 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_043_125, viewEndHz: 14_055_625, freqHz: 14_050_000 });
+    expect(subscription()).toBe(before);
+    expect(harnessChannels.scope.sendRaw).toHaveBeenCalledTimes(sent);
+    expect(scopeCommandHarness.dispatch.mock.calls).toEqual([]);
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+    expect(handlerHarness.filter.onFilterWidthCommit).not.toHaveBeenCalled();
+    expect(runtimeHarness.state.tuningStep).toBe(1_000);
+    pointer(spectrum, 'pointerdown', 1, 400);
+    pointer(spectrum, 'pointerup', 1, 400);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_053_000, 0);
+  });
+
+  it('keeps panning during horizontal momentum', () => {
+    const { spectrum, gates, zoom, pan } = setup();
+    zoom(); zoom(); zoom();
+    pan(50);
+    expect(wheelAt(spectrum, 10, { deltaX: 40, deltaY: 0, momentum: true })).toBe(true);
+    flushSync();
+    expect(gates().viewStartHz).toBe(14_044_875);
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+  });
+
+  it('clamps to coverage, reverses without overshoot and keeps fractional Hz', () => {
+    const { spectrum, gates, zoom, pan } = setup(2);
+    emitFrame({ mode: 2, sequence: 2, coverageStartHz: 14_010_000, coverageEndHz: 14_090_000 });
+    zoom(); zoom();
+    pan(9_000);
+    expect(gates()).toMatchObject({ viewStartHz: 14_065_000, viewEndHz: 14_090_000 });
+    for (let i = 1; i <= 4; i++) pan(-0.01, spectrum, i);
+    expect(gates().viewEndHz).toBeCloseTo(14_089_999, 5);
+    expect(wheelAt(spectrum, 300, { shiftKey: true, deltaY: -3, deltaMode: 2 })).toBe(true);
+    flushSync();
+    expect(gates()).toMatchObject({ viewStartHz: 14_010_000, viewEndHz: 14_035_000 });
+    emitFrame({ mode: 2, sequence: 3, startFreq: 14_020_000, endFreq: 14_120_000 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_020_000, viewEndHz: 14_045_000 });
+    // The same gesture goes on from the new position after the radio moves its edges.
+    expect(wheelAt(spectrum, 310, { deltaX: 100, deltaY: 0 })).toBe(true);
+    flushSync();
+    expect(gates()).toMatchObject({ viewStartHz: 14_022_500, viewEndHz: 14_047_500 });
+    emitFrame({ mode: 2, sequence: 4, startFreq: 14_040_000, endFreq: 14_060_000 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_040_000, viewEndHz: 14_060_000 });
+    emitFrame({ mode: 2, sequence: 5 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+  });
+
+  it('pans into the covered data from a crop that starts outside it, only in that direction', () => {
+    const { gates, zoom, pan } = setup(2);
+    zoom(); zoom();
+    emitFrame({ mode: 2, sequence: 2, coverageStartHz: 14_040_000, coverageEndHz: 14_090_000 });
+    pan(-100);
+    expect(gates()).toMatchObject({ viewStartHz: 14_037_500, viewEndHz: 14_062_500 });
+    pan(100, undefined, 300);
+    expect(gates()).toMatchObject({ viewStartHz: 14_040_000, viewEndHz: 14_065_000 });
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+  });
+
+  it('does not adopt an optimistic tuning target as the start of a pan', () => {
+    const { spectrum, gates, zoom, pan } = setup();
+    zoom();
+    setPendingFrequency(0, 14_055_000);
+    flushSync();
+    pan(100);
+    setPendingFrequency(0, null);
+    flushSync();
+    expect(gates().viewStartHz).toBe(14_025_000);
+    pan(100, spectrum, 300);
+    expect(gates().viewStartHz).toBe(14_030_000);
+  });
+
+  it('clears a SCROLL-C pin on SPAN and waits for the new width before panning', () => {
+    const { gates, zoom, pan, spectrum } = setup(2);
+    zoom(); pan(100);
+    expect(gates().viewStartHz).toBe(14_030_000);
+    mockRuntime.scope.spanControl!.step(-1);
+    flushSync();
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+    zoom();
+    pan(100, spectrum, 300);
+    expect(gates().viewStartHz).toBe(14_025_000);
+  });
+
+  it('keeps the VFO off screen until confirmed motion, pages at either edge and centres a jump', () => {
+    const { target, gates, confirm, zoom, pan } = setup();
+    zoom(); zoom();
+    pan(1_000);
+    setPendingFrequency(0, 14_030_000);
+    setTuningBurstFrequency(0, 14_035_000);
+    emitFrame({ mode: 1, sequence: 2 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_062_500, tuneVisible: false, overlay: false });
+    expect(target.querySelector('.waterfall-content .tune-line')).toBeNull();
+    setPendingFrequency(0, null);
+    setTuningBurstFrequency(0, null);
+    confirm(14_049_000);
+    expect(gates()).toMatchObject({ viewStartHz: 14_040_250, viewEndHz: 14_065_250 });
+    confirm(14_065_000);
+    expect(gates().viewStartHz).toBe(14_040_250);
+    confirm(14_075_000);
+    expect(gates()).toMatchObject({ viewStartHz: 14_058_750, viewEndHz: 14_083_750 });
+    confirm(14_020_000);
+    expect(gates()).toMatchObject({ viewStartHz: 14_007_500, viewEndHz: 14_032_500 });
+  });
+
+  it('zooms about the chosen centre and releases the pin at full width or a mode change', () => {
+    const { gates, confirm, zoom, pan } = setup();
+    zoom(); pan(200); zoom();
+    expect(gates()).toMatchObject({ viewStartHz: 14_047_500, viewEndHz: 14_072_500 });
+    zoom('out'); zoom('out'); zoom();
+    expect(gates()).toMatchObject({ viewStartHz: 14_025_000, viewEndHz: 14_075_000 });
+    pan(200);
+    confirm(14_050_000, 3);
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+  });
+
+  it('translates the drag preview from the confirmed VFO on a manual crop', () => {
+    const { spectrum, gates, zoom, pan } = setup();
+    zoom(); pan(200);
+    pointer(spectrum, 'pointerdown', 3, 300);
+    pointer(window, 'pointermove', 3, 250);
+    expect(gates()).toMatchObject({ viewStartHz: 14_040_000, viewEndHz: 14_090_000 });
+    pointer(window, 'pointerup', 3, 250);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenLastCalledWith(14_055_000, 0);
+  });
+
+  it.each(['receiver', 'source'])('does not restore the pin after a %s change', change => {
+    const { gates, zoom, pan, confirm } = setup();
+    zoom(); pan(200);
+    expect(gates().viewStartHz).toBe(14_035_000);
+    const caps = runtimeHarness.state.currentCaps;
+    if (change === 'receiver') {
+      authorityHarness.state.current = authority({ receiver: 1, frequencyHz: 14_050_000, scopeControls: testScopeControls(1) });
+      refreshSpectrumAuthority();
+    } else {
+      runtimeHarness.state.currentCaps = { scopeSource: 'sdr', scopeSources: ['radio', 'iq_fft'], scopeDefaultSourceId: 'iq_fft' };
+    }
+    flushSync();
+    runtimeHarness.state.currentCaps = caps;
+    confirm(14_050_000);
+    emitFrame({ mode: 1, sequence: 2 });
+    expect(gates()).toMatchObject({ viewStartHz: 14_000_000, viewEndHz: 14_100_000 });
+  });
+});
+
+describe('Panorama wheel tuning (MOR-6998)', () => {
+  const tune = handlerHarness.vfo.onFreqChange;
+  function plots(step = 1_000) {
+    runtimeHarness.state.tuningStep = step;
+    authorityHarness.state.current = authority({ frequencyHz: 7_191_000 });
+    const target = mountPanel();
+    emitFrame({ startFreq: 7_166_000, endFreq: 7_216_000, pixels: new Uint8Array(475).fill(64) });
+    return { target, ...prepareGeometry(target) };
+  }
+
+  function expectFreshNotch(plot: Element, time: number, step = 1_000) {
+    expect(tune).not.toHaveBeenCalled();
+    expect(wheelAt(plot, time)).toBe(true);
+    expect(tune).toHaveBeenCalledExactlyOnceWith(7_191_000 + step, 0, 'step');
+    tune.mockClear();
+  }
+
+  describe.each(['spectrum', 'waterfall'] as const)('%s', (surface) => {
+    describe.each([10, 100, 1_000])('STEP %i', (step) => {
+      it.each([50, -50, 0])('does not tune for (%i, 0)', (deltaX) => {
+        const plot = plots(step)[surface];
+        expect(wheelAt(plot, 0, { deltaX, deltaY: 0 })).toBe(deltaX !== 0);
+        expectFreshNotch(plot, 250, step);
+      });
+    });
+
+    it('emits one step per notch and one for the vertical trackpad sequence', () => {
+      const plot = plots()[surface];
+      const notches = [{ deltaY: -4.000244 }, { deltaY: -4.000244 },
+        { deltaY: -0.1, deltaMode: 1 }, { deltaY: -33.33 }, { deltaY: -100 }];
+      for (const [i, init] of notches.entries()) {
+        expect(wheelAt(plot, i * 100, init)).toBe(true);
+        expect(tune).toHaveBeenCalledTimes(i + 1);
+        expect(tune).toHaveBeenLastCalledWith(7_192_000, 0, 'step');
+      }
+      for (const [i, deltaY] of [-2, -8, -8, -8, -2, -8, -8, -8].entries()) {
+        expect(wheelAt(plot, 650 + i * 10, { deltaX: deltaY === -2 ? 1 : 0, deltaY })).toBe(true);
+      }
+      expect(tune).toHaveBeenCalledTimes(notches.length + 1);
+      expect(tune).toHaveBeenLastCalledWith(7_192_000, 0, 'step');
+    });
+
+    it.each([
+      { flick: 'hard', pixels: [80, 64, 51, 41, 33, 26, 21, 17, 13, 11, 9, 7, 5, 4, 4, 3, 2, 2, 1, 1], leaks: 3 },
+      { flick: 'gentle', pixels: [12, 11, 10, 9, 8, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 2, 1, 1], leaks: 1 },
+    ])('cuts the $flick tail and resumes on a push', ({ pixels, leaks }) => {
+      const plot = plots()[surface];
+      for (const [i, y] of pixels.entries()) {
+        expect(wheelAt(plot, i * 10, { deltaY: -y })).toBe(true);
+        if (i >= 2) expect(tune).toHaveBeenCalledTimes(leaks);
+      }
+      expect(wheelAt(plot, pixels.length * 10, { deltaY: -32 })).toBe(true);
+      expect(tune).toHaveBeenCalledTimes(leaks + 1);
+    });
+
+    it('uses the browser flag for both deliberate and coasting packets', () => {
+      const plot = plots()[surface];
+      for (const [i, deltaY] of [-64, -56, -48, -40, -32, -100, -24, -8].entries()) {
+        expect(wheelAt(plot, i * 10, { deltaY, momentum: i === 5 || i === 6 })).toBe(true);
+      }
+      expect(tune).toHaveBeenCalledTimes(5);
+    });
+
+    it('keeps slow jittery scrolling and mouse notch trains working', () => {
+      const plot = plots()[surface];
+      for (let i = 0; i < 50; i++) wheelAt(plot, i * 10, { deltaY: i % 2 ? 3 : 4 });
+      expect(tune).toHaveBeenCalledTimes(5);
+      const counts = [5, 4, 3, 2, 1];
+      for (let i = 0; i < 5; i++) wheelAt(plot, 800 + i * 10, { deltaY: 100 });
+      for (const [i, n] of counts.entries()) wheelAt(plot, 1_100 + i * 10, { deltaY: n * 4.000244 });
+      for (const [i, n] of counts.entries()) wheelAt(plot, 1_400 + i * 10, { deltaY: n, deltaMode: 1 });
+      expect(tune).toHaveBeenCalledTimes(20);
+    });
+
+    it('keeps ambiguous and horizontal sequences from tuning', () => {
+      const plot = plots()[surface];
+      const sequences: WheelEventInit[][] = [
+        [{ deltaX: 20, deltaY: -40 }, { deltaX: 40, deltaY: -20 }],
+        [{ deltaX: 40, deltaY: -20 }, { deltaX: 20, deltaY: -40 }],
+        [{ deltaX: 5, deltaY: 0 }, { deltaY: -4.000244 }],
+        [{ deltaX: -50, deltaY: 0 }, { deltaY: -100 }, { deltaY: -100 }],
+        [{ deltaY: -4 }, { deltaX: 20, deltaY: 0 }, { deltaX: 50, deltaY: 0 }],
+        [{ shiftKey: true }, { deltaY: -100 }],
+      ];
+      let time = 0;
+      for (const sequence of sequences) {
+        for (const init of sequence) {
+          time += 10;
+          expect(wheelAt(plot, time, init)).toBe(true);
+        }
+        expectFreshNotch(plot, time + 250);
+        time += 500;
+      }
+    });
+
+    it('leaves modifiers, buttons and invalid packets alone', () => {
+      const plot = plots()[surface];
+      let time = 0;
+      for (const init of [{ ctrlKey: true }, { metaKey: true }, { altKey: true },
+        { buttons: 1 }, { deltaMode: 3 }]) {
+        expect(wheelAt(plot, time, init)).toBe(false);
+        expectFreshNotch(plot, time + 250);
+        time += 500;
+      }
+      expect(wheelAt(plot, time, { cancelable: false })).toBe(false);
+      expect(tune).toHaveBeenCalledExactlyOnceWith(7_192_000, 0, 'step');
+    });
+
+    it('drops a latched target after the pointer leaves the plot', () => {
+      const plot = plots()[surface];
+      expect(wheelAt(plot, 0, { deltaY: -2 })).toBe(true);
+      expect(wheelAt(plot, 10, { clientX: 201 })).toBe(false);
+      expect(wheelAt(plot, 20)).toBe(false);
+      expectFreshNotch(plot, 270);
+    });
+  });
+
+  it('keeps gestures from the page, axis, scales, separator and controls off the plots', () => {
+    const { target, spectrum, waterfall } = plots();
+    const separator = target.querySelector('.spectrum-split-separator')!;
+    let time = 0;
+    for (const origin of [document.body, target.querySelector('.freq-axis')!, target.querySelector('.db-scale')!,
+      target.querySelector('.waterfall-scale')!, separator, spectrum.querySelector('button')!,
+      waterfall.querySelector('button')!]) {
+      const plot = waterfall.contains(origin) ? waterfall : spectrum;
+      expect(wheelAt(origin, time)).toBe(origin === separator);
+      expect(wheelAt(plot, time + 20)).toBe(false);
+      expectFreshNotch(plot, time + 270);
+      time += 520;
+    }
+  });
+
+  it('does not transfer a gesture between plots', () => {
+    const { spectrum, waterfall } = plots();
+    expect(wheelAt(spectrum, 0, { deltaY: -2 })).toBe(true);
+    expect(wheelAt(waterfall, 10)).toBe(false);
+    expect(wheelAt(spectrum, 20)).toBe(false);
+    expectFreshNotch(spectrum, 270);
+    expectFreshNotch(waterfall, 520);
+  });
+
+  it.each(['session', 'provider', 'mode', 'scope mode', 'blur', 'hidden', 'source', 'receiver'])(
+    'drops the wheel tail across a %s transition', (change) => {
+      const { spectrum } = plots();
+      expect(wheelAt(spectrum, 0, { deltaY: -8 })).toBe(true);
+      if (change === 'blur') window.dispatchEvent(new Event('blur'));
+      else if (change === 'hidden') {
+        const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+        try { document.dispatchEvent(new Event('visibilitychange')); } finally { hidden.mockRestore(); }
+      } else if (change === 'session') runtimeHarness.state.currentSession.epoch++;
+      else if (change === 'source') {
+        runtimeHarness.state.currentCaps = { scopeSource: 'sdr', scopeSources: ['radio', 'iq_fft'], scopeDefaultSourceId: 'iq_fft' };
+        flushSync();
+        emitFrame({ startFreq: 7_166_000, endFreq: 7_216_000, sequence: 2 });
+      } else {
+        authorityHarness.state.current = authority({
+          frequencyHz: 7_191_000,
+          providerGeneration: change === 'provider' ? 18 : 17,
+          receiver: change === 'receiver' ? 1 : 0,
+          mode: change === 'mode' ? 'LSB' : 'USB',
+          scopeControls: testScopeControls(change === 'scope mode' ? 1 : 0),
+        });
+        refreshSpectrumAuthority();
+        flushSync();
+        if (change === 'receiver') {
+          authorityHarness.state.current = authority({ frequencyHz: 7_191_000 });
+          refreshSpectrumAuthority();
+          flushSync();
+        }
+      }
+      expect(wheelAt(spectrum, 100)).toBe(false);
+      expect(wheelAt(spectrum, 300)).toBe(false);
+      expectFreshNotch(spectrum, 550);
+    },
+  );
+
+  it('ignores wheel input during drag, resize and split captures', () => {
+    const { target, spectrum, waterfall } = plots();
+    pointer(spectrum, 'pointerdown', 1, 100);
+    expect(wheelAt(spectrum, 0)).toBe(false);
+    pointer(window, 'pointercancel', 1, 100);
+    expectFreshNotch(spectrum, 250);
+    pointer(waterfall.querySelector('.passband-resize-zone')!, 'pointerdown', 2, 100);
+    expect(wheelAt(waterfall, 500)).toBe(false);
+    pointer(window, 'pointercancel', 2, 100);
+    expectFreshNotch(waterfall, 750);
+    const separator = target.querySelector('.spectrum-split-separator')!;
+    pointer(separator, 'pointerdown', 3, 100);
+    expect(wheelAt(spectrum, 1_000)).toBe(false);
+    pointer(separator, 'pointercancel', 3, 100);
+    expectFreshNotch(spectrum, 1_250);
+  });
+});
 
 describe('SpectrumPanel component', () => {
   describe.each(['IC-705', 'IC-7300'])('%s pending span requests', (model) => {
@@ -2755,14 +3155,13 @@ describe('SpectrumPanel component', () => {
       expect(pane).not.toBeNull();
       target.querySelector<HTMLButtonElement>('[data-testid="stacked-trace-tune"]')!.click();
       flushSync();
-      const wheel = () => new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true });
       const sliders = [...target.querySelectorAll<HTMLInputElement>('.tune-panel input[type="range"]')];
       expect(sliders).toHaveLength(10);
       for (const element of [...sliders, target.querySelector('.tune-panel')!,
-        target.querySelector('[data-testid="stacked-trace-tune-reset"]')!]) element.dispatchEvent(wheel());
+        target.querySelector('[data-testid="stacked-trace-tune-reset"]')!]) expect(wheelAt(element, 0)).toBe(false);
       expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
 
-      pane.querySelector('canvas')!.dispatchEvent(wheel());
+      expect(wheelAt(pane.querySelector('canvas')!, 250)).toBe(true);
       expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledOnce();
       expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledWith(14_075_000, 0, 'step');
     } finally {
@@ -2774,13 +3173,7 @@ describe('SpectrumPanel component', () => {
   it('wheel snaps an off-grid Observation and emits one typed VFO intent', () => {
     authorityHarness.state.current = authority({ frequencyHz: 14_074_250 });
     const target = mountPanel();
-    const panel = target.querySelector('.spectrum-panel')!;
-    const wheelEvent = new WheelEvent('wheel', {
-      deltaY: -100,
-      bubbles: true,
-      cancelable: true,
-    });
-    panel.dispatchEvent(wheelEvent);
+    expect(wheelAt(target.querySelector('.spectrum-area')!, 0)).toBe(true);
     expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledOnce();
     // MOR-1425 review B1: scroll-to-tune is a fixed one-step relative
     // gesture — it opts into the accumulate path explicitly.
@@ -3165,10 +3558,13 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
     const canvas = waterfall.querySelector('canvas')!;
     pointer(canvas, 'pointerdown', 5, 150);
     pointer(canvas, 'pointerup', 5, 150);
-    target.querySelector('.spectrum-panel')!.dispatchEvent(new WheelEvent('wheel', {
-      deltaY: -100, bubbles: true, cancelable: true,
-    }));
+    expect(wheelAt(waterfall, 0)).toBe(true);
     expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+    authorityHarness.state.current = authority();
+    refreshSpectrumAuthority();
+    flushSync();
+    expect(wheelAt(waterfall, 250)).toBe(true);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_051_000, 0, 'step');
   });
 
   it('submits a paced drag target and final snapped VFO intent on stable pointer-up', () => {
@@ -4490,14 +4886,12 @@ describe('managed scope projection (MOR-2367)', () => {
       const state = structuredClone(IC7300_STATE);
       state.scopeControls!.mode = fixedScopeMode;
       const main = state.main;
-      const selectedVfo = { freqHz: dialHz, mode, filterNum: 1, dataMode: 0 };
       Object.assign(main, {
-        freqHz: dialHz, mode, filter: 1, dataMode: 0, activeSlot: 'A', filterWidth,
-        pbtInner: 159, pbtOuter: 107, vfoA: selectedVfo,
+        freqHz: dialHz, mode, filter: 1, dataMode: 0, activeSlot: null, filterWidth,
+        pbtInner: 159, pbtOuter: 107,
       });
       const paths = ['main', 'main.freqHz', 'main.mode', 'main.filter', 'main.dataMode',
-        'main.activeSlot', 'main.filterWidth', 'main.pbtInner', 'main.pbtOuter',
-        ...Object.keys(selectedVfo).map(leaf => `main.vfoA.${leaf}`)];
+        'main.filterWidth', 'main.pbtInner', 'main.pbtOuter'];
       for (const path of paths) {
         state.fieldStatus![path] = { storePath: path, observed: true, freshness: 'fresh',
           availability: 'available', lastObservedMonotonic: 10 };
@@ -4509,7 +4903,7 @@ describe('managed scope projection (MOR-2367)', () => {
       const { props } = managed(null, { mode: fixedScopeMode, startFreq: startHz, endFreq: endHz });
       const stream = scopeControllerHarness.stream('hardware');
       const { display } = projectScopePassbandDisplay(EMPTY_SCOPE_PASSBAND_DISPLAY, {
-        state, caps, selection: { receiver: 'MAIN', slot: 'A' }, session: runtimeHarness.state.currentSession,
+        state, caps, selection: { receiver: 'MAIN', slot: 'single' }, session: runtimeHarness.state.currentSession,
         frame: { source: 'radio', receiver: 0, providerGeneration: state.providerGeneration!,
           transportEpoch: stream.sessionEpoch, demanded: true, transport: 'connected',
           geometry: get(stream.geometry), lastFrameHasPixels: stream.lastFrameHasPixels,
@@ -4532,6 +4926,8 @@ describe('managed scope projection (MOR-2367)', () => {
       const panoramaEdges = [panorama.lowHz, panorama.highHz];
 
       const plot = lcdTarget.querySelector('[data-testid="lcd-rf-panadapter"]');
+      expect(lcdTarget.querySelector('[data-display-slot="selected"][data-column-activity="active"]')).not.toBeNull();
+      expect(lcdTarget.querySelectorAll('.filter-envelope')).toHaveLength(2);
       const rectangle = plot?.querySelector('.rf-passband');
       if (!plot || !rectangle) throw new Error('Segmentline did not draw a passband');
       const [plotLeft, , plotWidth] = plot.getAttribute('viewBox')!.split(/\s+/).map(Number);
@@ -4972,7 +5368,7 @@ describe('managed scope projection (MOR-2367)', () => {
     pointer(window, 'pointerup', 80, 130);
     const { spectrum } = prepareGeometry(target);
     pointer(spectrum, 'pointerdown', 81, 100); pointer(spectrum, 'pointermove', 81, 130); pointer(spectrum, 'pointerup', 81, 130);
-    target.querySelector('.spectrum-panel')!.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 1 }));
+    expect(wheelAt(spectrum, 0, { deltaY: 100 })).toBe(true);
     if (boundary === 'null') { silenceFrames(); } else { flushSync(); }
     cleared(target);
     if (boundary === 'off') expectCenterReference(target, false);
@@ -4989,6 +5385,8 @@ describe('managed scope projection (MOR-2367)', () => {
     }
     props.set('projection', projection()); resumeFrames();
     expect(target.querySelector('.passband-overlay')).not.toBeNull();
+    expect(wheelAt(spectrum, 250, { deltaY: 100 })).toBe(true);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_049_000, 0, 'step');
     mockRuntime.releaseHardwareScope(shared);
   });
   it.each(['unknown', 'unsupported'] as const)('keeps the managed sample plane without raw RF fallback for %s passband', (state) => {
@@ -5176,7 +5574,9 @@ describe('managed scope projection (MOR-2367)', () => {
     // MOR-4213: the test edits `draft`; every present() delivers it as a NEW
     // snapshot (a JSON round trip, as a `full` envelope arrives), so no snapshot
     // the projector or the view model already saw is ever edited in place.
-    const draft = structuredClone(IC7300_STATE); const caps = structuredClone(IC7300_STEPPED_CAPABILITIES);
+    // The two independent frequency observations require absolute slot readback.
+    const draft = structuredClone(IC7300_STATE);
+    const caps: Capabilities = { ...IC7300_STEPPED_CAPABILITIES, vfoReadback: 'absolute' };
     const rx = draft.main!;
     Object.assign(rx, { freqHz: 14_074_000, mode: 'USB', filter: 1, activeSlot: 'A',
       filterWidth: 2400, pbtInner: 128, pbtOuter: 128, dataMode: 0,
@@ -5269,7 +5669,9 @@ describe('managed scope projection (MOR-2367)', () => {
     // MOR-4213: the test edits `draft`; every present() delivers it as a NEW
     // snapshot (a JSON round trip, as a `full` envelope arrives), so no snapshot
     // the projector or the view model already saw is ever edited in place.
-    const draft = structuredClone(IC7300_STATE); const caps = structuredClone(IC7300_STEPPED_CAPABILITIES);
+    // Only an absolute provider can bind the receiver aliases to A and then B.
+    const draft = structuredClone(IC7300_STATE);
+    const caps: Capabilities = { ...IC7300_STEPPED_CAPABILITIES, vfoReadback: 'absolute' };
     const rx = draft.main!;
     Object.assign(rx, { freqHz: 14_074_000, mode: 'USB', filter: 1, activeSlot: 'A',
       filterWidth: 2400, pbtInner: 128, pbtOuter: 128, dataMode: 0,
@@ -5464,7 +5866,7 @@ describe('managed scope projection (MOR-2367)', () => {
     const canvas = waterfall.querySelector('canvas')!;
     pointer(canvas, 'pointerdown', 87, 100); pointer(canvas, 'pointerup', 87, 100);
     expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledWith(14_050_000, 0);
-    target.querySelector('.spectrum-panel')!.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 1 }));
+    expect(wheelAt(waterfall, 0, { deltaY: 100 })).toBe(true);
     expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledTimes(2);
     expect(handlerHarness.vfo.onFreqChange).toHaveBeenLastCalledWith(14_049_000, 0, 'step');
   });
@@ -7042,13 +7444,9 @@ describe('golden wire through actual WebSocket transport (MOR-4270)', () => {
     try {
       const goldenState = structuredClone(IC7300_STATE);
       goldenState.main!.filterWidth = 2400;
-      goldenState.main!.activeSlot = 'A';
-      goldenState.main!.vfoA = { freqHz: 14_050_000, mode: 'USB', filterNum: 1, dataMode: 0 };
-      const statuses = goldenState.fieldStatus;
-      if (!statuses) throw new Error('Captured state omits fieldStatus');
-      for (const path of ['main.activeSlot', ...Object.keys(goldenState.main!.vfoA).map((leaf) => `main.vfoA.${leaf}`)]) {
-        statuses[path] = { ...statuses['main.freqHz'], storePath: path, observed: true, freshness: 'fresh', availability: 'available' };
-      }
+      goldenState.main!.freqHz = 14_050_000;
+      goldenState.main!.activeSlot = null;
+      expect(goldenState.fieldStatus?.['main.activeSlot'].observed).toBe(false);
       runtimeHarness.state.currentState = goldenState;
       runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
       const hardwareStream = scopeControllerHarness.stream('hardware');
@@ -7083,6 +7481,8 @@ describe('golden wire through actual WebSocket transport (MOR-4270)', () => {
       expect([...panelPixels]).toEqual([0, 64, 128, 255]);
       expect(target.querySelector('.passband-overlay')).not.toBeNull();
       expect(lcdTarget.querySelector('[data-testid="panadapter-display"]')).not.toBeNull();
+      expect(lcdTarget.querySelector('[data-display-slot="selected"]')?.getAttribute('data-column-activity')).toBe('active');
+      expect(lcdTarget.querySelector('[data-display-slot="unselected"]')?.getAttribute('data-column-activity')).toBe('inactive');
       expect(lcdTarget.querySelector('[data-rf-mode="live"]')).not.toBeNull();
       expect([...lcdTarget.querySelectorAll('[data-rf-sample]')].map((node) => Number(node.getAttribute('data-rf-sample')))).toEqual([0, 64, 128, 255]);
       expect(lcdTarget.querySelectorAll('[data-axis-frequency]')).toHaveLength(5);

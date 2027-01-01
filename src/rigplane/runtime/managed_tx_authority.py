@@ -16,6 +16,7 @@ from rigplane.runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
+    received_in_doubt,
 )
 from rigplane.runtime.managed_tx_config import (
     ManagedTxTotConfig,
@@ -53,7 +54,7 @@ from rigplane.runtime.managed_tx_state import (
     TransmitOn,
     reduce_managed_tx,
 )
-from rigplane.runtime.tx_interlock import RfState
+from rigplane.runtime.tx_interlock import RECEIVE_ONLY_REASON_CODE, RfState
 
 logger = logging.getLogger(__name__)
 
@@ -307,6 +308,7 @@ class ManagedTxAuthority:
         radio_tx: RadioTxProbe | None = None,
         release_readback_is_current: Callable[[int], bool] | None = None,
         control_rf_state_since: Callable[[float], RfState] | None = None,
+        is_receive_only: bool = False,
     ) -> None:
         if not 0 < attempt_timeout_seconds < float("inf") or not 0 < (
             retry_delay_seconds
@@ -377,6 +379,9 @@ class ManagedTxAuthority:
         # Keep admission and the release retry bound on the same RF projection
         # as the other control paths. Verdicts use the stricter radio_tx probe.
         self._control_rf_state_since = control_rf_state_since
+        # Whether the radio's profile forbids transmit (MOR-7010), read once
+        # from the composition at build time: the admission refusal below.
+        self._is_receive_only = bool(is_receive_only)
         self._idle_since = float("-inf")
         # MOR-6189: since when the radio has answered while a release is owed.
         self._release_answering_since: float | None = None
@@ -618,7 +623,15 @@ class ManagedTxAuthority:
         self.cancel_received(channel.owner)
         self._require_ingress_open_locked(release=True)
         if spares:
-            transition = ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED)
+            holder = self._transmitting_key(channel.owner)
+            if holder is not None and holder.channel.cat:
+                transition = ManagedTxTransition(
+                    self._state,
+                    ManagedTxOutcome.REJECTED,
+                    reason=ManagedTxRefusalReason.TX_HELD_BY_OTHER,
+                )
+            else:  # it cancelled a waiting key over the window's transmission
+                transition = ManagedTxTransition(self._state, ManagedTxOutcome.ACCEPTED)
         else:
             if (current := self._transmitting_key(channel.owner)) is not None:
                 current.superseded = True
@@ -713,6 +726,10 @@ class ManagedTxAuthority:
                 raise received
             controller_ticket = received or self._controller.capture()
             self._controller.validate_positive(controller_ticket)
+            if action == "transmit_on" and received_in_doubt.get():
+                # Nobody holds it, so its release would not follow (MOR-6805).
+                logger.warning("transmit_on refused: sent before or in a link gap")
+                raise ControllerError("controller_not_ready", 503)
             if controller_ticket.remote and (
                 action != "ptt_down" or controller_ticket.session_id != owner
             ):
@@ -1312,7 +1329,8 @@ class ManagedTxAuthority:
         )
 
     def radio_tx_refusal_nowait(self) -> str | None:
-        """Refusal code for a TX start while the radio reports TX (MOR-3537).
+        """Refusal code for a TX start: receive-only, or TX the radio reports
+        while Core holds and owes none (MOR-3537).
 
         Read without the lock, like :meth:`held_by_other`: a TX the radio
         reports while Core holds and owes none, whoever keyed it;
@@ -2236,6 +2254,11 @@ class ManagedTxAuthority:
 
     def _radio_tx_refusal_locked(self) -> str | None:
         """Refusal code while the radio transmits and Core holds and owes no TX."""
+        if self._is_receive_only:
+            # A receive-only profile refuses every transmit start at
+            # admission (MOR-7010): before anything is armed, so no lease,
+            # no effect and no release is ever scheduled for the key.
+            return RECEIVE_ONLY_REASON_CODE
         if not self._state_is_clean_locked():
             return None
         if self._control_rf_state_since is not None:

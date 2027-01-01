@@ -22,6 +22,7 @@ from ..channel_attach import (  # noqa: TID251
     RigctlAttachErrorV1,
 )
 from ..transport import Connection  # noqa: TID251
+from ..transport.peer_link import Arrival  # noqa: TID251
 from ...ws import WS_OP_TEXT, WebSocketError  # noqa: TID251
 
 __all__ = ["OpenRigctlChannel", "RigctlChannelHandler"]
@@ -42,7 +43,11 @@ class _LineReader:
     def __init__(
         self, limit: int = _MAX_QUEUED_LINES, *, datachannel: bool = False
     ) -> None:
-        self._lines: collections.deque[bytes] = collections.deque()
+        self._lines: collections.deque[tuple[bytes, Arrival | None]] = (
+            collections.deque()
+        )
+        #: What the client's stamp said about the line ``readline()`` returned.
+        self.arrival: Arrival | None = None
         self._limit = limit
         self._datachannel = datachannel
         self._eof = asyncio.Event()
@@ -52,7 +57,7 @@ class _LineReader:
         self._changed.clear()
         await self._changed.wait()
 
-    async def feed(self, text: str) -> None:
+    async def feed(self, text: str, arrival: Arrival | None = None) -> None:
         lines = text.split("\n")
         if lines[-1] == "":
             lines.pop()
@@ -61,7 +66,7 @@ class _LineReader:
                 await self._wait()
             if self._eof.is_set():
                 return
-            self._lines.append(line.encode("utf-8") + b"\n")
+            self._lines.append((line.encode("utf-8") + b"\n", arrival))
             self._changed.set()
 
     def feed_eof(self) -> None:
@@ -75,7 +80,7 @@ class _LineReader:
             if self._eof.is_set():
                 return b""
             await self._wait()
-        line = self._lines.popleft()
+        line, self.arrival = self._lines.popleft()
         self._changed.set()
         return line
 
@@ -224,7 +229,11 @@ class RigctlChannelHandler:
                     or b"\r" in payload.replace(b"\r\n", b"")
                 ):
                     raise ValueError("rigctl data channel needs complete command lines")
-                await reader.feed(payload.decode("utf-8", "replace"))
+                arrival = getattr(self._ws, "arrival", None)
+                await reader.feed(
+                    payload.decode("utf-8", "replace"),
+                    arrival if isinstance(arrival, Arrival) else None,
+                )
         except ValueError:
             self._ws.abort()
         except (EOFError, OSError, WebSocketError):

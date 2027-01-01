@@ -46,7 +46,7 @@ class TuningSourceState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class VfoSlotState:
-    """Immutable per-VFO-slot (A or B) state within a receiver."""
+    """Immutable readings for a VFO addressed by letter or by role."""
 
     freq_hz: int = 0
     mode: str = "USB"
@@ -66,15 +66,15 @@ class TxBandEdge:
 class ReceiverState:
     """Per-receiver (MAIN or SUB) state.
 
-    Frequency, mode, filter and data_mode are stored per VFO slot
-    (``vfo_a`` / ``vfo_b``); the legacy ``freq`` / ``mode`` / ``filter`` /
-    ``data_mode`` attributes are derived properties reading and writing
-    the slot selected by :attr:`active_slot` (``"A"`` or ``"B"``).
+    Legacy scalars address the selected VFO. Relative readback has no
+    physical letter, so neither absolute register backs those scalars.
     """
 
     vfo_a: VfoSlotState = field(default_factory=VfoSlotState)
     vfo_b: VfoSlotState = field(default_factory=VfoSlotState)
-    active_slot: str = "A"  # "A" or "B"
+    active_slot: str | None = "A"
+    selected_vfo: VfoSlotState = field(default_factory=VfoSlotState, kw_only=True)
+    unselected_vfo: VfoSlotState = field(default_factory=VfoSlotState, kw_only=True)
     filter_width: int | None = None
     filter_width_radio_default: bool | None = None
     att: int = 0  # dB: 0, 3, 6, …, 45
@@ -127,11 +127,15 @@ class ReceiverState:
 
     @property
     def _active(self) -> VfoSlotState:
+        if self.active_slot is None:
+            return self.selected_vfo
         return self.vfo_b if self.active_slot == "B" else self.vfo_a
 
-    def _replace_active(self, **kw: Any) -> None:
+    def update_selected(self, **kw: Any) -> None:
         new_slot = replace(self._active, **kw)
-        if self.active_slot == "B":
+        if self.active_slot is None:
+            self.selected_vfo = new_slot
+        elif self.active_slot == "B":
             self.vfo_b = new_slot
         else:
             self.vfo_a = new_slot
@@ -142,7 +146,7 @@ class ReceiverState:
 
     @freq.setter
     def freq(self, value: int) -> None:
-        self._replace_active(freq_hz=value)
+        self.update_selected(freq_hz=value)
 
     @property
     def mode(self) -> str:
@@ -150,7 +154,7 @@ class ReceiverState:
 
     @mode.setter
     def mode(self, value: str) -> None:
-        self._replace_active(mode=value)
+        self.update_selected(mode=value)
 
     @property
     def filter(self) -> int | None:
@@ -158,7 +162,7 @@ class ReceiverState:
 
     @filter.setter
     def filter(self, value: int | None) -> None:
-        self._replace_active(filter_num=value)
+        self.update_selected(filter_num=value)
 
     @property
     def data_mode(self) -> int:
@@ -166,13 +170,10 @@ class ReceiverState:
 
     @data_mode.setter
     def data_mode(self, value: int) -> None:
-        self._replace_active(data_mode=value)
+        self.update_selected(data_mode=value)
 
 
-# Wrap ReceiverState.__init__ to accept legacy kwargs (freq/mode/filter/
-# data_mode) and route them into vfo_a.  The dataclass-generated __init__
-# doesn't know about the derived properties, so we intercept the kwargs
-# before delegating.
+# Accept legacy scalar kwargs for the selected role or the default vfo_a.
 _ReceiverState_orig_init = ReceiverState.__init__
 
 
@@ -196,8 +197,10 @@ def _receiver_state_init(
     if data_mode is not None:
         legacy["data_mode"] = data_mode
     if legacy:
-        # Legacy kwargs always populate vfo_a (the default slot).
-        self.vfo_a = replace(self.vfo_a, **legacy)
+        if self.active_slot is None:
+            self.update_selected(**legacy)
+        else:
+            self.vfo_a = replace(self.vfo_a, **legacy)
 
 
 ReceiverState.__init__ = _receiver_state_init  # type: ignore[method-assign]
@@ -210,9 +213,9 @@ def _receiver_to_dict(rx: ReceiverState) -> dict[str, Any]:
     with existing JSON consumers.
     """
     d = asdict(rx)
-    d["vfo_a"] = asdict(rx.vfo_a)
-    d["vfo_b"] = asdict(rx.vfo_b)
-    d["active_slot"] = rx.active_slot
+    d.pop("selected_vfo")  # Already represented by the scalars below.
+    if rx.active_slot is not None:
+        d.pop("unselected_vfo")
     d["freq"] = rx.freq
     d["mode"] = rx.mode
     d["filter"] = rx.filter
@@ -442,6 +445,7 @@ class RadioState:
                 "vfo_a",
                 "vfo_b",
                 "active_slot",
+                "unselected_vfo",
                 "freq",
                 "mode",
                 "filter",
@@ -458,15 +462,24 @@ class RadioState:
                 **{k: v for k, v in d["vfo_b"].items() if k in slot_keys}
             )
         if "active_slot" in d:
-            rx.active_slot = str(d["active_slot"])
-        if "vfo_a" not in d:
-            # Legacy fallback: top-level freq/mode/filter/data_mode → vfo_a.
-            rx.vfo_a = VfoSlotState(
+            rx.active_slot = (
+                d["active_slot"] if d["active_slot"] in ("A", "B") else None
+            )
+        if isinstance(d.get("unselected_vfo"), dict):
+            rx.unselected_vfo = VfoSlotState(
+                **{k: v for k, v in d["unselected_vfo"].items() if k in slot_keys}
+            )
+        if rx.active_slot is None or "vfo_a" not in d:
+            selected = VfoSlotState(
                 freq_hz=int(d.get("freq", 0)),
                 mode=str(d.get("mode", "USB")),
                 filter_num=d.get("filter"),
                 data_mode=int(d.get("data_mode", 0)),
             )
+            if rx.active_slot is None:
+                rx.selected_vfo = selected
+            else:
+                rx.vfo_a = selected
         return rx
 
     def receiver(self, which: str) -> ReceiverState:

@@ -45,7 +45,6 @@ from collections.abc import (
     Callable,
     Collection,
     Coroutine,
-    Iterator,
     Mapping,
 )
 from dataclasses import asdict, dataclass, field
@@ -116,7 +115,7 @@ from ..runtime.controller_authority import (
     ControllerTicket,
     without_controller_ticket,
 )
-from ..runtime.local_tx_work import received_work_is_current
+from ..runtime.local_tx_work import ReceivedWork, running_received_work
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
@@ -128,6 +127,7 @@ from ..runtime.managed_tx_state import (
 )
 from ..runtime.tx_gate import tx_gate_open
 from ..runtime.tx_interlock import (
+    RECEIVE_ONLY_REASON_CODE,
     RfState,
     TxInterlockRefusal,
     classify_raw_civ_frame_tx_family,
@@ -615,6 +615,14 @@ class _HttpCommandCollector:
 
 
 def _command_error_code(exc: BaseException) -> str:
+    if (
+        isinstance(exc, TxInterlockRefusal)
+        and exc.reason_code == RECEIVE_ONLY_REASON_CODE
+    ):
+        # A receive-only refusal already names its stable reason; the batch
+        # execute path reports it, not the generic failure code. Every other
+        # interlock refusal keeps the answer it had before (command_failed).
+        return str(exc.reason_code)
     if isinstance(
         exc,
         (
@@ -724,17 +732,27 @@ class _HttpCommandExecutor:
                 data=bytes(params["data"]),
             )
             tx_family_verdict = classify_raw_civ_frame_tx_family(frame)
-            if self.server._managed_tx_authority() is not None:
+            authority = self.server._managed_tx_authority()
+            if authority is not None:
                 # Managed mode refuses a TX-family raw transaction by
-                # payload alone — regardless of the observed RF state,
-                # and without consulting the authority.  An exact raw
-                # de-key is refused with it: in managed mode PTT moves
-                # only through the authority.
+                # payload alone — regardless of the observed RF state.
+                # An exact raw de-key is refused with it: in managed mode
+                # PTT moves only through the authority. On a receive-only
+                # radio the answer carries the admission refusal instead,
+                # decided from the same authority code — never a second
+                # profile check.
                 if tx_family_verdict is not False:
+                    reason_code = "managed_tx_refused"
+                    if (
+                        isinstance(authority, ManagedTxAuthority)
+                        and authority.radio_tx_refusal_nowait()
+                        == RECEIVE_ONLY_REASON_CODE
+                    ):
+                        reason_code = RECEIVE_ONLY_REASON_CODE
                     raise TxInterlockRefusal(
                         "raw CI-V TX-family transactions are refused while the "
                         "radio is under managed TX authority",
-                        reason_code="managed_tx_refused",
+                        reason_code=reason_code,
                     )
             elif tx_family_verdict is not False and not is_exact_raw_dekey_frame(frame):
                 # Unmanaged seat: a TX-family frame, or one that cannot
@@ -893,6 +911,14 @@ def _serialize_cw_text(profile: "RadioProfile", radio: object) -> dict[str, obje
         "maxLength": spec.max_length,
         "memoryChannel": spec.memory_channel,
     }
+
+
+def _serialize_vfo_readback(profile: "RadioProfile", radio: object) -> str:
+    effective: str = profile.vfo_readback_for_transport(control_transport_of(radio))
+    # Keep the existing presentation for absolute frequency-only links.
+    if effective == "absolute" and profile.vfo_readback == "none":
+        return "none"
+    return effective
 
 
 def _serialize_filter_config(profile: "RadioProfile") -> dict[str, dict[str, object]]:
@@ -1518,6 +1544,10 @@ def _log_late_managed_tx_rebind(task: "asyncio.Task[Any]") -> None:
     """
     if not task.cancelled() and (error := task.exception()) is not None:
         logger.warning("reconnect: managed TX rebind failed late", exc_info=error)
+
+
+def _is_state_update(event: dict[str, Any]) -> bool:
+    return event.get("type") == "state_update"
 
 
 def _is_managed_tx_invalidation(event: dict[str, Any]) -> bool:
@@ -2689,7 +2719,27 @@ class WebServer:
             return
         event = {"type": "event", "name": "managed_transmit_changed", "data": document}
         for q in list(self._control_event_queues):
-            q.replace_matching_with_front(event, _is_managed_tx_invalidation)
+            if (
+                not q.full()
+                or q.has(_is_managed_tx_invalidation)
+                or not q.has(_is_state_update)
+            ):
+                q.replace_matching_with_front(event, _is_managed_tx_invalidation)
+                continue
+            # The notice would push out the oldest entry, a state delta nobody
+            # would miss. One full state goes in place of the queued updates
+            # (MOR-6805).
+            baseline: list[dict[str, Any]] = []
+            with contextlib.suppress(RuntimeError):
+                full = self._publish_control_state_baseline(
+                    q, peers=self._control_event_queues - {q}
+                )
+                baseline = [{"type": "state_update", "data": full}]
+            q.replace_matching_with_front(
+                event,
+                _is_state_update if baseline else _is_managed_tx_invalidation,
+                then=baseline,
+            )
 
     def _broadcast_ws_client_state_update(
         self,
@@ -2861,7 +2911,8 @@ class WebServer:
         if queue_baseline:
             q.replace_matching_with_front(
                 {"type": "state_update", "data": baseline},
-                lambda queued: queued.get("type") == "state_update",
+                _is_state_update,
+                keep=_is_managed_tx_invalidation,
             )
         return baseline
 
@@ -2894,7 +2945,8 @@ class WebServer:
                         "type": "state_update",
                         "data": self._derive_full_state_update(encoded, body),
                     },
-                    lambda queued: queued.get("type") == "state_update",
+                    _is_state_update,
+                    keep=_is_managed_tx_invalidation,
                 )
 
     @staticmethod
@@ -3369,29 +3421,38 @@ class WebServer:
                     default=getattr(default_receiver, attr),
                     legacy_key=f"{receiver_key}.{attr}",
                 )
-            for slot_name, slot, default_slot in (
-                ("A", receiver.vfo_a, default_receiver.vfo_a),
-                ("B", receiver.vfo_b, default_receiver.vfo_b),
-            ):
-                slot_key = f"{receiver_key}.vfo_{slot_name.lower()}"
+            if receiver.active_slot is None:
                 for attr, name in _LEGACY_VFO_SLOT_FIELDS:
                     append_if_changed(
-                        path=FieldPath.vfo_slot(
-                            receiver_id,
-                            slot_name,
-                            "freq_mode",
-                            name,
-                        ),
-                        value=getattr(slot, attr),
-                        default=getattr(default_slot, attr),
-                        legacy_key=f"{slot_key}.{attr}",
+                        path=FieldPath.unselected(receiver_id, "freq_mode", name),
+                        value=getattr(receiver.unselected_vfo, attr),
+                        default=getattr(default_receiver.unselected_vfo, attr),
+                        legacy_key=f"{receiver_key}.unselected_vfo.{attr}",
                     )
-            append_if_changed(
-                path=FieldPath.active_slot(receiver_id),
-                value=receiver.active_slot,
-                default=default_receiver.active_slot,
-                legacy_key=f"{receiver_key}.active_slot",
-            )
+            else:
+                for slot_name, slot, default_slot in (
+                    ("A", receiver.vfo_a, default_receiver.vfo_a),
+                    ("B", receiver.vfo_b, default_receiver.vfo_b),
+                ):
+                    slot_key = f"{receiver_key}.vfo_{slot_name.lower()}"
+                    for attr, name in _LEGACY_VFO_SLOT_FIELDS:
+                        append_if_changed(
+                            path=FieldPath.vfo_slot(
+                                receiver_id,
+                                slot_name,
+                                "freq_mode",
+                                name,
+                            ),
+                            value=getattr(slot, attr),
+                            default=getattr(default_slot, attr),
+                            legacy_key=f"{slot_key}.{attr}",
+                        )
+                append_if_changed(
+                    path=FieldPath.active_slot(receiver_id),
+                    value=receiver.active_slot,
+                    default=default_receiver.active_slot,
+                    legacy_key=f"{receiver_key}.active_slot",
+                )
             for attr, name, max_age in _LEGACY_RECEIVER_METER_FIELDS:
                 append_if_changed(
                     path=FieldPath.receiver(receiver_id, "meters", name),
@@ -3817,6 +3878,11 @@ class WebServer:
                     "blockedBy": "tx_interlock",
                     "reason": "radio_transmitting",
                 }
+            elif reason == RECEIVE_ONLY_REASON_CODE:
+                public_details = {
+                    "blockedBy": "tx_interlock",
+                    "reason": RECEIVE_ONLY_REASON_CODE,
+                }
             else:
                 return False
         elif event.state == "failed" and set(details) == {"session_id", "reason"}:
@@ -3908,6 +3974,10 @@ class WebServer:
             and isinstance(self._radio_poller, RadioPoller)
         ):
             self._radio_poller.reset_vfo_session()
+        elif name == "state_store_changed" and isinstance(
+            self._radio_poller, RadioPoller
+        ):
+            self._radio_poller.refresh_relative_tx_target(data.get("paths", []))
         self.broadcast_event(name, data)
         self._broadcast_state_update()
         if name == "connection_state":
@@ -5087,12 +5157,7 @@ class WebServer:
                     "filterWidthMax": profile.filter_width_max,
                     "filterConfig": _serialize_filter_config(profile),
                     "vfoScheme": profile.vfo_scheme,
-                    # MOR-5463: the published readback stays the profile-level
-                    # value; per-transport 0x25 semantics are resolved
-                    # server-side against the live backend, and the slot /
-                    # unselected leaves in the state payload carry the
-                    # transport's own meaning.
-                    "vfoReadback": profile.vfo_readback,
+                    "vfoReadback": _serialize_vfo_readback(profile, self._radio),
                     "hasLan": profile.has_lan,
                     "attValues": (
                         list(profile.att_values) if profile.att_values else None
@@ -6045,8 +6110,7 @@ class WebServer:
                     "cwText": _serialize_cw_text(profile, self._radio),
                     **_serialize_memory(profile),
                     "vfoScheme": profile.vfo_scheme,
-                    # MOR-5463: profile-level value, as above.
-                    "vfoReadback": profile.vfo_readback,
+                    "vfoReadback": _serialize_vfo_readback(profile, self._radio),
                     "freqRanges": freq_ranges,
                     **(
                         {"ctcssTones": list(profile.ctcss_tones_centihz)}
@@ -7136,19 +7200,21 @@ class WebServer:
             managed_tx_authority=self._managed_tx_authority(),
         )
 
-    @contextlib.contextmanager
-    def received_http_work(self) -> Iterator[None]:
-        """A forced release from here on stops CW or a tune this request asks for."""
+    def note_received_work(self, key: object) -> ReceivedWork:
+        """Judge a request that arrives now from the controller session ``key``."""
         authority = self._managed_tx_authority()
-        received = received_work_is_current.set(
+        controller = getattr(self, "_controller", None)
+        in_doubt = False
+        if key is not None and isinstance(controller, ControllerAuthority):
+            # A key that names no session is refused by the controller gate.
+            with contextlib.suppress(ControllerError):
+                in_doubt = controller.link_in_doubt(controller.credential(key))
+        return ReceivedWork(
             authority.receive_work()
             if isinstance(authority, ManagedTxAuthority)
-            else None
+            else None,
+            in_doubt,
         )
-        try:
-            yield
-        finally:
-            received_work_is_current.reset(received)
 
     async def _handle_http_commands(
         self,
@@ -8065,13 +8131,19 @@ class WebServer:
                 )
                 step = None
             except PermissionError as exc:
+                receive_only = (
+                    isinstance(exc, ControllerError)
+                    and exc.code == RECEIVE_ONLY_REASON_CODE
+                )
                 results.append(
                     {
                         "index": index,
                         "name": name,
                         "ok": False,
-                        "status": "failed_validation",
-                        "error": "read_only",
+                        "status": "refused" if receive_only else "failed_validation",
+                        "error": (
+                            RECEIVE_ONLY_REASON_CODE if receive_only else "read_only"
+                        ),
                         "message": str(exc),
                     }
                 )
@@ -8488,6 +8560,17 @@ class WebServer:
         except ControllerError as exc:
             await self._send_controller_error(writer, exc)
             return
+        except TxInterlockRefusal as exc:
+            # Like the neighbouring command handlers: an interlock
+            # refusal (a CW send on a receive-only profile) is a 403
+            # with the stable reason, never a 500 command_failed.
+            await self._send_json(
+                writer,
+                403,
+                "Forbidden",
+                {"error": exc.reason_code, "message": str(exc)},
+            )
+            return
         except RadioSessionHeldError as exc:
             logger.warning("web: radio control %s refused: %s", path, exc)
             await self._send_json(
@@ -8651,9 +8734,13 @@ class WebServer:
         from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
 
         try:
-            # The session outlives this request: negotiate without its
-            # ticket, so no session task ever starts with it.
-            with without_controller_ticket():
+            # The session outlives this request: negotiate without its ticket
+            # and what was judged on its arrival, so no session task ever
+            # starts with them.
+            with (
+                without_controller_ticket(),
+                running_received_work(ReceivedWork(None, False)),
+            ):
                 result = await self._webrtc_session_manager().negotiate(
                     offer.sdp,
                     offer.type,
