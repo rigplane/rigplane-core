@@ -541,6 +541,38 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     await quit(silent);
   });
 
+  /** The link drops for five seconds and the page gets a new session. */
+  async function linkLost(): Promise<void> {
+    for (const socket of instances.filter((open) => open.readyState === MockWebSocket.OPEN)) {
+      socket.simulateClose(1006, '');
+    }
+    await vi.advanceTimersByTimeAsync(5_000);
+    await stationUp();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await stationUp();
+  }
+
+  it('brings LIVE back after a lost link on a remote station, and never over a MUTE or RADIO pressed since', async () => {
+    servedFor(true);
+    const page = await openPage();
+    expect(page.runtime.rxEnabled).toBe(true);
+
+    const before = rxStarts();
+    await linkLost();
+    expect(page.runtime.rxEnabled).toBe(true);
+    expect(rxStarts()).toBe(before + 1);
+
+    for (const mode of ['mute', 'local'] as const) {
+      page.choose(mode);
+      await settle();
+      const asked = rxStarts();
+      await linkLost();
+      expect(page.runtime.rxEnabled).toBe(false);
+      expect(rxStarts()).toBe(asked);
+    }
+    await quit(page);
+  });
+
   it.each([false, undefined, 'true', 1])('does not start LIVE when the host says remoteStation: %s', async (value) => {
     servedFor(value);
     const page = await openPage();
