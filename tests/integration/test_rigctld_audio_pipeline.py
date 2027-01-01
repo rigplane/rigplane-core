@@ -169,6 +169,10 @@ class RecordingLanRadio(IcomRadio):
         )
 
 
+# A reply is a real event: the bound only ends a stuck run (MOR-7075).
+_STUCK_S = 25.0
+
+
 class RigctldClient:
     def __init__(
         self,
@@ -178,7 +182,7 @@ class RigctldClient:
         self._reader = reader
         self._writer = writer
 
-    async def send(self, line: str, *, read_timeout: float = 1.0) -> str:
+    async def send(self, line: str, *, read_timeout: float = _STUCK_S) -> str:
         self._writer.write((line + "\n").encode("ascii"))
         await self._writer.drain()
         data = await asyncio.wait_for(self._reader.read(4096), timeout=read_timeout)
