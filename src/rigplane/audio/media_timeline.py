@@ -28,12 +28,16 @@ TARGET_S = 0.300
 #: Audio further ahead of the cursor than this is not stored.
 _AHEAD_S = 1.500
 _RING_S = 2
-#: The path counts as slower for good when nine tenths of the audio of this long
-#: came too late. No queue on the way holds as much, so what an outage left behind
-#: is gone by then. The new delay follows the least late audio of the last seconds.
+#: The path counts as slower when nine tenths of the audio of the last second came
+#: too late at a steady lead (MOR-7124). What an outage left behind comes faster
+#: than it plays, so its lead grows by more than ``_CATCH_UP_S`` from one half of
+#: that second to the other, and it is not played. Audio that is late without
+#: either picture counts after the long window: no queue on the way holds as much.
+#: The new delay follows the least late audio of the last second.
+_STEADY_WINDOW_S = 1.0
+_CATCH_UP_S = 0.100
 _LATE_WINDOW_S = 10.0
 _LATE_SHARE = 0.9
-_LEAST_LATE_S = 2.0
 #: Packets further apart than this are an outage, and what comes after it can be a
 #: burst of old audio: the watch for a slower path begins again.
 _OUTAGE_S = 1.0
@@ -130,8 +134,8 @@ class MediaTimeline:
         """Store one packet; ``pcm`` has one row per sample, at the ring's rate.
 
         The cursor is set again in three cases only: a newer generation, a path
-        that has become slower for good, and audio too far ahead once there is
-        nothing left to play. It moves up after a standstill of the device and
+        that has become slower, and audio too far ahead once there is nothing
+        left to play. It moves up after a standstill of the device and
         when more delay is left than needed. It never returns to audio already
         played.
         """
@@ -169,7 +173,7 @@ class MediaTimeline:
             self._note_arrival(now, len(pcm), late=True)
             self._watch_spare_anew(now)
             self._late_leads.append((now, lead))
-            while now - self._late_leads[0][0] > _LEAST_LATE_S:
+            while now - self._late_leads[0][0] > _STEADY_WINDOW_S:
                 self._late_leads.popleft()
             if not self._path_is_slower(now):
                 self._store(span.start, pcm)
@@ -242,11 +246,28 @@ class MediaTimeline:
             self._arrivals.popleft()
 
     def _path_is_slower(self, now: float) -> bool:
+        if self._is_steadily_late(now) and self._mostly_late(now - _STEADY_WINDOW_S):
+            return True
         # Also when little arrives, as long as it is spread over the whole window.
         if now - max(self._anchored_at, self._arrivals[0][0]) < 0.95 * _LATE_WINDOW_S:
             return False
-        heard = sum(samples for _, samples, _ in self._arrivals)
-        late = sum(samples for _, samples, is_late in self._arrivals if is_late)
+        return self._mostly_late(now - _LATE_WINDOW_S)
+
+    def _is_steadily_late(self, now: float) -> bool:
+        """Late audio all through the last second that does not catch up."""
+        if now - self._late_leads[0][0] < 0.9 * _STEADY_WINDOW_S:
+            return False
+        middle = now - _STEADY_WINDOW_S / 2
+        older = [lead for at, lead in self._late_leads if at < middle]
+        newer = [lead for at, lead in self._late_leads if at >= middle]
+        return max(newer) - max(older) <= _CATCH_UP_S * self._rate
+
+    def _mostly_late(self, since: float) -> bool:
+        heard = late = 0
+        for at, samples, is_late in self._arrivals:
+            if at >= since:
+                heard += samples
+                late += samples * is_late
         return late >= _LATE_SHARE * heard
 
     def _watch_clock(self, now: float, lead_s: float, samples: int) -> None:

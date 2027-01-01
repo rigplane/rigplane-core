@@ -174,22 +174,50 @@ def test_sound_held_back_by_a_cut_is_not_played_afterwards() -> None:
     assert played.timeline.anchors == 1
 
 
-def test_a_path_that_stays_slower_is_followed_once() -> None:
-    arrivals = [(at + 0.45 * (at > 20), index) for at, index in _on_time(3000)]
+@pytest.mark.parametrize("later", [0.37, 0.45, 1.2])
+def test_a_path_that_stays_slower_is_followed_within_a_second(later: float) -> None:
+    """MOR-7124: on the real relay this was nine seconds of silence."""
+    arrivals = [(at + later * (at > 20), index) for at, index in _on_time(3000)]
     played = _replay(arrivals, 60)
     assert played.timeline.anchors == 2
-    assert played.silence_ms(33) == 0
-    low, high = played.delay_ms(33)
+    assert played.silence_ms(20 + later + 1.5) == 0
+    low, high = played.delay_ms(20 + later + 1.5)
     assert high - low <= 1
-    assert played.silence_ms() <= 11_000
+    assert played.silence_ms() <= 1000 * later + 1100
 
 
-def test_a_short_slow_spell_does_not_move_the_cursor() -> None:
-    arrivals = [(at + 0.45 * (20 < at < 22), index) for at, index in _on_time(2000)]
+@pytest.mark.parametrize("jitter", [0.02, 0.06])
+def test_an_uneven_slower_path_is_followed_within_a_second_too(jitter: float) -> None:
+    chance = random.Random(5)
+    arrivals = [
+        (at + (0.5 + chance.uniform(0, jitter)) * (at > 20), index)
+        for at, index in _on_time(3000)
+    ]
+    played = _replay(arrivals, 60)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(22.2) == 0
+
+
+def test_a_short_slow_spell_costs_a_second_and_leaves_no_delay() -> None:
+    clean = _replay(_on_time(2000), 40)
+    arrivals = [(at + 0.45 * (20 < at < 24), index) for at, index in _on_time(2000)]
     played = _replay(arrivals, 40)
-    assert played.timeline.anchors == 1
+    assert played.silence_ms() <= 1600
+    assert played.silence_ms(30) == 0
+    assert abs(played.delay_ms(30)[1] - clean.delay_ms(30)[1]) <= 100
+
+
+@pytest.mark.parametrize("speed", [1.3, 1.5, 3.0])
+def test_old_sound_that_catches_up_slowly_is_not_played(speed: float) -> None:
+    """A cut of 2 s whose sound then comes at ``speed`` times its own pace."""
+    arrivals = [
+        (max(at, 12 + (at - 10) / speed) if at > 10 else at, index)
+        for at, index in _on_time(1500)
+    ]
+    played = _replay(arrivals, 30)
     low, high = played.delay_ms()
     assert high - low <= 1
+    assert played.timeline.anchors == 1
 
 
 def test_sound_far_ahead_is_taken_once_nothing_is_left_to_play() -> None:
