@@ -28,12 +28,20 @@ TARGET_S = 0.300
 #: Audio further ahead of the cursor than this is not stored.
 _AHEAD_S = 1.500
 _RING_S = 2
-#: The path counts as slower for good when nine tenths of the audio of this long
-#: came too late. No queue on the way holds as much, so what an outage left behind
-#: is gone by then. The new delay follows the least late audio of the last seconds.
+#: The path counts as slower when nine tenths of the audio of the last second came
+#: too late at a steady lead (MOR-7124): late audio from the start of that second
+#: on, for at least half of the time of each half, the best leads of the halves no
+#: further apart than ``_STEADY_LEAD_S``. What an outage left behind mostly comes in
+#: a burst or faster than it plays. No such test is perfect, so audio later than
+#: ``_STEADY_LATE_MAX_S`` never counts here: a wrong guess then costs a delay that
+#: the rule on spare delay takes back, and audio on time still fits in the ring.
+#: Everything else counts after the long window: no queue on the way holds as much.
+#: The new delay follows the least late audio of the last second.
+_STEADY_WINDOW_S = 1.0
+_STEADY_LEAD_S = 0.040
+_STEADY_LATE_MAX_S = 0.800
 _LATE_WINDOW_S = 10.0
 _LATE_SHARE = 0.9
-_LEAST_LATE_S = 2.0
 #: Packets further apart than this are an outage, and what comes after it can be a
 #: burst of old audio: the watch for a slower path begins again.
 _OUTAGE_S = 1.0
@@ -103,7 +111,7 @@ class MediaTimeline:
     def _watch_path_anew(self, now: float) -> None:
         self._anchored_at = now
         self._arrivals: deque[tuple[float, int, bool]] = deque()
-        self._late_leads: deque[tuple[float, float]] = deque()
+        self._late_leads: deque[tuple[float, float, float, int]] = deque()
         self._watch_spare_anew(now)
         self._window_at: float | None = None
         self._window_lead = 0.0
@@ -130,8 +138,8 @@ class MediaTimeline:
         """Store one packet; ``pcm`` has one row per sample, at the ring's rate.
 
         The cursor is set again in three cases only: a newer generation, a path
-        that has become slower for good, and audio too far ahead once there is
-        nothing left to play. It moves up after a standstill of the device and
+        that has become slower, and audio too far ahead once there is nothing
+        left to play. It moves up after a standstill of the device and
         when more delay is left than needed. It never returns to audio already
         played.
         """
@@ -168,13 +176,17 @@ class MediaTimeline:
         elif lead < len(pcm):  # some of it is late already
             self._note_arrival(now, len(pcm), late=True)
             self._watch_spare_anew(now)
-            self._late_leads.append((now, lead))
-            while now - self._late_leads[0][0] > _LEAST_LATE_S:
+            # The cursor moves in blocks; between them the clock moves on.
+            clock = self._read_from + (now - self._read_at) * self._rate
+            self._late_leads.append((now, lead, end - clock, len(pcm)))
+            while now - self._late_leads[0][0] > _STEADY_WINDOW_S:
                 self._late_leads.popleft()
             if not self._path_is_slower(now):
                 self._store(span.start, pcm)
                 return
-            self._newest = round(self._cursor + max(x for _, x in self._late_leads))
+            self._newest = round(
+                self._cursor + max(late[1] for late in self._late_leads)
+            )
             self._anchor(now)
         else:
             self._note_arrival(now, len(pcm), late=False)
@@ -187,7 +199,8 @@ class MediaTimeline:
 
     def _store(self, start: int, pcm: Any) -> None:
         assert self._cursor is not None
-        first = max(start, math.ceil(self._cursor))
+        # A cursor that went back waits in silence, it repeats nothing.
+        first = max(start, math.ceil(self._cursor), self._rendered_to)
         self.late_samples += min(first - start, len(pcm))
         pcm = pcm[first - start :]
         if not len(pcm):
@@ -198,7 +211,7 @@ class MediaTimeline:
         self._filled[slots] = True
 
     def _anchor(self, now: float) -> None:
-        self._cursor = float(max(self._newest - self._target, self._rendered_to))
+        self._cursor = float(max(self._newest - self._target, 0))
         self._filled[:] = False
         self._read_at = now
         self._read_from = self._cursor
@@ -242,11 +255,38 @@ class MediaTimeline:
             self._arrivals.popleft()
 
     def _path_is_slower(self, now: float) -> bool:
+        if self._is_steadily_late(now) and self._mostly_late(now - _STEADY_WINDOW_S):
+            return True
         # Also when little arrives, as long as it is spread over the whole window.
         if now - max(self._anchored_at, self._arrivals[0][0]) < 0.95 * _LATE_WINDOW_S:
             return False
-        heard = sum(samples for _, samples, _ in self._arrivals)
-        late = sum(samples for _, samples, is_late in self._arrivals if is_late)
+        return self._mostly_late(now - _LATE_WINDOW_S)
+
+    def _is_steadily_late(self, now: float) -> bool:
+        """Late audio all through the last second, neither catching up nor falling back."""
+        if now - self._late_leads[0][0] < 0.95 * _STEADY_WINDOW_S:
+            return False
+        half_s = _STEADY_WINDOW_S / 2
+        halves: tuple[list[float], list[float]] = ([], [])
+        heard = [0, 0]
+        for at, _, lead, samples in self._late_leads:
+            newer = at >= now - half_s
+            halves[newer].append(lead)
+            heard[newer] += samples
+        if min(heard) < half_s / 2 * self._rate:
+            return False
+        older, newest = map(max, halves)
+        return (
+            abs(newest - older) <= _STEADY_LEAD_S * self._rate
+            and newest >= -_STEADY_LATE_MAX_S * self._rate
+        )
+
+    def _mostly_late(self, since: float) -> bool:
+        heard = late = 0
+        for at, samples, is_late in self._arrivals:
+            if at >= since:
+                heard += samples
+                late += samples * is_late
         return late >= _LATE_SHARE * heard
 
     def _watch_clock(self, now: float, lead_s: float, samples: int) -> None:

@@ -174,22 +174,113 @@ def test_sound_held_back_by_a_cut_is_not_played_afterwards() -> None:
     assert played.timeline.anchors == 1
 
 
-def test_a_path_that_stays_slower_is_followed_once() -> None:
-    arrivals = [(at + 0.45 * (at > 20), index) for at, index in _on_time(3000)]
+@pytest.mark.parametrize("later", [0.37, 0.45, 1.0])
+def test_a_path_that_stays_slower_is_followed_within_a_second(later: float) -> None:
+    """MOR-7124: on the real relay this was nine seconds of silence."""
+    arrivals = [(at + later * (at > 20), index) for at, index in _on_time(3000)]
+    played = _replay(arrivals, 60)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(20 + later + 1.5) == 0
+    low, high = played.delay_ms(20 + later + 1.5)
+    assert high - low <= 1
+    assert played.silence_ms() <= 1000 * later + 1100
+
+
+def test_a_path_later_by_more_is_followed_after_the_long_window() -> None:
+    arrivals = [(at + 1.5 * (at > 20), index) for at, index in _on_time(3000)]
     played = _replay(arrivals, 60)
     assert played.timeline.anchors == 2
     assert played.silence_ms(33) == 0
-    low, high = played.delay_ms(33)
-    assert high - low <= 1
-    assert played.silence_ms() <= 11_000
+    assert 10_000 <= played.silence_ms() <= 12_500
 
 
-def test_a_short_slow_spell_does_not_move_the_cursor() -> None:
-    arrivals = [(at + 0.45 * (20 < at < 22), index) for at, index in _on_time(2000)]
+@pytest.mark.parametrize("jitter", [0.02, 0.06])
+def test_an_uneven_slower_path_is_followed_within_a_second_too(jitter: float) -> None:
+    chance = random.Random(5)
+    arrivals = [
+        (at + (0.5 + chance.uniform(0, jitter)) * (at > 20), index)
+        for at, index in _on_time(3000)
+    ]
+    played = _replay(arrivals, 60)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(22.2) == 0
+
+
+def test_a_short_slow_spell_costs_a_second_and_leaves_no_delay() -> None:
+    clean = _replay(_on_time(2000), 40)
+    arrivals = [(at + 0.45 * (20 < at < 24), index) for at, index in _on_time(2000)]
     played = _replay(arrivals, 40)
-    assert played.timeline.anchors == 1
+    assert played.silence_ms() <= 1600
+    assert played.silence_ms(30) == 0
+    assert abs(played.delay_ms(30)[1] - clean.delay_ms(30)[1]) <= 100
+
+
+@pytest.mark.parametrize(
+    ("cut", "speed"), [(0.9, 1.1), (1.1, 1.15), (2.0, 1.3), (2.0, 1.5), (2.0, 3.0)]
+)
+def test_old_sound_that_catches_up_slowly_is_not_played(
+    cut: float, speed: float
+) -> None:
+    """After a cut the sound that waited comes at ``speed`` times its own pace."""
+    arrivals = [
+        (max(at, 10 + cut + (at - 10) / speed) if at > 10 else at, index)
+        for at, index in _on_time(1500)
+    ]
+    played = _replay(arrivals, 30)
     low, high = played.delay_ms()
     assert high - low <= 1
+    assert played.timeline.anchors == 1
+
+
+def test_two_old_packets_ahead_of_a_burst_are_no_slower_path() -> None:
+    held = {498: 11.11, 499: 12.03}
+    arrivals = [
+        (held.get(index, 12.031 + (index - 500) * 1e-4), index)
+        if 498 <= index < 600
+        else (at, index)
+        for at, index in _on_time(1500)
+    ]
+    played = _replay(arrivals, 30)
+    low, high = played.delay_ms()
+    assert high - low <= 1
+    assert played.timeline.anchors == 1
+
+
+@pytest.mark.parametrize("pieces", [(513,), (513, 539), (513, 539, 565)])
+def test_dense_pieces_of_sound_from_an_outage_are_not_played(
+    pieces: tuple[int, ...],
+) -> None:
+    """A 5 s outage; the held sound comes in lumps half a second apart."""
+
+    def arrives(index: int, at: float) -> float:
+        lump = sum(index >= first for first in pieces)
+        return max(at, 15.001 + lump * 0.52 + (index % 26) * 1e-4)
+
+    arrivals = [
+        (arrives(index, at) if index >= 500 else at, index)
+        for at, index in _on_time(1500)
+    ]
+    played = _replay(arrivals, 30)
+    low, high = played.delay_ms()
+    assert high - low <= 1
+    assert played.timeline.anchors == 1
+
+
+def test_a_few_packets_on_time_do_not_hold_up_a_slower_path() -> None:
+    """One packet a second is early and plays; the cursor must still go back."""
+
+    def later(index: int) -> float:
+        if index % 46 == 3:
+            return 0.27
+        return 0.427 if index % 46 == 0 else 0.43
+
+    arrivals = [(at + later(index) * (at > 20), index) for at, index in _on_time(3000)]
+    played = _replay(arrivals, 60)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(22.5) == 0
+    # The marks start again every 32 s; a step back means sound that plays twice.
+    steps = np.diff(played.marks[played.heard]) % 32_000
+    assert steps.max() < 16_000
 
 
 def test_sound_far_ahead_is_taken_once_nothing_is_left_to_play() -> None:
