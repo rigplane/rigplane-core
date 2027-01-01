@@ -886,13 +886,12 @@ describe('MOR-7061 — no key button for a radio without transmit', () => {
     } finally { s.dispose(); }
   });
 
-  // A key press of ours that is still pending keeps the button until it
-  // ends: the authority phase (`pressed`) is observable here; the local
-  // pointer hold (`held`) rides the same `showKey` clause.
-  it('keeps the key while our key press is still pending', () => {
-    const active = snap({ phase: 'active', intent: 'latched', radioTx: 'on', txRisk: 'confirmed-on' });
-    withSurface(topologyFixtures['1/single'], active, (s) => {
-      expect(s.key()).not.toBeNull();
+  // Pressing UNKEY puts the authority into `releasing`; that is not a press
+  // of ours on the key, so it must not bring the button back.
+  it.each(['active', 'releasing'] as const)('phase %s does not bring the key back', (phase) => {
+    const busy = snap({ phase, intent: 'latched', radioTx: 'on', txRisk: 'confirmed-on' });
+    withSurface(topologyFixtures['1/single'], busy, (s) => {
+      expect(s.key()).toBeNull();
       expect(s.unkey()).not.toBeNull();
     }, inertHandlers(), false, false);
   });

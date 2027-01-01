@@ -394,7 +394,6 @@
   "core.toast.txAudioMicMissing": "No microphone found. Connect a microphone to transmit.",
   "core.toast.txPressToTalkRequired": "Hold PTT to transmit on this connection.",
   "core.toast.txReadOnly": "This station is in read-only mode.",
-  "core.toast.receiveOnlyRadio": "RigPlane only receives from this radio. Change this on the radio itself.",
   "core.toast.txStartRefused": "The station could not start transmission.",
   "core.toast.txHeldByOther": "Another client is transmitting.",
   "core.toast.txReleaseInProgress": "The previous transmission is still being released. Try again shortly.",

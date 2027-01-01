@@ -8,7 +8,7 @@ import { isLiveRadioAvailable, setWsConnected, markStateUpdated, setReconnecting
 import { setRxSilent, setAudioSessionState } from '../stores/rx-silence.svelte';
 import { isValidServerState, matchesCurrentCapabilityTopology, resetRadioState, setRadioState } from '../stores/radio.svelte';
 import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metadata';
-import { capabilitiesMatchGeneration, clearCapabilities, getCapabilities, setCapabilities } from '../stores/capabilities.svelte';
+import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
 import { holdScope, isScopeHeld, releaseHeldScope } from '../stores/scope-hold.svelte';
 import { setCommandNotSentSink } from '../stores/command-not-sent';
 import { isCommandFailureClaimed } from '../stores/command-failure-claim';
@@ -476,18 +476,10 @@ export class WsChannel {
             && tracked?.eventEpoch === socketEpoch
             && tracked.command.name === 'set_memory_mode'
             && tracked.command.params?.recall === true;
-          // MOR-7061: a radio without `tx` is watched, not controlled; say so
-          // instead of the technical refusal. Others keep their toast.
-          const commandErrorCode = typeof raw.error === 'string' ? raw.error : null;
-          const loadedCaps = getCapabilities();
-          const receiveOnlyRadio = (commandErrorCode === 'unsupported_command'
-            || commandErrorCode === 'receive_only')
-            && loadedCaps !== null && !loadedCaps.tx;
           // MOR-6430: the radio left memory mode without its earlier VFO settings.
           const refusalToast = refusalCode !== null ? managedTxRefusalToastCode(refusalCode)
-            : receiveOnlyRadio ? 'receiveOnlyRadio'
-              : raw.error === 'vfo_not_restored' ? 'vfoNotRestored'
-                : recallTimedOut ? 'memoryRecallUnconfirmed' : null;
+            : raw.error === 'vfo_not_restored' ? 'vfoNotRestored'
+              : recallTimedOut ? 'memoryRecallUnconfirmed' : null;
           const failureLevel = recallTimedOut ? 'warning' : 'error';
           const refusalFields = refusalToast === null ? {} : { code: refusalToast };
           const refusalMessage = refusalToast === null ? null : messageFromReasonCode(refusalToast);

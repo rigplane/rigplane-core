@@ -184,27 +184,6 @@ describe('Toast — reason-code resolution', () => {
     expect(getToastText()).toBe('Command failed: invalid mode for this band');
   });
 
-  // MOR-7061: a command refused on a receive-only radio toasts the plain
-  // receive-only sentence, never the technical refusal text.
-  it.each([
-    ['en-US', 'RigPlane only receives from this radio. Change this on the radio itself.'],
-    ['ru-RU', 'RigPlane с этого радио только принимает. Это можно изменить только на самом радио.'],
-    ['ja-JP', 'RigPlaneはこの無線機では受信のみです。変更は無線機本体で行ってください。'],
-  ] as const)('resolves the receive-only radio sentence in %s', (locale, sentence) => {
-    setLocale(locale);
-    app = mount(Toast, { target: host });
-    flushSync();
-
-    dispatchNotification({
-      level: 'error',
-      message: 'Command failed: receive_only',
-      code: 'receiveOnlyRadio',
-    });
-    flushSync();
-
-    expect(getToastText()).toBe(sentence);
-  });
-
   it('appends the reason param to a legacy message without a code', () => {
     app = mount(Toast, { target: host });
     flushSync();

@@ -278,8 +278,7 @@ describe('the surfaces render from the live adapter output', () => {
   });
 
   // MOR-7061: the key button follows the loaded capabilities. `tx: false`
-  // hides the key (click and hold-to-talk alike) and keeps UNKEY; a still
-  // pending key press keeps the button until it ends.
+  // hides the key (click and hold-to-talk alike) and keeps UNKEY.
   describe('no key button for a radio without transmit', () => {
     const rxOnlyCaps = (): Capabilities => ({
       ...liveCaps(),
@@ -297,11 +296,11 @@ describe('the surfaces render from the live adapter output', () => {
       expect(unkey!.disabled).toBe(false);
     });
 
-    it('keeps the key while our key press is still pending', () => {
+    it('shows no key while the radio transmits by another hand, and keeps UNKEY', () => {
       h.caps = rxOnlyCaps();
       h.snapshot = { ...IDLE, phase: 'active', intent: 'latched', radioTx: 'on', txRisk: 'confirmed-on' };
       render();
-      expect(q('[data-testid="rx-tx-key"]')).not.toBeNull();
+      expect(q('[data-testid="rx-tx-key"]')).toBeNull();
       expect(q('[data-testid="rx-tx-unkey"]')).not.toBeNull();
     });
 

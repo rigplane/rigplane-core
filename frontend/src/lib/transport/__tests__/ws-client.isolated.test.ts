@@ -254,7 +254,6 @@ vi.mock('../../stores/radio.svelte', () => ({
 vi.mock('../../stores/capabilities.svelte', () => ({
   capabilitiesMatchGeneration: vi.fn(() => true),
   clearCapabilities: vi.fn(),
-  getCapabilities: vi.fn(() => null),
   setCapabilities: vi.fn(() => true),
 }));
 
@@ -268,9 +267,8 @@ import {
   setRadioStatus,
   setWsConnected,
 } from '../../stores/connection.svelte';
-import { setLocale } from '../../i18n';
 import { resetRadioState, setRadioState } from '../../stores/radio.svelte';
-import { clearCapabilities, getCapabilities } from '../../stores/capabilities.svelte';
+import { clearCapabilities } from '../../stores/capabilities.svelte';
 
 beforeEach(() => {
   radioStoreMock.current = null;
@@ -2809,84 +2807,6 @@ describe('WsChannel send queue', () => {
     expect(received).toHaveLength(1);
     expect(received[0].level).toBe('error');
   });
-});
-
-describe('refused commands on a receive-only radio (MOR-7061)', () => {
-  // A transmit-affecting command the server refuses with
-  // `unsupported_command`/`receive_only` toasts the plain receive-only
-  // sentence when the loaded capabilities carry no `tx`; a radio with
-  // `tx`, and unknown (still loading) capabilities, keep the technical
-  // toast. Kill-mutation: drop the `getCapabilities()` read in
-  // `ws-client.ts`, so the raw technical text reaches every radio.
-  let originalWebSocket: typeof WebSocket;
-
-  beforeEach(() => {
-    instances.length = 0;
-    vi.useFakeTimers();
-    originalWebSocket = globalThis.WebSocket;
-    // @ts-expect-error mock
-    globalThis.WebSocket = MockWebSocket;
-    setLocale('en-US');
-    vi.mocked(getCapabilities).mockReturnValue(null);
-  });
-
-  afterEach(() => {
-    globalThis.WebSocket = originalWebSocket;
-    vi.useRealTimers();
-    vi.mocked(getCapabilities).mockReturnValue(null);
-  });
-
-  async function refusedNotices(error: string): Promise<WsIncoming[]> {
-    const { WsChannel } = await import('../ws-client');
-    const ch = new WsChannel();
-    const received: WsIncoming[] = [];
-    ch.onMessage((m) => received.push(m));
-
-    ch.connect('ws://test');
-    instances[0].simulateOpen();
-    ch.send({ type: 'cmd', name: 'set_rf_power', id: 'rx-1', params: { level: 0.5 } });
-    instances[0].simulateMessage(JSON.stringify({
-      type: 'response', id: 'rx-1', ok: false, error, message: `Command failed: ${error}`,
-    }));
-    return received.filter((m) => m.type === 'notification');
-  }
-
-  it.each(['unsupported_command', 'receive_only'])(
-    'says the radio only receives when the loaded capabilities carry no tx (%s)',
-    async (error) => {
-      vi.mocked(getCapabilities).mockReturnValue({ tx: false } as never);
-      const notices = await refusedNotices(error);
-      expect(notices).toHaveLength(1);
-      expect(notices[0]).toMatchObject({
-        type: 'notification', level: 'error', code: 'receiveOnlyRadio',
-      });
-      expect((notices[0] as { message: string }).message).toBe(
-        'RigPlane only receives from this radio. Change this on the radio itself.',
-      );
-    },
-  );
-
-  it.each(['unsupported_command', 'receive_only'])(
-    'keeps the technical toast for a radio with tx (%s)',
-    async (error) => {
-      vi.mocked(getCapabilities).mockReturnValue({ tx: true } as never);
-      const notices = await refusedNotices(error);
-      expect(notices).toHaveLength(1);
-      expect(notices[0]).not.toHaveProperty('code');
-      expect((notices[0] as { message: string }).message).toBe(`Command failed: ${error}`);
-    },
-  );
-
-  it.each(['unsupported_command', 'receive_only'])(
-    'keeps the technical toast while capabilities are still loading (%s)',
-    async (error) => {
-      vi.mocked(getCapabilities).mockReturnValue(null);
-      const notices = await refusedNotices(error);
-      expect(notices).toHaveLength(1);
-      expect(notices[0]).not.toHaveProperty('code');
-      expect((notices[0] as { message: string }).message).toBe(`Command failed: ${error}`);
-    },
-  );
 });
 
 // ─── MOR-1424: visibility-aware reconnect + close observability ────────────

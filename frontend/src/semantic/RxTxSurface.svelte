@@ -124,9 +124,9 @@
   const unkeyButton = unkeyPress.attach;
   onDestroy(() => { alive = false; pttHold.destroy(); unkeyPress.destroy(); });
   let pressed = $derived(tx.phase !== 'idle' && tx.phase !== 'failed');
-  /** MOR-7061: no key button for a radio known to have no `tx`. A press of
-      ours that is still pending keeps the button until it ends. */
-  let showKey = $derived(hasTx !== false || pressed || held);
+  /** MOR-7061: no key button for a radio known to have no `tx`. A hold that
+      is still down keeps its button until it ends. */
+  let showKey = $derived(hasTx !== false || held);
   let showTxState = $derived(
     tx.phase !== 'idle' || rf === 'transmitting' || rf === 'uncertain' || tx.fault !== null || tx.notice != null,
   );
