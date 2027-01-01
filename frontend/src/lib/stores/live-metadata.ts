@@ -1,5 +1,6 @@
 const LIVE_METADATA_KEYS = new Set([
   'connection',
+  'digitalVoice',
   'fieldStatus',
   'healthRevision',
   'publicStateSeq',

@@ -65,6 +65,27 @@ describe('isStateAdvance', () => {
     expect(isStateAdvance(baseline, next)).toBe(true);
   });
 
+  it('accepts a delivery advance that changes only digitalVoice', () => {
+    const baseline = baselineFrom(BASE_STATE);
+    const next = {
+      ...BASE_STATE,
+      publicStateSeq: 11,
+      digitalVoice: { enabled: false, receiver: 0, sync: false, snr_db: null, tune_hint: 0, overloaded: false },
+    };
+    expect(isStateAdvance(baseline, next)).toBe(true);
+  });
+
+  it('rejects a digitalVoice change carried by a lower delivery sequence', () => {
+    const baseline = baselineFrom(BASE_STATE);
+    const next = {
+      ...BASE_STATE,
+      publicStateSeq: 9,
+      transportSeq: 9,
+      digitalVoice: { enabled: false, receiver: 0, sync: false, snr_db: null, tune_hint: 0, overloaded: false },
+    };
+    expect(isStateAdvance(baseline, next)).toBe(false);
+  });
+
   it('rejects a delivery advance that changes a non-metadata value', () => {
     const baseline = baselineFrom(BASE_STATE);
     const next = {
