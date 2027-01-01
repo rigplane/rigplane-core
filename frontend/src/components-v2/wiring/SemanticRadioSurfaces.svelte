@@ -2536,7 +2536,10 @@
   -->
   {#snippet rxTxSurface(standard = false)}
     {#if view}
-      <RxTxSurface {view} tx={txState} {standard}
+      <!-- MOR-7061: the TX offer follows the loaded capabilities straight
+           off `runtime.caps`, the same seam the neighbouring facts read —
+           `null` while loading renders as before, `false` hides the key. -->
+      <RxTxSurface {view} tx={txState} {standard} hasTx={runtime.caps?.tx ?? null}
         momentary={runtime.pttStyle === 'momentary'} onPttDown={tx.pttOn} onPttUp={tx.pttOff}
         onRequestKey={requestKey} onRequestUnkey={requestUnkey} />
     {/if}

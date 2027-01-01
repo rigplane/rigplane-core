@@ -8,7 +8,7 @@ import { isLiveRadioAvailable, setWsConnected, markStateUpdated, setReconnecting
 import { setRxSilent, setAudioSessionState } from '../stores/rx-silence.svelte';
 import { isValidServerState, matchesCurrentCapabilityTopology, resetRadioState, setRadioState } from '../stores/radio.svelte';
 import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metadata';
-import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
+import { capabilitiesMatchGeneration, clearCapabilities, getCapabilities, setCapabilities } from '../stores/capabilities.svelte';
 import { holdScope, isScopeHeld, releaseHeldScope } from '../stores/scope-hold.svelte';
 import { setCommandNotSentSink } from '../stores/command-not-sent';
 import { isCommandFailureClaimed } from '../stores/command-failure-claim';
@@ -477,9 +477,21 @@ export class WsChannel {
             && tracked.command.name === 'set_memory_mode'
             && tracked.command.params?.recall === true;
           // MOR-6430: the radio left memory mode without its earlier VFO settings.
+          // MOR-7061: a command the server refused with `unsupported_command`
+          // or `receive_only` on a radio whose loaded capabilities carry no
+          // `tx` is not a failure to retry — the radio only receives. Say so
+          // in plain words instead of the technical refusal text. A radio
+          // with `tx`, and unknown (still loading) capabilities, keep
+          // today's toast.
+          const commandErrorCode = typeof raw.error === 'string' ? raw.error : null;
+          const loadedCaps = getCapabilities();
+          const receiveOnlyRadio = (commandErrorCode === 'unsupported_command'
+            || commandErrorCode === 'receive_only')
+            && loadedCaps !== null && !loadedCaps.tx;
           const refusalToast = refusalCode !== null ? managedTxRefusalToastCode(refusalCode)
-            : raw.error === 'vfo_not_restored' ? 'vfoNotRestored'
-              : recallTimedOut ? 'memoryRecallUnconfirmed' : null;
+            : receiveOnlyRadio ? 'receiveOnlyRadio'
+              : raw.error === 'vfo_not_restored' ? 'vfoNotRestored'
+                : recallTimedOut ? 'memoryRecallUnconfirmed' : null;
           const failureLevel = recallTimedOut ? 'warning' : 'error';
           const refusalFields = refusalToast === null ? {} : { code: refusalToast };
           const refusalMessage = refusalToast === null ? null : messageFromReasonCode(refusalToast);

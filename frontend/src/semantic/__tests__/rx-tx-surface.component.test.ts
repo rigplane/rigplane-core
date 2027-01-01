@@ -45,9 +45,9 @@ type Handlers = { onRequestKey: () => void; onRequestUnkey: () => void };
 const inertHandlers = (): Handlers => ({ onRequestKey: vi.fn(), onRequestUnkey: vi.fn() });
 function render(
   view: RadioViewModel, tx: TxAuthoritySnapshot, handlers: Handlers = inertHandlers(),
-  standard = false,
+  standard = false, hasTx: boolean | null = null,
 ) {
-  const component = mount(RxTxSurface, { target, props: { view, tx, standard, ...handlers } });
+  const component = mount(RxTxSurface, { target, props: { view, tx, standard, hasTx, ...handlers } });
   flushSync();
   const q = (sel: string) => target.querySelector(sel);
   return {
@@ -63,8 +63,9 @@ function render(
 function withSurface(
   view: RadioViewModel, tx: TxAuthoritySnapshot,
   fn: (s: ReturnType<typeof render>) => void, handlers: Handlers = inertHandlers(),
+  standard = false, hasTx: boolean | null = null,
 ): void {
-  const s = render(view, tx, handlers);
+  const s = render(view, tx, handlers, standard, hasTx);
   try { fn(s); } finally { s.dispose(); }
 }
 
@@ -851,6 +852,58 @@ describe('key intent gating', () => {
     withSurface(topologyFixtures['2/main_sub'], IDLE_RX, (s) => {
       expect(s.reasons()).not.toContain('capability-unavailable');
     });
+  });
+});
+
+describe('MOR-7061 — no key button for a radio without transmit', () => {
+  // `hasTx: false` is the loaded capabilities carrying no `tx` (the
+  // SemanticRadioSurfaces seam passes `runtime.caps?.tx ?? null`). The
+  // click key and the hold-to-talk key both go; UNKEY stays unconditional.
+  it('draws no click key without tx, but keeps UNKEY', () => {
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      expect(s.key()).toBeNull();
+      expect(target.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
+      expect(s.unkey()).not.toBeNull();
+      expect(s.unkey().disabled).toBe(false);
+    }, inertHandlers(), false, false);
+  });
+
+  it('draws no hold-to-talk key without tx, but keeps UNKEY', () => {
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      expect(s.key()).toBeNull();
+      expect(target.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
+      expect(s.unkey()).not.toBeNull();
+      expect(s.unkey().disabled).toBe(false);
+    }, { ...inertHandlers(), momentary: true }, false, false);
+  });
+
+  it('draws no PTT key without tx in the standard layout, but keeps UNKEY', () => {
+    const s = render(topologyFixtures['2/main_sub'], IDLE_RX, inertHandlers(), true, false);
+    try {
+      expect(s.key()).toBeNull();
+      expect(s.unkey()).not.toBeNull();
+      expect(s.unkey().textContent?.trim()).toBe('UNKEY');
+    } finally { s.dispose(); }
+  });
+
+  // A key press of ours that is still pending keeps the button until it
+  // ends: the authority phase (`pressed`) is observable here; the local
+  // pointer hold (`held`) rides the same `showKey` clause.
+  it('keeps the key while our key press is still pending', () => {
+    const active = snap({ phase: 'active', intent: 'latched', radioTx: 'on', txRisk: 'confirmed-on' });
+    withSurface(topologyFixtures['1/single'], active, (s) => {
+      expect(s.key()).not.toBeNull();
+      expect(s.unkey()).not.toBeNull();
+    }, inertHandlers(), false, false);
+  });
+
+  // `null` is the capabilities still loading, `true` every radio with
+  // `tx`: both render exactly as today.
+  it.each([null, true] as const)('hasTx %s renders exactly as today: key and UNKEY', (hasTx) => {
+    withSurface(topologyFixtures['1/single'], IDLE_RX, (s) => {
+      expect(s.key()).not.toBeNull();
+      expect(s.unkey()).not.toBeNull();
+    }, inertHandlers(), false, hasTx);
   });
 });
 
