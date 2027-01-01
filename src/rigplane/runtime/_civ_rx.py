@@ -136,7 +136,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_ReadReceipt = asyncio.Future[tuple[asyncio.Future[CivFrame], asyncio.Future[CivFrame]]]
+_ReadReceipt = asyncio.Future[
+    tuple[asyncio.Future[CivFrame], asyncio.Future[CivFrame] | None]
+]
 
 
 def _response_key(
@@ -5352,12 +5354,18 @@ class CivRuntime:
         return len(frame.data) == 0
 
     async def read_civ_after_dispatch(
-        self, civ_frame: bytes, *, is_current: Callable[[], bool] | None = None
+        self,
+        civ_frame: bytes,
+        *,
+        is_current: Callable[[], bool] | None = None,
+        refusable: bool = True,
     ) -> CivFrame:
         """Queue a read's send, then collect its tracked answer off the worker.
 
         ``is_current`` is asked right before the frame is written; False
-        refuses it with :class:`StaleBeforeWireError`.
+        refuses it with :class:`StaleBeforeWireError`. ``refusable=False`` is
+        for a read the radio never refuses: a refusal names no command, and
+        while the answer is open this read would take another command's.
         """
         self._check_connected()
         # Refuse before the receipt exists or anything is queued: a refused
@@ -5386,7 +5394,10 @@ class CivRuntime:
 
         async def dispatch() -> CivFrame | None:
             return await self._execute_civ_raw(
-                civ_frame, is_current=check, deferred_read=receipt
+                civ_frame,
+                is_current=check,
+                deferred_read=receipt,
+                refusable=refusable,
             )
 
         try:
@@ -5397,7 +5408,7 @@ class CivRuntime:
                 await commander.send(civ_frame, dispatch=dispatch)
             pending, nak = receipt.result()
             done, _ = await asyncio.wait(
-                (pending, nak),
+                (pending,) if nak is None else (pending, nak),
                 timeout=self._host._civ_get_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -5405,7 +5416,7 @@ class CivRuntime:
                 raise ConnectionError("CI-V read belongs to a retired session")
             if pending in done:
                 return pending.result()
-            if nak in done:
+            if nak is not None and nak in done:
                 nak.result()
                 raise CommandRejectedError("CI-V read refused (NAK)")
             tracker.note_timeout()
@@ -5414,7 +5425,7 @@ class CivRuntime:
             active = False
             # Before handoff the dispatch still owns the waiters.
             if not receipt.cancel():
-                for waiter in receipt.result():
+                for waiter in filter(None, receipt.result()):
                     tracker.unregister(waiter)
                     if not waiter.done():
                         waiter.cancel()
@@ -5428,6 +5439,7 @@ class CivRuntime:
         *,
         is_current: Callable[[], bool] | None = None,
         deferred_read: _ReadReceipt | None = None,
+        refusable: bool = True,
         reply_timeout: float | None = None,
     ) -> "CivFrame | None":
         """Execute one CI-V command via request tracker (serialized by worker).
@@ -5586,15 +5598,18 @@ class CivRuntime:
                 # transaction path's ``nak_terminal=True`` default
                 # (``_register_civ_data_transaction``); ``consume_backlog=False``
                 # because anything already parked belongs to another command.
-                nak_or_token = tracker.register_ack(
-                    wait=True,
-                    consume_backlog=False,
-                    nak_only=True,
-                    paired_with=pending,
-                )
-                if isinstance(nak_or_token, int):
-                    raise RuntimeError("ACK waiter registration returned sink token")
-                nak_pending = nak_or_token
+                if refusable:
+                    nak_or_token = tracker.register_ack(
+                        wait=True,
+                        consume_backlog=False,
+                        nak_only=True,
+                        paired_with=pending,
+                    )
+                    if isinstance(nak_or_token, int):
+                        raise RuntimeError(
+                            "ACK waiter registration returned sink token"
+                        )
+                    nak_pending = nak_or_token
             else:
                 # ``consume_backlog=False``: this waiter is registered before
                 # the frame is sent, so anything already in the orphan ACK/NAK
@@ -5659,7 +5674,6 @@ class CivRuntime:
             # ``tests/test_radio.py:
             # TestResponseDeadlineOpensAtSend`` fails on that mis-charge.
             if deferred_read is not None:
-                assert nak_pending is not None
                 deferred_read.set_result((pending, nak_pending))
                 pending = nak_pending = None  # The reader now owns cleanup.
                 return None

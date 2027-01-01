@@ -53,7 +53,7 @@ _FREQ = 145_500_000
 _ACK = 0xFB
 # MAIN's own reads (MOR-7005). The Wire's answers reach only the caller, so an
 # IC-9700 on it is one whose firmware was not heard to answer them: it is asked
-# once, unawaited, and read plainly.
+# beside 07 D2 while the selection is unknown, and read plainly.
 _MAIN_OWN = {"get_freq": b"\x25\x00", "get_mode_info": b"\x26\x00"}
 
 # Reads whose reply carries a value; anything else is answered with an ACK.
@@ -130,7 +130,7 @@ class Wire:
         return parse_civ_frame(reply + b"\xfd")
 
     def drop_own_reads(self) -> None:
-        """Forget the unawaited first questions for MAIN's own reads."""
+        """Forget the questions for MAIN's own reads asked beside 07 D2."""
         own = _MAIN_OWN.values()
         self.frames = [f for f in self.frames if _inner(f)[2] not in own]
 
@@ -792,12 +792,6 @@ class TestSelectionCheckedAtWireDispatch:
     ) -> None:
         radio, transport = _commander_radio("IC-9700")
         _observe_selection(radio, receiver)  # the read is for the selected one
-        # Old IC-9700 firmware: MAIN's own reads were tried and not answered.
-        reads = radio._selected_read_fallback
-        for name in ("get_selected_freq", "get_selected_mode"):
-            query = reads.read_query(name)
-            assert query is not None
-            reads.note_asked(query)
         radio._civ_runtime.start_worker()
         try:
             read = await _queued_behind_a_selection_change(
@@ -947,7 +941,9 @@ class TestMainReadsAreReceiverAware:
         mode, filt = await radio.get_mode_info(receiver=0)
         assert (mode.name, filt) == ("USB", filter_num)
         # Only MAIN's own reads may go out: the plain 03/04 would read SUB.
-        assert [_inner(f)[2] for f in wire.frames] == [b"\x25\x00", b"\x26\x00"]
+        assert [_inner(f)[2] for f in wire.frames] == (
+            [b"\x25\x00", b"\x26\x00"] if model == "IC-7610" else []
+        )
 
     @pytest.mark.asyncio
     async def test_main_read_with_unknown_selection_is_not_ready(self) -> None:

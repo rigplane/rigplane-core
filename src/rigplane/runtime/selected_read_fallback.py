@@ -67,9 +67,6 @@ _PLAIN_REPLY_COMMANDS = frozenset((0x03, 0x04))
 #: The selected-VFO frequency (25) and mode (26) reads; selector 00.
 _SELECTED_REPLY_COMMANDS = frozenset((0x25, 0x26))
 _MAIN = 0
-#: A direct read asks a radio that did not answer the selected-VFO read again
-#: after this: satellite mode ends, a lost answer was only one.
-_ASK_AGAIN_S = 10.0
 
 
 class SelectedReadFallbackHost(Protocol):
@@ -118,8 +115,6 @@ class SelectedReadFallback:
         #: Selected-VFO commands (25, 26) the radio answered with selector 00
         #: in this generation: their paths never fall back again.
         self._selected_answered: set[int] = set()
-        #: When the selected-VFO commands (25, 26) were last asked.
-        self._asked_at: dict[int, float] = {}
 
     def reset(self) -> None:
         """A new CI-V generation: forget every attempt and label."""
@@ -128,7 +123,6 @@ class SelectedReadFallback:
         self._used.clear()
         self._answered_by.clear()
         self._selected_answered.clear()
-        self._asked_at.clear()
 
     # -- profile data ---------------------------------------------------------
 
@@ -187,7 +181,6 @@ class SelectedReadFallback:
         use = use and self._answer_is_mains()
         self._attempts[path] = _Attempt(fallback if use else None, sent_at=now)
         if not use:
-            self.note_asked(primary)
             return primary
         if path not in self._used:
             logger.info(
@@ -220,21 +213,6 @@ class SelectedReadFallback:
         return query is not None and (
             self.fallback_for(query) is None or query.command in self._selected_answered
         )
-
-    def note_asked(self, query: AcquisitionQuery) -> None:
-        """Record a declared selected-VFO read that went out, whoever sent it."""
-
-        if self.fallback_for(query) is not None:
-            self._asked_at[query.command] = time.monotonic()
-
-    def ask_due(self, command_name: str) -> bool:
-        """Whether an unanswered *command_name* is worth asking again."""
-
-        query = self.read_query(command_name)
-        if query is None:
-            return False
-        asked_at = self._asked_at.get(query.command)
-        return asked_at is None or time.monotonic() - asked_at >= _ASK_AGAIN_S
 
     def _observed_since(self, path: FieldPath, since: float) -> bool:
         snapshot = self._host._state_store.snapshot()

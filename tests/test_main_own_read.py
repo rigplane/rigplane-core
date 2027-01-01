@@ -23,6 +23,7 @@ from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.icom7610.serial import Icom7610SerialRadio
 from rigplane.core import civ as civ_module
 from rigplane.core.exceptions import (
+    CommandRejectedError,
     ReceiverNotSelectedError,
     TimeoutError,
 )
@@ -226,8 +227,7 @@ async def test_old_ic9700_firmware_is_read_plainly_without_a_wait(
             assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
             assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         assert clock.now - began < 0.5
-        # The own reads are asked once, never waited for.
-        assert _bodies(fake, start) == ["2500", "03", "2600", "04", "03", "04"]
+        assert _bodies(fake, start) == ["03", "04", "03", "04"]
         # SUB selected for long: MAIN's last value, nothing sent.
         fake.select_sub()
         await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
@@ -323,10 +323,10 @@ async def test_ic9700_is_tried_again_after_satellite_mode(
         radio,
         fake,
     ):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         fake.refuse_next(0x25)
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
-        await clock.elapse(11.0)
-        fake.select_sub()  # unseen, before the read that asks again
+        fake.select_sub()  # unseen
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         assert _main_field(radio, "freq_hz") == _MAIN_HZ
 
@@ -453,9 +453,85 @@ async def test_ic9700_satellite_refusal_with_a_lost_selection_answer(
     ):
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         await clock.elapse(11.0)
+        fake.frequency_hz = 14_100_000
         fake.lose_next_answer(0x07)
         fake.refuse_next(0x25)
+        start = len(fake.wire_frames)
+        assert await _run(clock, radio.get_freq(0)) == 14_100_000
+        assert _bodies(fake, start) == ["2500", "07d2", "07d2", "03"]
+
+
+@virtual_clock
+@_MODELS
+async def test_another_commands_refusal_beside_a_lost_answer_frees_the_queue(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """A refusal names no command: an open 07 D2 must not take it, or the
+    refused command would hold the queue in front of a PTT release."""
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        await _run(clock, radio.set_ptt(True))
+        fake.lose_next_answer(0x07)
+        fake.refuse_next(0x14)
+        start = len(fake.wire_frames)
+        read = asyncio.create_task(radio.get_freq(0))
+        await clock.elapse_until(
+            lambda: "07d2" in _bodies(fake, start), limit=0.5, description="07 D2"
+        )
+        other = asyncio.create_task(radio.get_rf_power())
+        await clock.elapse_until(
+            lambda: "140a" in _bodies(fake, start), limit=0.5, description="14 0A"
+        )
+        release = asyncio.create_task(radio.set_ptt(False))
+        await clock.elapse_until(
+            lambda: not fake.ptt, limit=0.3, description="key up on the wire"
+        )
+        await clock.elapse_until(
+            lambda: read.done() and other.done() and release.done(),
+            limit=5.0,
+            description="all",
+        )
+        assert await read == _MAIN_HZ
+        with pytest.raises(CommandRejectedError):
+            await other
+        await release
+
+
+@virtual_clock
+async def test_old_ic9700_leaves_no_question_open(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """25 / 26 stay unanswered: they end with the answer to 07 D2."""
+    async with _connected(
+        clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio, silent=(0x25, 0x26)
+    ) as (radio, fake):
+        start, began = len(fake.wire_frames), clock.now
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert _bodies(fake, start) == ["2500", "2600", "07d2", "03"]
+        fake.refuse_next(0x14)
+        with pytest.raises(CommandRejectedError):
+            await _run(clock, radio.get_rf_power())
+        assert clock.now - began < 0.5
+
+
+@virtual_clock
+async def test_lost_plain_answer_leaves_no_trust_in_the_selection(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Old firmware, SUB pressed unseen, 04 lost: nothing is written to SUB."""
+    async with _connected(
+        clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio, silent=(0x25, 0x26)
+    ) as (radio, fake):
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        fake.select_sub()
+        fake.lose_next_answer(0x04)
+        with pytest.raises(ReceiverNotSelectedError):
+            await _run(clock, radio.set_filter(2, receiver=0))
+        assert not any(frame.command in (0x05, 0x06) for frame in fake.commands)
 
 
 @virtual_clock
@@ -518,7 +594,6 @@ async def test_concurrent_first_reads_wait_for_the_same_answer(
         radio,
         fake,
     ):
-        await _run(clock, radio.send_civ(0x07, data=b"\xd2"))  # MAIN is selected
         fake.select_sub()
         start = len(fake.wire_frames)
         reads = [asyncio.create_task(radio.get_mode(0)) for _ in range(3)]
@@ -526,7 +601,7 @@ async def test_concurrent_first_reads_wait_for_the_same_answer(
             lambda: all(read.done() for read in reads), limit=5.0, description="reads"
         )
         assert [await read for read in reads] == [("USB", 1)] * 3
-        assert _bodies(fake, start).count("2600") <= 4  # asked once, then read
+        assert "04" not in _bodies(fake, start)
         assert _main_field(radio, "mode") == "USB"
 
 
@@ -555,7 +630,8 @@ async def test_first_read_keeps_mains_answer(
         radio,
         fake,
     ):
-        await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
         fake.select_sub()
+        start = len(fake.wire_frames)
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        assert "04" not in _bodies(fake, start)
         assert _main_field(radio, "mode") == "USB"
