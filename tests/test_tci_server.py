@@ -259,6 +259,75 @@ async def test_refusal_reaches_sender_only() -> None:
         await session_b.finish()
 
 
+async def test_a_correction_goes_to_every_session_told_something_else() -> None:
+    """MOR-7065: what a client was told belongs to its own session.
+
+    The burst of a client that connects between two polls, a reply and a
+    fan-out each change only what those clients were told.
+    """
+    handler = FakeHandler(
+        burst=["trx:0,true;", "ready;"],
+        replies={"trx": CommandOutcome(to_sender=["trx:0,false;"])},
+    )
+    server = make_server(handler, FakeClock())
+    first, first_writer, first_reader = await open_session(server, handler)
+    handler._burst = ["trx:0,false;", "ready;"]  # noqa: SLF001
+    late, late_writer, _ = await open_session(server, handler)
+
+    def told(writer: FakeWriter) -> list[bytes]:
+        frames = parse_server_frames(writer.buffer)
+        return [line for _, line in frames if line.startswith(b"trx:")]
+
+    try:
+        server.correct("trx:0,false;")
+        await wait_for_frames(first_writer, 3)
+        assert told(first_writer) == [b"trx:0,true;", b"trx:0,false;"]
+
+        server.broadcast(["trx:0,true;"])
+        await wait_for_frames(first_writer, 4)
+        await wait_for_frames(late_writer, 3)
+        assert told(late_writer) == [b"trx:0,false;", b"trx:0,true;"]
+
+        first_reader.feed_data(client_frame(WS_OP_TEXT, b"trx:0;"))
+        await wait_for_frames(first_writer, 5)
+        server.correct("trx:0,false;")
+        await wait_for_frames(late_writer, 4)
+        # The reply already said so: nothing more for the first one.
+        server.broadcast(["split_enable:0,false;"])
+        await wait_for_frames(first_writer, 6)
+        assert told(first_writer)[-2:] == [b"trx:0,true;", b"trx:0,false;"]
+        assert told(late_writer)[-1] == b"trx:0,false;"
+    finally:
+        await first.finish()
+        await late.finish()
+
+
+async def test_a_refusal_is_not_the_state_the_sender_was_told() -> None:
+    """MOR-7065: a refused key is not followed by "transmitting".
+
+    Another program holds the transmission: the sender knew that before, and a
+    second ``true`` right after the refusal would read as its own key.
+    """
+    handler = FakeHandler(
+        burst=["trx:0,true;", "ready;"],
+        replies={"trx": CommandOutcome(to_sender=["trx:0,false;"], refusal=True)},
+    )
+    server = make_server(handler, FakeClock())
+    session, writer, reader = await open_session(server, handler)
+    try:
+        reader.feed_data(client_frame(WS_OP_TEXT, b"trx:0,true;"))
+        await wait_for_frames(writer, 3)
+        server.correct("trx:0,true;")
+        server.broadcast(["split_enable:0,false;"])
+        frames = await wait_for_frames(writer, 4)
+        assert [line for _, line in frames[2:]] == [
+            b"trx:0,false;",
+            b"split_enable:0,false;",
+        ]
+    finally:
+        await session.finish()
+
+
 async def test_binary_both_ways() -> None:
     clock = FakeClock()
     handler = FakeHandler()

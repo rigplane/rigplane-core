@@ -18,6 +18,7 @@ from ..core.radio_protocol import ReceiveOnlyCapable
 from ..core.state_pipeline_contracts import FieldPath
 from ..core.state_store import SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
+from ..runtime.managed_tx_authority import ManagedTxAuthority, OwnTx
 from .commands import (
     CANONICAL_TCI_MODE_ORDER,
     TCI_CHANNELS_COUNT,
@@ -35,7 +36,6 @@ __all__ = [
     "READ_PATHS",
     "TciNotifier",
     "announced_modulations",
-    "authority_keyed",
     "drive_percent",
     "modulation_line",
     "profile_cw_mode_target",
@@ -43,6 +43,7 @@ __all__ = [
     "radio_is_receive_only",
     "store_power_to_percent",
     "supports_data_mode",
+    "transmitting",
     "tx_role_raw",
     "tx_role_tci",
 ]
@@ -356,29 +357,34 @@ def tx_role_tci(store: StateStore, *, split: bool) -> tuple[str | None, int | No
     return (None, None)
 
 
-def authority_keyed(authority: Any) -> bool:
-    """Whether the managed authority currently holds TX (any non-RX kind).
+def transmitting(store: StateStore, authority: ManagedTxAuthority | None) -> bool:
+    """What ``trx`` says, for replies, the burst and the poll alike (MOR-7065).
 
-    The projection reads the intent KIND, not the intent's truthiness: the
-    real idle composition carries an RX intent object, which is truthy.
-    Doubles without a real intent kind keep the legacy truthiness read.
+    A key or release of ours counts at once; the radio's own answer counts
+    from the moment it has had time to follow, and only if it is newer. While
+    we hold nothing, the last answer stands until the radio gives another one.
+    A key of ours is contradicted only by a current answer.
     """
-    if authority is None:
-        return False
+    own = (
+        OwnTx(held=False, since=float("-inf"), settled=True)
+        if authority is None
+        else authority.own_tx_nowait()
+    )
+    if not own.settled:
+        return own.held
+    snapshot = store.snapshot()
     try:
-        snapshot = authority.snapshot_nowait()
-    except Exception:
-        return False
-    intent = getattr(getattr(snapshot, "state", None), "intent", None)
-    kind = getattr(intent, "kind", None)
-    if kind is None:
-        return bool(intent)
-    try:
-        from ..runtime.managed_tx_state import ManagedTxIntentKind
-
-        return kind is not ManagedTxIntentKind.RX
-    except Exception:
-        return bool(intent)
+        answer = snapshot.field(OBSERVED_PTT_PATH)
+    except KeyError:
+        return own.held
+    if (
+        answer.last_observed_monotonic <= own.since
+        or answer.provider_generation != snapshot.provider_generation
+    ):
+        return own.held
+    if own.held:
+        return project_observed_ptt(snapshot) is not ObservedPtt.OFF
+    return answer.value is ObservedPtt.ON
 
 
 def profile_cw_mode_target(radio: Any, name: str) -> str:
@@ -452,7 +458,7 @@ async def project_state(
     radio: Any,
     store: StateStore,
     *,
-    managed_keyed: bool = False,
+    authority: ManagedTxAuthority | None = None,
     fallback_modulation: str = "USB",
 ) -> AdapterState:
     """Project the notifier state: store first, radio second, default last."""
@@ -580,14 +586,6 @@ async def project_state(
         # the direct radio readback above.
         drive = store_power_to_percent(power)
 
-    try:
-        observed = project_observed_ptt(store.snapshot())
-    except Exception:
-        observed = ObservedPtt.UNKNOWN
-    ptt = observed is ObservedPtt.ON or (
-        observed is ObservedPtt.UNKNOWN and managed_keyed
-    )
-
     return AdapterState(
         freq_a=freq_a,
         freq_b=freq_b,
@@ -600,7 +598,7 @@ async def project_state(
         rit_on=bool(rit_on),
         rit_tx=bool(rit_tx),
         drive=int(drive),
-        ptt=ptt,
+        ptt=transmitting(store, authority),
     )
 
 
@@ -721,15 +719,15 @@ class TciNotifier:
             f"tx_frequency:{tx};",
         ]
 
-    async def _current_state(
-        self, *, managed_keyed: bool | None = None
-    ) -> AdapterState:
-        if managed_keyed is None:
-            managed_keyed = authority_keyed(self._authority)
+    def trx_line(self) -> str:
+        """The ``trx`` line that is true now; store only, no radio I/O."""
+        return f"trx:0,{_bool(transmitting(self._store, self._authority))};"
+
+    async def _current_state(self) -> AdapterState:
         state = await project_state(
             self._radio,
             self._store,
-            managed_keyed=managed_keyed,
+            authority=self._authority,
             fallback_modulation=self._modulation,
         )
         self._modulation = state.modulation
@@ -752,6 +750,8 @@ class TciNotifier:
 
         Lines already sent are suppressed: only changed state reaches the
         broadcast. A store that dropped its history re-emits the full state.
+        ``trx`` is not among them: the poll compares :meth:`trx_line` with what
+        each session was told.
         """
         try:
             delta: SnapshotDelta = self._store.delta_since(self._baseline)
@@ -764,7 +764,11 @@ class TciNotifier:
         ):
             return []
         state = await self._current_state()
-        fresh = {_cache_key(line): line for line in self._state_lines(state)}
+        fresh = {
+            _cache_key(line): line
+            for line in self._state_lines(state)
+            if not line.startswith("trx:")
+        }
         changed = {
             key for key, line in fresh.items() if self._last_sent.get(key) != line
         }

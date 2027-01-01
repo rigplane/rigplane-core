@@ -63,7 +63,6 @@ from .notifier import (
     READ_PATHS,
     TciNotifier,
     announced_modulations,
-    authority_keyed,
     modulation_line,
     profile_cw_mode_target,
     project_state,
@@ -489,7 +488,7 @@ class TciAdapterHandler:
         state = await project_state(
             self._radio,
             self._store,
-            managed_keyed=authority_keyed(self._authority),
+            authority=self._authority,
             fallback_modulation=self._notifier.modulation,
         )
         # Reads share the projection path: retain what was announced so a
@@ -567,8 +566,8 @@ class TciAdapterHandler:
         return self._reply(f"split_enable:0,{_tf(state.split)};")
 
     async def _read_trx(self) -> CommandOutcome:
-        state = await self._state()
-        return self._reply(f"trx:0,{_tf(state.ptt)};")
+        self._ensure_fresh("tci.read")
+        return self._reply(self._notifier.trx_line())
 
     async def _read_drive(self, name: str = "drive") -> CommandOutcome:
         state = await self._state()
@@ -635,7 +634,7 @@ class TciAdapterHandler:
         A refused PTT is never broadcast: other clients keep their own
         state, and the notifier (not the refusal) reports real changes.
         """
-        return CommandOutcome(to_sender=("trx:0,false;",))
+        return CommandOutcome(to_sender=("trx:0,false;",), refusal=True)
 
     async def _write_trx(self, args: tuple[str, ...]) -> CommandOutcome:
         """Key or unkey through the shared managed ingress (spec 7.3)."""
@@ -725,11 +724,14 @@ class TciAdapterHandler:
     async def _unkey(
         self, submission: asyncio.Task[ManagedTxSubmission] | None
     ) -> CommandOutcome:
-        """Release our lease, if any; always answered (spec 7.3)."""
+        """Release our lease, if any; always answered (spec 7.3).
+
+        With nothing of ours to release, the sender alone is told the state.
+        """
         if self._authority is None or self._queue is None or submission is None:
             return await self._sender_current(self._read_trx())
         try:
-            await execute_managed_ptt(
+            receipt = await execute_managed_ptt(
                 authority=self._authority,
                 queue=self._queue,
                 owner=self._owner,
@@ -741,6 +743,8 @@ class TciAdapterHandler:
             )
         except Exception:
             logger.debug("tci %s: managed unkey failed", self._owner, exc_info=True)
+            return await self._sender_current(self._read_trx())
+        if receipt.outcome is not ManagedTxOutcome.ACCEPTED:
             return await self._sender_current(self._read_trx())
         return self._reply("trx:0,false;")
 

@@ -201,6 +201,7 @@ class TciAdapterServer:
             while True:
                 await asyncio.sleep(self._poll_interval)
                 try:
+                    self._server.correct(self._notifier.trx_line())
                     lines = await self._notifier.refresh()
                 except asyncio.CancelledError:
                     raise
