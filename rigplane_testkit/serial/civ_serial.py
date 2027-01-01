@@ -116,6 +116,7 @@ from rigplane_testkit.icom import (
 from rigplane_testkit.icom.replay import RecordedAnswerTable
 from rigplane_testkit.sim.identity import UNVERIFIED_IDENTITY_TOKEN
 from rigplane_testkit.sim.profiles import SimProfile, load_sim_profile
+from rigplane_testkit.sim.scope_synth import SyntheticScopeState, build_scope_sweep
 from rigplane_testkit.usb_audio import UsbPresenceListeners
 
 _BROADCAST_ADDR = 0x00  # CI-V broadcast: every radio hears it, none NAKs it
@@ -144,6 +145,11 @@ _CMD_SCOPE = 0x27  # scope: 00 wave packet, 10 panel on/off, 11 wave output on/o
 _SUB_SCOPE_WAVE = 0x00
 _SUB_SCOPE_PANEL = 0x10
 _SUB_SCOPE_OUTPUT = 0x11
+_SUB_SCOPE_MAIN_SUB = 0x12  # which receiver's scope the radio shows
+_SUB_SCOPE_SINGLE_DUAL = 0x13  # always 00, single scope
+_SUB_SCOPE_MODE = 0x14
+_SUB_SCOPE_SPAN = 0x15
+_SUB_SCOPE_EDGE = 0x16
 _CMD_VFO = 0x07  # VFO / receiver select; 07 D2 reads the selected receiver
 _CMD_MEMORY = 0x08  # bare: Memory mode; + channel / A0 + group: select
 _SUB_MEMORY_GROUP = 0xA0
@@ -271,6 +277,7 @@ class CivSerialFake(UsbPresenceListeners):
         tx_on_switch_s: float | None = None,
         tx_off_switch_s: float | None = None,
         scope: ScopeSource | None = None,
+        synthetic: SyntheticScopeState | None = None,
     ) -> None:
         if answers_at_baud is not None and locks_to_first_baud:
             raise ValueError("answers_at_baud and locks_to_first_baud are exclusive")
@@ -446,6 +453,7 @@ class CivSerialFake(UsbPresenceListeners):
         # running asyncio loop is resolved at use time by default.
         self._clock: Any = None
         self._scope = scope
+        self._synthetic_scope = synthetic
         self._sim_profile: SimProfile | None = None
         # As the bench radio stood when it was recorded: panel on, wave output off.
         self._scope_panel = True
@@ -506,7 +514,17 @@ class CivSerialFake(UsbPresenceListeners):
         if initial.filter is not None:
             extra["filter_width"] = initial.filter
         scope = None
-        if profile.scope.rate_hz is not None:
+        synthetic = None
+        if profile.scope.synthetic:
+            if profile.scope.bins not in (None, 475):
+                raise ValueError(
+                    f"scope.bins: synthetic sweeps carry 475 points, "
+                    f"got {profile.scope.bins!r}"
+                )
+            if profile.scope.rate_hz is None:
+                raise ValueError("scope.rate_hz: required for a synthetic source")
+            synthetic = SyntheticScopeState(rate_hz=profile.scope.rate_hz)
+        elif profile.scope.rate_hz is not None:
             if profile.scope.frame != "27 00":
                 raise ValueError(
                     f"scope.frame: only '27 00' is served, got {profile.scope.frame!r}"
@@ -557,6 +575,7 @@ class CivSerialFake(UsbPresenceListeners):
             tx_on_switch_s=_to_seconds(timing.tx_on_switch_ms),
             tx_off_switch_s=_to_seconds(timing.tx_off_switch_ms),
             scope=scope,
+            synthetic=synthetic,
             **extra,
         )
         fake._sim_profile = profile
@@ -721,6 +740,14 @@ class CivSerialFake(UsbPresenceListeners):
     def sub_squelch_open(self, value: bool) -> None:
         self._sub_squelch_open = bool(value)
 
+    def set_scope_panel(self, on: bool) -> None:
+        """Test setup: the panel scope state as a previous session left it."""
+        self._scope_panel = bool(on)
+
+    def set_scope_output(self, on: bool) -> None:
+        """Test setup: the waveform output state as a previous session left it."""
+        self._scope_wave = bool(on)
+
     @property
     def open_count(self) -> int:
         """How many times the port has been (re)opened."""
@@ -879,7 +906,9 @@ class CivSerialFake(UsbPresenceListeners):
         self._open_count += 1
         connection = _Connection(self, self._open_count, baudrate)
         self._connections.append(connection)
-        if self._scope is not None and self._scope_wave:
+        if (
+            self._scope is not None or self._synthetic_scope is not None
+        ) and self._scope_wave:
             connection.start_scope()  # wave output is a radio setting: it outlives sessions
         return connection.reader, connection.writer
 
@@ -1160,10 +1189,24 @@ class CivSerialFake(UsbPresenceListeners):
             return self._memory_select(parsed.data)
         if (
             cmd == _CMD_SCOPE
-            and self._scope is not None
+            and (self._scope is not None or self._synthetic_scope is not None)
             and parsed.sub in (_SUB_SCOPE_PANEL, _SUB_SCOPE_OUTPUT)
         ):
             return self._scope_switch(parsed, connection)
+        if (
+            cmd == _CMD_SCOPE
+            and self._synthetic_scope is not None
+            and parsed.receiver is None
+            and parsed.sub
+            in (
+                _SUB_SCOPE_MAIN_SUB,
+                _SUB_SCOPE_SINGLE_DUAL,
+                _SUB_SCOPE_MODE,
+                _SUB_SCOPE_SPAN,
+                _SUB_SCOPE_EDGE,
+            )
+        ):
+            return self._synthetic_scope_answer(parsed)
         if cmd in (_CMD_ACK, _CMD_NAK):
             return None  # a controller's own ACK/NAK is not answered
         if parsed.to_addr == _BROADCAST_ADDR:
@@ -1348,9 +1391,133 @@ class CivSerialFake(UsbPresenceListeners):
 
     def _scope_carries(self, connection: "_Connection") -> bool:
         """Whether the link's baud can carry wave output (unknown: it can)."""
+        if self._synthetic_scope is not None:
+            # The guide names no refusal baud: the USB link carries it.
+            return True
         assert self._scope is not None
         minimum, baud = self._scope.min_baud, connection.baud
         return minimum is None or baud is None or baud >= minimum
+
+    def _require_synthetic(self) -> SyntheticScopeState:
+        """The synthetic scope state, or a test-setup error when absent."""
+        if self._synthetic_scope is None:
+            raise RuntimeError("this fake has no synthetic scope source")
+        return self._synthetic_scope
+
+    def _synthetic_scope_answer(self, parsed: CivFrame) -> bytes:
+        """The scope reads a profile without a recording answers (MOR-7005).
+
+        27 12 names the shown receiver, 27 13 answers single scope (00),
+        and 27 14/15/16 answer the addressed receiver's live panel state.
+        Anything with a payload — a write the receive-only profile refuses
+        before the wire — falls through to the NAK below.
+        """
+        state = self._require_synthetic()
+        sub = parsed.sub
+        data = bytes(parsed.data)
+        if sub == _SUB_SCOPE_MAIN_SUB and not data:
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_SCOPE,
+                sub=sub,
+                data=bytes([state.shown_receiver]),
+            )
+        if sub == _SUB_SCOPE_SINGLE_DUAL and not data:
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_SCOPE,
+                sub=sub,
+                data=b"\x00",
+            )
+        if (
+            sub in (_SUB_SCOPE_MODE, _SUB_SCOPE_SPAN, _SUB_SCOPE_EDGE)
+            and len(data) == 1
+            and data[0] in (0x00, 0x01)
+        ):
+            receiver = data[0]
+            if sub == _SUB_SCOPE_MODE:
+                payload = bytes([receiver, state.modes[receiver]])
+            elif sub == _SUB_SCOPE_EDGE:
+                payload = bytes([receiver, state.edges[receiver]])
+            else:
+                payload = bytes([receiver]) + bcd_encode(state.spans_hz[receiver])
+            return build_civ_frame(
+                CONTROLLER_ADDR,
+                self._civ_addr,
+                _CMD_SCOPE,
+                sub=sub,
+                data=payload,
+            )
+        return self._nak()
+
+    def _synthetic_frames(self) -> tuple[bytes, ...]:
+        """The sweep going out now, from the live state."""
+        state = self._require_synthetic()
+        receiver = state.shown_receiver
+        center = self._frequency_hz if receiver == 0 else self._sub_frequency_hz
+        return build_scope_sweep(
+            civ_addr=self._civ_addr,
+            receiver=receiver,
+            mode=state.modes[receiver],
+            center_hz=center,
+            span_hz=state.spans_hz[receiver],
+            signals=state.signals,
+            noise_floor=state.noise_floor,
+            out_of_range=state.out_of_range,
+            window_hz=state.windows_hz.get(receiver),
+        )
+
+    # -- Synthetic panel actions: the operator's hand on the radio --------
+
+    def set_scope_shown_receiver(self, receiver: int) -> None:
+        """The panel now shows this receiver's scope (27 12 answers it)."""
+        if receiver not in (0, 1):
+            raise ValueError(f"scope receiver must be 0 or 1, got {receiver}")
+        self._require_synthetic().shown_receiver = receiver
+
+    def set_scope_mode(
+        self, receiver: int, mode: int, *, window_hz: tuple[int, int] | None = None
+    ) -> None:
+        """The panel scope mode of one receiver (27 14 answers it); every mode
+        but centre names the window it shows, which the dial does not move."""
+        state = self._require_synthetic()
+        if receiver not in (0, 1):
+            raise ValueError(f"scope receiver must be 0 or 1, got {receiver}")
+        if mode not in (0, 1, 2, 3):
+            raise ValueError(f"scope mode must be 0-3, got {mode}")
+        if (mode == 0) != (window_hz is None):
+            raise ValueError("centre mode takes no window, every other mode needs one")
+        state.modes[receiver] = mode
+        if window_hz is None:
+            state.windows_hz.pop(receiver, None)
+        else:
+            state.windows_hz[receiver] = window_hz
+
+    def set_scope_span_hz(self, receiver: int, span_hz: int) -> None:
+        """The panel span half-width of one receiver (27 15 answers it)."""
+        state = self._require_synthetic()
+        if receiver not in (0, 1):
+            raise ValueError(f"scope receiver must be 0 or 1, got {receiver}")
+        if not isinstance(span_hz, int) or isinstance(span_hz, bool) or span_hz <= 0:
+            raise ValueError(
+                f"span half-width must be a positive integer, got {span_hz!r}"
+            )
+        state.spans_hz[receiver] = span_hz
+
+    def set_scope_out_of_range(self, on: bool) -> None:
+        """The flagged sweep: the next parts carry no points (G p.33)."""
+        self._require_synthetic().out_of_range = bool(on)
+
+    def set_scope_signals(
+        self, signals: tuple[tuple[int, int], ...] | list[tuple[int, int]]
+    ) -> None:
+        """The ``(frequency_hz, level)`` peaks over the flat floor."""
+        state = self._require_synthetic()
+        state.signals = tuple(
+            (int(frequency), int(level)) for frequency, level in signals
+        )
 
     def _scope_streams_to(self, connection: "_Connection") -> bool:
         """Whether a due wave packet reaches this connection now."""
@@ -1473,7 +1640,26 @@ class _Connection:
             self._scope_handle.cancel()
             self._scope_handle = None
 
+    def _scope_tick_synthetic(self) -> None:
+        """Stream one live-built sweep, then schedule the next (MOR-7005)."""
+        fake = self._fake
+        state = fake._synthetic_scope
+        assert state is not None
+        self._scope_handle = None
+        if self.error is not None or self.writer.closed:
+            return
+        if fake._scope_streams_to(self):
+            for frame in fake._synthetic_frames():
+                self.deliver(frame)
+        self._scope_sweep += 1
+        due = self._scope_t0 + self._scope_sweep / state.rate_hz
+        loop = asyncio.get_running_loop()
+        self._scope_handle = loop.call_at(max(due, loop.time()), self._scope_tick)
+
     def _scope_tick(self) -> None:
+        if self._fake._synthetic_scope is not None:
+            self._scope_tick_synthetic()
+            return
         source = self._fake._scope
         assert source is not None
         self._scope_handle = None
