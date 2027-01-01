@@ -273,11 +273,14 @@ async def test_lan_late_opus_packet_of_another_length(
         concealed.send_payload(0, twenty)
         await clock.elapse(0.02)
         concealed.send_payload(1, twenty)
-        await clock.elapse(0.12)  # both played; the length is now known
-        await clock.elapse(0.02)  # seq 2 concealed in its slot
-        concealed.send_payload(2, forty)  # too late: dropped as stale
-        concealed.send_payload(3, twenty)
-        await clock.elapse(0.3)
+        await clock.elapse(0.04)
+        concealed.send_payload(3, twenty)  # 2 is missing
+        await clock.elapse_until(
+            lambda: any(packet.concealed for _, packet in concealed.output),
+            limit=1.0,
+        )
+        concealed.send_payload(2, forty)  # after its slot
+        await clock.elapse(0.1)
     finally:
         await concealed.stream.stop_rx()
     output = _up_to_last_received(concealed.output)
