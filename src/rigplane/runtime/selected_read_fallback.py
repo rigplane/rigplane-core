@@ -263,6 +263,11 @@ class SelectedReadFallback:
                     logger.info("%s answered by the plain read %s", path, command)
                 self._answered_by[path] = command
 
+    def selected_answered(self, command: int) -> bool:
+        """Whether the radio answered 25 00 / 26 00 (*command*) in this generation."""
+
+        return command in self._selected_answered
+
     def answered_by(self, path: FieldPath) -> str | None:
         """The plain command that answered *path* in this generation, if any."""
 
