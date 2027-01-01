@@ -257,8 +257,8 @@ async def test_ptt_write_confirmation_and_readback_have_distinct_sources(
 
 
 @pytest.mark.asyncio
-async def test_the_old_ptt_mirror_takes_the_radios_answers_only() -> None:
-    """MOR-7035: ``RadioState.ptt`` never ages, so no echoed write may set it.
+async def test_the_old_ptt_mirror_is_cleared_by_the_radios_answer_only() -> None:
+    """MOR-7035: ``RadioState.ptt`` never ages, so an echoed off may not clear it.
 
     rigctld falls back to it, and the scope session waits for its receive.
     """
@@ -274,12 +274,13 @@ async def test_the_old_ptt_mirror_takes_the_radios_answers_only() -> None:
     try:
         radio = await _connect(sim, model="G7250")
         try:
-            for on in (True, False):
-                await radio.send_civ(0x1C, 0x00, data=bytes([on]))
-                assert sim.ptt_on is on
-                assert radio.radio_state.ptt is not on
-                assert (await radio.read_transmit_state()).value is on
-                assert radio.radio_state.ptt is on
+            await radio.send_civ(0x1C, 0x00, data=b"\x01")
+            assert sim.ptt_on and radio.radio_state.ptt
+            await radio.send_civ(0x1C, 0x00, data=b"\x00")
+            assert not sim.ptt_on
+            assert radio.radio_state.ptt
+            assert (await radio.read_transmit_state()).value is False
+            assert not radio.radio_state.ptt
         finally:
             sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
             await radio.disconnect()

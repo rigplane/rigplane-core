@@ -459,6 +459,25 @@ async def test_broadcast_announces_off_to_unknown_with_public_ptt_unchanged() ->
     assert events[0]["data"]["managedTransmit"]["txReadback"] == "unsupported"
 
 
+async def test_a_reading_sent_with_an_authority_change_is_corrected() -> None:
+    """MOR-7035: a short key whose ON no broadcast ever carried."""
+    server, queue = _announcing_server()
+    _observe_ptt(server, ObservedPtt.OFF)
+    _broadcast(server)
+
+    _observe_ptt(server, ObservedPtt.ON)
+    server._on_managed_tx_changed()  # noqa: SLF001
+    await _await_document_pushes(server)
+    _observe_ptt(server, ObservedPtt.OFF)
+    _broadcast(server)
+    await _await_document_pushes(server)
+
+    assert [
+        event["data"]["txObservation"]["observedPtt"]
+        for event in _managed_tx_events(queue)
+    ] == ["on", "off"]
+
+
 async def test_broadcast_announces_off_to_on() -> None:
     server, queue = _announcing_server()
     _observe_ptt(server, ObservedPtt.OFF)
