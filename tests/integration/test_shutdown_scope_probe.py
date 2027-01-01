@@ -37,7 +37,10 @@ async def test_one_read_after_the_poll_stopped_ends_the_stale_transmit(
             timeout=5,
             description="the transmission to be known",
         )
+        # As the shutdown does, before its final release.
         web._radio_poller.stop()  # noqa: SLF001
+        if web._state_poller is not None:  # noqa: SLF001
+            await web._state_poller.stop()  # noqa: SLF001
         await (await stack.composition.authority.submit_force_off()).wait_settlement()
         await _wait_ptt(stack.sim, False, 5)
         await await_until(

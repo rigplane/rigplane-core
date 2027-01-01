@@ -6172,9 +6172,11 @@ async def _stale_tx_scope_poller(read_transmit_state):
     radio.scope_session = lambda: session
     await session.set_output(True)
     answered(True)
-    radio.read_transmit_state = AsyncMock(
-        side_effect=lambda: read_transmit_state(answered)
-    )
+
+    async def solicited_read() -> None:
+        await read_transmit_state(answered)
+
+    radio.read_transmit_state = AsyncMock(side_effect=solicited_read)
     radio.calls.clear()
     queue = CommandQueue()
     queue.put(PttOff(), command_id="shutdown-off", source="websocket")
