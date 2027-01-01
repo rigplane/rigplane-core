@@ -1732,21 +1732,38 @@ class TestRxTimeline:
         finally:
             await handler._stop_rx()
 
-    async def test_sound_shorter_than_its_span_has_no_position(self) -> None:
-        """8 bit samples hold half the bytes, so their place would be wrong."""
-        radio, bus = _make_radio(codec=AudioCodec.PCM_1CH_8BIT)
-        handler = AudioHandler(_make_ws(), radio, AudioBroadcaster(radio))
-        await handler._handle_control(
+    @pytest.mark.parametrize(
+        ("codec", "rate", "size"),
+        [
+            (AudioCodec.PCM_1CH_8BIT, 48_000, 960),
+            (AudioCodec.PCM_2CH_8BIT, 48_000, 1920),  # LAN
+            (AudioCodec.PCM_2CH_8BIT, 48_000, 3840),  # USB captures 16 bit
+            (AudioCodec.PCM_1CH_16BIT, 22_050, 1920),
+        ],
+    )
+    async def test_sound_the_header_cannot_describe_has_no_position(
+        self, codec: AudioCodec, rate: int, size: int
+    ) -> None:
+        """Such a listener gets the frame that one without positions gets."""
+        radio, bus = _make_radio(codec=codec, sample_rate=rate)
+        broadcaster = AudioBroadcaster(radio)
+        timed = AudioHandler(_make_ws(), radio, broadcaster)
+        plain = AudioHandler(_make_ws(), radio, broadcaster)
+        await timed._handle_control(
             {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
         )
+        await plain._handle_control({"type": "audio_start", "direction": "rx"})
         try:
             await _inject_packets(
-                bus, handler._frame_queue, [_timed_payload(b"\x81" * 960, 960, 0)]
+                bus, timed._frame_queue, [_timed_payload(b"\x81" * size, 960, 0)]
             )
-            (frame,) = await _drain(handler._frame_queue, 1)
-            assert frame[0] == MSG_TYPE_AUDIO_RX
+            (timed_frame,) = await _drain(timed._frame_queue, 1)
+            (plain_frame,) = await _drain(plain._frame_queue, 1)
+            assert timed_frame == plain_frame
+            assert timed_frame[0] == MSG_TYPE_AUDIO_RX
         finally:
-            await handler._stop_rx()
+            await timed._stop_rx()
+            await plain._stop_rx()
 
     async def test_packet_longer_than_its_span_is_cut(self) -> None:
         """A concealed unit reaching into the next one is cut, never padded."""

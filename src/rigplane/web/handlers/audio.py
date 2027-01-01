@@ -2431,6 +2431,17 @@ class AudioBroadcaster:
                     ]
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
 
+    def _positions_fit_the_wire(self) -> bool:
+        """Whether a position means the same to the listener as to the source.
+
+        Everything here counts 8 bit samples as 16 bit ones, and the header
+        holds the sample rate in hundreds of Hz.
+        """
+        return (
+            self._radio_codec not in (AudioCodec.PCM_1CH_8BIT, AudioCodec.PCM_2CH_8BIT)
+            and self._sample_rate % 100 == 0
+        )
+
     def _encode_timed_rx_frames(
         self,
         client_id: int,
@@ -2817,16 +2828,7 @@ class AudioBroadcaster:
                     processed = self._process_client_listening(client_id, audio_data)
                     span = None
                     if client_id in self._rx_timeline:
-                        span = pkt.span
-                        if (
-                            span is not None
-                            and self._radio_codec
-                            not in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH)
-                            and len(processed) < span.samples * 2 * self._channels
-                        ):
-                            # Less PCM16 than the span says, e.g. 8 bit samples:
-                            # the place of this sound is not known.
-                            span = None
+                        span = pkt.span if self._positions_fit_the_wire() else None
                         if span is None:  # nothing with a position continues this
                             self._rx_timeline[client_id] = (0, 0)
                     out_frames: Sequence[tuple[int, int, bytes, int | None]] = (
