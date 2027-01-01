@@ -20,6 +20,8 @@ import asyncio
 import struct
 import threading
 import types
+from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
 
@@ -1115,6 +1117,139 @@ class TestIcomSerialExclusiveDuplexTx:
         # Teardown closes everything — nothing left running.
         all_streams = backend.rx_streams + backend.tx_streams + backend.duplex_streams
         assert not any(s.running for s in all_streams)
+
+
+# ---------------------------------------------------------------------------
+# MOR-7119 — transmit sound on a shared USB device with no receive listener
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(params=["ftx1", "ic7300"])
+async def shared_device_radio(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[tuple[Any, FakeAudioBackend]]:
+    """A shipping radio over the shipping driver, RX and TX on ONE device."""
+    driver, backend = _exclusive_driver(monkeypatch)
+    radio: Any
+    if request.param == "ftx1":
+        from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+
+        _patch_yaesu_offline(monkeypatch)
+        _forbid_cat(monkeypatch)
+        radio = YaesuCatRadio(device="/dev/cu.fake", audio_driver=driver)
+        yield radio, backend
+        return
+    from test_icom7610_serial_radio import _FakeSerialCivLink
+
+    from rigplane.backends.ic7300 import Ic7300SerialRadio
+    from rigplane.types import AudioCodec
+
+    radio = Ic7300SerialRadio(
+        device="/dev/ttyUSB-fake",
+        civ_link=_FakeSerialCivLink(model_id=0x94),
+        audio_driver=driver,
+        audio_codec=AudioCodec.PCM_1CH_16BIT,
+    )
+    await radio.connect()
+    try:
+        yield radio, backend
+    finally:
+        await radio.disconnect()
+
+
+def _running(backend: FakeAudioBackend) -> list[object]:
+    streams = backend.rx_streams + backend.tx_streams + backend.duplex_streams
+    return [stream for stream in streams if stream.running]
+
+
+class TestSharedDeviceTxWithoutListener:
+    """The page keys with its receive sound off: every press carries sound."""
+
+    async def test_every_press_reaches_the_device(
+        self, shared_device_radio: tuple[Any, FakeAudioBackend]
+    ) -> None:
+        """The first press warmed the device selection, and from then on the
+        transport read as ``atomic`` and every later press was silent."""
+        radio, backend = shared_device_radio
+        session = radio.audio_session
+        for press in range(1, 4):
+            lease = await session.acquire_tx("web-tx")
+            assert _running(backend) == []  # a bare lease opens nothing (MOR-556)
+            await lease.push(b"\x01\x02")
+            await lease.push(b"\x03\x04")
+            assert len(backend.duplex_streams) == press
+            assert backend.duplex_streams[-1].written_frames == [
+                b"\x01\x02",
+                b"\x03\x04",
+            ]
+            await lease.release()
+            assert _running(backend) == []  # the key's device is given back
+        assert radio.audio_setup_order == "atomic"
+        assert backend.rx_streams == [] and backend.tx_streams == []
+
+    async def test_listener_joins_and_leaves_a_press_on_the_same_stream(
+        self, shared_device_radio: tuple[Any, FakeAudioBackend]
+    ) -> None:
+        radio, backend = shared_device_radio
+        session = radio.audio_session
+        lease = await session.acquire_tx("web-tx")
+        await lease.push(b"\x01\x02")
+        stream = backend.duplex_streams[0]
+
+        sub = await session.subscribe_rx("web-audio")
+        assert stream.running and _running(backend) == [stream]
+        stream.inject_frame(b"\x07\x08" * 960)
+        packet = await sub.get()
+        assert packet is not None and packet.data == b"\x07\x08" * 960
+        await lease.push(b"\x03\x04")
+
+        await sub.release()
+        assert stream.running and _running(backend) == [stream]
+        await lease.push(b"\x05\x06")
+        assert stream.written_frames == [b"\x01\x02", b"\x03\x04", b"\x05\x06"]
+
+        await lease.release()
+        assert _running(backend) == []
+
+    async def test_a_link_reconnect_does_not_cut_the_press(
+        self, shared_device_radio: tuple[Any, FakeAudioBackend]
+    ) -> None:
+        """A reconnect retires the cached device selection while the stream
+        goes on; a listener then still joins and leaves the SAME stream."""
+        radio, backend = shared_device_radio
+        session = radio.audio_session
+        lease = await session.acquire_tx("web-tx")
+        await lease.push(b"\x01\x02")
+        stream = backend.duplex_streams[0]
+        driver = getattr(radio, "_serial_audio_driver", None) or radio._audio_driver
+        driver.invalidate_usb_tree()
+
+        sub = await session.subscribe_rx("web-audio")
+        await lease.push(b"\x03\x04")
+        await sub.release()
+        await lease.push(b"\x05\x06")
+
+        assert _running(backend) == [stream]
+        assert stream.written_frames == [b"\x01\x02", b"\x03\x04", b"\x05\x06"]
+        await lease.release()
+        assert _running(backend) == []
+
+    async def test_listener_that_stays_keeps_receive_after_the_press(
+        self, shared_device_radio: tuple[Any, FakeAudioBackend]
+    ) -> None:
+        radio, backend = shared_device_radio
+        session = radio.audio_session
+        lease = await session.acquire_tx("web-tx")
+        await lease.push(b"\x01\x02")
+        sub = await session.subscribe_rx("web-audio")
+        await lease.release()
+        (stream,) = [s for s in backend.rx_streams if s.running]
+        assert _running(backend) == [stream]
+        stream.inject_frame(b"\x07\x08" * 960)
+        packet = await sub.get()
+        assert packet is not None and packet.data == b"\x07\x08" * 960
+        await sub.release()
+        assert _running(backend) == []
 
 
 # ---------------------------------------------------------------------------

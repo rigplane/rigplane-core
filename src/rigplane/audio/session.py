@@ -18,7 +18,7 @@ at the source — MOR-556/MOR-559).
 State machine (ADR §3.3)::
 
     IDLE ⇄ RX_ONLY ⇄ RX_TX ⇄ RECOVERING        FAILED defined, not yet entered
-    IDLE ⇄ TX_ONLY ⇄ RX_TX                      full-duplex tx-only (lazy arm)
+    IDLE ⇄ TX_ONLY ⇄ RX_TX                      tx-only (lazy arm on push)
 
 RECOVERING (MOR-581, ADR §3.4, tenet T3 "no silent audio death"): a ~1 s
 watchdog task — decoupled from the keep-alives — reads the bus RX heartbeat
@@ -43,12 +43,13 @@ Arming order is transport-owned via the MOR-575 descriptor
   caller.
 
 Teardown always stops TX BEFORE dropping RX (the MOR-574 lesson): RX is
-never stopped from a TRANSMITTING transport. On genuinely full-duplex
-transports (LAN, ``"rx_first"``) TX MAY run without RX: a digital client
-(WSJT-X/FT8 over the companion) holding only a TX lease lazily arms the TX
-leg on its first ``TxLease.push`` and enters the ``TX_ONLY`` state, so its
-modulation actually reaches the radio. Exclusive/atomic USB transports keep
-deferring tx-only demand (their TX leg requires the co-armed duplex stream).
+never stopped from a TRANSMITTING ``"rx_first"`` transport. TX MAY run
+without RX on every transport: a client holding only a TX lease (the web
+page with receive sound off, WSJT-X/FT8 over the companion) lazily arms the
+TX leg on its first ``TxLease.push`` and enters the ``TX_ONLY`` state, so its
+modulation actually reaches the radio. On a ``"tx_first"`` / ``"atomic"``
+transport RX then joins and leaves the RUNNING TX leg, so the device is not
+re-opened under a transmission (MOR-7119).
 Leases held across an RX gap are re-armed when RX demand returns.
 
 As-built, the session is consumed via the radio-owned singleton
@@ -110,16 +111,15 @@ class AudioSessionState(Enum):
     IDLE = "idle"
     RX_ONLY = "rx_only"
     RX_TX = "rx_tx"
-    #: TX armed with NO RX demand on the session — only valid on genuinely
-    #: full-duplex transports (LAN UDP; ``audio_setup_order == "rx_first"``).
-    #: A digital client (WSJT-X/FT8 over the companion) can hold a TX lease
-    #: without ever subscribing the session to RX; the radio still keys via
-    #: CAT and the LAN audio stream must be transitioned to TX so pushed
+    #: TX armed with NO RX demand on the session. The web page with receive
+    #: sound off, or a digital client (WSJT-X/FT8 over the companion), holds a
+    #: TX lease without subscribing the session to RX; the radio still keys via
+    #: CAT and the audio transport must be transitioned to TX so pushed
     #: frames are accepted instead of rejected with ``AudioNotStartedError``
     #: ("Cannot push TX in state receiving"). Excluded from the RX liveness
-    #: watchdog (no RX frames are expected). Exclusive/atomic USB transports
-    #: never enter this state — TX there still requires the co-armed duplex
-    #: leg, so their tx-only demand stays deferred exactly as before.
+    #: watchdog (no RX frames are expected). A same-device USB codec enters
+    #: it too: its driver opens the one duplex stream and drains the
+    #: received frames until RX demand joins (MOR-7119).
     TX_ONLY = "tx_only"
     #: Watchdog-detected silent RX death (MOR-581). Surface-only as built:
     #: recovery currently rides the transport reconnect (MOR-586
@@ -550,13 +550,11 @@ class AudioSession:
     async def acquire_tx(self, owner: str = "") -> TxLease:
         """Add TX demand; arms TX in the transport-declared order.
 
-        A held lease IS TX demand. On a full-duplex ("rx_first") transport
-        with no RX demand the TX leg arm is DEFERRED at the bare-acquire edge
-        (intent-gated; see ``_desired()``); it arms on the push / reestablish
-        edges when TX intent is active. With RX demand present the lease
-        converges to RX_TX in the transport-declared order. Exclusive/atomic
-        USB transports keep deferring tx-only demand (their TX leg requires the
-        co-armed duplex stream) — ``_desired()`` maps that demand shape to IDLE.
+        A held lease IS TX demand. With no RX demand the TX leg arm is
+        DEFERRED at the bare-acquire edge (intent-gated; see ``_desired()``);
+        it arms on the push / reestablish edges when TX intent is active. With
+        RX demand present the lease converges to RX_TX in the
+        transport-declared order.
         A TX start failure unwinds the lease and re-raises. A press beside
         a repair round never waits for it: it registers and returns.
         """
@@ -779,28 +777,29 @@ class AudioSession:
     def _desired(self, *, tx_active: bool = False) -> AudioSessionState:
         """Desired session state — a PURE function of declared demand.
 
-        Reads ONLY the demand counters, the per-transport order flag, and the
-        OBSERVED TX leg; NEVER ``self._state`` (so it cannot lie after a
-        transport rebuild). A held ``TxLease`` IS TX demand.
+        Reads ONLY the demand counters and the OBSERVED TX leg; NEVER
+        ``self._state`` (so it cannot lie after a transport rebuild). A held
+        ``TxLease`` IS TX demand.
 
-        | rx | tx | full_duplex | desired  |
-        |----|----|-------------|----------|
-        |  0 |  0 |  any        | IDLE     |
-        | >0 |  0 |  any        | RX_ONLY  |
-        | >0 | >0 |  any        | RX_TX    |
-        |  0 | >0 |  True       | TX_ONLY  |  (when TX intent is active*)
-        |  0 | >0 |  False      | IDLE     |  (exclusive/atomic USB defers)
+        | rx | tx | TX intent* | desired  |
+        |----|----|------------|----------|
+        |  0 |  0 |  any       | IDLE     |
+        | >0 |  0 |  any       | RX_ONLY  |
+        | >0 | >0 |  any       | RX_TX    |
+        |  0 | >0 |  active    | TX_ONLY  |
+        |  0 | >0 |  inactive  | IDLE     |  (bare lease: the arm is deferred)
 
-        \\*TX-only is full-duplex digital TX (FT8/WSJT-X over the companion):
-        a lease with no RX. Its arm is intent-gated by ``tx_active`` — the
-        observed TX leg liveness, OR forced True on the push / reestablish
-        edges (a held lease that has pushed / survived an outage IS active
+        \\*TX-only is a lease with no RX (the web page with receive sound off,
+        FT8/WSJT-X over the companion), the same for every transport. Its arm
+        is intent-gated by ``tx_active`` — the observed TX leg liveness, OR
+        forced True on the push / reestablish edges (a held lease that has
+        pushed / survived an outage IS active
         intent). This preserves the bridge/poller "TX-lease-first, then RX"
         order (MOR-556): a bare ``acquire_tx`` with no RX yet does not arm a
         lone TX leg (``tx_active`` False), so RX arriving next converges
         straight to RX_TX without a TX flap. It is still PURE — a function of
-        the demand counters, the per-transport order flag, and the OBSERVED
-        TX leg (never ``self._state``) — so it cannot lie after a rebuild.
+        the demand counters and the OBSERVED TX leg (never ``self._state``) —
+        so it cannot lie after a rebuild.
 
         RECOVERING / FAILED are transient transport-owned overlays and are
         never returned here.
@@ -812,7 +811,7 @@ class AudioSession:
         if rx:
             return AudioSessionState.RX_ONLY
         active = tx_active or self._tx_leg_live()
-        if tx and active and self._setup_order() == "rx_first":
+        if tx and active:
             return AudioSessionState.TX_ONLY
         return AudioSessionState.IDLE
 
@@ -898,8 +897,12 @@ class AudioSession:
         RX re-attach via ``bus.restart_rx`` instead of the join-if-live
         ``_arm_rx``, surfacing a dead-RX re-arm to the caller.
         """
-        desired = self._desired(tx_active=tx_active or recover)
         order = self._setup_order()
+        # MOR-6056: the last listener leaving while RECOVERING was REPORTED
+        # emits one event with the state it leaves behind, so no later
+        # snapshot replays a stale "recovering" line.
+        was_reported_recovering = self.reported_state is AudioSessionState.RECOVERING
+        desired = self._desired(tx_active=tx_active or recover)
         # Teardown disarm hint: the TX leg is down only when OBSERVED down AND
         # the session never recorded a TX-bearing state. ``self._state`` is a
         # reliable record of what WE armed (never read for ARMING decisions —
@@ -911,12 +914,6 @@ class AudioSession:
         )
 
         if desired is AudioSessionState.IDLE:
-            # MOR-6056: the last listener leaving while RECOVERING was
-            # REPORTED emits one event with state idle, so no later snapshot
-            # replays a stale "recovering" line.
-            was_reported_recovering = (
-                self.reported_state is AudioSessionState.RECOVERING
-            )
             if tx_up:
                 await self._disarm_tx()  # MOR-574: TX down BEFORE RX drops
             await self._drop_rx(closing_rx)
@@ -925,14 +922,19 @@ class AudioSession:
             if was_reported_recovering:
                 self._emit("rx_idle")
         elif desired is AudioSessionState.TX_ONLY:
-            # Full-duplex, TX demand, no RX. Shed any RX first (TX-down then
-            # RX-drop if a TX leg is up — MOR-574), then arm TX alone.
+            # TX demand, no RX. Shed any RX first (TX-down then RX-drop if a
+            # TX leg is up — MOR-574), then arm TX alone. Where RX rides the
+            # running TX leg it just leaves: stopping TX there would re-open
+            # the device in the middle of a transmission (MOR-7119).
             if self._rx_subs or closing_rx is not None:
-                if tx_up:
+                if tx_up and order == "rx_first":
                     await self._disarm_tx()
                 await self._drop_rx(closing_rx)
             await self._ensure_tx_live()
             self._state = AudioSessionState.TX_ONLY
+            self._rx_resume_pending = False
+            if was_reported_recovering:
+                self._emit("rx_idle")
         elif desired is AudioSessionState.RX_ONLY:
             if tx_up:
                 await self._disarm_tx()  # MOR-574: TX down before RX work
@@ -1015,16 +1017,19 @@ class AudioSession:
             self._state = AudioSessionState.RX_TX
             return
         if tx_live and not rx_live:
-            # Full-duplex only (TX_ONLY is unreachable elsewhere): the TX leg
-            # is already up and RX demand just arrived. The LAN ``start_rx``
-            # requires the stream's IDLE baseline, so RX cannot join while the
+            # TX_ONLY: the TX leg is already up and RX demand just arrived.
+            # The LAN ``start_rx`` requires the stream's IDLE baseline, so RX cannot join while the
             # stream is TRANSMITTING — drop TX, arm RX, then re-arm TX (the
             # same clean rx_first ordering used from IDLE). RX is brief-gap
             # free for the operator since no RX subscriber existed yet anyway.
             # The disarm is skipped only where receive joins the running
-            # transmit stream (the typed USB capture surface); a LAN stream
-            # cannot, so it keeps the released down-up-up order.
-            joins_tx = restoring and self._dead_capture_closable()
+            # transmit stream: the transports whose declared order is "TX leg
+            # up before RX joins" (MOR-7119), and the typed USB capture
+            # surface during a repair. A LAN stream cannot, so it keeps the
+            # released down-up-up order.
+            joins_tx = (order != "rx_first" and not recover) or (
+                restoring and self._dead_capture_closable()
+            )
             if not joins_tx:
                 await self._disarm_tx()
             await arm_rx()
