@@ -26,7 +26,7 @@ _K_SERIAL = frozenset("baud echo identity".split())
 _K_LAN = frozenset("control_port keepalive_hold_s single_owner identity".split())
 _K_INITIAL = frozenset("frequency_hz mode filter data_mode".split())
 _K_AUDIO = frozenset("transport sample_rate_hz channels sample_format".split())
-_K_SCOPE = frozenset("bins span_hz rate_hz frame".split())
+_K_SCOPE = frozenset("bins span_hz rate_hz frame synthetic".split())
 _K_TIMING = frozenset(
     "reply_latency_ms ack_ms_set ptt_set_ack_ms readback_ms write_drain_ms "
     "tx_on_switch_ms tx_off_switch_ms".split()
@@ -98,6 +98,11 @@ class ScopeConfig:
     span_hz: int | None = None
     rate_hz: float | None = None
     frame: str | None = None
+    # A synthetic scope source (MOR-7005): sweeps are built live by
+    # rigplane_testkit.sim.scope_synth instead of replayed from a
+    # recording. Recorded sources stay as they are and win when present:
+    # a profile names either [answers] recorded sweeps or synthetic.
+    synthetic: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,8 +182,12 @@ def _string_list(raw, path):
     return tuple(out)
 
 
-def _identity(table, path, radio):
+def _identity(table, path, radio, fidelity):
     value = table.get("identity")
+    if value == "unverified" and fidelity == "C" and not radio.expected_identity_ids:
+        # Said out loud, never implied: no token is known for this radio, so its
+        # synthetic personality answers the shared unverified placeholder.
+        return None
     if value is None:
         if not radio.expected_identity_ids:
             _fail(f"{path}.identity: required, no expected identity ids declared")
@@ -276,7 +285,7 @@ def load_sim_profile(
             _fail(f"{p}.control_port: must be an integer in 1..65535, got {port!r}")
         hold = _scalar(t, "keepalive_hold_s", p, float, strict=True)
         owner = _scalar(t, "single_owner", p, bool)
-    ident = _identity(t, p, radio) if kind != "yaesu_cat" else None
+    ident = _identity(t, p, radio, fidelity) if kind != "yaesu_cat" else None
     transport = Transport(kind, baud, echo, port, hold, owner, ident)
     initial_t = _section(data.get("initial", {}), "initial", _K_INITIAL)
     frequency = initial_t.get("frequency_hz")
@@ -348,7 +357,14 @@ def load_sim_profile(
         bins = _scalar(scope_t, "bins", "scope", int, 1)
         span = _scalar(scope_t, "span_hz", "scope", int, 1)
         srate = _scalar(scope_t, "rate_hz", "scope", float, strict=True)
-        scope = ScopeConfig(bins, span, srate, frame)
+        synthetic = _scalar(scope_t, "synthetic", "scope", bool)
+        if synthetic and recorded:
+            _fail(
+                "scope.synthetic: a recording and a synthetic source exclude each other"
+            )
+        if synthetic and frame != "27 00":
+            _fail(f"scope.frame: synthetic sweeps are 27 00, got {frame!r}")
+        scope = ScopeConfig(bins, span, srate, frame, bool(synthetic))
     return SimProfile(
         schema=SCHEMA_ID,
         sim=sim,

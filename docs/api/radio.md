@@ -350,11 +350,14 @@ Toggle Push-To-Talk.
 ### `get_vfo_slot()` / `set_vfo_slot()`
 
 ```python
-async def get_vfo_slot(self, receiver: int = 0) -> str
+async def get_vfo_slot(self, receiver: int = 0) -> str | None
 async def set_vfo_slot(self, slot: str, receiver: int = 0) -> None
 ```
 
-Read or select the active VFO slot (`"A"` or `"B"`) on `receiver`.
+`get_vfo_slot()` returns `"A"` or `"B"` when the provider can identify the
+active slot. It returns `None` when the radio reports only selected and
+unselected VFOs. `set_vfo_slot()` still takes a letter. If you need to
+restore the original selection, skip the change when the getter returns `None`.
 
 ### `select_receiver()`
 

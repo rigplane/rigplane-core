@@ -455,8 +455,7 @@ async def test_control_run_admits_next_off_while_level_write_is_unsettled(path):
         start_ptt_submission=MagicMock(
             side_effect=lambda _on, _owner: asyncio.create_task(accept_release())
         ),
-        cancel_pending_ptt=MagicMock(),
-        owner_disconnect=AsyncMock(return_value=ManagedTxOutcome.REJECTED),
+        start_owner_disconnect=lambda _owner: asyncio.create_task(accept_release()),
     )
     path.server._production_managed_tx_port = SimpleNamespace(authority=authority)
     path.handler._managed_tx_authority = path.server._managed_tx_authority()

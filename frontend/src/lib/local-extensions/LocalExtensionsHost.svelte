@@ -1,6 +1,6 @@
 <script lang="ts">
   import { TRANSMIT_CAPABILITIES, TRANSMIT_KEY_CONTROLS_SELECTOR, type TransmitCapability } from '$lib/transmit-capabilities';
-  import { flushSync, onMount, tick, untrack } from 'svelte';
+  import { flushSync, getContext, onMount, tick, untrack } from 'svelte';
   import { hasCapability } from '$lib/stores/capabilities.svelte';
   import { getConnectionStatus, getRadioPowerOn } from '$lib/stores/connection.svelte';
   import { getLayoutMode } from '$lib/stores/layout.svelte';
@@ -91,6 +91,8 @@
     clampLocalExtensionPosition,
     clampLocalExtensionSize,
     defaultLocalExtensionSize,
+    EXTENSION_LAYOUT,
+    type ExtensionLayout,
     getLocalExtensionDockMode,
     getLocalExtensionPosition,
     getLocalExtensionRestoreMode,
@@ -111,6 +113,8 @@
     type LocalExtensionRect,
   } from './dock-layout';
 
+  const layout = getContext<ExtensionLayout | undefined>(EXTENSION_LAYOUT);
+  const phone = $derived(layout?.phone);
   let extensions = $state<LocalExtensionDescriptor[]>([]);
   let renderedExtensions = $state<LocalExtensionDescriptor[]>([]);
   let dockLayout = $state<LocalExtensionDockLayoutState>(loadLocalExtensionDockLayout(null));
@@ -157,6 +161,7 @@
   }
 
   function disposeExtension(id: string): void {
+    releaseKeyboardScope(id);
     const dispose = disposers.get(id);
     if (dispose) {
       dispose();
@@ -197,7 +202,7 @@
     }
 
     container.replaceChildren();
-    const dispose = extension.render(container, keyboardGatedApi(() => modeFor(extension.id) !== 'collapsed'));
+    const dispose = extension.render(container, keyboardGatedApi(extension.id));
     if (typeof dispose !== 'function') {
       return;
     }
@@ -232,7 +237,16 @@
     void renderExtension(extension);
   }
 
+  // A phone choice lasts for this session only. Use manifest order, not
+  // asynchronous script arrival order, for the initial saved open panel.
+  let phoneChoice = $state<string | null | undefined>();
+  const phonePanel = $derived(phoneChoice !== undefined ? phoneChoice : renderedExtensions.find(({ id }) => {
+    const saved = dockLayout.extensions[id];
+    return saved && saved.mode !== 'collapsed' && (saved.mode !== 'floating' || saved.position);
+  })?.id);
+
   function modeFor(id: string): LocalExtensionDockMode {
+    if (phone) return phonePanel === id ? 'floating' : 'collapsed';
     return firstOpen[id] === 'collapsed' ? 'collapsed' : getLocalExtensionDockMode(dockLayout, id);
   }
 
@@ -263,6 +277,7 @@
   const panelRects = $derived(layoutLocalExtensionPanels(layoutPanels(), viewport));
 
   function measureViewport(): void {
+    if (phone) return;
     const width = window.innerWidth;
     const height = hostElement?.clientHeight || window.innerHeight;
     if (width === viewport.width && height === viewport.height) {
@@ -282,6 +297,7 @@
   }
 
   function touch(id: string): void {
+    if (phone) return;
     if (!touched.includes(id)) {
       touched = [...touched, id];
     }
@@ -338,10 +354,8 @@
         if (place) {
           firstOpen[id] = place;
         } else if (!openedByUser.has(id)) {
-          if (section.contains(document.activeElement)) {
-            releasePanelKeyboard(id);
-          }
           firstOpen[id] = 'collapsed';
+          releasePanelKeyboard(id);
         } else {
           touch(id);
           continue;
@@ -359,7 +373,7 @@
   // buttons are not on the page yet, wait for them, place once more and stop.
   const awaitingFirstOpen = $derived(renderedExtensions.some(({ id }) => awaitsFirstOpenPlace(id)));
   $effect(() => {
-    if (!hostElement || !awaitingFirstOpen) {
+    if (phone || !hostElement || !awaitingFirstOpen) {
       return;
     }
     void [viewport, renderedExtensions, dockLayout];
@@ -386,7 +400,7 @@
   // measurement in onMount sees the whole window. Measure again when the host
   // binds and whenever its bounds change (app chrome, window, zoom).
   $effect(() => {
-    if (!hostElement) {
+    if (phone || !hostElement) {
       return;
     }
     untrack(measureViewport);
@@ -400,7 +414,7 @@
 
   /** Current floating size: live resize, stored size, else the window-based default. */
   function sizeFor(id: string): LocalExtensionFloatingSize | undefined {
-    if (modeFor(id) !== 'floating' || viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+    if (phone || modeFor(id) !== 'floating' || viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
       return undefined;
     }
     if (dragSize?.id === id) {
@@ -415,7 +429,7 @@
 
   /** Where a floating panel sits when the user or the first-open check moved it. */
   function freePositionFor(id: string): LocalExtensionFloatingPosition | undefined {
-    if (modeFor(id) !== 'floating' || viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+    if (phone || modeFor(id) !== 'floating' || viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
       return undefined;
     }
     if (floatingPosition(id)) {
@@ -436,6 +450,7 @@
   }
 
   function bringToFront(id: string): void {
+    if (phone) return;
     if (frontOrder[frontOrder.length - 1] !== id) {
       frontOrder = [...frontOrder.filter((candidate) => candidate !== id), id];
     }
@@ -443,7 +458,7 @@
 
   function onHeaderPointerDown(event: PointerEvent, id: string): void {
     // One pointer owns a drag; a second pointer cannot take it over.
-    if (dragSession || event.button !== 0 || modeFor(id) !== 'floating') {
+    if (phone || dragSession || event.button !== 0 || modeFor(id) !== 'floating') {
       return;
     }
     if ((event.target as Element | null)?.closest('button')) {
@@ -594,16 +609,56 @@
     setDockMode(id, 'floating');
   }
 
+  const openPanels = $derived(renderedExtensions
+    .filter(({ id }) => modeFor(id) !== 'collapsed').map(({ id }) => id));
+  let keyboardScopeOwner: string | null = null;
+
+  function releaseKeyboardScope(id: string | null): void {
+    if (id === null || keyboardScopeOwner === id || keyboardScopeOwner === null) {
+      keyboardScopeOwner = null;
+      hostApi.setKeyboardScope(null);
+    }
+  }
+
   /** Focus left in a hidden field would swallow the radio's hotkeys. */
   function releasePanelKeyboard(id: string): void {
     const focused = document.activeElement;
     if (focused instanceof HTMLElement && panelSection(id)?.contains(focused)) {
       focused.blur();
     }
-    api.setKeyboardScope(null);
+    releaseKeyboardScope(id);
   }
 
+  // A layout switch and a Restore both change which panels are visible.
+  // Release a hidden panel's keyboard claim even if focus was elsewhere.
+  let previousOpen: string[] = [];
+  let wasPhone = false;
+  $effect.pre(() => {
+    const open = openPanels;
+    if (renderedExtensions.length && !open.length) releaseKeyboardScope(null);
+    if (layout) layout.panels = !renderedExtensions.length ? 'none' : open.length ? 'open' : 'collapsed';
+    if (phone || wasPhone) {
+      untrack(() => {
+        cancelHeaderDrag();
+        cancelResizeDrag();
+        for (const id of previousOpen) {
+          if (!open.includes(id)) releasePanelKeyboard(id);
+        }
+        for (const id of open) {
+          const registration = registrations.get(id);
+          if (registration) void renderExtension(registration);
+        }
+      });
+    }
+    previousOpen = open;
+    wasPhone = !!phone;
+  });
+
   function setDockMode(id: string, mode: LocalExtensionDockMode): void {
+    if (phone) {
+      phoneChoice = mode === 'collapsed' ? null : id;
+      return;
+    }
     // Headers persist across mode changes, so end an active gesture here.
     if (dragSession?.id === id) {
       cancelHeaderDrag();
@@ -634,18 +689,19 @@
   const hostApi = createDefaultLocalExtensionHostApi(registerExtension);
 
   /** A hidden panel never takes the keyboard: the radio's keys must reach Core. */
-  function keyboardGatedApi(isOpen: () => boolean): typeof hostApi {
+  function keyboardGatedApi(id: string | null): typeof hostApi {
     return {
       ...hostApi,
       setKeyboardScope: (scope) => {
-        if (scope === null || isOpen()) hostApi.setKeyboardScope(scope);
+        if (typeof scope !== 'string' || !scope.trim()) {
+          releaseKeyboardScope(id);
+        } else if (id === null ? !renderedExtensions.length || openPanels.length > 0 : openPanels.includes(id)) {
+          keyboardScopeOwner = id;
+          hostApi.setKeyboardScope(scope);
+        }
       },
     };
   }
-
-  // The window-wide handle cannot name its caller: refuse while nothing is open.
-  const api = keyboardGatedApi(() => renderedExtensions.length === 0
-    || renderedExtensions.some((extension) => modeFor(extension.id) !== 'collapsed'));
 
   async function loadExtensionAssets(list: LocalExtensionDescriptor[]): Promise<void> {
     await tick();
@@ -677,7 +733,7 @@
 
   onMount(() => {
     let disposed = false;
-    const uninstallApi = installLocalExtensionHostApi(window, api);
+    const uninstallApi = installLocalExtensionHostApi(window, keyboardGatedApi(null));
     dockLayout = loadLocalExtensionDockLayout();
     measureViewport();
     window.addEventListener('resize', measureViewport);
@@ -713,7 +769,15 @@
 </BottomSheet>
 
 {#if renderedExtensions.length > 0}
-  <aside class="local-extension-host" aria-label="Local extensions" bind:this={hostElement}>
+  <aside
+    class="local-extension-host"
+    class:phone={!!phone}
+    style:bottom={phone ? `${phone.bottom}px` : undefined}
+    style:height={phone ? `${phone.height}px` : undefined}
+    style:max-height={phone ? `calc(100dvh - ${phone.headerBottom + phone.bottom}px)` : undefined}
+    aria-label="Local extensions"
+    bind:this={hostElement}
+  >
     <!-- One keyed list: a panel's DOM node is never removed, recreated or re-parented. -->
     {#each renderedExtensions as extension (extension.id)}
       {@const currentMode = modeFor(extension.id)}
@@ -726,7 +790,7 @@
         inert={currentMode === 'collapsed'}
         data-local-extension-mount={extension.mount}
         data-local-extension-dock-mode={currentMode}
-        style={panelStyle(extension.id)}
+        style={phone ? undefined : panelStyle(extension.id)}
         onpointerdowncapture={() => {
           bringToFront(extension.id);
           touch(extension.id);
@@ -738,7 +802,7 @@
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <header
           class="local-extension-header"
-          class:local-extension-header--draggable={currentMode === 'floating'}
+          class:local-extension-header--draggable={!phone && currentMode === 'floating'}
           data-local-extension-drag-handle
           onpointerdown={(event) => onHeaderPointerDown(event, extension.id)}
           onpointermove={onHeaderPointerMove}
@@ -749,42 +813,44 @@
         >
           <div class="local-extension-title">{title}</div>
           <div class="local-extension-tools" aria-label={`${title} dock placement`}>
-            <button
-              type="button"
-              aria-label={`Float ${title}`}
-              aria-pressed={currentMode === 'floating'}
-              title="Float"
-              onclick={() => floatPanel(extension.id)}
-            >
-              <Move size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              aria-label={`Dock ${title} left`}
-              aria-pressed={currentMode === 'dock-left'}
-              title="Dock left"
-              onclick={() => setDockMode(extension.id, 'dock-left')}
-            >
-              <PanelLeft size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              aria-label={`Dock ${title} right`}
-              aria-pressed={currentMode === 'dock-right'}
-              title="Dock right"
-              onclick={() => setDockMode(extension.id, 'dock-right')}
-            >
-              <PanelRight size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              aria-label={`Dock ${title} bottom`}
-              aria-pressed={currentMode === 'dock-bottom'}
-              title="Dock bottom"
-              onclick={() => setDockMode(extension.id, 'dock-bottom')}
-            >
-              <PanelBottom size={14} aria-hidden="true" />
-            </button>
+            {#if !phone}
+              <button
+                type="button"
+                aria-label={`Float ${title}`}
+                aria-pressed={currentMode === 'floating'}
+                title="Float"
+                onclick={() => floatPanel(extension.id)}
+              >
+                <Move size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label={`Dock ${title} left`}
+                aria-pressed={currentMode === 'dock-left'}
+                title="Dock left"
+                onclick={() => setDockMode(extension.id, 'dock-left')}
+              >
+                <PanelLeft size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label={`Dock ${title} right`}
+                aria-pressed={currentMode === 'dock-right'}
+                title="Dock right"
+                onclick={() => setDockMode(extension.id, 'dock-right')}
+              >
+                <PanelRight size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label={`Dock ${title} bottom`}
+                aria-pressed={currentMode === 'dock-bottom'}
+                title="Dock bottom"
+                onclick={() => setDockMode(extension.id, 'dock-bottom')}
+              >
+                <PanelBottom size={14} aria-hidden="true" />
+              </button>
+            {/if}
             <button
               type="button"
               aria-label={`Collapse ${title}`}
@@ -799,7 +865,7 @@
           class="local-extension-content"
           data-local-extension-container={extension.id}
         ></div>
-        {#if currentMode === 'floating'}
+        {#if !phone && currentMode === 'floating'}
           <!-- Mouse resize; keyboard and touch users keep the dock buttons, narrow sheets hide these. -->
           {#each RESIZE_EDGES as edge (edge)}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -897,9 +963,41 @@
     pointer-events: auto;
   }
 
-  /* Keep the pills above the phone's PTT bar (MOR-6379) and its MOD-input notice (MOR-6531). */
-  :global(:root:has(.m-tuning-strip)) .local-extension-pills {
-    bottom: calc(var(--rp-bottom-bar-height, 0px) + var(--m-mod-notice-height, 0px) + 12px);
+  /* The phone layout reserves this space outside the radio scroller.
+     Stay below the tuning strip (100), pickers and modal sheets. */
+  .local-extension-host.phone {
+    top: auto;
+    z-index: 80;
+    display: flex;
+    flex-direction: column;
+    overflow: clip;
+    contain: paint;
+    margin-inline: 8px;
+  }
+
+  .phone .local-extension-panel {
+    inset: 0;
+    min-height: 0;
+    flex: 1;
+  }
+
+  .phone .local-extension-panel:not(.local-extension-panel--collapsed) {
+    position: relative;
+  }
+
+  .phone .local-extension-pills {
+    position: static;
+    flex: none;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    max-width: 100%;
+    padding-block: 8px;
+    scrollbar-width: none;
+  }
+
+  .phone .local-extension-pill {
+    flex: none;
   }
 
   /* MOR-6379: while a modal bottom sheet (TX settings) is open the
@@ -1033,11 +1131,6 @@
       bottom: 8px;
       left: 8px;
       justify-content: flex-end;
-    }
-
-    /* The same clearance with the narrow 8px offset. */
-    :global(:root:has(.m-tuning-strip)) .local-extension-pills {
-      bottom: calc(var(--rp-bottom-bar-height, 0px) + var(--m-mod-notice-height, 0px) + 8px);
     }
 
     /* Touch and narrow layouts keep the sheet behavior: no mouse resize. */

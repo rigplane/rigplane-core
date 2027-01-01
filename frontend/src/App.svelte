@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, setContext, tick } from 'svelte';
   import AppGlobalHost from './AppGlobalHost.svelte';
+  import { EXTENSION_LAYOUT, type ExtensionLayout } from './lib/local-extensions/dock-layout';
   import LocalExtensionsHost from './lib/local-extensions/LocalExtensionsHost.svelte';
   import { initMediaSession, destroyMediaSession } from './lib/media/media-session';
   import { claimPreloadErrorReload, clearPreloadErrorReload } from './lib/preload-error-reload';
@@ -72,6 +73,9 @@
   const demoMode = typeof window !== 'undefined'
     ? new URLSearchParams(window.location.search).get('demo')
     : null;
+  const extensionLayout = $state<ExtensionLayout>({ phone: null, panels: 'none' });
+  setContext(EXTENSION_LAYOUT, extensionLayout);
+
   // MOR-1257: interim QA-only reachability for the dual-receiver cockpit —
   // resolved once at load, exactly like `demoMode` above. See
   // `lib/stores/qa-cockpit-override.ts`.

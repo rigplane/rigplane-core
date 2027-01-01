@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { t } from '$lib/i18n';
   import type { MemoryChannelTag } from '$lib/types/state';
   import LinearSMeter from '../meters/LinearSMeter.svelte';
   import FrequencyDisplayInteractive from '../../primitives/frequency/FrequencyDisplayInteractive.svelte';
@@ -78,6 +79,7 @@
   interface Props {
     receiver: 'main' | 'sub';
     receiverLabel: string;
+    frequencyLabel?: string;
     slotTag?: string;
     frequency?: Snippet;
     freq?: number | null;
@@ -119,7 +121,7 @@
   }
 
   let {
-    receiver, receiverLabel, slotTag, frequency, freq, displayHz, pendingDisplayHz = null,
+    receiver, receiverLabel, frequencyLabel, slotTag, frequency, freq, displayHz, pendingDisplayHz = null,
     frequencyState = 'current', contextKey, frequencyDisabled = false,
     tuneMinHz = null, tuneMaxHz = null, controlsDisabled = false,
     mode, filter, sMeter, sValue, meterPresent = true, meterOperational, meterSource, continuitySession,
@@ -224,7 +226,7 @@
       title={headerReason}
       onclick={onSelectHeader}
     >
-      <span class="vfo-label">{receiverLabel}</span>
+      <span class="vfo-label" style:min-width="var(--vfo-panel-label-width)">{receiverLabel}</span>
     </button>
 
     <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -297,7 +299,8 @@
         <span class="vfo-freq" data-vfo-freq data-freq-tunable={!frequencyDisabled}
           data-display-state={frequencyState} class:display-unknown={displayHz === null}
           role={frequencyEntryButton ? 'button' : undefined}
-          aria-label={frequencyEntryButton ? `Set frequency — ${receiverLabel}` : undefined}
+          title={frequencyEntryButton ? t('core.vfo.freq.entryHint') : undefined}
+          aria-label={frequencyEntryButton ? `Set frequency — ${frequencyLabel ?? receiverLabel}` : undefined}
           tabindex={frequencyEntryButton ? 0 : undefined}
           onclickcapture={handleFrequencyClick}
           onkeydowncapture={handleFrequencyKeydown}

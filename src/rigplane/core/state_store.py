@@ -583,6 +583,14 @@ class StateStore:
                 logger.warning("observation subscriber failed", exc_info=True)
         return changeset
 
+    @staticmethod
+    def _relative_vfo_paths() -> frozenset[FieldPath]:
+        return frozenset(
+            builder("0", "freq_mode", name)
+            for builder in (FieldPath.active, FieldPath.unselected)
+            for name in ("freq_hz", "mode", "filter_num", "data_mode")
+        )
+
     def configure_relative_vfo_retention(
         self,
         *,
@@ -601,11 +609,7 @@ class StateStore:
 
         if generation < 0 or max_age <= 0 or coherence_window <= 0:
             raise ValueError("relative VFO retention values must be positive")
-        paths = frozenset(
-            builder("0", "freq_mode", name)
-            for builder in (FieldPath.active, FieldPath.unselected)
-            for name in ("freq_hz", "mode", "filter_num", "data_mode")
-        )
+        paths = self._relative_vfo_paths()
         now = self._freshness_clock.now()
         existing = tuple(
             Observation(
@@ -640,15 +644,20 @@ class StateStore:
         self.apply_relative_vfo_observations(existing, generation=generation)
 
     def reset_relative_vfo_retention(self, *, generation: int) -> ChangeSet:
-        """Clear all relative VFO proof and start one empty provider generation."""
-
+        """Forget both roles and their derived target, including SDK-only sessions."""
         retention = self._relative_vfo_retention
         if retention is None:
-            return self._empty_changeset()
-        retention.generation = generation
-        retention.pending.clear()
-        retention.expires_at = None
-        return self.discard(self._relative_vfo_session_paths(retention))
+            paths = self._relative_vfo_paths()
+        else:
+            retention.generation = generation
+            retention.pending.clear()
+            retention.expires_at = None
+            paths = self._relative_vfo_session_paths(retention)
+        target = FieldPath.global_("tx_state", "tx_target")
+        entry = self._entries.get(target)
+        if entry is not None and entry.source.native_id == "tx_target_derivation":
+            paths = paths | {target}
+        return self.discard(paths)
 
     def discard_unselected_vfo(self, receiver_id: str) -> ChangeSet:
         """Forget the unselected VFO's readings and their bound A/B alias."""

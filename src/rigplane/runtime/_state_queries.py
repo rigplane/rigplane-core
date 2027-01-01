@@ -410,7 +410,21 @@ def acquisition_query_resolver_for_profile(
             getter = None
         return from_getter(getter)
 
-    return resolve
+    admitted = profile.receive_only_bodies
+    if admitted is None:
+        return resolve
+
+    def resolve_admitted(path: FieldPath) -> AcquisitionQuery | None:
+        # MOR-7002: a read the receive-only list does not name has no query.
+        # Refused only at the send, it would end its whole poll group.
+        query = resolve(path)
+        if query is None:
+            return None
+        sub = b"" if query.sub is None else bytes((query.sub,))
+        body = bytes((query.command,)) + sub + query.data
+        return query if body in admitted else None
+
+    return resolve_admitted
 
 
 def _unaddressable_vfo_role_paths(

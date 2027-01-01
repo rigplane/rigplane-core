@@ -281,6 +281,8 @@ async def test_contiguous_burst_loss_stays_visible_and_civ_answers(
     from rigplane_testkit.icom.faults import FaultPlan, FaultRule
 
     sim = factory(
+        # A radio has its audio port open: the session serves it (MOR-6892).
+        enable_audio=True,
         single_owner=True,
         keepalive_hold_s=30.0,
         unsolicited_civ=True,

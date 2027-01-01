@@ -30,6 +30,7 @@ from rigplane.core.exceptions import (
     ReceiverNotSelectedError,
     TimeoutError,
 )
+from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import CommandLifecycleEvent
 from rigplane.radio import IcomRadio
 from rigplane.rigctld.contract import RigctldConfig
@@ -486,6 +487,8 @@ class TestRigctldMirrorReadiness:
                         assert await _exchange(writer, reader, b"\\chk_vfo\n") == b"1\n"
                     command = b"f VFOB\n" if receiver == 1 else b"f\n"
                     live_freq = await radio.get_freq(receiver=receiver)
+                    receiver_name = "SUB" if receiver == 1 else "MAIN"
+                    assert radio.radio_state.receiver(receiver_name).freq == live_freq
                     assert await _exchange(writer, reader, command) == (
                         f"{live_freq}\n".encode()
                     )
@@ -497,15 +500,24 @@ class TestRigctldMirrorReadiness:
                     sim.civ_standby(True)
                     await radio.connect()
                     assert radio.connected and not radio.radio_ready
-                    mirror = (
-                        radio.radio_state.sub
-                        if receiver == 1
-                        else radio.radio_state.main
+                    mirror = radio.radio_state.receiver(receiver_name)
+                    readback = radio.profile.vfo_readback_for_transport(
+                        control_transport_of(radio)
                     )
-                    assert mirror.freq == live_freq
+                    if readback == "selected_unselected":
+                        # Neither role survives a connection generation. Also
+                        # exercise the readiness guard with a stale mirror.
+                        assert mirror.active_slot is None
+                        assert mirror.freq == mirror.unselected_vfo.freq_hz == 0
+                        assert await _exchange(writer, reader, command) == b"RPRT -5\n"
+                        mirror.freq = live_freq
+                    else:
+                        assert mirror.freq == live_freq
                     reply = await _exchange(writer, reader, command)
                     assert reply == b"RPRT -5\n", reply
                     assert await _exchange(writer, reader, b"v\n") == b"RPRT -5\n"
+                    if readback == "selected_unselected":
+                        mirror.freq = 0  # Remove the injected value before recovery.
                     sim.civ_standby(False)
                     await await_until(
                         lambda: radio.radio_ready,

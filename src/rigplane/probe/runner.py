@@ -19,8 +19,9 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Protocol
 
 from rigplane import __version__ as _rigplane_version
-from rigplane.commands import parse_civ_frame
+from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
 from rigplane.commands.command_spec import CatCommandSpec
+from rigplane.core.types import bcd_decode
 from rigplane.profiles.rig_loader import RigConfig
 
 from rigplane.probe.classify import (
@@ -67,7 +68,10 @@ SILENT_ABORT_MESSAGE = (
 _NAK = 0xFA
 _ACK = 0xFB
 
-#: How many stray pushes one answer wait absorbs before giving up.
+#: How many stray pushes one answer wait keeps for the report.
+#: The wait itself never gives up early: only the reply deadline ends
+#: it, so a chatty radio (scope output left on) still gets its answer.
+#: Keeping only the first few keeps a burst from filling the report.
 _MAX_STRAYS = 8
 
 
@@ -220,24 +224,30 @@ async def _ask(
     """Send once; return the attributed answer plus stray pushes.
 
     A well-formed chunk that does not attribute is a push seen in the
-    answer slot: it is kept as unsolicited and reading continues in the
-    remaining window. A garbled chunk ends the wait: it was the reply,
-    and the row is ``malformed``.
+    answer slot: reading continues in the remaining window, keeping at
+    most ``_MAX_STRAYS`` of them as unsolicited so a burst cannot fill
+    the report. A garbled chunk ends the wait: it was the reply, and
+    the row is ``malformed``.
     """
     started = time.monotonic()
     strays: list[_Stray] = []
     try:
         chunk = await exchange(body, timeout)
         while chunk is not None and not attribute(chunk) and not garbled(chunk):
-            strays.append(_Stray(chunk, time.monotonic()))
+            if len(strays) < _MAX_STRAYS:
+                strays.append(_Stray(chunk, time.monotonic()))
             remaining = timeout - (time.monotonic() - started)
-            if remaining <= 0 or len(strays) >= _MAX_STRAYS:
+            if remaining <= 0:
                 chunk = None
                 break
             chunk = await exchange(None, remaining)
     except (OSError, asyncio.IncompleteReadError) as error:
         kept = list(strays)
-        if isinstance(error, asyncio.IncompleteReadError) and error.partial:
+        if (
+            isinstance(error, asyncio.IncompleteReadError)
+            and error.partial
+            and len(kept) < _MAX_STRAYS
+        ):
             kept.append(_Stray(bytes(error.partial), time.monotonic()))
         return _Answer(None, tuple(kept), _elapsed_ms(started), error, False)
     if chunk is not None and garbled(chunk):
@@ -294,8 +304,14 @@ def _is_garbled(protocol: str, chunk: bytes) -> bool:
     return _garbled_civ(chunk)
 
 
-def _matcher(protocol: str, item: ReadRequest) -> Callable[[bytes], bool]:
+def _matcher(
+    protocol: str, item: ReadRequest, *, directed_only: bool = False
+) -> Callable[[bytes], bool]:
+    """Whether a chunk answers *item*; ``directed_only`` drops broadcasts."""
+
     def attribute(chunk: bytes) -> bool:
+        if directed_only and chunk[2:3] != bytes((CONTROLLER_ADDR,)):
+            return False
         return _attribute(protocol, item, chunk)
 
     return attribute
@@ -408,7 +424,9 @@ async def _read_identity(
             exchange,
             item.body,
             window,
-            attribute=_matcher(protocol, item),
+            attribute=_matcher(
+                protocol, item, directed_only=config.probe_declared_only
+            ),
             garbled=garbled,
         )
         if answer is None:
@@ -469,7 +487,9 @@ async def _read_snapshot(
             exchange,
             item.body,
             window,
-            attribute=_matcher(protocol, item),
+            attribute=_matcher(
+                protocol, item, directed_only=config.probe_declared_only
+            ),
             garbled=garbled,
         )
         if answer is None:
@@ -501,7 +521,38 @@ def _snapshot_value(protocol: str, reply: bytes | None) -> str | None:
     return reply.hex()
 
 
-def _outcome(protocol: str, item: ReadRequest, answer: _Answer) -> str:
+def _declared_value_ok(body: bytes, reply: bytes) -> bool:
+    """Whether a declared-only reply carries a usable value for *body*.
+
+    A 03 reply is five valid BCD bytes, a 04 reply is two bytes, and a
+    19 00 reply is non-empty. Anything the shared classifier would not
+    call ``data`` anyway (a refusal, an ACK, another command's reply,
+    unparseable bytes) is left to it, so this only narrows ``data``.
+    No allow-list of modes or filters: the raw bytes stay in the report
+    and a person compares them.
+    """
+    try:
+        data = parse_civ_frame(reply).data
+    except ValueError:
+        return True
+    if body == b"\x03":
+        if len(data) != 5:
+            return False
+        try:
+            bcd_decode(data)
+        except ValueError:
+            return False
+        return True
+    if body == b"\x04":
+        return len(data) == 2
+    if body == b"\x19\x00":
+        return len(data) > 0
+    return True
+
+
+def _outcome(
+    protocol: str, item: ReadRequest, answer: _Answer, *, strict_values: bool = False
+) -> str:
     if answer.broken is not None:
         return "transport_error"
     if answer.garbled:
@@ -516,7 +567,14 @@ def _outcome(protocol: str, item: ReadRequest, answer: _Answer) -> str:
             return "malformed"
         return classify_cat(line, text)
     kind = "unknown" if item.kind == "unknown" else "get"
-    return classify_civ(item.body, answer.reply, kind=kind)
+    outcome = classify_civ(item.body, answer.reply, kind=kind)
+    if (
+        strict_values
+        and outcome == "data"
+        and not _declared_value_ok(item.body, answer.reply)
+    ):
+        return "malformed"
+    return outcome
 
 
 async def run_probe(
@@ -553,9 +611,14 @@ async def run_probe(
     window = timeout_s if timeout_s is not None else _default_timeout(protocol)
     plan = build_read_plan(config, include_private=include_private, siblings=siblings)
     full = list(plan.asked)
-    allowed = {item.body for item in full} | {
-        item.body for item in identity_requests(config)
-    }
+    allowed = {item.body for item in full}
+    if config.probe_declared_only:
+        if checks is not None or include_private:
+            raise ValueError(
+                "Declared-only probes do not allow checks or private reads"
+            )
+    else:
+        allowed.update(item.body for item in identity_requests(config))
     watch = list(full) if items is None else list(items)
     strays = _Strays(time.monotonic())
 
@@ -579,7 +642,11 @@ async def run_probe(
             if gate.stopped:
                 break
     if gate.stopped:
-        after = dict(before)
+        # The second snapshot was never read: every name stays not
+        # observed instead of repeating the first snapshot as the
+        # second, and nothing counts as changed.
+        after = {name: None for name in before}
+        changed: list[str] = []
     else:
         gate.begin_phase()
         after = await _read_snapshot(
@@ -590,6 +657,12 @@ async def run_probe(
             gate,
             strays,
         )
+        # A value missing from either snapshot was not compared: not a change.
+        changed = sorted(
+            name
+            for name, value in before.items()
+            if value is not None and after[name] not in (None, value)
+        )
     aborted = gate.stop_detail or None
     if gate.stopped:
         unattempted = [
@@ -599,7 +672,6 @@ async def run_probe(
     else:
         unattempted = []
 
-    changed = sorted(name for name in before if before[name] != after.get(name))
     file = ProbeFile(
         tool=ToolInfo(
             rigplane_version=_rigplane_version,
@@ -664,14 +736,14 @@ async def _ask_once(
         exchange,
         item.body,
         window,
-        attribute=_matcher(protocol, item),
+        attribute=_matcher(protocol, item, directed_only=config.probe_declared_only),
         garbled=garbled,
     )
     if answer is None:
         return None
     for stray in answer.strays:
         strays.add(stray.chunk, protocol, at=stray.arrived)
-    outcome = _outcome(protocol, item, answer)
+    outcome = _outcome(protocol, item, answer, strict_values=config.probe_declared_only)
     if answer.broken is not None:
         gate.stop_transport(f"main pass ({item.name})", answer.broken)
     elif outcome == "silent":

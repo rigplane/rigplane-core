@@ -7,8 +7,8 @@ Command-coverage family T8 (MOR-643). Ops exist on ``SplitCapable``
 
 ``swap_vfo_ab`` is deliberately absent: it is a zero-argument *action* op and
 the generic runner only drives value-bearing get/set pairs — deferred until a
-runner action-check kind exists. ``vfo_slot.set`` covers A/B select with full
-RMVR readback, which subsumes the swap path's observable effect.
+runner action-check kind exists. ``vfo_slot.set`` exercises A/B selection only
+when the original slot can be identified and restored.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ CHECKS: tuple[CheckSpec, ...] = (
         kind=CheckKind.RMVR_SAFE_WRITE,
         level=ValidationLevel.BASIC_CONTROL,
         failure_domain=FailureDomain.READBACK,
-        summary="Flip the active VFO slot (A/B), verify readback, restore original.",
+        summary="Flip, verify and restore the active VFO slot when A/B is known.",
         protocol=None,
         get_op="get_vfo_slot",
         set_op="set_vfo_slot",
