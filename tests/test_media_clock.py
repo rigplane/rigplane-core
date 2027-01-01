@@ -225,15 +225,23 @@ async def test_lan_opus_positions_come_from_the_toc(clock: VirtualClock) -> None
     assert spans[2].generation < spans[3].generation
 
 
+def _up_to_last_received(output: list[tuple[float, AudioPacket]]) -> list[AudioPacket]:
+    """Without the concealment that follows when the sender stops."""
+    packets = [packet for _, packet in output]
+    while packets and packets[-1].concealed:
+        packets.pop()
+    return packets
+
+
 @virtual_clock
-async def test_lan_late_opus_packet_of_another_length_keeps_the_positions(
+async def test_lan_late_opus_packet_of_another_length(
     clock: VirtualClock,
 ) -> None:
-    """A late Opus packet longer than its neighbours moves nothing after it.
+    """An Opus packet twice as long as its neighbours comes out of order.
 
-    Reordered (still buffered) or dropped as stale (past its concealed slot),
-    it never overlaps the followers: they keep the distance the media really
-    has, in the same generation.
+    While it is still buffered, every position stays exact. After its slot was
+    concealed with the usual length, nobody can tell how far the next packet is,
+    so a new generation starts.
     """
     twenty = b"\xf8\xff\xfe"
     forty = b"\xf9\xff\xfe\xff\xfe"
@@ -248,13 +256,14 @@ async def test_lan_late_opus_packet_of_another_length_keeps_the_positions(
         await clock.elapse(0.5)
     finally:
         await reordered.stream.stop_rx()
-    spans = [_span(p) for _, p in reordered.output]
+    output = _up_to_last_received(reordered.output)
+    spans = [_span(p) for p in output]
     assert [(span.start, span.samples) for span in spans] == [
         (0, 960),
         (960, 1920),
         (2880, 960),
     ]
-    assert [p.concealed for _, p in reordered.output] == [False] * 3
+    assert [p.concealed for p in output] == [False] * 3
     assert len({span.generation for span in spans}) == 1
 
     concealed = LanAudioFake(clock)
@@ -271,18 +280,17 @@ async def test_lan_late_opus_packet_of_another_length_keeps_the_positions(
         await clock.elapse(0.3)
     finally:
         await concealed.stream.stop_rx()
-    spans = [_span(p) for _, p in concealed.output]
+    output = _up_to_last_received(concealed.output)
+    spans = [_span(p) for p in output]
     assert [(span.start, span.samples) for span in spans] == [
         (0, 960),
         (960, 960),
         (1920, 960),
-        (2880, 960),
+        (0, 960),
     ]
-    assert [p.concealed for _, p in concealed.output] == [False, False, True, False]
-    assert len({span.generation for span in spans}) == 1
-    for (_, before), (_, after) in zip(concealed.output, concealed.output[1:]):
-        old, new = _span(before), _span(after)
-        assert new.start >= old.start + old.samples
+    assert [p.concealed for p in output] == [False, False, True, False]
+    assert len({span.generation for span in spans[:3]}) == 1
+    assert spans[2].generation < spans[3].generation
 
 
 @pytest.mark.parametrize(

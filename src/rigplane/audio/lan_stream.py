@@ -748,6 +748,9 @@ class _RxPlayoutBuffer:
                 # cursor (``pop``) until ingress reaches it.
                 self._behind = True
             missed_at = self._missed.pop(seq, None)
+            if missed_at is not None and not self._frame_bytes:
+                # Its slot was given the length of its neighbours.
+                self._gap_unknown |= duration != self._guess_duration(seq)
             if (
                 missed_at is not None
                 and now - missed_at <= 2 * _RX_MAX_DELAY
