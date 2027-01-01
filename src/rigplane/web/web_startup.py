@@ -1195,10 +1195,23 @@ async def _start_web_server(
         await server._discovery.start()
 
 
+def _scope_tx_known(server: WebServer) -> bool:
+    """Whether the panorama session still counts the radio as transmitting."""
+    probe = getattr(server._radio_scope_session, "tx_probe", None)
+    return probe is not None and bool(probe())
+
+
 async def _restore_scope_after_release(
-    server: WebServer, radio_poller: RadioPoller
+    server: WebServer, radio_poller: RadioPoller, *, transmit_known: bool
 ) -> None:
-    await server.reread_managed_tx_keyed()
+    """Restore the panorama; after a transmission, ask the radio first.
+
+    The session is suspended since the start of the stop, so nothing is
+    written before the answer.
+    """
+    if transmit_known or _scope_tx_known(server):
+        await radio_poller.require_receive_for_scope_restore()
+        await server.reread_managed_tx_keyed()
     await radio_poller.restore_scope_after_shutdown()
 
 
@@ -1212,6 +1225,9 @@ async def _stop_web_server(server: WebServer) -> None:
     Mirrors the original :meth:`WebServer.stop` body verbatim — the method
     now delegates here so the public API is preserved.
     """
+    # Taken now: an old reading can expire before step 10 asks (MOR-7062).
+    transmit_known = _scope_tx_known(server)
+
     # 1. Stop poller first (no more CI-V queries). The reference outlives the
     #    call deliberately (MOR-1181): a session's teardown PttOff is enqueued
     #    only when its client task is cancelled at step 6, so the poller is
@@ -1375,7 +1391,9 @@ async def _stop_web_server(server: WebServer) -> None:
         else:
             try:
                 await asyncio.wait_for(
-                    _restore_scope_after_release(server, radio_poller),
+                    _restore_scope_after_release(
+                        server, radio_poller, transmit_known=transmit_known
+                    ),
                     timeout=_SHUTDOWN_SCOPE_RESTORE_TIMEOUT_S,
                 )
             except TimeoutError:

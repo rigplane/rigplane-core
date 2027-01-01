@@ -2042,25 +2042,23 @@ class RadioPoller:
 
         A web grace may still be pending (MOR-5420): it is flushed at
         once here, before the radio link goes away with the caller.
-
-        The poll loop has stopped, so after a release the last PTT reading can
-        still say transmit. One solicited read asks the radio itself
-        (MOR-7062), and only its answer "receive" lets the restore go on: an
-        old transmit reading that merely expires is no such answer. The
-        session stays suspended until then, so its grace task cannot start
-        the restore outside the caller's time limit.
+        The grace task is ended first, so it cannot take the restore out of
+        the caller's time limit once the session is ready again.
         """
         session = self._radio.scope_session()
         await session.set_demand(ScopeDemand(0, 0))
-        if session.tx_probe is not None and session.tx_probe():
-            await self._require_receive_for_scope_restore()
-        await session.set_inputs(ready=True, tx=False)
         await session.flush_pending_restore()
+        await session.set_inputs(ready=True, tx=False)
         if session.restoring:
             raise CommandError("scope restore did not settle")
 
-    async def _require_receive_for_scope_restore(self) -> None:
-        """Raise unless the radio itself answers now that it receives."""
+    async def require_receive_for_scope_restore(self) -> None:
+        """Raise unless the radio itself answers now that it receives.
+
+        For a shutdown that began while transmit was known (MOR-7062). The
+        poll loop has stopped, so the last reading is from before the release;
+        that it expires meanwhile does not say that the radio receives.
+        """
         if getattr(self._radio, "external_cat_session_active", False) is True:
             raise CommandError(
                 "scope restore deferred while an external CAT session owns the wire"

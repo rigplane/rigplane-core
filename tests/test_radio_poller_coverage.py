@@ -6174,6 +6174,8 @@ async def _stale_tx_scope_poller(read_transmit_state):
     radio.scope_session = lambda: session
     await session.set_output(True)
     answered(True)
+    session.suspend()  # as WebServer.stop() does first
+    radio.expire = lambda: answered(False)
 
     async def solicited_read() -> TxStateReading:
         return await read_transmit_state(answered)
@@ -6196,7 +6198,6 @@ async def test_a_release_and_a_close_at_once_still_restore_the_panorama() -> Non
         return TxStateReading(value=False, verified_readback=True)
 
     server, radio = await _stale_tx_scope_poller(receive)
-    server._radio_scope_session.suspend()  # as WebServer.stop() does first
 
     await stop_web_server(server)  # type: ignore[arg-type]
 
@@ -6233,8 +6234,26 @@ async def test_without_a_receive_answer_the_shutdown_writes_no_panorama_setting(
     radio.read_transmit_state.assert_awaited_once()
     radio.restore_scope_session_state.assert_not_awaited()
     assert radio.calls == ["set_ptt(False)", *_TEARDOWN]
-    assert server._radio_scope_session.restoring
+    assert server._radio_scope_session.active
     assert "pending" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_transmit_reading_that_expires_during_the_stop_is_still_asked_about() -> (
+    None
+):
+    async def silent(_answered) -> TxStateReading:
+        return TxStateReading(value=None, failure="timeout")
+
+    server, radio = await _stale_tx_scope_poller(silent)
+    # Runs between the start of the stop and the restore.
+    server._diagnostics.stop = AsyncMock(side_effect=radio.expire)
+
+    await stop_web_server(server)  # type: ignore[arg-type]
+
+    radio.read_transmit_state.assert_awaited_once()
+    radio.restore_scope_session_state.assert_not_awaited()
+    assert server._radio_scope_session.active
 
 
 @pytest.mark.asyncio
@@ -6249,7 +6268,7 @@ async def test_the_shutdown_does_not_read_transmit_over_an_external_cat_session(
 
     radio.read_transmit_state.assert_not_awaited()
     radio.restore_scope_session_state.assert_not_awaited()
-    assert server._radio_scope_session.restoring
+    assert server._radio_scope_session.active
     assert "external CAT session owns the wire" in caplog.text
 
 
