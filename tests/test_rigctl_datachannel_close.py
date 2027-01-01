@@ -45,6 +45,8 @@ def _hold_reads(
 
     async def held(reader: Any) -> bytes | None:
         nonlocal left
+        if isinstance(reader, asyncio.StreamReader):  # the fixture's own TCP client
+            return await readline(reader)
         readers[:] = [reader]
         if left:
             left -= 1
