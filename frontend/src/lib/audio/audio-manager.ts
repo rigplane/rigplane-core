@@ -60,6 +60,10 @@ export interface AudioTxInputUplink extends TxInputFacts {
   type: 'audio_tx_input';
 }
 
+/** Press marker of `audio_start direction=tx` (MOR-7091): `new` starts a
+ *  press, `resumed` re-arms it after a lost socket; absent keeps legacy. */
+export type AudioTxTransmission = 'new' | 'resumed';
+
 export interface AudioRoutingConfig {
   focus: AudioFocus;
   split_stereo: boolean;
@@ -83,6 +87,10 @@ const SERVER_TX_REFUSAL = 'audio_start: TX audio unavailable';
 // the server refused the transmit start alone; receive on the same socket
 // goes on.
 const SERVER_TX_DEVICE_REFUSAL_PREFIX = 'audio_start: TX audio failed to start:';
+// MOR-7091: a `resumed` start refused — the press's transmission already
+// ended. Ends the mic once via `_failTxAudio`; never loops.
+const SERVER_TX_TRANSMISSION_ENDED_MESSAGE = 'audio_start: the transmission has ended';
+const SERVER_TX_TRANSMISSION_ENDED_REASON = 'transmission_ended';
 const SERVER_RX_REFUSAL_PREFIX = 'audio_start: RX audio failed to start:';
 // The publishable RX-start failure categories (src/rigplane/audio/
 // usb_driver.py: audio_start_failure_reason) that mean the radio's USB
@@ -357,6 +365,9 @@ class AudioManager {
     promise: Promise<string | null>;
     resolve: (error: string | null) => void;
   } | null = null;
+  // MOR-7091: first `audio_start` of the press sends `"new"`, later ones
+  // `"resumed"`; reset at every press start.
+  private txPressFirstStart = true;
 
   // Reactive state (read externally)
   get rxEnabled(): boolean { return this._rxEnabled; }
@@ -680,6 +691,9 @@ class AudioManager {
     if (this.controller?.remote() && !this.controller.ready()) return 'Удалённое управление недоступно.';
     const epoch = this.controller?.epoch() ?? 0;
     if (this._txEnabled) return this.txAdmission?.promise ?? null;
+    // A new press: its first `audio_start direction=tx` carries
+    // `transmission: "new"` (MOR-7091).
+    this.txPressFirstStart = true;
     const startGeneration = ++this.txStartGeneration;
     // MOR-3753: a new attempt supersedes a latched TX failure — cleared at
     // entry, after the guards, so a stale failure never outlives its retry
@@ -764,11 +778,12 @@ class AudioManager {
     return admission;
   }
 
-  /** ``audio_start direction=tx`` followed at once by the facts of the open
-   *  capture (MOR-5829). The two travel together because the server forgets
-   *  the previous transmission's facts at every start. */
+  /** `audio_start direction=tx` with the press marker (MOR-7091) plus the
+   *  open capture's facts (MOR-5829), which the server forgets at each start. */
   private _sendTxStart(ws: MessageTransport): void {
-    ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+    const transmission: AudioTxTransmission = this.txPressFirstStart ? 'new' : 'resumed';
+    this.txPressFirstStart = false;
+    ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx', transmission }));
     const facts = this.txMic.inputFacts;
     if (facts) {
       const uplink: AudioTxInputUplink = { type: 'audio_tx_input', ...facts };
@@ -1101,7 +1116,12 @@ class AudioManager {
       return;
     }
     if (msg?.type === 'error') {
-      if (msg.message === SERVER_TX_REFUSAL
+      if (msg.reason === SERVER_TX_TRANSMISSION_ENDED_REASON) {
+        // MOR-7091: the resumed press is over; end the mic once, no new start.
+        this._failTxAudio(typeof msg.message === 'string'
+          ? msg.message
+          : SERVER_TX_TRANSMISSION_ENDED_MESSAGE);
+      } else if (msg.message === SERVER_TX_REFUSAL
         || (this.controller?.remote()
           && (msg.message === 'controller_audio_busy' || msg.message === 'controller_invalid'))) {
         this._failTxAudio(msg.message);

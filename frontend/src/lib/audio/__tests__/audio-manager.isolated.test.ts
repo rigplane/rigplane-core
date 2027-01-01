@@ -529,7 +529,7 @@ describe('remote TX audio admission before managed PTT', () => {
     const r = await rig();
     r.controller.pttOn();
     await vi.advanceTimersByTimeAsync(0);
-    expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+    expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx', transmission: 'new' }));
     txSend?.(new ArrayBuffer(4));
     expect(r.sendPtt).not.toHaveBeenCalled();
     expect(r.socket.sent.some((frame) => frame instanceof ArrayBuffer)).toBe(false);
@@ -574,7 +574,7 @@ describe('remote TX audio admission before managed PTT', () => {
       return error;
     });
     try {
-      expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+      expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx', transmission: 'new' }));
       txSend?.(new ArrayBuffer(4));
       expect(settled).not.toHaveBeenCalled();
       expect(r.sendPtt).not.toHaveBeenCalled();
@@ -1637,17 +1637,19 @@ describe('local controller session audio', () => {
     socket.onmessage?.({ data: JSON.stringify({ type: 'audio_tx_format', codec: 'opus', sample_rate: 48000 }) });
     await starting;
 
-    const expected = [
-      { type: 'audio_start', direction: 'tx' },
+    expect(txStarts(socket)).toEqual([
+      { type: 'audio_start', direction: 'tx', transmission: 'new' },
       { type: 'audio_tx_input', ...inputReport },
-    ];
-    expect(txStarts(socket)).toEqual(expected);
+    ]);
 
     socket.serverClose();
     await vi.advanceTimersByTimeAsync(500);
     const resumed = FakeWebSocket.instances[1];
     resumed.open();
-    expect(txStarts(resumed)).toEqual(expected);
+    expect(txStarts(resumed)).toEqual([
+      { type: 'audio_start', direction: 'tx', transmission: 'resumed' },
+      { type: 'audio_tx_input', ...inputReport },
+    ]);
   });
 
   it('sends no audio_tx_input when the capture reports no facts', async () => {
@@ -1660,7 +1662,7 @@ describe('local controller session audio', () => {
     socket.open();
     await audioManager.startTx();
 
-    expect(txStarts(socket)).toEqual([{ type: 'audio_start', direction: 'tx' }]);
+    expect(txStarts(socket)).toEqual([{ type: 'audio_start', direction: 'tx', transmission: 'new' }]);
   });
 
   it('defers the audio socket while a lost local session is re-acquired', async () => {
@@ -1682,5 +1684,112 @@ describe('local controller session audio', () => {
       const msg = JSON.parse(raw as string);
       return msg.type === 'audio_start' && msg.direction === 'rx';
     })).toBe(true);
+  });
+});
+
+describe('TX transmission marker (MOR-7091)', () => {
+  const notify = vi.fn();
+  const sessionKey = 'c'.repeat(64);
+
+  beforeEach(() => {
+    vi.resetModules(); vi.useFakeTimers(); vi.clearAllMocks();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('location', { protocol: 'https:', host: 'station.test' });
+  });
+  afterEach(async () => {
+    txInputFacts = null;
+    const { audioManager } = await import('../audio-manager');
+    audioManager.destroy(); vi.useRealTimers(); vi.unstubAllGlobals();
+  });
+
+  function binding(state: { ready: boolean; current: boolean }) {
+    return {
+      remote: () => false,
+      ready: () => state.ready,
+      epoch: () => 7,
+      current: (epoch: number) => epoch === 7 && state.current,
+      protocols: () => (state.ready ? [`rigplane-controller-v1.${sessionKey}`] : []),
+      role: (): ControllerRole => 'primary',
+    };
+  }
+
+  const txStarts = (socket: FakeWebSocket) => socket.sent
+    .map((raw) => JSON.parse(raw as string))
+    .filter((msg) => msg.type === 'audio_start' && msg.direction === 'tx');
+
+  async function pressedWithOpenSocket() {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.setOperatorNotifier(notify);
+    const state = { ready: true, current: true };
+    audioManager.setControllerBinding(binding(state));
+    audioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    await audioManager.startTx();
+    await vi.advanceTimersByTimeAsync(0);
+    return { audioManager, socket };
+  }
+
+  it('sends `new` for the first start of a press when the socket is already open', async () => {
+    const { socket } = await pressedWithOpenSocket();
+    expect(txStarts(socket)).toEqual([
+      { type: 'audio_start', direction: 'tx', transmission: 'new' },
+    ]);
+  });
+
+  it('sends `new` for the first start of a press when the socket opens for it', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.setOperatorNotifier(notify);
+    const state = { ready: true, current: true };
+    audioManager.setControllerBinding(binding(state));
+    const starting = audioManager.startTx();
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    await starting;
+    expect(txStarts(socket)).toEqual([
+      { type: 'audio_start', direction: 'tx', transmission: 'new' },
+    ]);
+  });
+
+  it('sends `resumed` after a lost socket and `new` again on the next press', async () => {
+    const { audioManager, socket } = await pressedWithOpenSocket();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(500);
+    const resumed = FakeWebSocket.instances[1];
+    resumed.open();
+    expect(txStarts(resumed)).toEqual([
+      { type: 'audio_start', direction: 'tx', transmission: 'resumed' },
+    ]);
+    audioManager.stopTx();
+    await audioManager.startTx();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(txStarts(resumed)).toEqual([
+      { type: 'audio_start', direction: 'tx', transmission: 'resumed' },
+      { type: 'audio_start', direction: 'tx', transmission: 'new' },
+    ]);
+  });
+
+  it('a `transmission_ended` refusal ends the microphone once, notifies once, and starts nothing further', async () => {
+    const { audioManager, socket } = await pressedWithOpenSocket();
+    const refusal = {
+      type: 'error',
+      message: 'audio_start: the transmission has ended',
+      reason: 'transmission_ended',
+    };
+    socket.onmessage?.({ data: JSON.stringify(refusal) });
+    socket.onmessage?.({ data: JSON.stringify(refusal) });
+    expect(audioManager.txEnabled).toBe(false);
+    expect(txStop).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith('error', expect.any(String), 'txAudioStopped');
+    // A reconnect for the still-demanded RX carries no TX start: nothing loops.
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(1000);
+    const next = FakeWebSocket.instances[1];
+    next.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(txStarts(next)).toEqual([]);
   });
 });

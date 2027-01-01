@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Final, Literal, NotRequired, TypeAlias, TypedDict
+from typing import Any, Final, Literal, NotRequired, TypeAlias, TypedDict
 
 from rigplane.core.types import MemoryAddressing
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
@@ -80,6 +80,20 @@ class AudioRetryResult(TypedDict):
 
     accepted: bool
     reason: NotRequired[AudioRetryRefusalReason]
+
+
+AudioTxTransmission = Literal["new", "resumed"]
+"""Marker of ``audio_start direction=tx``: ``new`` starts a press, ``resumed``
+re-arms it after a lost socket; absent keeps the legacy stream, which serves
+whatever transmission is keyed while armed."""
+
+
+def parse_audio_tx_transmission(msg: dict[str, Any]) -> AudioTxTransmission | None:
+    """Read the ``transmission`` marker, or ``None`` for the legacy stream."""
+    value = msg.get("transmission")
+    if value == "new" or value == "resumed":
+        return value
+    return None
 
 
 class ScopePeakPayload(TypedDict):
