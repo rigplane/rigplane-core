@@ -9,7 +9,7 @@ describe('A=B / M=S hover text (MOR-6159)', () => {
     expect(vfoEqualizeTooltip('main_to_sub')).toBe('Copies the MAIN frequency and mode to SUB.');
   });
 
-  it.each([undefined, 'sideways'])('claims no direction for %s', (direction) => {
+  it.each([undefined, 'sideways', 'toString'])('claims no direction for %s', (direction) => {
     expect(vfoEqualizeTooltip(direction)).toBe(controlTooltip('vfoEqualize'));
     expect(controlTooltip('vfoEqualize')).not.toMatch(/selected|VFO A|MAIN|SUB/);
   });
