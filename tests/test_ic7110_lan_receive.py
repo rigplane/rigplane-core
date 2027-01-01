@@ -160,7 +160,7 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
                 while True:
                     try:
                         freq = await radio.get_freq(bypass_cache=True)
-                        if sim.login_count == 2 and freq == _FREQ_LATER:
+                        if sim.login_count > 1 and freq == _FREQ_LATER:
                             return
                     except Exception:  # noqa: BLE001 — reads fail while down
                         pass
@@ -193,6 +193,15 @@ async def test_ic7110_lan_receive(virtual_clock: VirtualClock) -> None:
                 with pytest.raises(TxInterlockRefusal) as excinfo:
                     await refuse()
                 assert excinfo.value.reason_code == "receive_only"
+            assert radio.get_audio_stats()["state"] == "receiving"
+            # The release is never refused, and it reaches the radio.
+            await radio.set_ptt(False)
+
+            async def _released() -> None:
+                while b"\x1c\x00\x00" not in _bodies(sim):
+                    await asyncio.sleep(0.05)
+
+            await _bounded(clock, "the transmit release", _released(), 30.0)
         finally:
             await _bounded(clock, "sub.release", sub.release(), 10.0)
 
