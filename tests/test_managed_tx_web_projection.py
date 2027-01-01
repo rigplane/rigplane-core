@@ -459,6 +459,7 @@ async def test_broadcast_announces_off_to_unknown_with_public_ptt_unchanged() ->
     assert events[0]["data"]["managedTransmit"]["txReadback"] == "unsupported"
 
 
+@pytest.mark.realtime(reason="the store stamps readings with the real clock; no wait")
 async def test_a_reading_sent_with_an_authority_change_is_corrected() -> None:
     """MOR-7035: a short key whose ON no broadcast ever carried."""
     server, queue = _announcing_server()
