@@ -197,6 +197,18 @@ class ManagedTxProjection:
     last_release: ReleaseRecord | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class OwnTx:
+    """Core's own transmission, for clients told of a key or release at once."""
+
+    #: A key of ours the radio has accepted and nobody has released.
+    held: bool
+    #: When that last changed; only a later reading can contradict it.
+    since: float
+    #: Whether the radio has had time to follow that change.
+    settled: bool
+
+
 _SubmissionCompletion = asyncio.Task[
     tuple[ManagedTxTransition, ActuationSettled | None]
 ]
@@ -383,6 +395,8 @@ class ManagedTxAuthority:
         # from the composition at build time: the admission refusal below.
         self._is_receive_only = bool(is_receive_only)
         self._idle_since = float("-inf")
+        # When a key of ours was last confirmed or released (MOR-7065).
+        self._own_tx_since = float("-inf")
         # MOR-6189: since when the radio has answered while a release is owed.
         self._release_answering_since: float | None = None
         # Whether the last attempt of the owed release was sent at all.
@@ -1328,6 +1342,20 @@ class ManagedTxAuthority:
             and self.tx_holder_nowait() != owner
         )
 
+    def _holds_confirmed_key(self) -> bool:
+        return (
+            self._state.intent.kind is not ManagedTxIntentKind.RX
+            and self._state.pending_effect is None
+        )
+
+    def own_tx_nowait(self) -> OwnTx:
+        """What Core itself keys, read without the lock (MOR-7065)."""
+        held = self._holds_confirmed_key()
+        since = (
+            self._own_tx_since if held else max(self._own_tx_since, self._idle_since)
+        )
+        return OwnTx(held, since, self._clock() >= since + RELEASE_CHECK_DELAY_S)
+
     def radio_tx_refusal_nowait(self) -> str | None:
         """Refusal code for a TX start: receive-only, or TX the radio reports
         while Core holds and owes none (MOR-3537).
@@ -1704,6 +1732,7 @@ class ManagedTxAuthority:
                 )
                 transition = ManagedTxTransition(state, ManagedTxOutcome.ACCEPTED)
                 self._state = state
+                self._own_tx_since = self._clock()
                 self._release_drained.clear()
                 self._notify_changed_locked()
                 return transition, False
@@ -1915,7 +1944,10 @@ class ManagedTxAuthority:
         changed = transition.state != self._state
         was_clean = self._state_is_clean_locked()
         release_was_owed = self._release_is_owed_locked()
+        held = self._holds_confirmed_key()
         self._state = transition.state
+        if self._holds_confirmed_key() is not held:
+            self._own_tx_since = self._clock()
         if not release_was_owed and self._release_is_owed_locked():
             # This release is for what began before it; what begins while it
             # finishes is ours again (MOR-6200).
