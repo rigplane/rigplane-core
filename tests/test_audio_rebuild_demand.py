@@ -128,9 +128,11 @@ async def _await_reporting_waits(
     (``elapse_until`` fires timer by timer up to what is left of the 2 s). A
     loaded host that never ticks the loop spends none of the budget. When
     nothing is scheduled at all the operation waits for a real event (socket
-    setup): ``await_until`` then settles real callbacks without moving the
-    clock, so a host stall rides out; a run stuck on a real event fails here
-    with the same message instead of hanging to the test-level timeout. On
+    setup): ``await_until`` polls on the virtual clock with what is left of
+    the budget, spending 10 ms per poll, so a host stall longer than the old
+    real deadline cannot fail the run while budget remains; a run stuck on a
+    real event fails here with the same message instead of hanging to the
+    test-level timeout. On
     expiry the error names the innermost frame the task was parked at.
     """
     loop = asyncio.get_running_loop()
@@ -167,7 +169,12 @@ async def _await_reporting_waits(
                             return False
 
                         try:
-                            await await_until(_spend_poll, description=label)
+                            await await_until(
+                                _spend_poll,
+                                timeout=remaining,
+                                clock=clock,
+                                description=label,
+                            )
                         except AssertionError as exc:
                             raise _expiry(label, timeout, task) from exc
             except BaseException:
