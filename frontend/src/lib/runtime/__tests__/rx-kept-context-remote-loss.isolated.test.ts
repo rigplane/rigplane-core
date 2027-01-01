@@ -14,38 +14,49 @@ import type { ControllerClient } from '$lib/transport/controller-client';
 
 type ControllerBoundary = Pick<ControllerClient,
   'remote' | 'active' | 'epoch' | 'session' | 'role' | 'prepare' | 'waitForPrimary'
-  | 'release' | 'lose' | 'onLoss' | 'onChange' | 'current' | 'protocols'
-  | 'assertHostAction' | 'recover' | 'attached'>;
+  | 'release' | 'lose' | 'onLoss' | 'onReauth' | 'onRefusal' | 'onChange' | 'current' | 'valid'
+  | 'protocols' | 'headers' | 'assertHostAction' | 'recover' | 'reset' | 'attached'
+  | 'controlOpened' | 'acknowledge' | 'setLateSessionGate' | 'sessionMode' | 'pttStyle'>;
 
 const station = vi.hoisted(() => ({ generation: 0 }));
 
 const audio = vi.hoisted(() => ({ constructions: 0, closes: 0 }));
 
 const controller = vi.hoisted(() => {
-  const lossHandlers: Array<() => void> = [];
+  const lossHandlers = new Set<() => void>();
   return {
     remote: true,
     active: true,
     epoch: 7,
     session: true,
+    sessionMode: true,
+    pttStyle: 'momentary',
     role: 'primary',
     prepare: vi.fn(async () => {}),
     waitForPrimary: vi.fn(async () => {}),
     release: vi.fn(async () => {}),
     lose: vi.fn(),
     onLoss: vi.fn((callback: () => void) => {
-      lossHandlers.push(callback);
-      return () => {};
+      lossHandlers.add(callback);
+      return () => { lossHandlers.delete(callback); };
     }),
+    onReauth: vi.fn<ControllerClient['onReauth']>(() => () => {}),
+    onRefusal: vi.fn<ControllerClient['onRefusal']>(() => () => {}),
     onChange: vi.fn((_callback: () => void) => () => {}),
     current: vi.fn(() => true),
+    valid: vi.fn(() => true),
     protocols: vi.fn(() => [] as string[]),
+    headers: vi.fn(() => ({})),
+    reset: vi.fn<ControllerClient['reset']>(),
+    controlOpened: vi.fn<ControllerClient['controlOpened']>(),
+    acknowledge: vi.fn(() => false),
+    setLateSessionGate: vi.fn<ControllerClient['setLateSessionGate']>(() => () => {}),
     assertHostAction: vi.fn(),
     // The remote tests never take a session: no recovery runs.
     recover: vi.fn<ControllerClient['recover']>().mockResolvedValue(false),
     attached: vi.fn<ControllerClient['attached']>(),
     lossHandlers,
-  } satisfies ControllerBoundary & { lossHandlers: Array<() => void> };
+  } satisfies ControllerBoundary & { lossHandlers: Set<() => void> };
 });
 
 vi.mock('$lib/transport/controller-client', async (original) => ({
@@ -139,7 +150,7 @@ describe('remote page keeps its receive context over a lost controller grant (MO
     station.generation = 0;
     audio.constructions = 0;
     audio.closes = 0;
-    controller.lossHandlers.length = 0;
+    controller.lossHandlers.clear();
     controller.prepare.mockClear();
     controller.release.mockClear();
     originalWebSocket = globalThis.WebSocket;
@@ -208,8 +219,8 @@ describe('remote page keeps its receive context over a lost controller grant (MO
   }
 
   function fireLoss(): void {
-    expect(controller.lossHandlers).toHaveLength(1);
-    controller.lossHandlers[0]!();
+    // Every channel and the runtime hear of it, as from the real client.
+    for (const callback of [...controller.lossHandlers]) callback();
   }
 
   async function reconnect(): Promise<void> {

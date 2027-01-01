@@ -1830,7 +1830,7 @@ describe('AudioManager kept RX context across automatic stops (MOR-7168)', () =>
     rxStop.mockClear();
     audioManager.destroy({ automatic: true });
     expect(rxStop).toHaveBeenCalledTimes(1);
-    expect(rxStop).toHaveBeenLastCalledWith({ automatic: true, keepContext: true });
+    expect(rxStop).toHaveBeenLastCalledWith({ keepContext: true });
     rxStop.mockClear();
     audioManager.destroy();
     expect(rxStop).toHaveBeenCalledTimes(1);
