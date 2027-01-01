@@ -462,6 +462,7 @@
           {@render scalarHandles.rfPower(levelPresentation(t('core.settings.txLevels.rfPower')))}
         {:else}
           <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.rfPower')} binding={rfPowerBinding}
+            title={controlTooltip('rfPower', rfPowerBinding.view.editable ? null : t('core.settings.txLevels.disabledReason'))}
             renderer="hbar" displayFn={rfPowerLabel} accentColor="var(--v2-accent-red)"
             issuedStatusPresentation={rfPowerStatus} variant="hardware-illuminated" />
           {#if !rfPowerBinding.view.editable}
@@ -476,6 +477,7 @@
           {@render scalarHandles.micGain(levelPresentation(t('core.settings.txLevels.micGain')))}
         {:else}
           <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.micGain')} binding={micGainBinding}
+            title={controlTooltip('micGain', micGainBinding.view.editable ? null : t('core.settings.txLevels.disabledReason'))}
             renderer="hbar" displayFn={rawTxLevelDisplay} accentColor="var(--v2-accent-orange)"
             issuedStatusPresentation={micGainStatus} variant="hardware-illuminated" />
           {#if !micGainBinding.view.editable}
@@ -489,6 +491,7 @@
             {@render scalarHandles.compressorLevel(levelPresentation(t('core.settings.txLevels.compressorLevel')))}
           {:else}
             <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.compressorLevel')} binding={compLevelBinding}
+              title={controlTooltip('compressorLevel', compLevelBinding.view.editable ? null : t('core.settings.txLevels.disabledReason'))}
               renderer="hbar" displayFn={rawTxLevelDisplay} accentColor="var(--v2-accent-orange)"
               issuedStatusPresentation={compLevelStatus} variant="hardware-illuminated" />
             {#if !compLevelBinding.view.editable}
@@ -503,6 +506,7 @@
             {@render scalarHandles.monitorLevel(levelPresentation(t('core.settings.txLevels.monitorLevel')))}
           {:else}
             <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.monitorLevel')} binding={monLevelBinding}
+              title={controlTooltip('monitorLevel', monLevelBinding.view.editable ? null : t('core.settings.txLevels.disabledReason'))}
               renderer="hbar" displayFn={rawTxLevelDisplay} accentColor="var(--v2-accent-orange)"
               issuedStatusPresentation={monLevelStatus} variant="hardware-illuminated" />
             {#if !monLevelBinding.view.editable}
@@ -516,6 +520,7 @@
           {@render scalarHandles.driveGain(levelPresentation(t('core.settings.txLevels.driveGain')))}
         {:else}
           <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.driveGain')} binding={driveGainBinding}
+            title={controlTooltip('driveGain', driveGainBinding.view.editable ? null : t('core.settings.txLevels.disabledReason'))}
             renderer="hbar" displayFn={rawTxLevelDisplay} accentColor="var(--v2-accent-orange)"
             issuedStatusPresentation={driveGainStatus} variant="hardware-illuminated" />
           {#if !driveGainBinding.view.editable}

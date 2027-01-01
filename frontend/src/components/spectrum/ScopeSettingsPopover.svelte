@@ -3,6 +3,7 @@
   import { toSpectrumAuthority } from '$lib/runtime/adapters/scope-adapter';
   import { bindSemanticSurfaceHandlers } from '$lib/runtime/adapters/panel-adapters';
   import { acceptedBoolean, acceptedNumber } from '../../semantic/accepted-scope-values';
+  import { moreText } from './ScopeMorePanel.svelte';
 
   let { onClose }: { onClose: () => void } = $props();
 
@@ -60,6 +61,7 @@
           class="setting-btn"
           class:active={centerType === val}
           disabled={centerType === null}
+          title={moreText('centerType.hint')}
           onclick={() => selectCenterType(val)}
         >{label}</button>
       {/each}
@@ -73,12 +75,14 @@
         class="setting-btn"
         class:active={vbwNarrow === false}
         disabled={vbwNarrow === null}
+        title={moreText('vbwWide')}
         onclick={() => selectVbw(false)}
       >Wide</button>
       <button
         class="setting-btn"
         class:active={vbwNarrow === true}
         disabled={vbwNarrow === null}
+        title={moreText('vbwNarrow.hint')}
         onclick={() => selectVbw(true)}
       >Narrow</button>
     </div>
@@ -92,6 +96,7 @@
           class="setting-btn"
           class:active={rbw === val}
           disabled={rbw === null}
+          title={moreText('rbw.hint')}
           onclick={() => selectRbw(val)}
         >{label}</button>
       {/each}
@@ -105,12 +110,14 @@
         class="setting-btn"
         class:active={duringTx === false}
         disabled={duringTx === null}
+        title={moreText('duringTx.hint')}
         onclick={() => selectDuringTx(false)}
       >Off</button>
       <button
         class="setting-btn"
         class:active={duringTx === true}
         disabled={duringTx === null}
+        title={moreText('duringTx')}
         onclick={() => selectDuringTx(true)}
       >On</button>
     </div>

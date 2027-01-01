@@ -294,7 +294,7 @@
           </span>
         {/if}
         {#if powerOnCommand && !radioNotConnected}
-          <button class="power-on-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.powerOn.id }} onclick={handlePowerOn}>
+          <button class="power-on-btn" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.powerOn.id }} title={controlTooltip('powerOn')} onclick={handlePowerOn}>
             {t('core.overlay.poweredOff.powerOnButton')}
           </button>
         {:else if !radioNotConnected}

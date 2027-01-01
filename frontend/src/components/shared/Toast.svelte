@@ -177,6 +177,7 @@
       class:warning={toast.level === 'warning'}
       class:error={toast.level === 'error'}
       aria-label={t('core.toast.dismiss')}
+      title={t('core.toast.dismiss')}
       onclick={() => dismiss(toast.id)}
       in:fly={{ x: 80, duration: 200, opacity: 0 }}
       out:fly={{ x: 80, duration: 150, opacity: 0 }}

@@ -2373,10 +2373,10 @@
   {/snippet}
   {#if traceCandidate}
     <div class="scope-trace-controls" aria-label="Scope render trace">
-      <button type="button" onclick={() => startTrace()} disabled={traceStatus === 'recording' || !scopeDemandOn || !scopeConnected}>Start trace</button>
-      <button type="button" onclick={() => startTrace(true)} disabled={traceStatus === 'recording' || !scopeDemandOn || !scopeConnected}>Start transition trace</button>
-      {#if traceStatus === 'recording'}<button type="button" onclick={stopTrace}>Stop trace</button>{/if}
-      {#if traceStatus === 'stopped' || traceStatus === 'overflow'}<button type="button" onclick={downloadTrace}>Download trace</button>{/if}
+      <button type="button" title={controlTooltip('scopeTraceStart')} onclick={() => startTrace()} disabled={traceStatus === 'recording' || !scopeDemandOn || !scopeConnected}>Start trace</button>
+      <button type="button" title={controlTooltip('scopeTraceStartTransition')} onclick={() => startTrace(true)} disabled={traceStatus === 'recording' || !scopeDemandOn || !scopeConnected}>Start transition trace</button>
+      {#if traceStatus === 'recording'}<button type="button" title={controlTooltip('scopeTraceStop')} onclick={stopTrace}>Stop trace</button>{/if}
+      {#if traceStatus === 'stopped' || traceStatus === 'overflow'}<button type="button" title={controlTooltip('scopeTraceDownload')} onclick={downloadTrace}>Download trace</button>{/if}
       <span role="status">{traceStatus}{trace?.reason ? ` (${trace.reason})` : ''}{traceError ? ` · ${traceError}` : ''}</span>
     </div>
   {/if}

@@ -536,13 +536,13 @@
     <button
       class="toolbar-btn small step-arrow"
       onclick={cycleStepDown}
-      title="Decrease tuning step"
+      title={moreText('step.hint')}
     >◀</button>
     <button
       class="toolbar-btn step-control"
       onclick={cycleStep}
       oncontextmenu={cycleStepDown}
-      title="Click to step up, right-click to step down"
+      title={`${moreText('step.hint')} ${moreText('step.cycle')}`}
     >
       <span class="toolbar-label">STEP</span>
       <span class="toolbar-value">{stepLabel}</span>
@@ -550,7 +550,7 @@
     <button
       class="toolbar-btn small step-arrow"
       onclick={cycleStep}
-      title="Increase tuning step"
+      title={moreText('step.hint')}
     >▶</button>
     {#if !hideAutoStepToggle}
       <button
@@ -571,7 +571,7 @@
         class:active={scopeDemandOn}
         aria-pressed={scopeDemandOn}
         onclick={() => onScopeDemandChange(!scopeDemandOn)}
-        title="Request scope viewer data"
+        title={moreText('live.hint')}
       >VIEW {scopeDemandOn ? 'ON' : 'OFF'}</button>
       {#if !hideScopeControls}
         <div class="toolbar-sub-separator"></div>
@@ -582,7 +582,7 @@
               class:active={scopeMode !== null && scopeMode === m}
               disabled={scopeMode === null}
               onclick={() => selectMode(m)}
-              title="Scope mode: {label}"
+              title={moreText('mode.hint')}
             >{label}</button>
           {/each}
         </div>
@@ -608,28 +608,28 @@
       <div class="toolbar-group-c">
       {#if spanApplicable}
         <div class="toolbar-group step-group">
-          <button class="toolbar-btn small step-arrow" disabled={!spanUsable} onclick={() => cycleSpan(-1)} title="Decrease span">◀</button>
-          <button class="toolbar-btn step-control" disabled={!spanUsable} onclick={() => cycleSpan(1)} title="Scope span">
+          <button class="toolbar-btn small step-arrow" disabled={!spanUsable} onclick={() => cycleSpan(-1)} title={moreText('span.hint')}>◀</button>
+          <button class="toolbar-btn step-control" disabled={!spanUsable} onclick={() => cycleSpan(1)} title={moreText('span.hint')}>
             <span class="toolbar-label">SPAN</span>
             <span class="toolbar-value">{spanText}</span>
           </button>
-          <button class="toolbar-btn small step-arrow" disabled={!spanUsable} onclick={() => cycleSpan(1)} title="Increase span">▶</button>
+          <button class="toolbar-btn small step-arrow" disabled={!spanUsable} onclick={() => cycleSpan(1)} title={moreText('span.hint')}>▶</button>
         </div>
         <div class="toolbar-sub-separator"></div>
       {/if}
       <div class="toolbar-group step-group">
-        <button class="toolbar-btn small step-arrow" disabled={scopeSpeed === null} onclick={() => cycleSpeed(-1)} title="Decrease speed">◀</button>
-        <button class="toolbar-btn step-control" disabled={scopeSpeed === null} onclick={() => cycleSpeed(1)} title="Scope sweep speed">
+        <button class="toolbar-btn small step-arrow" disabled={scopeSpeed === null} onclick={() => cycleSpeed(-1)} title={moreText('speed.hint')}>◀</button>
+        <button class="toolbar-btn step-control" disabled={scopeSpeed === null} onclick={() => cycleSpeed(1)} title={moreText('speed.hint')}>
           <span class="toolbar-label">{SPEED_STATIC_LABEL}</span>
           <!-- MOR-2658: an unread speed renders EMPTY in the reserved
                `.toolbar-value` slot (min-width below) — never a '—'. -->
           <span class="toolbar-value">{scopeSpeed === null ? '' : (SPEED_LABELS[scopeSpeed] ?? '')}</span>
         </button>
-        <button class="toolbar-btn small step-arrow" disabled={scopeSpeed === null} onclick={() => cycleSpeed(1)} title="Increase speed">▶</button>
+        <button class="toolbar-btn small step-arrow" disabled={scopeSpeed === null} onclick={() => cycleSpeed(1)} title={moreText('speed.hint')}>▶</button>
       </div>
       <div class="toolbar-sub-separator"></div>
       <div class="toolbar-group">
-        <button class="toolbar-btn" class:active={scopeHold === true} disabled={scopeHold === null} onclick={toggleHold} title="Scope hold">HOLD</button>
+        <button class="toolbar-btn" class:active={scopeHold === true} disabled={scopeHold === null} onclick={toggleHold} title={moreText('hold.hint')}>HOLD</button>
       </div>
       <div class="toolbar-sub-separator hide-mobile"></div>
       <div class="toolbar-group hide-mobile" data-testid="scope-toolbar-ref-offset">
@@ -646,15 +646,15 @@
         <button type="button" class="toolbar-btn small" class:active={autoFloor} aria-pressed={autoFloor}
           data-testid="scope-auto-floor-toggle"
           onclick={() => (autoFloor = !autoFloor)}
-          title="Automatic waterfall noise floor">AUTO</button>
+          title={moreText('floor.hint')}>AUTO</button>
       </div>
       {#if !hideSourceControls && hasDualReceiver()}
         <div class="toolbar-sub-separator"></div>
         <div class="toolbar-group">
-          <button class="toolbar-btn" class:active={scopeDual === true} disabled={scopeDual === null} onclick={toggleDual} title="Dual scope">DUAL</button>
+          <button class="toolbar-btn" class:active={scopeDual === true} disabled={scopeDual === null} onclick={toggleDual} title={moreText('dual.hint')}>DUAL</button>
           <!-- MOR-2658: the receiver button keeps its `receiver-value` slot
                (`4ch` covers `MAIN`/`SUB`) so a first reading cannot shift it. -->
-          <button class="toolbar-btn receiver-value" disabled={scopeReceiver === null} onclick={switchReceiver} title="Switch scope receiver">
+          <button class="toolbar-btn receiver-value" disabled={scopeReceiver === null} onclick={switchReceiver} title={moreText('receiver.hint')}>
             <!-- MOR-2658: an unread receiver renders EMPTY — never a '—'. -->
             {scopeReceiver === null ? '' : (scopeReceiver === 1 ? 'SUB' : 'MAIN')}
           </button>
@@ -687,7 +687,7 @@
       <button
         class="toolbar-btn small"
         onclick={() => (showDisplayGear = !showDisplayGear)}
-        title="Display settings (BRT / REF)"
+        title={moreText('display.hint')}
         aria-label="Display settings"
       >&#9881;</button>
       {#if showDisplayGear}
@@ -699,28 +699,29 @@
           </div>
           <div class="gear-row">
             <span class="gear-label">BRT</span>
-            <button class="gear-btn" onclick={() => (brtLevel = clampBrt(brtLevel, -5))} aria-label="Decrease brightness">−</button>
+            <button class="gear-btn" title={moreText('brightness.hint')} onclick={() => (brtLevel = clampBrt(brtLevel, -5))} aria-label="Decrease brightness">−</button>
             <span class="gear-value">{brtLevel > 0 ? '+' : ''}{brtLevel}</span>
-            <button class="gear-btn" onclick={() => (brtLevel = clampBrt(brtLevel, 5))} aria-label="Increase brightness">+</button>
-            <button class="gear-btn gear-btn-zero" onclick={() => (brtLevel = 0)} aria-label="Reset brightness">0</button>
+            <button class="gear-btn" title={moreText('brightness.hint')} onclick={() => (brtLevel = clampBrt(brtLevel, 5))} aria-label="Increase brightness">+</button>
+            <button class="gear-btn gear-btn-zero" title={moreText('brightness.hint')} onclick={() => (brtLevel = 0)} aria-label="Reset brightness">0</button>
           </div>
           {#if hasCapability('scope') && !hideScopeControls}
             <div class="gear-row">
               <span class="gear-label" title={useAutoFloor ? moreText('waterfallOffset') : undefined}>
                 {useAutoFloor ? moreText('waterfallOffset.short') : 'REF'}
               </span>
-              <button class="gear-btn" disabled={refDisabled} onclick={() => changeRef(-5)} aria-label="Decrease reference">−</button>
+              <button class="gear-btn" disabled={refDisabled} title={moreText(useAutoFloor ? 'waterfallOffset.hint' : 'ref.hint')} onclick={() => changeRef(-5)} aria-label="Decrease reference">−</button>
               <!-- MOR-2658: an unread REF renders EMPTY in the reserved
                    `.gear-value` slot — never a '—'. MOR-4605: while AUTO is
                    on the slot carries the local offset from the tracked
                    floor, not the radio readback. -->
               <span class="gear-value">{refText}</span>
-              <button class="gear-btn" disabled={refDisabled} onclick={() => changeRef(5)} aria-label="Increase reference">+</button>
-              <button class="gear-btn gear-btn-zero" disabled={refDisabled} onclick={() => changeRef(0)} aria-label="Reset reference">0</button>
+              <button class="gear-btn" disabled={refDisabled} title={moreText(useAutoFloor ? 'waterfallOffset.hint' : 'ref.hint')} onclick={() => changeRef(5)} aria-label="Increase reference">+</button>
+              <button class="gear-btn gear-btn-zero" disabled={refDisabled} title={moreText(useAutoFloor ? 'waterfallOffset.hint' : 'ref.hint')} onclick={() => changeRef(0)} aria-label="Reset reference">0</button>
               <!-- MOR-4605: the same client-side AUTO floor toggle as the
                    desktop REF cluster. -->
               <button type="button" class="gear-btn" class:active={autoFloor} aria-pressed={autoFloor}
                 data-testid="scope-auto-floor-toggle-mobile"
+                title={moreText('floor.hint')}
                 onclick={() => (autoFloor = !autoFloor)} aria-label="Automatic waterfall noise floor">AUTO</button>
             </div>
           {/if}
@@ -745,7 +746,7 @@
         class="toolbar-btn small layer-toggle-btn"
         bind:this={layerToggleBtn}
         onclick={() => (layerDropdownOpen = !layerDropdownOpen)}
-        title="Select visible layers"
+        title={moreText('layers.open')}
       >▾</button>
       {#if layerDropdownOpen}
         <button type="button" class="layer-dropdown-backdrop" onclick={() => (layerDropdownOpen = false)} aria-label="Close layer menu"></button>
@@ -758,6 +759,7 @@
                 <button
                   class="region-btn"
                   class:active={region === currentRegion}
+                  title={moreText('region.hint')}
                   onclick={() => setRegion(region)}
                 >{region}</button>
               {/each}
@@ -770,6 +772,7 @@
               <input
                 type="checkbox"
                 checked={isLayerVisible(hiddenLayers, layer.layer)}
+                title={moreText('layers.hint')}
                 onchange={() => toggleLayer(layer.layer)}
               />
               <span class="layer-name">{layer.name}</span>
@@ -778,6 +781,7 @@
           <div class="dropdown-divider"></div>
           <button
             class="eibi-browser-btn"
+            title={moreText('eibi.hint')}
             onclick={() => { showEiBi = true; layerDropdownOpen = false; }}
           >📻 EiBi Stations...</button>
         </div>
