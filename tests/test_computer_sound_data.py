@@ -280,11 +280,20 @@ async def test_restore_drops_the_debt_when_someone_else_changed_data() -> None:
     assert sound.restore_owed is False
 
 
-def _select(store: StateStore, slot: str) -> None:
+def _vfos(store: StateStore, selected: int, unselected: int) -> None:
+    """What the G7250 over USB reports: two frequencies, never a letter."""
+    for path, value in (
+        (FieldPath.active("0", "freq_mode", "freq_hz"), selected),
+        (FieldPath.unselected("0", "freq_mode", "freq_hz"), unselected),
+    ):
+        _observe(store, path, value)
+
+
+def _observe(store: StateStore, path: FieldPath, value: object) -> None:
     store.apply(
         Observation(
-            path=FieldPath.active_slot("0"),
-            value=slot,
+            path=path,
+            value=value,
             source=SourceMetadata(source="poll_response", provider="test"),
             timestamp_monotonic=10.0,
             max_age=60.0,
@@ -292,19 +301,25 @@ def _select(store: StateStore, slot: str) -> None:
     )
 
 
+_DATA = FieldPath.active("0", "freq_mode", "data_mode")
+
+
 async def test_restore_leaves_another_vfo_alone_and_waits_for_its_own() -> None:
     """A DATA write reaches the selected VFO: B's own DATA is not ours."""
     radio = _FakeRadio(with_filter=False)
-    store = _seeded_store()
+    store = _seeded_store(active_slot=None)
+    _vfos(store, 7_184_000, 7_050_000)
     sound = _sound(radio, store)
     assert await sound.prepare() is True
     assert radio.data_mode == 1
-    _select(store, "B")
+    _vfos(store, 7_050_000, 7_184_000)
     assert sound.restore_ready is False
     assert await sound.restore() is True
     assert radio.set_calls == [("set", 1)]
     assert sound.restore_owed is True
-    _select(store, "A")
+    _vfos(store, 7_060_000, 7_184_000)  # tuned there
+    assert sound.restore_ready is False
+    _vfos(store, 7_184_000, 7_060_000)
     assert sound.restore_ready is True
     assert await sound.restore() is True
     assert radio.set_calls == [("set", 1), ("set", 0)]
@@ -314,18 +329,11 @@ async def test_restore_leaves_another_vfo_alone_and_waits_for_its_own() -> None:
 async def test_key_after_an_unconfirmed_restore_switches_again() -> None:
     """OFF went out, its read did not answer: the state may still say on."""
     radio = _FakeRadio(with_filter=False)
-    store = _seeded_store()
+    store = _seeded_store(active_slot=None)
+    _vfos(store, 7_184_000, 7_050_000)
     sound = _sound(radio, store)
     assert await sound.prepare() is True
-    store.apply(
-        Observation(
-            path=FieldPath.active("0", "freq_mode", "data_mode"),
-            value=1,
-            source=SourceMetadata(source="poll_response", provider="test"),
-            timestamp_monotonic=10.0,
-            max_age=60.0,
-        )
-    )
+    _observe(store, _DATA, 1)
     reads = iter([1])
 
     async def second_read_fails() -> int:
@@ -337,8 +345,24 @@ async def test_key_after_an_unconfirmed_restore_switches_again() -> None:
     radio.get_data_mode = second_read_fails  # type: ignore[method-assign]
     assert await sound.restore() is False
     assert radio.data_mode == 0
+    # On the other VFO, whose own DATA is on, nothing is doubted or owed.
+    _vfos(store, 7_050_000, 7_184_000)
+    assert sound.needs_switch() is False
+    _vfos(store, 7_184_000, 7_050_000)
     assert await sound.prepare() is True
     assert radio.data_mode == 1
+
+
+async def test_restore_follows_a_tuned_vfo() -> None:
+    radio = _FakeRadio(with_filter=False)
+    store = _seeded_store(active_slot=None)
+    _vfos(store, 7_184_000, 7_050_000)
+    sound = _sound(radio, store)
+    assert await sound.prepare() is True
+    _vfos(store, 7_190_000, 7_050_000)
+    assert await sound.restore() is True
+    assert radio.data_mode == 0
+    assert sound.restore_owed is False
 
 
 async def test_restore_keeps_the_debt_when_the_read_fails() -> None:

@@ -186,7 +186,8 @@ class ComputerSoundDataMode:
     web StateStore, or ``None`` before it is bound. The debt (DATA was 0
     and this layer turned it on) is recorded before the write, so a key
     refused after the switch still restores. It belongs to the VFO that was
-    selected then, because a DATA write reaches the selected VFO only.
+    selected then, because a DATA write reaches the selected VFO only; it is
+    kept under that VFO's frequency.
     """
 
     def __init__(
@@ -196,9 +197,9 @@ class ComputerSoundDataMode:
     ) -> None:
         self._radio = radio
         self._store_provider = store_provider
-        self._owed: set[object] = set()
-        # An OFF went out but no read confirmed it: the store may still say on.
-        self._off_unverified = False
+        # Keyed frequency -> whether an OFF went out that no read confirmed;
+        # then the store may still say on.
+        self._owed: dict[int | None, bool] = {}
 
     @property
     def restore_owed(self) -> bool:
@@ -208,23 +209,44 @@ class ComputerSoundDataMode:
     @property
     def restore_ready(self) -> bool:
         """Whether the VFO selected now is one whose DATA is owed."""
-        return self._selected() in self._owed
+        return bool(self._selected_debts())
 
     def drop_debt(self) -> None:
         """Forget the selected VFO's debt; the radio keeps whatever it has."""
-        self._owed.discard(self._selected())
+        self._forget_selected()
 
-    def _selected(self) -> object:
-        """The selected VFO's letter, or ``None`` when it is not known."""
+    def _forget_selected(self) -> bool:
+        """Drop the selected VFO's debts; whether one had an unconfirmed OFF."""
+        return any([self._owed.pop(keyed) for keyed in self._selected_debts()])
+
+    def _frequency(self, path: Callable[..., FieldPath]) -> int | None:
         store = self._store_provider()
         if store is None:
             return None
         snapshot = store.snapshot()
         for receiver_id in primary_receiver_snapshot_ids():
-            slot = _fresh(snapshot, FieldPath.active_slot(receiver_id))
-            if slot is not None:
-                return slot
+            value = _fresh(snapshot, path(receiver_id, "freq_mode", "freq_hz"))
+            if type(value) is int:
+                return value
         return None
+
+    def _selected_debts(self) -> list[int | None]:
+        """The debts of the VFO selected now.
+
+        The radio need not say which letter is selected (MOR-6630), so its
+        two frequencies tell: the keyed one now on the unselected VFO means
+        another VFO was selected, on neither means the same VFO was tuned.
+        Until both are known again after a selection, nothing is claimed.
+        """
+        selected = self._frequency(FieldPath.active)
+        unselected = self._frequency(FieldPath.unselected)
+        return [
+            keyed
+            for keyed in self._owed
+            if keyed is None
+            or keyed == selected
+            or (None not in (selected, unselected) and keyed != unselected)
+        ]
 
     def needs_switch(self) -> bool:
         """Whether this key must turn DATA on. Sync, no I/O."""
@@ -247,7 +269,8 @@ class ComputerSoundDataMode:
         if facts is None:
             return False
         return facts.mode in VOICE_MODES and (
-            facts.data_mode == 0 or self._off_unverified
+            facts.data_mode == 0
+            or any(self._owed[keyed] for keyed in self._selected_debts())
         )
 
     async def prepare(self) -> bool:
@@ -260,11 +283,13 @@ class ComputerSoundDataMode:
         """
         if not self.needs_switch():
             return True
-        self._owed.add(self._selected())
+        unconfirmed = self._forget_selected()
+        keyed = self._frequency(FieldPath.active)
+        self._owed[keyed] = unconfirmed
         try:
             async with asyncio.timeout(COMPUTER_SOUND_PREPARE_BOUND_S):
                 await self._write_data_on()
-            self._off_unverified = False
+            self._owed[keyed] = False
         except Exception as exc:
             logger.warning(
                 "computer-sound: DATA on failed (%s: %s); the key goes out without it",
@@ -277,23 +302,22 @@ class ComputerSoundDataMode:
 
     async def restore(self) -> bool:
         """Put the selected VFO's DATA back. True when nothing is owed on it."""
-        selected = self._selected()
-        if selected not in self._owed:
+        debts = self._selected_debts()
+        if not debts:
             return True
         try:
             async with asyncio.timeout(COMPUTER_SOUND_RESTORE_BOUND_S):
                 if await self._radio.get_data_mode() != 1:
                     # Somebody else changed DATA meanwhile: theirs stands.
-                    self._owed.discard(selected)
-                    self._off_unverified = False
+                    for keyed in debts:
+                        del self._owed[keyed]
                     return True
-                self._off_unverified = True
+                self._owed.update(dict.fromkeys(debts, True))
                 await self._radio.set_data_mode(0)
                 # The ACK does not refresh the state; the read does. Without it
                 # the next key could still see DATA on and go out silent.
                 if await self._radio.get_data_mode():
                     raise CommandError("DATA still reads on")
-                self._off_unverified = False
         except Exception as exc:
             logger.warning(
                 "computer-sound: DATA restore failed (%s: %s); the debt is kept",
@@ -301,7 +325,8 @@ class ComputerSoundDataMode:
                 exc,
             )
             return False
-        self._owed.discard(selected)
+        for keyed in debts:
+            del self._owed[keyed]
         logger.info("computer-sound: DATA back off after the key")
         return True
 

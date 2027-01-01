@@ -288,6 +288,18 @@ describe('the key of a local page and the start of its TX sound (MOR-4822)', () 
     expect(settled).not.toHaveBeenCalledWith(null);
   });
 
+  it('a start the station never answers fails instead of keying late', async () => {
+    needsData();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { audioManager, settled, socket } = await pressed();
+    socket.open();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(settled).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalledWith(null);
+    expect(audioManager.txEnabled).toBe(false);
+    expect(socket.readyState).toBe(3);
+  });
+
   it('keeps the immediate start on every other radio', async () => {
     const { settled } = await pressed();
     expect(settled).toHaveBeenCalledWith(null);
