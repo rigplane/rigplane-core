@@ -88,6 +88,9 @@ _RIT_FREQ_PATH = FieldPath.global_("operator_controls", "rit_freq")
 _RIT_ON_PATH = FieldPath.global_("tx_state", "rit_on")
 _RIT_TX_PATH = FieldPath.global_("tx_state", "rit_tx")
 _POWER_PATH = FieldPath.global_("operator_controls", "power_level")
+#: Every definite answer the radio gave about transmit. A read that failed
+#: leaves it alone, while :data:`OBSERVED_PTT_PATH` turns unknown.
+_PTT_ANSWER_PATH = FieldPath.global_("tx_state", "ptt")
 
 #: Every store path a TCI read can project: the adapter handler asks
 #: acquisition to refresh exactly these (instead of an empty request,
@@ -374,7 +377,7 @@ def transmitting(store: StateStore, authority: ManagedTxAuthority | None) -> boo
         return own.held
     snapshot = store.snapshot()
     try:
-        answer = snapshot.field(OBSERVED_PTT_PATH)
+        answer = snapshot.field(OBSERVED_PTT_PATH if own.held else _PTT_ANSWER_PATH)
     except KeyError:
         return own.held
     if (
@@ -384,7 +387,7 @@ def transmitting(store: StateStore, authority: ManagedTxAuthority | None) -> boo
         return own.held
     if own.held:
         return project_observed_ptt(snapshot) is not ObservedPtt.OFF
-    return answer.value is ObservedPtt.ON
+    return answer.value is True
 
 
 def profile_cw_mode_target(radio: Any, name: str) -> str:

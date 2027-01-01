@@ -155,6 +155,7 @@ async def test_a_normal_over_tells_both_programs_each_change_only(
             program.told.clear()
 
         assert await tci.first.send(_OFF) == _OFF
+        await tci.second.until(_OFF)
         assert await tci.second.send("trx:0;") == _OFF
         await _wait_ptt(tci.sim, False, 5)
 

@@ -745,9 +745,10 @@ class TciAdapterHandler:
             logger.debug("tci %s: managed unkey failed", self._owner, exc_info=True)
             return await self._sender_current(self._read_trx())
         if not receipt.transition.effects:
-            # Accepted or not, this off ended nothing: say what the state is.
+            # Accepted or not, this off ended nothing.
             return await self._sender_current(self._read_trx())
-        return self._reply("trx:0,false;")
+        # Not a fixed ``false``: another program may have keyed since.
+        return await self._read_trx()
 
     async def _check_tx_tuple(self) -> bool:
         """Admission-time check (spec 5.7): observed TX tuple matches.
