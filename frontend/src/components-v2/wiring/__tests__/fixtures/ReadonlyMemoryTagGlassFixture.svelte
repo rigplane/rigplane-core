@@ -8,8 +8,8 @@
 -->
 <script lang="ts">
   import SemanticRadioSurfaces from '../../SemanticRadioSurfaces.svelte';
-  import MemoryTag from '../../../primitives/memory-tag/MemoryTag.svelte';
-  import type { RadioViewModel } from '../../../semantic/radio-view-model';
+  import MemoryTag from '../../../../primitives/memory-tag/MemoryTag.svelte';
+  import type { RadioViewModel } from '../../../../semantic/radio-view-model';
 
 </script>
 
