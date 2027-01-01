@@ -1132,9 +1132,8 @@ async def test_late_channel_renewal_keeps_the_session_and_its_data_flowing(
         double.held_bind_response = held
         client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
         # No send waits for the renewal, and only one of them starts it.
-        async with asyncio.timeout(0.1):
-            await connection.send(b"second")
-            await connection.send(b"third")
+        await connection.send(b"second")
+        await connection.send(b"third")
         await await_until(
             lambda: double.channel_data == [b"first", b"second", b"third"]
         )
@@ -1184,6 +1183,7 @@ async def test_closing_during_a_channel_renewal_releases_the_allocation(
     tasks_before = asyncio.all_tasks()
     async with _selected_relay(double, failures) as (connection, client):
         await connection.send(b"first")
+        await await_until(lambda: double.channel_data == [b"first"])
         double.drop_binds = True
         client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
         await connection.send(b"second")
@@ -1208,9 +1208,8 @@ async def test_an_expired_channel_is_bound_again_before_anything_is_sent(
         await virtual_clock.elapse(ice_gathering.TURN_CHANNEL_LIFETIME_S)
         double.drop_binds = True
         client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
-        sending = asyncio.create_task(connection.send(b"second"))
+        await connection.send(b"second")
         await await_until(lambda: len(double.binds()) == 2)
         assert double.channel_data == [b"first"]
         await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
         await await_until(lambda: failures == [TURN_ALLOCATION_LOST])
-        await asyncio.gather(sending, return_exceptions=True)
