@@ -46,7 +46,7 @@ This page defines the **officially supported** public API of `rigplane`. Use the
 
 | Symbol | Description |
 |--------|-------------|
-| `probe_lan_radio` | Unicast "Are You There" liveness probe for one known Icom LAN radio: retransmits the discovery handshake to one host and UDP control port for up to `timeout` seconds and returns `True` on the first "I Am Here", `False` on timeout or when the OS reports the host unreachable (never raises for an unreachable host). Use it to fail fast on an unreachable saved radio instead of connecting with TCP — the control port is UDP-only and a reachable radio may drop a TCP SYN. Canonical import: `from rigplane.backends.discovery import probe_lan_radio` or `from rigplane import probe_lan_radio`. |
+| `probe_lan_radio` | Unicast "Are You There" liveness probe for one known Icom LAN radio: retransmits the discovery handshake to one host and UDP control port for up to `timeout` seconds and returns `True` on the first "I Am Here", `False` on timeout or when the OS reports the host unreachable (never raises for an unreachable host). By default it sends nothing back. With the keyword-only `holds_no_session=True` (MOR-6784) the caller states that it holds no session with the radio, and the probe then says goodbye to the radio with a DISCONNECT from the same socket, carrying the probe's sender id and the radio's own id: some radios serve only the host whose "Are You There" they answered last until it says goodbye. The radio takes that goodbye as the end of the whole session the caller's computer holds with it, whatever sender id the packet carries; that is why the default sends nothing, and why `True` still ends a session another program on the same computer holds — pass it only when nothing else on this computer is connected to the radio. That has to hold for the whole call, so do not connect while the probe runs. Only a reply from the probed address gets the probe's goodbye. Use it to fail fast on an unreachable saved radio instead of connecting with TCP — the control port is UDP-only and a reachable radio may drop a TCP SYN. Canonical import: `from rigplane.backends.discovery import probe_lan_radio` or `from rigplane import probe_lan_radio`. |
 
 ### Session lifecycle (v2.11+)
 
@@ -428,7 +428,13 @@ without a major version.
   they freeze into the normal tier-2 policy once a Pro release uses them.
   The generic data-channel attach frame and its ack
   (`ClientChannelParams.to_attach_frame` / `from_attach_frame`,
-  `ChannelAttachedAck.encode` / `from_frame`, `ChannelKind`); the K5
+  `ChannelAttachedAck.encode` / `from_frame`, `ChannelKind`); compressed
+  control texts for a client that asks (`encode_deflated_text` /
+  `decode_deflated_text`, `TEXT_DEFLATE_MAX_BYTES`); stamped texts for a
+  client that sends them (`encode_sent_mark` / `decode_sent_mark`: the
+  client's monotonic ms, 8 bytes big-endian before each `control` text
+  with `sent_clock`, or each `rigctl` v2 text; `REQ_HEAD.sent_ms` on
+  `api`); the K5
   data-channel set (`DATA_CHANNELS` of `DataChannelSpec`, `DataChannelLabel`:
   `control`, `api`, `scope`, `scope-text`, `audio`, `audio-text`, `rigctl`
   — `rigctl` is ordered, reliable and text-only); the

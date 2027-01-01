@@ -233,6 +233,21 @@ These radios are also supported by native backends.
     **[IC-9700 USB Serial & LAN Setup](ic9700-usb-setup.md)** — Setup guide covering
     serial USB and LAN Ethernet configuration.
 
+### IC-7110 (experimental)
+
+- **CI-V Address:** `0xBA`
+- **Connectivity:** Wi-Fi + USB serial (CI-V)
+- **VFO scheme:** Dual watch (MAIN/SUB)
+- **Rig profile:** `rigs/ic7110.toml`
+- **Features:** frequency, mode, filter, S-meter, scope/waterfall, audio RX/TX,
+  PTT, CW keying
+- **Status:** Experimental. The profile follows Icom's CI-V reference guide and
+  has been checked on a simulator only, never on a real IC-7110. Choose it by
+  name (`--model IC-7110`): automatic discovery does not select it.
+
+The [USB check in Radio Probe](radio-probe.md#ic-7110) compares the radio's
+display with its CI-V replies.
+
 ## Using Presets
 
 Instead of remembering CI-V addresses, use the built-in presets:

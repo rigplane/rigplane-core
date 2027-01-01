@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy, untrack } from 'svelte';
   import type { FilterModeConfig } from '$lib/types/capabilities';
   import { HardwareButton } from '$lib/Button';
@@ -660,6 +661,7 @@
         {...feedbackIntegratedRange}
         binding={filterWidthBinding}
         label="WIDTH"
+        title={controlTooltip('filterWidth')}
         unit="Hz"
         renderer="hbar"
         accentColor="var(--v2-accent-cyan)"
@@ -683,6 +685,7 @@
         {...feedbackIntegratedRange}
         binding={ifShiftBinding}
         label="IF SHIFT"
+        title={controlTooltip('ifShift')}
         unit="Hz"
         renderer="bipolar"
         accentColor="var(--v2-accent-cyan)"
@@ -697,6 +700,7 @@
         type="button"
         class="pbt-reset-button v2-control-button"
         style="--control-accent:var(--v2-text-disabled); --control-active-text:var(--v2-text-bright)"
+        title={controlTooltip('passbandReset')}
         onclick={handleTableReset}
       >
         Reset
@@ -716,7 +720,7 @@
             disabled={!filterKnown}
             indicator="edge-left"
             color="cyan"
-            title={cycleFilterShortcut}
+            title={controlTooltip('filterPreset', null, cycleFilterShortcut)}
             shortcutHint={cycleFilterShortcut}
             armed={isFilterArmed}
             describedBy={isFilterArmed ? filterArmedId : undefined}
@@ -738,7 +742,7 @@
         aria-haspopup="dialog"
         aria-expanded={modalOpen}
         data-shortcut-hint={filterSettingsShortcut ?? undefined}
-        title={filterSettingsShortcut ?? undefined}
+        title={controlTooltip('filterSettings', null, filterSettingsShortcut)}
         onclick={openSettings}
       >
         ⚙
@@ -772,6 +776,7 @@
         {...feedbackIntegratedRange}
         binding={ifShiftBinding}
         label={hasPbt ? "IF Shift (derived)" : "IF Shift"}
+        title={controlTooltip('ifShift')}
         unit="Hz"
         renderer="bipolar"
         accentColor="var(--v2-accent-cyan)"
@@ -785,6 +790,7 @@
         {...feedbackIntegratedRange}
         binding={pbtInnerBinding}
         label="PBT Inner"
+        title={controlTooltip('pbtInner')}
         unit="Hz"
         renderer="bipolar"
         accentColor="var(--v2-accent-cyan)"
@@ -796,6 +802,7 @@
         {...feedbackIntegratedRange}
         binding={pbtOuterBinding}
         label="PBT Outer"
+        title={controlTooltip('pbtOuter')}
         unit="Hz"
         renderer="bipolar"
         accentColor="var(--v2-accent-green-bright)"
@@ -809,6 +816,7 @@
           type="button"
           class="pbt-reset-button v2-control-button"
           style="--control-accent:var(--v2-text-disabled); --control-active-text:var(--v2-text-bright)"
+          title={controlTooltip('passbandReset')}
           onclick={() => onPbtReset?.()}
         >
           Reset

@@ -32,6 +32,7 @@ __all__ = [
     "ProbeCheckStep",
     "ProbePrecondition",
     "ProbeRestoreItem",
+    "ProbeSection",
     "RadioFacts",
     "Table",
     "TableEntry",
@@ -40,6 +41,7 @@ __all__ = [
     "judged_frame",
     "parse_frame",
     "parse_probe_checks",
+    "parse_probe_section",
     "sendable",
 ]
 
@@ -664,21 +666,47 @@ class _Loader:
         )
 
 
-def parse_probe_checks(
+@dataclass(frozen=True, slots=True)
+class ProbeSection:
+    """The validated ``[probe]`` section: the declared-only flag with the checks."""
+
+    declared_only: bool
+    checks: tuple[ProbeCheck, ...]
+
+
+def parse_probe_section(
     filename: str, raw: object, *, facts: RadioFacts
-) -> tuple[ProbeCheck, ...]:
-    """Parse ``[probe]`` into typed checks; ``()`` when absent. The table is
-    compiled only here, so a profile without checks never meets its rules."""
+) -> ProbeSection:
+    """Parse ``[probe]`` once into the declared-only flag and typed checks.
+
+    ``declared_only`` is a strict boolean: any other type (including the
+    string ``"false"``) is a load error, also next to write checks. The
+    table is compiled only here, so a profile without checks never meets
+    its rules.
+    """
     if raw is None:
-        return ()
+        return ProbeSection(False, ())
     loader = _Loader(filename, facts)
-    section = loader.map("[probe]", raw, {"checks"})
+    section = loader.map("[probe]", raw, {"checks", "declared_only"})
+    declared = section.get("declared_only", False)
+    if not isinstance(declared, bool):
+        raise loader.fail("[probe].declared_only must be a bool")
+    if declared and (section.get("checks") or facts.protocol != "civ"):
+        raise loader.fail("[probe]: declared_only requires CI-V without write checks")
     if section.get("checks", []) == []:
-        return ()
+        return ProbeSection(declared, ())
     if facts.protocol not in TABLE:
         raise loader.fail("[probe]: probe checks need USB CI-V or Yaesu CAT")
     checks = loader.each("[probe].checks", section["checks"], loader.check)
     ids = [check.id for check in checks]
     if repeated := next((name for name in ids if ids.count(name) > 1), None):
         raise loader.fail(f"[probe.checks] id {repeated!r} repeats a check id")
-    return checks
+    return ProbeSection(declared, checks)
+
+
+def parse_probe_checks(
+    filename: str, raw: object, *, facts: RadioFacts
+) -> tuple[ProbeCheck, ...]:
+    """Parse ``[probe]`` into typed checks; ``()`` when absent. The table is
+    compiled only here, so a profile without checks never meets its rules."""
+    return parse_probe_section(filename, raw, facts=facts).checks

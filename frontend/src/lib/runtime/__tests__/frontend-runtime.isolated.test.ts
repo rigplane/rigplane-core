@@ -110,14 +110,23 @@ vi.mock('$lib/stores/audio.svelte', () => ({
   // MOR-3753 error setters; without them its disconnect paths throw on the
   // mock. Vitest factory mocks throw on access to an undefined export.
   setRxError: vi.fn(),
+  setRxAttemptFailed: vi.fn(),
   setTxError: vi.fn(),
 }));
 
-vi.mock('$lib/audio/audio-manager', () => ({
+vi.mock('$lib/audio/audio-manager', () => {
+  const startRx = vi.fn();
+  const stopRx = vi.fn();
+  const lastOrder = (mock: ReturnType<typeof vi.fn>): number => {
+    const orders = mock.mock.invocationCallOrder;
+    return orders.length > 0 ? orders[orders.length - 1]! : -1;
+  };
+  return {
   audioManager: {
-    rxEnabled: false,
-    startRx: vi.fn(),
-    stopRx: vi.fn(),
+    // Mirrors the real contract: the latest of startRx/stopRx wins.
+    get rxEnabled() { return lastOrder(startRx) > lastOrder(stopRx); },
+    startRx,
+    stopRx,
     startTx: vi.fn(),
     stopTx: vi.fn(),
     setRxVolume: vi.fn(),
@@ -127,7 +136,8 @@ vi.mock('$lib/audio/audio-manager', () => ({
     destroy: vi.fn(),
     onChange: vi.fn(() => () => {}),
   },
-}));
+  };
+});
 
 vi.mock('$lib/media/media-session', () => ({
   initMediaSession: vi.fn(),
@@ -1202,6 +1212,25 @@ describe('FrontendRuntime RX LIVE intent', () => {
     expect(presentationResources.snapshot('rx-audio').demand).toBe(0);
     expect(audioManager.startRx).toHaveBeenCalledTimes(1);
     expect(audioManager.stopRx).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes a parked LIVE lease with a direct stop when no driver stop follows (MOR-7168)', async () => {
+    const rt = await freshRuntime();
+    configureAcceptedCapabilities({
+      ...fakeCaps,
+      audio: false,
+      capabilities: [],
+    });
+    await rt.bootstrap();
+    rt.setRxLive(true);
+    await settle();
+    expect(audioManager.startRx).not.toHaveBeenCalled();
+    // Receive never ran, so the release below runs no driver stop: the LIVE
+    // turn-off itself closes the kept context through an automatic stop.
+    rt.setRxLive(false);
+    await settle();
+    expect(audioManager.stopRx).toHaveBeenCalledTimes(1);
+    expect(audioManager.stopRx).toHaveBeenLastCalledWith({ automatic: true });
   });
 
   it('does not start while unavailable or implicitly retry a rejected start', async () => {

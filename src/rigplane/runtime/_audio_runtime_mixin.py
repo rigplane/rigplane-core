@@ -42,6 +42,7 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
 
     # -- type stubs for attributes defined in CoreRadio.__init__ ---------
     _audio_transport: IcomTransport | None
+    _audio_standby: IcomTransport | None
     _audio_ensure_lock: asyncio.Lock
     _audio_stream: AudioStream | None
     _pcm_transcoder: PcmOpusTranscoder | None
@@ -111,14 +112,15 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def stop_rx(self) -> None:
         """Stop receiving audio from the radio (codec-neutral)."""
         self._opus_rx_user_callback = None
-        if self._audio_stream is not None:
-            await self._audio_stream.stop_rx()
-        # The RX loop was the only reader of this queue. Incoming data
-        # packets are RX audio; discard them so an idle stream cannot fill
-        # the queue. Pings and retransmits are still handled.
+        # Close the queue before awaiting the RX reader: the stream turns
+        # IDLE first, so a concurrent start_rx in the await window would
+        # otherwise inherit the discard flag set by this stale stop.
         audio_transport = getattr(self, "_audio_transport", None)
         if audio_transport is not None:
             audio_transport._discard_data_packets = True
+            audio_transport.discard_pending_audio()
+        if self._audio_stream is not None:
+            await self._audio_stream.stop_rx()
 
     async def start_tx(self) -> None:
         """Open the TX path, resolving format from the negotiated contract.
@@ -790,6 +792,8 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
         step is best-effort so a partially-dead transport still ends up fully
         cleared.
         """
+        if getattr(self, "_audio_standby", None) is not None:
+            await self._control_phase._close_audio_standby()
         audio_stream = self._audio_stream
         if audio_stream is not None:
             try:
@@ -815,36 +819,14 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def _ensure_audio_transport(self, *, reestablish: bool = True) -> None:
         """Connect the audio transport if not already connected.
 
-        Single flight (MOR-3400): the whole rebuild runs under
-        ``_audio_ensure_lock``, so concurrent callers (``start_rx`` /
-        ``start_tx``, the soft-reconnect audio tail, the audio-error
-        watchdog) serialize instead of tearing down each other's
-        half-built transport. The CI-V / owner-stop epochs are captured
-        at entry — BEFORE waiting on the lock — and re-checked right
-        after the lock is acquired and again after ``connect()``: a
-        caller that waited on the lock while the owner stopped fails
-        before building anything, and a rebuild superseded during
-        ``connect()`` is closed without recording its seq. The transport
-        is built in a local variable and published to
-        ``_audio_transport`` only after its ``connect`` succeeded and the
-        epochs still name this session — the slot never holds a
-        half-built transport, so no teardown can disconnect a rebuild
-        mid-handshake or record its reset ``send_seq`` over the session's
-        carried ``_audio_resume_seq``.
+        Serialize rebuilds under ``_audio_ensure_lock`` (MOR-3400). Capture the
+        CI-V and owner-stop epochs before waiting. Only publish a transport
+        after discovery succeeds for the same session. A superseded rebuild
+        must not overwrite ``_audio_resume_seq`` with its unused numbering.
 
-        If a previous audio transport is still attached and either the stream
-        was already torn down while the transport lingered, or the transport is
-        a real :class:`IcomTransport` whose underlying UDP datagram transport
-        is gone/closed (``_udp_transport is None``), tear it down first so the
-        stale socket FD is released before a fresh ``connect`` reserves a new
-        one.  Without this guard a half-dead transport would leak its FD and
-        the rebuild would raise
-        ``RuntimeError: File descriptor ... is used by transport``.
-
-        Transport objects that do not expose ``_udp_transport`` at all (e.g.
-        test mocks/stubs) are intentionally *not* treated as stale — they fall
-        through to the ``if self._audio_stream is not None: return``
-        short-circuit below.
+        Retire a stale transport before rebinding the advertised port. If
+        standby already owns the port, repeat discovery on that endpoint.
+        Cancelling the caller leaves the handshake with the standby.
 
         A rebuilt transport with held RX demand completes through
         ``AudioSession.reestablish`` after releasing the ensure lock.
@@ -887,39 +869,46 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             if self._audio_port == 0:
                 raise ConnectionError("Audio port not available")
 
-            transport = IcomTransport()
+            standby = getattr(self, "_audio_standby", None)
+            if standby is not None:
+                task = standby.rediscover_standby()
+                await asyncio.wait((task,))
+                if (
+                    self._audio_standby is not standby
+                    or getattr(self, "_civ_epoch", None) != civ_epoch
+                    or getattr(self, "_owner_stop_epoch", None) != owner_stop_epoch
+                ):
+                    raise ConnectionError(
+                        "Audio transport rebuild superseded during standby"
+                    )
+
+            transport = standby or IcomTransport()
             audio_sock = getattr(self, "_audio_sock_pending", None)
             try:
-                await transport.connect(
-                    self._host,
-                    self._audio_port,
-                    local_host=getattr(self, "_local_bind_host", None),
-                    local_port=getattr(self, "_audio_local_port", 0),
-                    sock=audio_sock,
-                )
+                if standby is not None:
+                    task.result()
+                    self._audio_standby = None
+                else:
+                    await transport.connect(
+                        self._host,
+                        self._audio_port,
+                        local_host=getattr(self, "_local_bind_host", None),
+                        local_port=getattr(self, "_audio_local_port", 0),
+                        sock=audio_sock,
+                    )
             except BaseException as exc:
-                if getattr(transport, "_udp_transport", None) is not None:
-                    # The endpoint exists only once ``_UdpProtocol.connection_made``
-                    # ran, so this failure happened past the bind: the transport
-                    # still holds the session's fixed ``_audio_local_port`` and
-                    # every later rebuild would fail with EADDRINUSE. Close it, and
-                    # drop it without recording its ``send_seq`` — a rebuild that
-                    # never carried this session's numbering must not overwrite
-                    # ``_audio_resume_seq``. The socket is asyncio's now; closing
-                    # ``audio_sock`` here would close its fd twice. CancelledError
-                    # is not suppressed, so a cancellation still propagates.
-                    with _suppress(Exception):
-                        await transport.disconnect()
-                    self._audio_sock_pending = None
-                elif audio_sock is not None:
-                    audio_sock.close()
-                    self._audio_sock_pending = None
+                if standby is None:
+                    if getattr(transport, "_udp_transport", None) is not None:
+                        with _suppress(Exception):
+                            await transport.disconnect()
+                    elif audio_sock is not None:
+                        audio_sock.close()
                 if isinstance(exc, OSError):
                     raise ConnectionError(
                         f"Failed to connect audio port {self._audio_port}: {exc}"
                     ) from exc
                 raise
-            else:
+            finally:
                 if audio_sock is not None:
                     self._audio_sock_pending = None
 
@@ -927,11 +916,6 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 getattr(self, "_civ_epoch", None) != civ_epoch
                 or getattr(self, "_owner_stop_epoch", None) != owner_stop_epoch
             ):
-                # An owner stop or a new CI-V generation landed while
-                # ``connect`` ran: this session no longer owns the radio, so
-                # the rebuild is superseded. The local transport never
-                # carried this session's numbering, so close it without
-                # recording its reset ``send_seq``.
                 with _suppress(Exception):
                     await transport.disconnect()
                 raise ConnectionError(

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
+import socket
 import sys
 import time
 
@@ -20,6 +21,7 @@ import serial
 
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
+from rigplane.testing.timing import await_until
 from rigplane.types import CivFrame
 
 from rigplane_testkit.serial import CivSerialFake
@@ -157,6 +159,12 @@ async def test_tcp_vanish_drops_clients_and_refuses_new_opens_until_reappear() -
     try:
         port = endpoint.port
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        # One exchange first: a connect returns before the server has accepted, and a
+        # listener closed during the accept leaves a socket that never gets its EOF.
+        ident = _ident(fake)
+        writer.write(ident)
+        await writer.drain()
+        assert (await _read_reply(reader, ident)).data == fake.model_id
         fake.usb_vanish()  # at=0: fires on the next loop tick
         # The live connection drops: EOF, never data, never a hang.
         assert await asyncio.wait_for(reader.read(), 5.0) == b""
@@ -187,6 +195,29 @@ async def test_tcp_vanish_drops_clients_and_refuses_new_opens_until_reappear() -
         writer2.close()
     finally:
         await endpoint.stop()
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="only Linux refuses an open of a bound socket that does not listen",
+)
+async def test_a_vanished_tcp_endpoint_keeps_its_port_from_other_listeners() -> None:
+    """Its client keeps dialling the number, so nothing else may answer there."""
+    fake = CivSerialFake()
+    endpoint = TcpEndpoint(fake)
+    await endpoint.start()
+    try:
+        port = endpoint.port
+        fake.usb_vanish()
+        await await_until(lambda: fake._vanished, description="the vanish")
+        with socket.socket() as stranger, pytest.raises(OSError):
+            stranger.bind(("127.0.0.1", port))
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", port)
+    finally:
+        await endpoint.stop()
+    with socket.socket() as after:  # stop() gives the number back
+        after.bind(("127.0.0.1", port))
 
 
 async def test_tcp_stop_admits_no_handler_queued_before_shutdown() -> None:

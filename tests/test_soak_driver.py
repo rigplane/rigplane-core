@@ -70,9 +70,13 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import logging
 import os
 import socket
+import sys
+import threading
 import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -304,6 +308,72 @@ def test_exit_status_is_zero_only_for_a_pass_verdict(
     assert capsys.readouterr().out.startswith(f"soak {verdict} ")
 
 
+def _major_faults() -> int:
+    """Page reads from disk this process has waited for; 0 where not counted."""
+    try:
+        import resource
+    except ImportError:  # Windows
+        return 0
+    return resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+
+
+class _StallWatch:
+    """What held the thread that runs the loop (MOR-6908).
+
+    Every red of the short CLI run also logged a silent receive of 6-13 s,
+    longer than a controller lease, and nothing said what held the loop. A
+    second thread samples this one. A late sample says the whole process was
+    not scheduled; samples on time outside ``select`` name the code running.
+    The count of major page faults beside each says whether the process was
+    reading its own memory back from swap (zero points away from that).
+    """
+
+    _STEP_S = 0.5
+    _REPORT_AFTER_S = 3.0
+
+    def __init__(self) -> None:
+        self.findings: list[str] = []
+        self._stop = threading.Event()
+
+    def __enter__(self) -> "_StallWatch":
+        self._thread = threading.Thread(
+            target=self._run, args=(threading.get_ident(),), daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def _run(self, ident: int) -> None:
+        last = time.monotonic()
+        busy_since: float | None = None
+        faults = busy_faults = _major_faults()
+        while not self._stop.wait(self._STEP_S):
+            now = time.monotonic()
+            seen = _major_faults()
+            if now - last >= self._REPORT_AFTER_S:
+                self.findings.append(
+                    f"no thread ran for {now - last:.1f}s"
+                    f" ({seen - faults} major faults)"
+                )
+            last, faults = now, seen
+            frame = sys._current_frames().get(ident)
+            if frame is None or frame.f_code.co_name == "select":
+                busy_since = None
+                continue
+            if busy_since is None:
+                busy_since, busy_faults = now, seen
+            if now - busy_since >= self._REPORT_AFTER_S:
+                stack = "".join(traceback.format_stack(frame, limit=12))
+                self.findings.append(
+                    f"busy {now - busy_since:.1f}s"
+                    f" ({seen - busy_faults} major faults) in:\n{stack}"
+                )
+                busy_since = None
+
+
 def test_cli_exits_non_zero_for_a_run_too_short_to_evaluate_anything(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -313,11 +383,15 @@ def test_cli_exits_non_zero_for_a_run_too_short_to_evaluate_anything(
     its criterion may be evaluated; every other criterion is not.
     """
     report_path = tmp_path / "r.json"
-    status = soak_driver.main(["--duration", "3", "--report", str(report_path)])
+    with _StallWatch() as watch:
+        status = soak_driver.main(["--duration", "3", "--report", str(report_path)])
     report = json.loads(report_path.read_text(encoding="utf-8"))
     statuses = {key: c["status"] for key, c in report["criteria"].items()}
     tx_sessions = statuses.pop("txSessions")
-    assert tx_sessions in ("PASS", "NOT_EVALUATED"), report["criteria"]["txSessions"]
+    assert tx_sessions in ("PASS", "NOT_EVALUATED"), (
+        report["criteria"]["txSessions"],
+        watch.findings,
+    )
     assert set(statuses.values()) == {"NOT_EVALUATED"}, report["criteria"]
     assert report["error"] is None
     assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
@@ -468,7 +542,12 @@ async def test_ps_output_kills_and_reaps_its_child_when_cancelled(
     assert proc.calls == ["kill", "wait"]
 
 
-async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
+async def test_soak_smoke_report_shape_and_incomplete_verdict(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # MOR-7081: a red run must show how the forced reconnect spent its budget.
+    caplog.set_level(logging.INFO, logger="rigplane.runtime._control_phase")
+    caplog.set_level(logging.INFO, logger="soak")
     report = await soak_driver.run_soak(_smoke_config())
 
     # 20 s cannot fit the RSS slope (below), so the other three criteria
@@ -484,6 +563,7 @@ async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
                 }
                 for name, criterion in report["criteria"].items()
             },
+            "reconnects": report["reconnects"],
         },
         default=str,
     )

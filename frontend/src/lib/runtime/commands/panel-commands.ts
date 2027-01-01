@@ -67,8 +67,8 @@ type Receiver = 0 | 1;
 export interface DirectVfoFrequencyRequest {
   readonly frequencyHz: number;
   readonly receiver: 'MAIN' | 'SUB';
-  readonly slot: 'A' | 'B';
-  readonly expectedActiveSlot: 'A' | 'B';
+  readonly slot: 'A' | 'B' | 'selected' | 'unselected';
+  readonly expectedActiveSlot: 'A' | 'B' | 'selected';
   readonly providerGeneration: number;
   readonly sessionEpoch: number;
 }
@@ -859,6 +859,15 @@ const LS_FOCUS = 'icom.audio.focus';
 const LS_SPLIT = 'icom.audio.split_stereo';
 const LS_MAIN_DB = 'icom.audio.main_gain_db';
 const LS_SUB_DB = 'icom.audio.sub_gain_db';
+/** MOR-6872: the listening choice remembered for one radio on this computer,
+ *  one entry per radio beside the entries above. The radio is its model — the
+ *  identity every provider publishes in its capabilities — so two radios keep
+ *  their own choice, and a radio without an entry was never listened to here:
+ *  it keeps RADIO, or starts on LIVE behind a remote station (MOR-7056). The connect-time `connection.identity` is deliberately not
+ *  the key: its `answered_id` names the radio's native model id (the same for
+ *  every unit of that model) and is often absent, so it cannot tell two units
+ *  apart — model stays the key and no backend field is added for this. */
+const LS_MONITOR = 'icom.audio.monitor:';
 
 type AudioFocus = 'main' | 'sub' | 'both';
 
@@ -1034,18 +1043,25 @@ export function makeDspHandlers() {
       if (!hasCapability('notch') || receiver === null
         || knownReceiverField('manualNotch') !== receiver
         || (mode !== 'auto' && mode !== 'manual' && mode !== 'off')) return;
+      // MOR-2633: the OFF/AUTO/MANUAL choice is exclusive on every radio —
+      // each choice dispatches BOTH strands (auto first, then manual), so the
+      // choice always ends in exactly the chosen state. Before this, AUTO
+      // sent only `set_auto_notch on` and MANUAL only `set_manual_notch on`,
+      // which left both confirmed on (FTX-1) with the group still showing
+      // AUTO. MOR-1541 pins the OFF pair below: both NOTCH and A-NOTCH
+      // legitimately arm until each is confirmed — an honest reflection of
+      // what is actually in flight, not a bug (owner-decided: keep this
+      // behavior). Dispatch-order pin: panel-commands.intent.isolated.test.ts
+      // "ends the three-way notch choice in exactly the chosen state".
+      // Rendered-armed pin (both buttons show data-armed together):
+      // mor1536-armed-adoption.isolated.test.ts, "DspPanel notch armed signal".
       if (mode === 'auto') {
         dispatchRadioIntent({ name: 'set_auto_notch', params: { on: true, receiver } });
+        dispatchRadioIntent({ name: 'set_manual_notch', params: { on: false, receiver } });
       } else if (mode === 'manual') {
+        dispatchRadioIntent({ name: 'set_auto_notch', params: { on: false, receiver } });
         dispatchRadioIntent({ name: 'set_manual_notch', params: { on: true, receiver } });
       } else {
-        // MOR-1541: notch-off genuinely dispatches BOTH commands, so both
-        // NOTCH and A-NOTCH legitimately arm until each is confirmed —
-        // that is an honest reflection of what is actually in flight, not
-        // a bug (owner-decided: keep this behavior). Dispatch-order pin:
-        // panel-commands.intent.isolated.test.ts:396. Rendered-armed pin
-        // (both buttons show data-armed together): mor1536-armed-adoption
-        // .isolated.test.ts, "DspPanel notch armed signal".
         dispatchRadioIntent({ name: 'set_auto_notch', params: { on: false, receiver } });
         dispatchRadioIntent({ name: 'set_manual_notch', params: { on: false, receiver } });
       }
@@ -1596,14 +1612,58 @@ function unmuteServerMonitor(): void {
   dispatchRadioIntent({ name: 'set_monitor_mute', params: { on: false } });
 }
 
+/** MOR-6872: the listening choice a radio was last left on here. LIVE and
+ *  RADIO are the two listening choices. MUTE is the server's state (MOR-2583)
+ *  and restoring it would write the radio's AF, so it is remembered only as
+ *  "no sound was wanted here": it is never restored, and a remote station does
+ *  not start LIVE over it (MOR-7056). */
+export type RememberedMonitorChoice = 'live' | 'radio' | 'mute';
+
+/** Where the choice for the current radio is kept. MOR-7056: the same model on
+ *  this computer and behind a remote station are two places to listen, each
+ *  with its own entry. Null while no radio is known. */
+export function currentMonitorKey(): string | null {
+  const caps = getCapabilities();
+  return caps?.model ? `${LS_MONITOR}${caps.remoteStation ? 'remote' : 'local'}:${caps.model}` : null;
+}
+
+const parseMonitorChoice = (raw: string): RememberedMonitorChoice | null =>
+  raw === 'live' || raw === 'radio' || raw === 'mute' ? raw : null;
+
+/** The choice remembered for the current radio, or null for one never listened
+ *  to on this computer. Without an entry of its own either place follows the
+ *  one written before the two were told apart. */
+export function readRememberedMonitorChoice(): RememberedMonitorChoice | null {
+  const key = currentMonitorKey();
+  if (key === null) return null;
+  return _ls(key, parseMonitorChoice) ?? _ls(LS_MONITOR + getCapabilities()!.model, parseMonitorChoice);
+}
+
+function rememberMonitorChoice(mode: string): void {
+  const key = currentMonitorKey();
+  if (key !== null) _lsSet(key, mode === 'live' || mode === 'mute' ? mode : 'radio');
+}
+
+/** The LIVE listening choice: the page unmuted, the server's monitor mute off
+ *  when the server says it is on, and the RX resource held. `automatic` — the
+ *  start is the runtime's own demand (MOR-6872: the remembered choice, restored
+ *  by the runtime once the session is ready), not a press: a radio that is not
+ *  ready yet is then asked once when it is (MOR-6695) instead of being refused
+ *  for a press nobody made. */
+export function selectLiveMonitor(automatic = false): void {
+  runtime.setMuted(false);
+  unmuteServerMonitor();
+  if (automatic) runtime.setRxLive(true, { automatic: true });
+  else runtime.setRxLive(true);
+}
+
 export function makeRxAudioHandlers() {
   return {
     onMonitorModeChange: (mode: string) => {
       if (mode !== 'live' && mode !== 'mute' && mode !== 'local' && mode !== 'radio') return;
+      rememberMonitorChoice(mode);
       if (mode === 'live') {
-        runtime.setMuted(false);
-        unmuteServerMonitor();
-        runtime.setRxLive(true);
+        selectLiveMonitor();
         return;
       }
 
@@ -1930,10 +1990,13 @@ export function makeVfoHandlers() {
         || !Number.isSafeInteger(request.providerGeneration) || request.providerGeneration < 0
         || generation !== request.providerGeneration
         || context.caps.providerGeneration !== request.providerGeneration
-        || !observedAvailableField(context.state, 'main.activeSlot')
-        || (activeSlot !== 'A' && activeSlot !== 'B')
-        || activeSlot !== request.expectedActiveSlot
-        || (request.slot !== 'A' && request.slot !== 'B')
+        || (request.expectedActiveSlot === 'selected'
+          ? context.caps.vfoReadback !== 'selected_unselected'
+            || (request.slot !== 'selected' && request.slot !== 'unselected')
+          : !observedAvailableField(context.state, 'main.activeSlot')
+            || (activeSlot !== 'A' && activeSlot !== 'B')
+            || activeSlot !== request.expectedActiveSlot
+            || (request.slot !== 'A' && request.slot !== 'B'))
         || !Number.isSafeInteger(request.frequencyHz) || request.frequencyHz <= 0
         || !context.caps.freqRanges.some(
           (range) => request.frequencyHz >= range.start && request.frequencyHz <= range.end,

@@ -140,6 +140,8 @@ import {
   dispatchKeyboardRadioAction,
   holdTuningGesture,
   isTuningBurstObservation,
+  readRememberedMonitorChoice,
+  selectLiveMonitor,
 } from '../panel-commands';
 import { resetSharedTuningAccumulatorForTests } from '../tuning-accumulator';
 import {
@@ -454,6 +456,46 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     expect(h.patchRadioState).not.toHaveBeenCalled();
   });
 
+  it('ends the three-way notch choice in exactly the chosen state (MOR-2633)', () => {
+    const dsp = makeDspHandlers();
+
+    // AUTO while manual is on: auto on AND manual off — never auto on alone.
+    (h.state!.main as any).autoNotch = false;
+    (h.state!.main as any).manualNotch = true;
+    dsp.onNotchModeChange('auto');
+    expect(exactCalls()).toEqual([
+      ['set_auto_notch', { on: true, receiver: 0 }],
+      ['set_manual_notch', { on: false, receiver: 0 }],
+    ]);
+    expectIntentTransport();
+
+    // MANUAL while auto is on: manual on AND auto off — never manual on alone.
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+    (h.state!.main as any).autoNotch = true;
+    (h.state!.main as any).manualNotch = false;
+    dsp.onNotchModeChange('manual');
+    expect(exactCalls()).toEqual([
+      ['set_auto_notch', { on: false, receiver: 0 }],
+      ['set_manual_notch', { on: true, receiver: 0 }],
+    ]);
+    expectIntentTransport();
+
+    // OFF from both on: both off (MOR-1541, unchanged).
+    h.sendCommand.mockClear();
+    resetCommandLifecycle();
+    (h.state!.main as any).autoNotch = true;
+    (h.state!.main as any).manualNotch = true;
+    dsp.onNotchModeChange('off');
+    expect(exactCalls()).toEqual([
+      ['set_auto_notch', { on: false, receiver: 0 }],
+      ['set_manual_notch', { on: false, receiver: 0 }],
+    ]);
+    expectIntentTransport();
+    expect(h.patchActiveReceiver).not.toHaveBeenCalled();
+    expect(h.patchRadioState).not.toHaveBeenCalled();
+  });
+
   it('keeps band/preset on the known physical receiver without inspecting A/B frequency topology', () => {
     h.state = state('SUB');
     makeBandHandlers().onBandSelect('60m', 5_357_000);
@@ -507,6 +549,69 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
       rxAudio.onMonitorModeChange(mode);
       expect(exactCalls()).toEqual([['set_monitor_mute', { on: false }]]);
     }
+    expectIntentTransport();
+  });
+
+  // ── MOR-6872: the listening choice is remembered per radio ──
+
+  it('remembers LIVE, RADIO and MUTE for the current radio (MOR-6872, MOR-7056)', () => {
+    const rxAudio = makeRxAudioHandlers();
+    const at = (model: string, remoteStation?: string) => { h.caps = { ...h.caps, model, remoteStation }; };
+    const stored = (key: string) => localStorage.getItem(`icom.audio.monitor:${key}`);
+
+    at('IC-705');
+    rxAudio.onMonitorModeChange('live');
+    expect(stored('local:IC-705')).toBe('live');
+    expect(readRememberedMonitorChoice()).toBe('live');
+
+    // Another radio keeps its own choice; RADIO is remembered as itself, and
+    // the earlier 'local' spelling of the same choice is no third value.
+    at('FTX-1');
+    expect(readRememberedMonitorChoice()).toBeNull();
+    rxAudio.onMonitorModeChange('local');
+    expect(stored('local:FTX-1')).toBe('radio');
+    rxAudio.onMonitorModeChange('mute');
+    expect(readRememberedMonitorChoice()).toBe('mute');
+
+    // The same model behind a station is another place to listen.
+    at('IC-705', 'home');
+    expect(readRememberedMonitorChoice()).toBeNull();
+    rxAudio.onMonitorModeChange('radio');
+    expect(stored('remote:IC-705')).toBe('radio');
+    expect(stored('local:IC-705')).toBe('live');
+
+    // An entry written before the two were told apart counts for both; an
+    // unknown value reads as no choice.
+    localStorage.setItem('icom.audio.monitor:IC-7610', 'radio');
+    at('IC-7610', 'home');
+    expect(readRememberedMonitorChoice()).toBe('radio');
+    at('IC-7610');
+    expect(readRememberedMonitorChoice()).toBe('radio');
+    localStorage.setItem('icom.audio.monitor:IC-7610', 'later');
+    expect(readRememberedMonitorChoice()).toBeNull();
+
+    // Remembering is storage only: it moves no level. Without a radio nothing is kept.
+    expect(h.setRxVolume).not.toHaveBeenCalled();
+    expect(h.setVolume).not.toHaveBeenCalled();
+    const entries = localStorage.length;
+    h.caps = null;
+    rxAudio.onMonitorModeChange('live');
+    expect(localStorage.length).toBe(entries);
+    expect(readRememberedMonitorChoice()).toBeNull();
+  });
+
+  it("restores LIVE as the runtime's own demand: the LIVE steps, with an automatic RX start (MOR-6872)", () => {
+    h.state = { ...state(), monitorMute: { on: true, savedAf: { main: 50 / 255 } } };
+
+    selectLiveMonitor(true);
+
+    // Exactly what choosing LIVE does: the page unmuted, the server's MUTE off
+    // because the server says it is on, the RX resource held — and no level.
+    expect(h.setMuted).toHaveBeenCalledExactlyOnceWith(false);
+    expect(exactCalls()).toEqual([['set_monitor_mute', { on: false }]]);
+    expect(h.setRxLive).toHaveBeenCalledExactlyOnceWith(true, { automatic: true });
+    expect(h.setRxVolume).not.toHaveBeenCalled();
+    expect(h.setVolume).not.toHaveBeenCalled();
     expectIntentTransport();
   });
 

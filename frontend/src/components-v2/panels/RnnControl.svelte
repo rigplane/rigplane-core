@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { HardwareButton } from '$lib/Button';
   import { getLocale, t } from '$lib/i18n';
   import { runtime } from '$lib/runtime/frontend-runtime';
@@ -41,6 +42,20 @@
   let selected = $derived($rxNoiseSuppression.requested);
   let unavailable = $derived($rxNoiseSuppression.supported === false
     || ($rxNoiseSuppression.error !== null && $rxNoiseSuppression.error !== 'voice_mode_required'));
+  // MOR-1822: LIVE is already on and its channel is still connecting (no frame
+  // of this request yet). The key's hint must not tell the operator to turn
+  // LIVE on then — it says the channel is connecting instead. Both reads are
+  // live store state, so the hint follows a LIVE press at once. An ended
+  // attempt (refused, recovery gave up, or the close scheduled no retry) or
+  // the station's retained restore failure is over: never connecting. A
+  // recorded Core refusal (`supported === false`) likewise wins in the hint
+  // chain below (MOR-5917): it is terminal knowledge about this build, not
+  // a connection in progress.
+  let restoreFailed = $derived(
+    runtime.state?.audioReceive?.failure?.code === 'core_rx_restore_failed',
+  );
+  let connecting = $derived(runtime.audio.rxEnabled && !runtime.rxAudioStreaming
+    && !runtime.audio.rxAttemptFailed && !restoreFailed);
   let problem = $derived.by(() => {
     const state = $rxNoiseSuppression;
     switch (state.error) {
@@ -63,8 +78,9 @@
     const about = t('listening.noise.hint');
     let state = '';
     if (!voice) state = t('core.dsp.voiceNr.voiceOnly');
-    else if (!$rxNoiseSuppression.active) state = t('listening.noise.inactive');
     else if ($rxNoiseSuppression.supported === false) state = t('listening.noise.notIncluded');
+    else if (connecting) state = t('core.statusbar.audio.connecting');
+    else if (!$rxNoiseSuppression.active) state = t('listening.noise.inactive');
     // A key disabled by the stream itself cannot be pressed to show why.
     else if (!$rxNoiseSuppression.requested) state = problem ?? '';
     return state ? `${about}\n${state}` : about;
@@ -115,13 +131,13 @@
     <div class="rnn-settings" class:popover={position !== undefined}
       id={settingsId} role="group" aria-label={t('core.dsp.voiceNr.settings')} style={position?.(keys)}>
       <ValueControl
-        label={t('core.dsp.voiceNr.strength')} value={$rxNoiseSuppression.settings.strength}
+        label={t('core.dsp.voiceNr.strength')} title={controlTooltip('rnnStrength')} value={$rxNoiseSuppression.settings.strength}
         min={0} max={100} step={1} renderer="hbar" variant="hardware-illuminated" disabled={!voice}
         accentColor="var(--v2-accent-cyan-alt)" displayFn={percent}
         onChange={(strength) => rxNoiseSuppression.setSettings({ strength })}
       />
       <ValueControl
-        label={t('core.dsp.voiceNr.pauseSuppression')} value={$rxNoiseSuppression.settings.pauseSuppression}
+        label={t('core.dsp.voiceNr.pauseSuppression')} title={controlTooltip('rnnPauses')} value={$rxNoiseSuppression.settings.pauseSuppression}
         min={0} max={100} step={1} renderer="hbar" variant="hardware-illuminated" disabled={!voice}
         accentColor="var(--v2-accent-cyan-alt)"
         displayFn={(value) => value === 0 ? t('core.dsp.voiceNr.off') : percent(value)}

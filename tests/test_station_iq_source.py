@@ -42,6 +42,11 @@ from tests.test_station_webrtc_flag import _STATION
 from tests.web.test_sdr_scope_source import _AudioRadio, _make_fake, _run_cmd_web
 
 
+# Bound of a stuck run for a reply, not a claim about the program: a loop-host
+# run can stall for more than 5 s (MOR-6908).
+_STUCK_S = 25.0
+
+
 class _StationRadio(_AudioRadio):
     connected = control_connected = radio_ready = True
 
@@ -69,7 +74,7 @@ class _StationRadio(_AudioRadio):
 async def _receive_sdr_status(
     ws: aiohttp.ClientWebSocketResponse, state: str
 ) -> SdrStatusPublic:
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(_STUCK_S):
         while True:
             message = await ws.receive_json()
             if message["type"] != "state_update":
@@ -83,6 +88,12 @@ async def _receive_sdr_status(
                 continue
             if status is not None and status.state == state:
                 return status
+
+
+async def _keep_pumping(provider: FakeIqSource) -> None:
+    while True:
+        provider.pump(1)
+        await asyncio.sleep(0.2)
 
 
 @pytest.fixture
@@ -205,6 +216,9 @@ async def test_cli_passes_typed_selection_without_legacy_environment(
     assert config.scope_source == "auto"
 
 
+@pytest.mark.realtime(
+    reason="CLI station over real sockets; frames arrive as from a device"
+)
 @pytest.mark.parametrize(
     "argv",
     [
@@ -260,6 +274,7 @@ async def test_cli_iq_selection_delivers_scope_and_status(
         return None
 
     state = "error" if busy else "streaming"
+    feeder: asyncio.Task[None] | None = None
     try:
         url = await await_until(
             lambda: started_url() or task.done(),
@@ -269,38 +284,59 @@ async def test_cli_iq_selection_delivers_scope_and_status(
         assert isinstance(url, str), f"_cmd_web exited before startup: {await task}"
         assert url.startswith("http://127.0.0.1:")
         async with (
-            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as client,
+            aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=_STUCK_S)
+            ) as client,
             client.ws_connect(f"{url}/api/v1/scope") as scope,
             client.ws_connect(f"{url}/api/v1/ws") as control,
         ):
-            await _receive_sdr_status(control, "disabled")
-            span = spec.config.sample_rate_hz // 4
-            request = Subscription("iq_fft", None, FollowView("vfo", span), 128, 20)
-            await scope.send_str(encode_scope_subscription(request))
-            reply = await scope.receive_str(timeout=5)
-            if busy:
-                assert "fake IQ device is busy" in reply
-            else:
-                grant = decode_scope_granted(reply)
-                assert grant.source_id == request.source_id
-                assert grant.view == View(frequency - span // 2, frequency + span // 2)
-                await _receive_sdr_status(control, "starting")
-                provider.pump(4)
-                frame = decode_scope_frame_v2(await scope.receive_bytes(timeout=5))
-                assert frame.source_id == request.source_id
-                assert frame.coverage_start_hz < frequency < frame.coverage_end_hz
-                assert frame.pixels is not None and len(frame.pixels) == request.width
-                assert not frame.out_of_range
+            try:
+                await _receive_sdr_status(control, "disabled")
+                span = spec.config.sample_rate_hz // 4
+                request = Subscription("iq_fft", None, FollowView("vfo", span), 128, 20)
+                await scope.send_str(encode_scope_subscription(request))
+                reply = await scope.receive_str(timeout=_STUCK_S)
+                if busy:
+                    assert "fake IQ device is busy" in reply
+                else:
+                    grant = decode_scope_granted(reply)
+                    assert grant.source_id == request.source_id
+                    assert grant.view == View(
+                        frequency - span // 2, frequency + span // 2
+                    )
+                    await _receive_sdr_status(control, "starting")
+                    provider.pump(4)
+                    frame = decode_scope_frame_v2(
+                        await scope.receive_bytes(timeout=_STUCK_S)
+                    )
+                    assert frame.source_id == request.source_id
+                    assert frame.coverage_start_hz < frequency < frame.coverage_end_hz
+                    assert (
+                        frame.pixels is not None and len(frame.pixels) == request.width
+                    )
+                    assert not frame.out_of_range
+                    # Frames keep arriving, as from a device: one burst goes stale after
+                    # FRAME_STALE_S, and a stalled host would then skip "streaming".
+                    feeder = asyncio.create_task(_keep_pumping(provider))
 
-            pushed = await _receive_sdr_status(control, state)
-            async with client.get(f"{url}/api/v1/state") as response:
-                assert response.status == 200
-                public = ServerStatePublic.model_validate_json(await response.read())
-            assert (public.main.freqHz, public.main.mode) == (frequency, mode)
-            assert public.sdr == pushed
-            assert pushed.device == spec.config.device_args
-            assert pushed.sampleRateHz == spec.config.sample_rate_hz
-            assert pushed.reasonCode == ("device_busy" if busy else None)
+                pushed = await _receive_sdr_status(control, state)
+                async with client.get(f"{url}/api/v1/state") as response:
+                    assert response.status == 200
+                    public = ServerStatePublic.model_validate_json(
+                        await response.read()
+                    )
+                assert (public.main.freqHz, public.main.mode) == (frequency, mode)
+                assert public.sdr == pushed
+                assert pushed.device == spec.config.device_args
+                assert pushed.sampleRateHz == spec.config.sample_rate_hz
+                assert pushed.reasonCode == ("device_busy" if busy else None)
+            finally:
+                # The scope client is the source's only consumer: the server closes
+                # the source when it leaves, so the pumping stops before that.
+                if feeder is not None:
+                    feeder.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await feeder
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

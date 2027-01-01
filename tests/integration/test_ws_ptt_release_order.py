@@ -17,6 +17,7 @@ from rigplane.ws import WS_OP_CLOSE, WebSocketConnection, make_frame
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 from test_lost_reply_after_session_drop import _connect_lane_client  # noqa: E402
 from test_tx_under_fault_matrix import (  # noqa: E402
     _GATE_TIMEOUT_S,
@@ -42,8 +43,17 @@ _ANT = {"on": True}
 
 @pytest.fixture
 async def simulated_stack(tmp_path: Path) -> AsyncIterator[_Stack]:
+    # No test here is about losing the link, but the stand-up's short timers give
+    # it up when the runner is quiet for a couple of seconds, and the reconnect
+    # then refuses the commands under test (MOR-7128): run on the recorded
+    # session hold and the production idle watchdog.
     stack = await _stand_up_stack(
-        tmp_path, loss="release", tot_seconds=_LINK_FAULT_TOT_S, unsolicited=False
+        tmp_path,
+        loss="release",
+        tot_seconds=_LINK_FAULT_TOT_S,
+        unsolicited=False,
+        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
+        watchdog_timeout=30.0,
     )
     try:
         yield stack
@@ -145,13 +155,18 @@ class _Submissions:
 def _observe_disconnect(stack: _Stack, patch: pytest.MonkeyPatch) -> asyncio.Event:
     started = asyncio.Event()
     authority = stack.composition.authority
-    owner_disconnect = authority.owner_disconnect
 
-    def capture(owner: str) -> Any:
-        started.set()
-        return owner_disconnect(owner)
+    def observe(name: str) -> None:
+        end = getattr(authority, name)
 
-    patch.setattr(authority, "owner_disconnect", capture)
+        def capture(target: Any) -> Any:
+            started.set()
+            return end(target)
+
+        patch.setattr(authority, name, capture)
+
+    observe("close_channel")
+    observe("start_owner_disconnect")
     return started
 
 
@@ -287,14 +302,15 @@ async def test_press_release_press_keeps_only_the_new_press(
 
 
 @pytest.mark.parametrize("name", ["ptt_off", "ptt"])
-async def test_release_without_pending_press_still_refused(
+async def test_release_without_a_press_is_a_no_op(
     station: tuple[_Stack, _WsKeyClient], name: str
 ) -> None:
+    """MOR-6828: a release with nothing keyed is taken, and nothing is written."""
     stack, client = station
     start = len(stack.sim.ptt_set_writes)
     await _send(client, "release", name, {"state": False} if name == "ptt" else {})
-    await _reply(client, "release", ok=False)
-    assert not any(on for _, on in stack.sim.ptt_set_writes[start:])
+    await _reply(client, "release", result={"state": False} if name == "ptt" else {})
+    assert stack.sim.ptt_set_writes[start:] == []
 
 
 async def test_release_with_pending_press_still_refused_during_latched_transmit(
@@ -327,7 +343,7 @@ async def test_release_with_pending_press_still_refused_during_latched_transmit(
         await authority.force_off()
 
 
-async def test_release_after_failed_press_still_refused(
+async def test_release_after_a_failed_press_is_a_no_op(
     station: tuple[_Stack, _WsKeyClient], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stack, client = station
@@ -346,8 +362,8 @@ async def test_release_after_failed_press_still_refused(
         await _reply(client, "press", ok=False, code="authority_unavailable")
 
     await _send(client, "release", "ptt_off")
-    await _reply(client, "release", ok=False)
-    assert not any(on for _, on in stack.sim.ptt_set_writes[start:])
+    await _reply(client, "release", result={})
+    assert stack.sim.ptt_set_writes[start:] == []
 
 
 async def test_healthy_press_stays_keyed_until_release(

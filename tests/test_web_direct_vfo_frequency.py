@@ -86,14 +86,24 @@ def command(store, slot="B", expected="A", **changes):
 
 
 @pytest.mark.parametrize(
-    "active,slot,selector", [("A", "A", 0), ("A", "B", 1), ("B", "A", 1), ("B", "B", 0)]
+    "active,slot,selector",
+    [
+        ("A", "A", 0),
+        ("A", "B", 1),
+        ("B", "A", 1),
+        ("B", "B", 0),
+        ("selected", "selected", 0),
+        ("selected", "unselected", 1),
+    ],
 )
 @pytest.mark.parametrize("model", ["IC-7300", "IC-7300MK2", "IC-705"])
 @pytest.mark.timeout(30)
 async def test_direct_wire_and_no_selection(
     virtual_clock: VirtualClock, active, slot, selector, model
 ):
-    poller, radio, store, _ = setup(active, model=model, clock=virtual_clock)
+    poller, radio, store, _ = setup(
+        None if active == "selected" else active, model=model, clock=virtual_clock
+    )
     addr = radio.profile.civ_addr
     writer = radio.write_relative_vfo_frequency
     radio.write_relative_vfo_frequency = AsyncMock(
@@ -125,7 +135,10 @@ async def test_direct_wire_and_no_selection(
     radio.set_vfo.assert_not_called()
     radio.select_receiver.assert_not_called()
     radio.set_freq.assert_not_called()
-    assert store.snapshot().field(FieldPath.active_slot("0")).value == active
+    if active == "selected":
+        assert str(FieldPath.active_slot("0")) not in store.snapshot().as_dict()
+    else:
+        assert store.snapshot().field(FieldPath.active_slot("0")).value == active
     # ACK/readback return values alone are not observations; RX owns truth.
     with pytest.raises(KeyError):
         store.snapshot().field(FieldPath.unselected("0", "freq_mode", "freq_hz"))
@@ -302,19 +315,17 @@ async def test_internal_selection_waits_for_direct_write_and_readback(
         return ACK if radio.send_civ.await_count == 1 else READBACK
 
     radio.send_civ.side_effect = send
-    poller._select_and_bind_vfo_slot = AsyncMock(
-        spec=RadioPoller._select_and_bind_vfo_slot
-    )
+    poller._select_and_read_vfos = AsyncMock(spec=RadioPoller._select_and_read_vfos)
     write = asyncio.create_task(poller._execute(command(store)))
     await started.wait()
     select = asyncio.create_task(
         poller._execute(SelectVfo("B"), source="internal_policy")
     )
     await asyncio.sleep(0)
-    poller._select_and_bind_vfo_slot.assert_not_called()
+    poller._select_and_read_vfos.assert_not_called()
     release.set()
     await asyncio.gather(write, select)
-    poller._select_and_bind_vfo_slot.assert_awaited_once()
+    poller._select_and_read_vfos.assert_awaited_once()
 
 
 @pytest.mark.timeout(30)
@@ -375,7 +386,7 @@ async def test_generation_change_during_transaction_does_not_confirm(
             if change == "provider":
                 store.begin_provider_generation()
             else:
-                poller._vfo_binding_generation += 1
+                poller._vfo_command_generation += 1
         return ACK if index == 1 else READBACK
 
     radio.send_civ.side_effect = send

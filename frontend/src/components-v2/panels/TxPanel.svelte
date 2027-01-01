@@ -30,6 +30,7 @@
   import { createManagedTxGesture, createPttHold } from '../wiring/managed-tx-gesture';
   import { faultMessage, txClaim } from '../../semantic/rx-tx-surface';
   import { t } from '$lib/i18n';
+  import { controlTooltip, type ControlTooltipName } from '$lib/i18n/control-tooltip';
   import ModInputTxWarning from './ModInputTxWarning.svelte';
   import ManagedTotControl from '../controls/ManagedTotControl.svelte';
 
@@ -227,6 +228,12 @@
   let starting = $derived(txState.phase === 'key-confirm-pending');
   let keyed = $derived(txState.phase === 'key-confirm-pending' || txState.phase === 'active');
   let latched = $derived(txState.fresh && txState.intent === 'latched');
+  // MOR-6159: the key promises what the gesture really does — a double
+  // tap latches unless the PTT style is momentary, so the latch-capable
+  // style names the lock and the momentary style keeps the hold text.
+  let pttTooltip: ControlTooltipName = $derived(
+    latched ? 'unkey' : runtime.pttStyle === 'momentary' ? 'pttHold' : 'pttHoldLatch',
+  );
   // MOR-6189: an owed release (`releasing`) no longer marks the key
   // disabled — the server admits the next key there, so the button never
   // claims otherwise; the UNKEYING… label below stays as the owed-release
@@ -323,6 +330,7 @@
     <!-- Unkey is never gated: the latched gesture releases the TX lock. -->
     <button
       class="ptt-button"
+      title={controlTooltip(pttTooltip)}
       {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
       {...{ [UNKEY_ATTRIBUTE]: latched ? '' : undefined }}
       class:ptt-held={owned && !latched}
@@ -363,6 +371,7 @@
           indicator="edge-left"
           color={atuActive ? 'green' : 'gray'}
           onclick={onAtuToggle}
+          title={controlTooltip('tuner')}
           data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.atu.id }}
         >
           ATU
@@ -374,6 +383,7 @@
           indicator="edge-left"
           color={atuTuning ? 'red' : 'gray'}
           onclick={onAtuTune}
+          title={controlTooltip('atuTune')}
           data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.tune.id }}
         >
           {atuTuning ? 'TUNING…' : 'TUNE'}
@@ -388,6 +398,7 @@
           indicator="edge-left"
           color="amber"
           onclick={onVoxToggle}
+          title={controlTooltip('vox')}
           data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vox.id }}
         >
           VOX
@@ -401,6 +412,7 @@
           indicator="edge-left"
           color="amber"
           onclick={onCompToggle}
+          title={controlTooltip('compressor')}
           data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.txSettings.id }}
         >
           COMP{compActive && compLevel > 0 ? ` ${Math.round(compLevel / 2.55)}%` : ''}
@@ -414,6 +426,7 @@
           indicator="edge-left"
           color="amber"
           onclick={onMonToggle}
+          title={controlTooltip('monitor')}
           data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.txSettings.id }}
         >
           MON{monActive && monLevel > 0 ? ` ${Math.round(monLevel / 2.55)}%` : ''}
@@ -423,6 +436,7 @@
       <HardwareButton
         indicator="edge-left"
         color="gray"
+        title={controlTooltip('txLevels')}
         onclick={() => { if (!lpSuppressClick) openSettings(); lpSuppressClick = false; }}
         onpointerdown={lpStart}
         onpointerup={lpEnd}

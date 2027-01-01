@@ -21,12 +21,15 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
+from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.state_store import FreshnessClock, StateStore
 from rigplane.profiles import resolve_radio_profile
-from rigplane.runtime.managed_tx_authority import ManagedTxSubmission
+from rigplane.profiles.rig_loader import RigLoadError, load_rig
+from rigplane.runtime.managed_tx_authority import ManagedTxSubmission, TxKey
 from rigplane.runtime.managed_tx_state import (
-    ActuationSettled,
     ActuationOperation,
+    ActuationResult,
+    ActuationSettled,
     EffectToken,
     ManagedTxOutcome,
     ManagedTxState,
@@ -52,6 +55,7 @@ from rigplane.web.web_startup import attach_managed_tx_composition
 from rigplane.ws import WebSocketConnection
 from rigplane_testkit.serial import CivSerialFake
 from support.command_consumer import run_command_consumer
+from support.key_registry import KeyRegistry
 
 _LOGGER_NAME = "rigplane.web.mod_input_warning"
 
@@ -62,8 +66,9 @@ _SIMULATOR_ROWS = (
 )
 
 
-class _Authority:
+class _Authority(KeyRegistry):
     def __init__(self) -> None:
+        super().__init__()
         self.next_outcome = ManagedTxOutcome.ACCEPTED
         self.state = ManagedTxState()
 
@@ -74,6 +79,7 @@ class _Authority:
         *,
         ready: asyncio.Future[None],
         expires_at_monotonic: float,
+        key: TxKey,
     ) -> asyncio.Task[ManagedTxSubmission]:
         async def complete() -> ManagedTxSubmission:
             await ready
@@ -92,7 +98,12 @@ class _Authority:
             transition = ManagedTxTransition(self.state, self.next_outcome)
 
         async def settle() -> tuple[ManagedTxTransition, ActuationSettled | None]:
-            return transition, None
+            settled = None
+            for effect in transition.effects:
+                settled = ActuationSettled(
+                    effect.token, effect.operation, ActuationResult.ACCEPTED
+                )
+            return transition, settled
 
         return ManagedTxSubmission(transition, asyncio.create_task(settle()))
 
@@ -272,7 +283,7 @@ async def test_per_profile_usb_value_mapping(
     assert ingress_ok.toasts.sent == []
 
 
-@pytest.mark.parametrize("model", ("FT-991A", "X6100", "G7250"))
+@pytest.mark.parametrize("model", ("FT-991A", "X6100"))
 async def test_profile_without_mod_input_stays_silent(
     usb_getter: AsyncMock, model: str
 ) -> None:
@@ -280,6 +291,136 @@ async def test_profile_without_mod_input_stays_silent(
     await _ptt_on(ingress)
     usb_getter.assert_not_awaited()
     assert ingress.toasts.sent == []
+
+
+def test_g7250_declares_computer_voice_need_on_serial_only() -> None:
+    profile = resolve_radio_profile(model="G7250")
+    assert profile.computer_voice_needs_data_on(RadioTransport.SERIAL) is True
+    assert profile.computer_voice_needs_data_on(RadioTransport.LAN) is False
+    assert profile.computer_voice_needs_data_on(RadioTransport.UNKNOWN) is False
+
+
+@pytest.mark.parametrize("model", ("IC-7300", "IC-705", "X6200"))
+def test_other_profiles_claim_no_computer_voice_need(model: str) -> None:
+    profile = resolve_radio_profile(model=model)
+    assert profile.computer_voice_needs_data_on(RadioTransport.SERIAL) is False
+    assert profile.computer_voice_needs_data_on(RadioTransport.LAN) is False
+
+
+def _write_rig(tmp_path: Path, content: str) -> Path:
+    path = tmp_path / "test.toml"
+    path.write_text(content)
+    return path
+
+
+def _minimal_rig_toml(
+    *, features: str, has_lan: bool, data_mode_section: str = ""
+) -> str:
+    lan = "true" if has_lan else "false"
+    head = (
+        "[radio]\n"
+        'id = "test_test"\n'
+        'model = "TEST"\n'
+        "civ_addr = 0x94\n"
+        "receiver_count = 1\n"
+        f"has_lan = {lan}\n"
+        "has_wifi = false\n"
+        "\n"
+        "[capabilities]\n"
+        f"features = [{features}]\n"
+        "\n"
+        "[modes]\n"
+        'list = ["USB", "LSB", "CW"]\n'
+        "\n"
+        "[filters]\n"
+        'list = ["FIL1", "FIL2"]\n'
+        "\n"
+        "[vfo]\n"
+        'scheme = "ab"\n'
+        "\n"
+        "[[freq_ranges.ranges]]\n"
+        'label = "HF"\n'
+        "start_hz = 30000\n"
+        "end_hz = 60000000\n"
+        "\n"
+        "[commands]\n"
+        "get_freq = [0x03]\n"
+        "set_freq = [0x05]\n"
+        "\n"
+        "[commands.overrides]\n"
+    )
+    return head + data_mode_section
+
+
+_DATA_MODE_SECTION = (
+    '\n[data_mode]\ncount = 1\nlabels = { "0" = "OFF", "1" = "DATA" }\n'
+)
+
+
+def test_computer_voice_table_loads_for_serial(tmp_path: Path) -> None:
+    rig = load_rig(
+        _write_rig(
+            tmp_path,
+            _minimal_rig_toml(
+                features='"audio", "scope", "meters", "tx", "data_mode"',
+                has_lan=True,
+                data_mode_section=_DATA_MODE_SECTION
+                + 'computer_voice_by_transport = { serial = "data_on" }\n',
+            ),
+        )
+    )
+    profile = rig.to_profile()
+    assert profile.computer_voice_needs_data_on(RadioTransport.SERIAL) is True
+    assert profile.computer_voice_needs_data_on(RadioTransport.LAN) is False
+    assert profile.computer_voice_needs_data_on(RadioTransport.UNKNOWN) is False
+
+
+@pytest.mark.parametrize(
+    ("features", "has_lan", "table"),
+    [
+        (
+            '"audio", "scope", "meters", "tx", "data_mode"',
+            True,
+            '{ serial = "data_on", wifi = "data_on" }',
+        ),
+        (
+            '"audio", "scope", "meters", "tx", "data_mode"',
+            True,
+            '{ serial = "always" }',
+        ),
+        (
+            '"audio", "scope", "meters", "tx", "data_mode"',
+            False,
+            '{ lan = "data_on" }',
+        ),
+        (
+            '"audio", "scope", "meters", "tx"',
+            True,
+            '{ serial = "data_on" }',
+        ),
+    ],
+    ids=(
+        "unknown-transport",
+        "unknown-value",
+        "lan-without-has-lan",
+        "table-without-feature",
+    ),
+)
+def test_computer_voice_table_refusals(
+    tmp_path: Path, features: str, has_lan: bool, table: str
+) -> None:
+    with pytest.raises(RigLoadError):
+        load_rig(
+            _write_rig(
+                tmp_path,
+                _minimal_rig_toml(
+                    features=features,
+                    has_lan=has_lan,
+                    data_mode_section=_DATA_MODE_SECTION
+                    + f"computer_voice_by_transport = {table}\n",
+                ),
+            )
+        )
 
 
 async def test_unreadable_mod_input_warns_with_reason(
@@ -305,7 +446,6 @@ async def test_unreadable_mod_input_warns_with_reason(
         *({"mode": mode} for mode in ("CW", "CW-R", "RTTY", "WFM", "DV")),
         {"data_mode": 1},
         {"mode": None},
-        {"active_slot": None},
         {"split": None},
         {"stale": True},
         {"split": True, "unselected_mode": "CW"},
@@ -331,7 +471,9 @@ async def test_ab_split_checks_unselected_voice(usb_getter: AsyncMock) -> None:
     ingress = _Ingress(
         "IC-705",
         getter=usb_getter,
-        store=_seeded_store(mode="CW", split=True, unselected_mode="USB"),
+        store=_seeded_store(
+            mode="CW", split=True, unselected_mode="USB", active_slot=None
+        ),
     )
     await _ptt_on(ingress)
     assert ingress.toasts.codes() == [MOD_INPUT_NOT_USB_CODE]

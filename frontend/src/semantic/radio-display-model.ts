@@ -1,7 +1,7 @@
 import type {
   DisplayObservedMeterField, MeterRfState, MeterField, MeterValueDomain,
   RadioViewModel, ReceiverId, ReceiverIndicatorViewModel, ReceiverSMeterField, TxAuxField,
-  VfoSlotId, VfoViewModel,
+  VfoSlot, VfoSlotId, VfoViewModel,
 } from './radio-view-model';
 import type { MemoryChannelTag } from '$lib/types/state';
 import { projectTxMeterDisplay, type TxMeterDisplay } from './tx-meter-display';
@@ -33,11 +33,12 @@ export type DisplayTelemetry = DisplayValue<number> & {
 
 export type DisplaySMeter = DisplayValue<number> & Pick<ReceiverSMeterField, 'stoppedBy'>;
 
-export type DisplaySlotId = ReceiverId | VfoSlotId;
+type DisplayVfo = VfoSlotId | Extract<VfoSlot, { kind: 'relative' }>['role'];
+export type DisplaySlotId = ReceiverId | DisplayVfo;
 
 export interface PeerSplitReceiverDisplay {
   readonly receiver: ReceiverId;
-  readonly vfoSlot?: VfoSlotId;
+  readonly vfoSlot?: DisplayVfo;
   readonly label: string;
   readonly activity: 'active' | 'inactive' | 'unknown';
   readonly operational: boolean;
@@ -148,15 +149,17 @@ export function slotMemoryTag(
 }
 
 function receiverDisplay(
-  view: RadioViewModel, receiver: ReceiverId, vfoSlot?: VfoSlotId,
+  view: RadioViewModel, receiver: ReceiverId, vfoSlot?: DisplayVfo,
 ): PeerSplitReceiverDisplay {
   const vfo = vfoSlot
     ? view.vfos.find((candidate) => candidate.receiver === receiver
-      && candidate.slot.kind === 'slotted' && candidate.slot.id === vfoSlot)
+      && (candidate.slot.kind === 'slotted' ? candidate.slot.id === vfoSlot
+        : candidate.slot.kind === 'relative' && candidate.slot.role === vfoSlot))
     : selectedVfo(view, receiver);
   const indicator = receiverIndicator(view, receiver);
+  const slotKind = vfoSlot === 'selected' || vfoSlot === 'unselected' ? 'relative' : 'slotted';
   const selectedSlots = view.vfos.filter((candidate) => candidate.receiver === receiver
-    && candidate.slot.kind === 'slotted' && candidate.isActiveSlot);
+    && candidate.slot.kind === slotKind && candidate.isActiveSlot);
   const selectedSlot = selectedSlots.length === 1 ? selectedSlots[0] : undefined;
   const activity = view.activeReceiver.status === 'unknown'
     || (vfoSlot !== undefined && selectedSlot === undefined)
@@ -174,7 +177,7 @@ function receiverDisplay(
   return {
     receiver,
     ...(vfoSlot ? { vfoSlot } : {}),
-    label: vfoSlot ? `VFO ${vfoSlot}` : view.vfoScheme === 'ab_shared'
+    label: vfoSlot === 'A' || vfoSlot === 'B' ? `VFO ${vfoSlot}` : view.vfoScheme === 'ab_shared'
       ? (receiver === 'MAIN' ? 'VFO A' : 'VFO B')
       : vfo?.label || receiver,
     activity,
@@ -256,8 +259,11 @@ function txTelemetry(field: DisplayObservedMeterField | undefined, rfState: Mete
 
 export function projectPeerSplitDisplay(view: RadioViewModel): PeerSplitDisplayModel {
   const singleAb = view.topologyId === '1/ab' && view.vfoScheme === 'ab';
-  const main = receiverDisplay(view, 'MAIN', singleAb ? 'A' : undefined);
-  const sub = singleAb ? receiverDisplay(view, 'MAIN', 'B') : receiverDisplay(view, 'SUB');
+  // Preserve the fixed A/B columns when a provider also reports absolute frequencies.
+  const relative = singleAb && view.vfos.length > 0 && view.vfos.every((vfo) => vfo.slot.kind === 'relative');
+  const main = receiverDisplay(view, 'MAIN', relative ? 'selected' : singleAb ? 'A' : undefined);
+  const sub = singleAb ? receiverDisplay(view, 'MAIN', relative ? 'unselected' : 'B')
+    : receiverDisplay(view, 'SUB');
   const receivers = [main, sub] as const;
   const activeReceiver = receivers.find((receiver) => receiver.activity === 'active') ?? null;
   const shared = view.radioWideIndicators;

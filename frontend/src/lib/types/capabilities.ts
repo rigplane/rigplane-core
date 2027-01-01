@@ -311,6 +311,14 @@ export interface Capabilities {
   vfoScheme: VfoScheme;
   /** Provider identity semantics; absent on older compatible servers. */
   vfoReadback?: VfoReadback;
+  /** MOR-4565: `true` only when the active profile declares
+   *  `[vfo].front_panel_vfo_change_by_transport` `"unreported"` for the live
+   *  link (the Xiegu G7250 over LAN): a VFO change made on the radio's own
+   *  front panel does not reach Core over that link, so the served VFO
+   *  readings can be those of a VFO the radio has since left. Absent when
+   *  the profile claims nothing for the link, which does not mean the radio
+   *  reports it. Absent on older servers. */
+  frontPanelVfoChangeUnreported?: boolean;
   freqRanges: FreqRange[];
   /** Resolved CTCSS chart in centiHz, in the profile table's own order.
    *  Present only when the profile declares `[ctcss]` (MOR-2111). */
@@ -360,9 +368,18 @@ export interface Capabilities {
   dataModeCount?: number;
   dataModeLabels?: Record<string, string>;
   dataModeInputs?: DataModeInput[];
+  /** MOR-4822: this link carries the computer's voice only with DATA on. The
+   *  station switches it itself; the page keys once its TX sound has started.
+   *  Absent on every other radio and on older servers. */
+  computerVoiceNeedsData?: boolean;
   keyboard?: KeyboardConfig | null;
   antennas?: number;      // Number of antenna ports
   hasRxAntenna?: boolean;
+  /** MOR-7056: the radio is reached through a station on another computer; the
+   *  value is opaque and tells one station from another. Not from the backend:
+   *  the host that serves this page says it with the
+   *  `X-RigPlane-Remote-Station` header of this very answer. */
+  remoteStation?: string;
   /** Full view widths in Hz (end - start), NOT radio presets: on CENTER a
    *  half-width (Icom CI-V) preset appears as twice its number
    *  (server: `profile.scope_span_view_widths_hz`, since #4565). The native
@@ -864,6 +881,11 @@ export function validateCapabilities(value: unknown): Capabilities {
       invalid('$.vfoReadback', readbacks.join(' | '));
     }
   }
+  if (Object.prototype.hasOwnProperty.call(raw, 'frontPanelVfoChangeUnreported')) {
+    requireBoolean(
+      raw.frontPanelVfoChangeUnreported, '$.frontPanelVfoChangeUnreported',
+    );
+  }
 
   if (!Array.isArray(raw.freqRanges)) invalid('$.freqRanges', 'an array');
   raw.freqRanges.forEach((value, rangeIndex) => {
@@ -935,6 +957,10 @@ export function validateCapabilities(value: unknown): Capabilities {
       requireString(option.label, `${path}.label`);
       if (!(option.label as string).trim()) invalid(`${path}.label`, 'a non-empty string');
     });
+  }
+
+  if ('computerVoiceNeedsData' in raw) {
+    requireBoolean(raw.computerVoiceNeedsData, '$.computerVoiceNeedsData');
   }
 
   const audioConfig = requireRecord(raw.audioConfig, '$.audioConfig');

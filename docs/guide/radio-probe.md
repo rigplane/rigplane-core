@@ -4,20 +4,23 @@ description: Record how your radio answers into one file you can send for suppor
 
 # Radio Probe
 
+**IC-7110 owners:** the [development-only USB check](#ic-7110) uses the shipped experimental IC-7110 profile. Skip the normal Pro and automatic scan instructions below.
+
 ## Send us what your radio answers
 
 If we ask you to "run the radio probe", this is all it is: a small program asks your radio the same questions RigPlane would ask it, and writes the answers into one file. You then send us that file.
 
-**As normally run, it only listens. It does not change anything.** The
-default run never changes a setting on your radio, never transmits, never
-starts the antenna tuner and never writes to the radio's memory. There is
+**The default probe sends read requests only.** It sends no commands to
+change settings, transmit, start the antenna tuner or write memory. USB
+drivers can briefly activate serial control lines when opening the port.
+Disable USB transmit and keying assignments before connecting. There is
 one opt-in exception: if — and only if — the person who asked you adds
 `--checks` to the command, the program offers extra checks after the
 read-only part, and each check you agree to changes one or more settings
 for a moment and then puts them back (see "The optional `--checks` write"
 in the Reference below). It asks you first, the answer it expects is no,
-and even those checks never transmit, never start the antenna tuner and
-never write to memory channels. It sends nothing over the internet: the
+and even those checks send no command that transmits, starts the antenna
+tuner or writes to memory channels. It sends nothing over the internet: the
 file stays on your computer until you decide to email it. Before it
 saves, it shows you what is in the file and asks you.
 
@@ -71,6 +74,64 @@ Then follow steps 5 to 8 above.
 - **"No radio found":** check the radio is on, the USB cable is firmly connected and that RigPlane Pro is closed. If it still finds nothing, tell us your radio model and send us what the window says.
 - **The counter stops for a long time:** press **Ctrl + C**. Nothing is saved. During the read-only part nothing on the radio was changed; if you stop it while an optional `--checks` check is running, the program first tries to put the settings back, and tells you the values if it cannot. Tell us what the window said.
 - **You are worried about something in the file:** do not send it. Tell us and we will look at it together.
+
+## IC-7110 USB check for Core developers { #ic-7110 }
+
+!!! warning "Development builds only"
+    This IC-7110 profile is not in Core 3.6.14 or earlier. The following instructions require a development build whose `rigplane probe --help` explicitly lists the experimental IC-7110 option. If it is missing, stop here. Do not select a different Icom profile.
+
+This check compares the display with replies to CI-V reads. It has been exercised with simulated replies only. The operator turns the dial. The computer does not tune the radio. It does not test audio, network control, spectrum, FT8, PTT or transmission.
+
+### Prepare the radio before connecting USB
+
+1. Keep the cable unplugged. Record the original settings. With VOX off, set **USB SEND**, **USB Keying (CW)** and **USB Keying (RTTY)** to **OFF** under **USB SEND/Keying**. A [serial driver can briefly assert DTR or RTS](https://pyserial.readthedocs.io/en/latest/pyserial_api.html#serial.Serial.open) when opening the port. That can key a radio even with read-only software. If you cannot rule out keying, stop.
+2. Check the CI-V address on the radio. The default is **0xBA**. For Windows, [Icom’s USB driver 1.91](https://www.icomjapan.com/support/firmware_driver/4768/) requires Windows 11 and excludes Windows on ARM. Follow the [driver instructions](https://www.icomjapan.com/support/manual/3193/) before plugging in the cable.
+3. Close Pro, loggers, digital mode programs and serial monitors. Connect one USB-C **data** cable to the RF unit or the controller. For the controller, select **COM** under **USB (Controller)** on FUNCTION screen 2. Use **Serial Port A (CI-V)**. An audio device or Port B will not do.
+4. Identify the port that appears when you connect the radio. Check its function rather than assuming the lowest number is A. Keep the radio in receive.
+
+| System | Where to look | Example port |
+| --- | --- | --- |
+| Windows | Device Manager → Ports (COM & LPT) | `COM5` |
+| macOS | Compare `ls /dev/cu.*` before and after connection | `/dev/cu.usbmodem1101` |
+| Linux | Check the matching interface under `/dev/serial/by-id/` | `/dev/ttyACM0` |
+
+These are examples. Use the actual local serial device. The IC-7110 profile requires both the model and the port. Automatic discovery, network addresses, `--checks` and `--include-private` are unavailable.
+
+### Compare two stationary readings
+
+Note the displayed frequency, operating mode and selected filter number. In a terminal, substitute your port for `COM5` in this command.
+
+```shell
+rigplane probe IC-7110 --port COM5
+```
+
+Only if the radio already uses another address, append `--address` with its displayed hexadecimal address, for example `--address 0xB8`. This profile accepts `0x01` through `0xDF`. Do not guess or scan addresses.
+
+Read the startup warning before confirming. Leave the dial alone until the probe finishes. Review the save prompt and keep the file local. Once the port closes, turn the dial by hand to a different frequency. Note the display again, repeat the same check and compare each result with the corresponding display. Compare the before and after snapshots within a run only when the report says `completed` under `termination`: in a stopped run a value that was not read again is empty (`null`), and only values read both times are compared. A snapshot holds the raw replies, so first check that each one is a frequency or a mode: it can also be a refusal, a damaged reply or empty. After the test, close the connection, power down, disconnect USB and restore your settings with the cable disconnected.
+
+### Read the replies
+
+Open the saved JSON locally and look for the read name, `class` and `reply_hex`. Some reads repeat for snapshots.
+
+| Read | What to compare |
+| --- | --- |
+| `19 00` · `get_transceiver_id` | Record whether an ID reply arrived. The guide specifies the request but gives no expected ID payload. |
+| `03` · `get_freq` | Compare the frequency in Hz with the display before and after manual tuning. |
+| `04` · `get_mode` | Compare the operating mode and FIL1, FIL2 or FIL3. The number selects a filter, not its width in Hz. |
+
+**Simulated example.** In a frequency reply, the five data bytes `00 40 07 14 00` represent 14,074,000 Hz in packed BCD, least significant pair first. The mode data `01 02` indicate USB and FIL2. These are example reply payloads, not commands to send.
+
+### If the result is unclear
+
+- **No port.** Check the data cable, USB driver and controller COM setting. Look for Serial Port A again.
+- **Port busy.** Exit the application using the port, including background CAT control. Retry with only one client.
+- **Echo only.** A copy of the outgoing frame is ignored. It can appear as silence in the report. Without an independent trace you cannot distinguish this from no reply.
+- **No reply.** Confirm Port A and the actual CI-V address. A silent or malformed answer cannot verify a setting. Stop if the radio unexpectedly leaves receive.
+- **Frequency matches, identity is unconfirmed.** Without a reference ID, `identity_matches_profile` stays false even with a reply. This is inconclusive. A different frequency or filter after the display settles is a discrepancy to investigate separately. A reply from a different CI-V address cannot establish the model.
+
+For this experiment share only a cleaned summary if requested. Include the model, firmware, OS, USB connection point and which checks matched. Keep raw captures private. They can contain unsolicited frames, including scope data. Omit frequencies, callsigns, addresses, serial numbers, recordings and credentials.
+
+See the [IC-7110 CI-V Reference Guide](https://www.icomjapan.com/support/manual/4823/), pages 3–5, 11, 21 and 33.
 
 ## Reference
 
@@ -150,9 +211,9 @@ to then:
    radio took them.
 
 So for a short time the radio really is set differently — `--checks` is
-not read-only. The checks never transmit, never start the antenna tuner
-and never write to memory channels, and you must not transmit, turn
-knobs or close the window while a check runs (press Ctrl+C instead; the
+not read-only. The checks send no command that transmits, starts the
+antenna tuner or writes to memory channels, and you must not transmit,
+turn knobs or close the window while a check runs (press Ctrl+C instead; the
 program then tries to put the settings back before it stops). If a
 setting cannot be put back or verified, the program stops, tells you
 the values to set by hand, records the run as `restore_failed` and

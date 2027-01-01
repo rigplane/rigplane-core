@@ -286,6 +286,7 @@
   "toRxAudioProps": {
     "monitorMode": "live",
     "afLevel": 0.42,
+    "afLevelObserved": true,
     "hasAfLevel": true,
     "hasLiveAudio": true,
     "isAudioConnected": true,

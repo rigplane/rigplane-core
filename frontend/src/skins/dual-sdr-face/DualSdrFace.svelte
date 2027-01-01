@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { RadioViewModel } from '../../semantic/radio-view-model';
   import type { ScopeFrame } from '../../lib/runtime/scope-frame';
   import ReceiverInstrumentCluster from './ReceiverInstrumentCluster.svelte';
@@ -28,12 +29,12 @@
 
 <main class="face" data-testid="dual-sdr-face">
   <aside class="rail" aria-label="Receiver controls">
-    <button data-control="ant" disabled>ANT<br />{''}</button><button data-control="pre" disabled={preNext === null} onclick={() => preNext !== null && onPreChange?.(preNext)}>P.AMP<br />{pre ? readingText(pre) : ''}</button>
-    {#each ['att', 'ip', 'agc', 'vox', 'comp', 'mode'] as name}<button data-control={name} disabled>{name === 'ip' ? 'IP+' : name.toUpperCase()}<br />{''}</button>{/each}
+    <button data-control="ant" title={controlTooltip('faceKeyUnavailable')} disabled>ANT<br />{''}</button><button data-control="pre" title={controlTooltip('preamp')} disabled={preNext === null} onclick={() => preNext !== null && onPreChange?.(preNext)}>P.AMP<br />{pre ? readingText(pre) : ''}</button>
+    {#each ['att', 'ip', 'agc', 'vox', 'comp', 'mode'] as name}<button data-control={name} title={controlTooltip('faceKeyUnavailable')} disabled>{name === 'ip' ? 'IP+' : name.toUpperCase()}<br />{''}</button>{/each}
   </aside>
   <section class="instruments"><ReceiverInstrumentCluster {view} receiver={0} {scopeSource} /><ReceiverInstrumentCluster {view} receiver={1} {scopeSource} /></section>
   <div class="status">SPECTRUM SCOPE · {view.scopeControls ? readingText(view.scopeControls.mode, (v) => `MODE ${v}`) : ''}</div>
-  <nav class="softkeys" aria-label="Scope softkeys">{#each ['menu1', 'edge', 'hold', 'cent-fix', 'main-sub', 'dual', 'expd-set'] as name}<button data-control={name} disabled>{name === 'cent-fix' ? 'CENT/FIX' : name === 'main-sub' ? 'MAIN/SUB' : name === 'expd-set' ? 'EXPD/SET' : name.toUpperCase()}</button>{/each}</nav>
+  <nav class="softkeys" aria-label="Scope softkeys">{#each ['menu1', 'edge', 'hold', 'cent-fix', 'main-sub', 'dual', 'expd-set'] as name}<button data-control={name} title={controlTooltip('faceKeyUnavailable')} disabled>{name === 'cent-fix' ? 'CENT/FIX' : name === 'main-sub' ? 'MAIN/SUB' : name === 'expd-set' ? 'EXPD/SET' : name.toUpperCase()}</button>{/each}</nav>
 </main>
 
 <style>

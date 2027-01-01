@@ -34,7 +34,10 @@ from rigplane.core.state_pipeline_contracts import FieldFamily, FieldPath, VfoSl
 from rigplane.core.state_store import FreshnessState, StateSnapshot
 from rigplane.profiles import RadioProfile
 
-from .callable_support import _absolute_vfo_frequency_readback
+from .callable_support import (
+    _absolute_vfo_frequency_readback,
+    _vfo_readback_for_transport,
+)
 
 _RECEIVER_IDS = {"0": 0, "main": 0, "1": 1, "sub": 1}
 _RECEIVER_TOGGLE_GETTERS = {
@@ -290,24 +293,21 @@ def acquisition_query_resolver_for_profile(
             receiver=receiver,
         )
 
+    absolute = _absolute_vfo_frequency_readback(profile, transport)
+    unlabeled = _vfo_readback_for_transport(profile, transport) == "unlabeled"
+
     def resolve_freq_mode(path: FieldPath, receiver: int) -> AcquisitionQuery | None:
         slot = None if path.slot is None else path.slot.value
         # MOR-5463: on an absolute link the unselected role does not exist —
         # 0x25/0x26 selectors there address A/B, so an unselected read must
         # never go out (its answer would be a slot's, or the selected
         # VFO's, data under the wrong name).
-        if (
-            _absolute_vfo_frequency_readback(profile, transport)
-            and slot == "unselected"
-        ):
+        if (absolute or unlabeled) and slot == "unselected":
             return None
-        if (
-            _absolute_vfo_frequency_readback(profile, transport)
-            and path.name == "freq_hz"
-        ):
-            if slot in {"active", None}:
+        if path.name == "freq_hz":
+            if (absolute or unlabeled) and slot in {"active", None}:
                 return from_getter("get_freq")
-            if slot in {"A", "B"}:
+            if absolute and slot in {"A", "B"}:
                 return from_getter(
                     "get_selected_freq" if slot == "A" else "get_unselected_freq"
                 )
@@ -315,7 +315,7 @@ def acquisition_query_resolver_for_profile(
         # unselected pair (LIVE G7250 LAN 2026-12-07: 26 01 answers the
         # selected VFO), so the selected mode is read with 04.
         if (
-            _absolute_vfo_frequency_readback(profile, transport)
+            (absolute or unlabeled)
             and path.name in {"mode", "filter_num"}
             and slot in {"active", None}
         ):
@@ -424,12 +424,12 @@ def _unaddressable_vfo_role_paths(
     absolute link has no unselected role, a selected/unselected link has
     no A/B slot read.
     """
-    absolute = _absolute_vfo_frequency_readback(profile, transport)
-    unaddressable = (
-        frozenset({VfoSlot.UNSELECTED})
-        if absolute
-        else frozenset({VfoSlot.A, VfoSlot.B})
-    )
+    if profile.vfo_registers_unlabeled(transport):
+        unaddressable = frozenset({VfoSlot.A, VfoSlot.B, VfoSlot.UNSELECTED})
+    elif _absolute_vfo_frequency_readback(profile, transport):
+        unaddressable = frozenset({VfoSlot.UNSELECTED})
+    else:
+        unaddressable = frozenset({VfoSlot.A, VfoSlot.B})
     return frozenset(
         path
         for path in acquisition.pollable_paths()

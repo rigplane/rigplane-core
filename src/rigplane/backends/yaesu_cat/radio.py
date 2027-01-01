@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, cast
 
 from ...audio import AudioPacket
 from ...audio.lan_stream import SYNTHETIC_RX_IDENT
+from ...audio.media_clock import MediaClock
 from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.command_dispatch import CommandUnsupportedError
@@ -63,7 +64,7 @@ from ...runtime.reconnect_pause import ReconnectPause
 from ...runtime.managed_tx_fence import TxAbortFence
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
-from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming
+from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming, written_notice
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -1415,12 +1416,18 @@ class YaesuCatRadio:
         self._require_connected()
 
         self._opus_rx_user_callback = callback
+        positions = MediaClock()
 
         def _on_pcm_frame(pcm_frame: bytes) -> None:
             packet = AudioPacket(
                 ident=SYNTHETIC_RX_IDENT,
                 send_seq=self._audio_seq,
                 data=pcm_frame,
+                span=positions.take_frame(
+                    getattr(self._audio_driver, "rx_capture", None),
+                    self._audio_sample_rate,
+                    len(pcm_frame) // 2,  # mono PCM16
+                ),
             )
             self._audio_seq = (self._audio_seq + 1) & 0xFFFF
             callback(packet)
@@ -2623,7 +2630,7 @@ class YaesuCatRadio:
     ) -> ActuationResult:
         """Execute one profile-backed runtime-managed transmit operation."""
         del token
-        on_committed: Callable[[], None] | None = None
+        on_committed = written_notice(is_current)
         if operation in (ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON):
             command, params, tier = "set_ptt", {"state": "1"}, ExchangeTier.ORDINARY
         elif operation is ActuationOperation.FORCE_RECEIVE:

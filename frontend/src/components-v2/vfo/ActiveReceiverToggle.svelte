@@ -26,6 +26,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { HardwareButton } from '$lib/Button';
   import { hasCommandModifier } from '../layout/keyboard-map';
 
@@ -173,7 +174,7 @@
           active={isActive}
           ariaLabel={segmentLabels?.[receiver] ?? longLabel(receiver)}
           describedBy={reasonId}
-          title={availability.reason}
+          title={controlTooltip('receiverSelect', availability.reason)}
           disabled={!availability.operational}
           tabindex={availability.operational ? receiver === focusableReceiver ? 0 : -1 : undefined}
           onkeydown={(event) => handleKeydown(event, receiver)}
@@ -198,7 +199,7 @@
         aria-checked={isActive}
         aria-label={segmentLabels?.[receiver] ?? longLabel(receiver)}
         aria-describedby={reasonId}
-        title={availability.reason}
+        title={controlTooltip('receiverSelect', availability.reason)}
         disabled={!availability.operational}
         tabindex={availability.operational ? receiver === focusableReceiver ? 0 : -1 : undefined}
         use:registerSegment={receiver}
@@ -229,7 +230,7 @@
     padding: 1px;
     border: 1px solid var(--v2-border-panel, rgba(255, 255, 255, 0.12));
     border-radius: var(--vfo-ops-badge-radius, 4px);
-    background: var(--v2-surface-muted, rgba(255, 255, 255, 0.04));
+    background: rgba(255, 255, 255, 0.04);
     box-sizing: border-box;
     font-family: 'Roboto Mono', monospace;
   }
@@ -261,7 +262,7 @@
 
   .segment.is-active {
     background: var(--v2-accent-cyan, #00d4ff);
-    color: var(--v2-text-bright, #000);
+    color: var(--btn-on-accent-text, var(--v2-text-bright, #000));
   }
 
   .segment:disabled {

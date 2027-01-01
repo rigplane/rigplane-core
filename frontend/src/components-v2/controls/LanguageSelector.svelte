@@ -22,6 +22,7 @@
   import { getLocale, setLocale, SUPPORTED_LOCALES, t } from '$lib/i18n';
   import { PSEUDO_LOCALE, type LocaleCode } from '$lib/i18n';
   import { readHostDeclaration } from '$lib/local-extensions/host-ui';
+  import UiSelect, { type UiSelectOption } from '../ui/UiSelect.svelte';
   const hostDeclaration = readHostDeclaration();
 
   /**
@@ -58,100 +59,68 @@
   // Labels resolved through the runtime so they re-render on locale change.
   const labelText = $derived(t('core.settings.language.label'));
   const chooseText = $derived(t('core.settings.language.choose'));
-  const srHintText = $derived(t('core.settings.language.srHint'));
+  const hintText = $derived(t('core.settings.language.srHint'));
+  // MOR-6325: the dialog card carries the heading; the card shows
+  // only the control, with the explanation as its tooltip (MOR-6159).
+  const options = $derived<UiSelectOption[]>(
+    SUPPORTED_LOCALES.map((code) => ({ value: code, label: formatOptionLabel(code) })),
+  );
 
-  function handleChange(ev: Event): void {
-    const value = (ev.currentTarget as HTMLSelectElement).value as LocaleCode;
+  function handleChange(value: string): void {
     // The store already rejects unsupported codes; this is belt-and-braces
     // against a future DOM contributor wiring a stray <option>.
     if ((SUPPORTED_LOCALES as readonly string[]).includes(value)) {
-      setLocale(value);
+      setLocale(value as LocaleCode);
     }
   }
 </script>
 
 {#if !hostDeclaration.language}
+<!-- MOR-6325: the card heading already names this row, so the row keeps
+     the workspace-row grid and the control sits in the fixed right column. -->
 <div class="language-selector" data-testid="language-selector">
-  <label class="lang-row">
-    <span class="lang-label">{labelText}</span>
-    <select
-      class="lang-select"
-      data-testid="language-select"
-      aria-label={chooseText}
-      title={chooseText}
-      value={current}
-      onchange={handleChange}
-    >
-      {#each SUPPORTED_LOCALES as code (code)}
-        <option value={code} data-testid="language-option-{code}">
-          {formatOptionLabel(code)}
-        </option>
-      {/each}
-    </select>
-  </label>
-  <p class="lang-hint" data-testid="language-hint">{srHintText}</p>
+  <div class="lang-row">
+    <div class="lang-control">
+      <UiSelect
+        ariaLabel={chooseText}
+        title={hintText}
+        options={options}
+        value={current}
+        testid="language-select"
+        onchange={handleChange}
+      />
+    </div>
+  </div>
 </div>
 {/if}
 
 <style>
   .language-selector {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px 4px;
+    min-width: 0;
   }
 
   .lang-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(200px, 38%);
+    gap: 4px 16px;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+    min-width: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
   }
 
-  .lang-label {
-    font-family: 'Roboto Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--v2-text-secondary, #aaa);
+  .lang-control {
+    grid-column: 2;
+    min-width: 0;
   }
 
-  .lang-select {
-    appearance: none;
-    min-width: 200px;
-    padding: 6px 26px 6px 10px;
-    background: var(--v2-bg-input, #1a1a2e);
-    border: 1px solid var(--v2-border, #2a2a3e);
-    border-radius: 3px;
-    color: var(--v2-text-primary, #fff);
-    font-family: 'Roboto Mono', monospace;
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.15s ease;
-    background-image:
-      linear-gradient(45deg, transparent 50%, currentColor 50%),
-      linear-gradient(135deg, currentColor 50%, transparent 50%);
-    background-position: calc(100% - 12px) 50%, calc(100% - 8px) 50%;
-    background-size: 4px 4px;
-    background-repeat: no-repeat;
-  }
+  @container settings-page (max-width: 600px) {
+    .lang-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
 
-  .lang-select:hover {
-    border-color: var(--v2-accent-cyan, #06b6d4);
-  }
-
-  .lang-select option {
-    background: var(--v2-bg-input, #1a1a2e);
-    color: var(--v2-text-primary, #fff);
-  }
-
-  .lang-hint {
-    margin: 0;
-    font-family: 'Roboto Mono', monospace;
-    font-size: 10px;
-    color: var(--v2-text-dim, #888);
-    line-height: 1.4;
+    .lang-control {
+      grid-column: auto;
+    }
   }
 </style>

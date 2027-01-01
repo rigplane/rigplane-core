@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict
 
 from ..._bounded_queue import BoundedQueue
 from ...commands._frame import build_civ_frame
@@ -40,7 +41,12 @@ from ...core.radio_protocol import TuningSource
 from ...core.radio_transport import control_transport_of
 from ...core.state_pipeline_contracts import CommandIntent, CommandSource, FieldPath
 from ...core.types import MemoryProfile
-from ...runtime.controller_authority import ControllerAuthority, ControllerError
+from ...runtime.controller_authority import (
+    ControllerAuthority,
+    ControllerError,
+    ControllerTicket,
+    received_in_doubt,
+)
 from ...core.state_store import FreshnessState, StateStore
 from ..monitor_mute import MonitorMuteState, apply_monitor_mute  # noqa: TID251
 from ..mod_input_warning import (  # noqa: TID251
@@ -57,18 +63,30 @@ from ...profiles import (
     resolve_radio_profile,
 )
 from ...profiles.control_domain import encode_legacy_control, validate_control_raw_value
-from ...runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED, SetNarrow
+from ...runtime._poller_types import (
+    POSITIVE_TX_ADMISSION_REJECTED,
+    ControlReleases,
+    SetNarrow,
+    is_tuner_stop,
+)
 from ...runtime._dual_rx_runtime import require_receiver_for_profile
+from ...runtime.local_tx_work import received_work_is_current
 from ...runtime.tx_interlock import (
     RfState,
     TxInterlockRefusal,
     classify_raw_civ_frame_tx_family,
     evaluate_tx_interlock,
+    is_exact_raw_stop_frame,
     is_exact_raw_transmission_end_frame,
     resolve_rf_state,
     send_civ_frame,
 )
-from ...runtime.managed_tx_authority import ManagedTxAuthority, ManagedTxSubmission
+from ...runtime.managed_tx_authority import (
+    ManagedTxAuthority,
+    ManagedTxSubmission,
+    TxChannel,
+    TxKey,
+)
 from ...runtime.managed_tx_state import (
     ActuationOperation,
     ManagedTxActuationRefused,
@@ -205,7 +223,8 @@ from ..runtime_helpers import (  # noqa: TID251
     radio_ready,
     runtime_capabilities,
 )
-from ..transport import Connection  # noqa: TID251
+from ..transport import BackpressureSource, Connection  # noqa: TID251
+from ..transport.peer_link import Arrival  # noqa: TID251
 from ...ws import WS_OP_TEXT  # noqa: TID251
 
 if TYPE_CHECKING:
@@ -244,6 +263,25 @@ logger = logging.getLogger(__name__)
 _TX_OWNER_PARAM = "_tx_owner"
 # Refusal wording when another owner holds the transmitter.
 _TX_HOLDER_CONFLICT = "another client is transmitting"
+
+#: Unsent bytes a data channel may hold before state updates are held back: a full
+#: state (about 51 kB on an FTX-1) and some small deltas behind it, so a link that
+#: keeps up gets every delta.
+_STATE_BACKLOG_BYTES = 64 * 1024
+#: At or below this many unsent bytes the channel counts as drained, and a state of
+#: any size is sent.
+_STATE_DRAINED_BYTES = 4 * 1024
+#: How often a held-back channel is asked whether it has drained.
+_STATE_DRAIN_POLL_S = 0.05
+
+
+def _state_may_follow(source: BackpressureSource, state_end: int) -> bool:
+    """Whether a state of any size may be sent: no earlier one still waits."""
+    waiting = source.buffered_bytes()
+    return (
+        waiting <= _STATE_DRAINED_BYTES
+        or source.accepted_bytes() - waiting >= state_end
+    )
 
 
 class _CwTxHeldByOther(ControllerError):  # type: ignore[misc, unused-ignore]
@@ -413,6 +451,9 @@ def _level_for_power(value: Any, radio: Any) -> int:
     produced (any value ``> 1`` passed through raw) but by accident of
     bucketing on magnitude rather than by declared type.
     """
+    # The resolved byte keeps the profile-level (USB) meaning on every
+    # transport (MOR-6506): a per-transport wire byte is converted at the
+    # CI-V edge, in IcomRadio.set_rf_power.
     native, _ = resolve_power_level_target(
         value,
         power_native_unit=getattr(radio, "native_power_unit", "raw_255"),
@@ -577,7 +618,7 @@ def _observed_receiver_mode(server: Any, receiver: int) -> str | None:
 
     Snapshots key the primary receiver under "0" (legacy Icom poller) or
     "main" (Yaesu CAT, rigctld) — see
-    ``web/runtime_helpers._SNAPSHOT_RECEIVER_IDS`` — so both spellings are
+    ``runtime/computer_sound_data._SNAPSHOT_RECEIVER_IDS`` — so both spellings are
     probed, "0" first to preserve the historical Icom-first lookup order
     documented on ``primary_receiver_snapshot_ids``. A stale mode is omitted
     rather than used to admit against the wrong table. Pinned by
@@ -710,37 +751,48 @@ def _consume_normalized_level_unit(name: str, params: dict[str, Any]) -> dict[st
 _PROGRAMMER_ERRORS: tuple[type[Exception], ...] = (AttributeError, TypeError, NameError)
 
 
-def _send_civ_params_end_transmission(params: Mapping[str, Any]) -> bool:
-    """True when ``send_civ`` params build a frame that ends a transmission.
+def _send_civ_params_frame(params: Mapping[str, Any]) -> bytes | None:
+    """The frame ``send_civ`` params build, or None when they build none.
 
     Re-runs, raise-free, the param checks ``_enqueue_rc_frequency``
-    applies before it builds the ``SendCiv``: anything malformed, out of
-    range, or requesting ``wait_response`` does not end a transmission
-    here, so the controller gate captures exactly as before and the
-    ``send_civ`` path answers with its own error.  Pinned by
-    tests/test_web_send_civ_dekey_capture.py.
+    applies before it builds the ``SendCiv``: None for anything malformed,
+    out of range, or requesting ``wait_response``.
     """
     if params.get("wait_response", False):
-        return False
+        return None
     try:
         command = _int_param(params["command"], "command")
         if not 0 <= command <= 0xFF:
-            return False
+            return None
         raw_sub = params.get("sub")
         sub = None if raw_sub is None else _int_param(raw_sub, "sub")
         if sub is not None and not 0 <= sub <= 0xFF:
-            return False
+            return None
         raw_data = params.get("data", "")
         if (
             not isinstance(raw_data, str)
             or len(raw_data) % 2 != 0
             or any(ch not in "0123456789abcdefABCDEF" for ch in raw_data)
         ):
-            return False
+            return None
         data = bytes.fromhex(raw_data)
     except (KeyError, TypeError, ValueError, OverflowError):
-        return False
-    frame = send_civ_frame(command, sub, data)
+        return None
+    # Annotated local: under the web-scoped mypy run the runtime import
+    # resolves to Any (follow_imports = "skip").
+    frame: bytes | None = send_civ_frame(command, sub, data)
+    return frame
+
+
+def _send_civ_params_end_transmission(params: Mapping[str, Any]) -> bool:
+    """True when ``send_civ`` params build a frame that ends a transmission.
+
+    Params that build no frame do not end a transmission here, so the
+    controller gate captures exactly as before and the ``send_civ`` path
+    answers with its own error.  Pinned by
+    tests/test_web_send_civ_dekey_capture.py.
+    """
+    frame = _send_civ_params_frame(params)
     # Annotated local: under the web-scoped mypy run the runtime import
     # resolves to Any (follow_imports = "skip"), and a bare return would
     # trip no-any-return while the value is a real bool.
@@ -834,13 +886,54 @@ def _verified_write_memory(radio: "Radio | None") -> MemoryProfile:
     return memory
 
 
+_PttRelease = asyncio.Task[ManagedTxSubmission]
+_Stop = asyncio.Task[dict[str, Any]]
+
+
 @dataclass(frozen=True, slots=True)
-class _PttRelease:
-    submission: asyncio.Task[ManagedTxSubmission]
-    press_pending: bool
+class _PendingControlCommand:
+    """One received frame and what its receipt fixed."""
+
+    msg: dict[str, Any]
+    #: The registered key of a PTT press.
+    ptt_key: TxKey | None = None
+    #: The CW or tune stop received before this frame.
+    stop: _Stop | None = None
+    #: For CW text and tune: whether no forced release came since.
+    is_current: Callable[[], bool] | None = None
+    #: Whether the controller link was in doubt when the frame was received.
+    in_doubt: bool = False
+    #: It crossed a break of the link: only its refusal is sent, in its turn.
+    refused: bool = False
 
 
-_PendingControlCommand = tuple[dict[str, Any], _PttRelease | None, bool]
+class _StaleCommandRefused(ControllerError):  # type: ignore[misc, unused-ignore]
+    """The command crossed a break of the link; logged when it arrived."""
+
+
+def runs_late(name: object, params: object) -> bool:
+    """Whether a command may run however old it is (MOR-6982).
+
+    Reads, and what ends or stops a transmission.
+    """
+    if not isinstance(name, str) or not isinstance(params, dict):
+        return True  # malformed: answered as today
+    if name == "send_civ":
+        frame = _send_civ_params_frame(params)
+        return frame is not None and bool(is_exact_raw_stop_frame(frame))
+    return (
+        name.startswith("get_")
+        or name == "stop_cw_text"
+        or is_tuner_stop(name, params.get("value"))
+        or is_typed_transmission_end_command(name, params)
+    )
+
+
+def _starts_local_tx_work(msg: Mapping[str, Any]) -> bool:
+    return msg.get("type") == "cmd" and msg.get("name") in (
+        "send_cw_text",
+        "set_tuner_status",
+    )
 
 
 class ControlHandler:
@@ -916,6 +1009,7 @@ class ControlHandler:
             "scan_set_df_span",
             "scan_set_resume",
             "set_data_mode",
+            "set_digital_voice",
             "set_mic_gain",
             "set_vox",
             "set_compressor_level",
@@ -1099,14 +1193,16 @@ class ControlHandler:
         # Managed-TX owner (MOR-3534): the controller session this channel is
         # attached to, else the socket itself.
         self._tx_owner = tx_owner if tx_owner is not None else self._session_id
-        # MOR-3562: closing a session's channel releases the session's TX only
-        # when this channel's last PTT request was a key; the session's end
-        # releases the rest. A sessionless socket is the owner and always does.
+        # MOR-3562: closing a session's channel ends only what this channel
+        # keyed; the session's end releases the rest. A sessionless socket is
+        # the owner and always releases everything.
         self._session_attached = tx_owner is not None
-        self._last_ptt_on = False
-        # The FIFO stamps a press with the release most recently read.
-        self._ptt_release: _PttRelease | None = None
-        self._pending_ptt_presses = 0
+        self._tx_channel = TxChannel(self._tx_owner)
+        self._releases = ControlReleases(self._tx_owner)
+        self._stops: set[_Stop] = set()
+        self._heartbeat_ack: asyncio.Task[None] | None = None
+        self._ticket: ControllerTicket | None = None
+        self._disconnect_task: asyncio.Task[ManagedTxOutcome] | None = None
         self._managed_tx_authority = managed_tx_authority
         self._subscribed_streams: set[str] = set()
         self._event_queue: BoundedQueue[dict[str, Any]] = BoundedQueue(
@@ -1154,81 +1250,83 @@ class ControlHandler:
 
     async def run(self) -> None:
         """Run the control channel lifecycle."""
-        await self._send_hello()
-        # Wait for radio to populate initial state before sending snapshot.
-        # Fallback: send whatever we have after 2 s so the client isn't stuck.
-        await self._wait_radio_ready(timeout=2.0)
-        # Send initial full state so this client has a baseline immediately.
-        # Sent directly (not via event queue) so it arrives right after hello
-        # and before the recv loop — no interleaving with command responses.
-        if self._server is not None:
-            initial = self._server.register_control_event_queue(
-                self._event_queue,
-                session_id=self._session_id,
-                leaf_deltas=self._leaf_state_deltas,
-            )
-            # Old focused handler doubles have no StateStore-backed
-            # registration API and return a MagicMock/None.  Production
-            # WebServer always returns the canonical shared-encoder baseline.
-            if not isinstance(initial, dict):
-                initial = {"type": "full", "data": {}}
-            # From here through the connect-time snapshots the queue is
-            # registered: every exit — including a cancellation that lands
-            # inside either snapshot's awaits — must unregister it.
+        controller = getattr(self._radio, "_controller_authority", None)
+        if not isinstance(controller, ControllerAuthority):
+            controller = getattr(self._server, "_controller", None)
+        if isinstance(controller, ControllerAuthority):
+            # A close callback need not run in the reader's ticket context.
             try:
-                msg = {
-                    "type": "state_update",
-                    "data": initial,
-                }
-                await self._send_direct(encode_json(msg))
-                self._enqueue_current_dx_spots()
-                await self._send_current_audio_session()
-                await self._send_current_managed_tx_document()
-            except BaseException as exc:
-                logger.debug("control: failed to send initial state", exc_info=True)
-                self._server.unregister_control_event_queue(
-                    self._event_queue, session_id=self._session_id
-                )
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                return
+                ticket = controller.capture()
+            except ControllerError:
+                ticket = None
+            if (
+                isinstance(ticket, ControllerTicket)
+                and ticket.session_id == self._session_id
+            ):
+                self._ticket = ticket
+        on_close = getattr(self._ws, "on_close", None)
+        if callable(on_close):
+            on_close(self._end_lease)
+        await self._run_channel()
+
+    def _end_lease(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if self._heartbeat_ack is not None and not self._heartbeat_ack.done():
+            self._heartbeat_ack.cancel()
+        try:
+            self._disconnect_task = self._start_managed_ptt_disconnect()
+        except Exception:
+            logger.warning("control: managed PTT disconnect failed", exc_info=True)
+        if self._ticket is not None:
+            self._ticket.authority.detach(self._ticket)
+        else:
+            controller = getattr(self._radio, "_controller_authority", None)
+            if isinstance(controller, ControllerAuthority):
+                controller.disconnect_control(self._session_id)
+
+    async def _run_channel(self) -> None:
         commands: asyncio.Queue[_PendingControlCommand | None] = asyncio.Queue()
-        disconnect_task: asyncio.Task[ManagedTxOutcome] | None = None
 
-        def close_ingress() -> None:
-            nonlocal disconnect_task
-            if not self._closing:
-                self._closing = True
-                commands.put_nowait(None)
-                try:
-                    disconnect_task = self._start_managed_ptt_disconnect()
-                except Exception:
-                    logger.warning(
-                        "control: managed PTT owner disconnect failed",
-                        exc_info=True,
-                    )
-
-        def release_reply_failed() -> None:
-            close_ingress()
-            receive_task.cancel()
-            # Both production transports can abort outstanding I/O. A
-            # socket double may only implement recv and send_text.
+        def ingress_reply_failed() -> None:
+            self._end_lease()
             abort = getattr(self._ws, "abort", None)
             if callable(abort):
                 abort()
+            else:
+                receive_task.cancel()
 
         receive_task = asyncio.create_task(
-            self._receive_commands(commands, close_ingress, release_reply_failed)
+            self._receive_commands(commands, ingress_reply_failed)
         )
-        event_task = asyncio.create_task(self._event_sender_loop())
-        command_task = asyncio.create_task(self._run_commands(commands))
-        drained = False
-        cancelled = False
+        event_task = command_task = None
+        registered = drained = cancelled = False
         try:
-            # Inside the try, so the finally below owns every exit from here on;
-            # ahead of the recv loop, so no command of ours can be enqueued
-            # before the poller can see who enqueued it.
-            self._publish_session_liveness(live=True)
+            # Write hello first. While a drain is parked the reader can already
+            # accept releases, but ordinary replies wait for the initial state.
+            await self._send_hello()
+            await self._wait_radio_ready(timeout=2.0)
+            if self._server is not None:
+                initial = self._server.register_control_event_queue(
+                    self._event_queue,
+                    session_id=self._session_id,
+                    leaf_deltas=self._leaf_state_deltas,
+                )
+                registered = True
+                if not isinstance(initial, dict):
+                    initial = {"type": "full", "data": {}}
+                try:
+                    msg = {"type": "state_update", "data": initial}
+                    await self._send_direct(encode_json(msg))
+                    self._enqueue_current_dx_spots()
+                    await self._send_current_audio_session()
+                    await self._send_current_managed_tx_document()
+                except Exception:
+                    logger.debug("control: failed to send initial state", exc_info=True)
+                    return
+            event_task = asyncio.create_task(self._event_sender_loop())
+            command_task = asyncio.create_task(self._run_commands(commands))
             await asyncio.wait(
                 (receive_task, command_task), return_when=asyncio.FIRST_COMPLETED
             )
@@ -1244,15 +1342,14 @@ class ControlHandler:
             cancelled = True
             raise
         finally:
-            # Release before waiting for any in-flight command or reply.
-            close_ingress()
-            # Flushes still running hold back session liveness, not the controller lease.
-            controller = getattr(self._radio, "_controller_authority", None)
-            if isinstance(controller, ControllerAuthority):
-                controller.disconnect_control(self._session_id)
+            self._end_lease()
             pending_flushes = self._cancel_pending_command_flushes()
-            stopping = (receive_task, event_task, *self._recall_response_tasks)
-            in_flight = (command_task, *self._active_command_flushes)
+            stopping = [receive_task, *self._recall_response_tasks]
+            if event_task is not None:
+                stopping.append(event_task)
+            in_flight = list(self._active_command_flushes)
+            if command_task is not None:
+                in_flight.append(command_task)
             for task in stopping:
                 task.cancel()
             if not drained:
@@ -1260,25 +1357,28 @@ class ControlHandler:
                     task.cancel()
             unregister_error: Exception | None = None
             try:
+                # Accepted stops keep their queue identity until radio completion.
                 await asyncio.gather(
-                    *stopping, *pending_flushes, *in_flight, return_exceptions=True
+                    *stopping,
+                    *pending_flushes,
+                    *in_flight,
+                    *self._stops,
+                    return_exceptions=True,
                 )
             finally:
-                # A stopped worker can leave unread entries in its FIFO.
-                self._pending_ptt_presses = 0
                 # Keep session liveness until the FIFO and active flushes settle.
                 self._publish_session_liveness(live=False)
                 try:
-                    if self._server is not None:
+                    if registered:
                         self._server.unregister_control_event_queue(
                             self._event_queue, session_id=self._session_id
                         )
                 except Exception as exc:
                     unregister_error = exc
             # An authority-owned release continues even when run is cancelled.
-            if disconnect_task is not None and not cancelled:
+            if self._disconnect_task is not None and not cancelled:
                 try:
-                    await asyncio.shield(disconnect_task)
+                    await asyncio.shield(self._disconnect_task)
                 except Exception:
                     logger.warning(
                         "control: managed PTT owner disconnect failed",
@@ -1290,7 +1390,8 @@ class ControlHandler:
             if unregister_error is not None:
                 raise unregister_error
         if (
-            not event_task.cancelled()
+            event_task is not None
+            and not event_task.cancelled()
             and (sender_error := event_task.exception()) is not None
         ):
             raise sender_error
@@ -1298,10 +1399,10 @@ class ControlHandler:
     async def _receive_commands(
         self,
         commands: asyncio.Queue[_PendingControlCommand | None],
-        close_ingress: Callable[[], None],
-        release_reply_failed: Callable[[], None],
+        ingress_reply_failed: Callable[[], None],
     ) -> None:
         try:
+            self._publish_session_liveness(live=True)
             while True:
                 opcode, payload = await self._ws.recv()
                 if opcode != WS_OP_TEXT:
@@ -1312,12 +1413,14 @@ class ControlHandler:
                     logger.debug("control: invalid UTF-8: %s", exc)
                     continue
                 await self._handle_text(
-                    text, commands=commands, release_reply_failed=release_reply_failed
+                    text, commands=commands, ingress_reply_failed=ingress_reply_failed
                 )
         except EOFError:
             pass
         finally:
-            close_ingress()
+            # A transport can report closure before its last buffered release.
+            self._end_lease()
+            commands.put_nowait(None)
 
     async def _run_commands(
         self, commands: asyncio.Queue[_PendingControlCommand | None]
@@ -1329,38 +1432,111 @@ class ControlHandler:
                 if pending_flushes:
                     await asyncio.gather(*pending_flushes, return_exceptions=True)
                 return
-            msg, ptt_release, is_press = item
+            msg, ptt_key, stop = item.msg, item.ptt_key, item.stop
+            name = msg.get("name")
+            if item.refused:
+                await self._send_command_failure(
+                    msg.get("id", ""),
+                    str(name),
+                    _StaleCommandRefused("controller_not_ready", 503),
+                )
+                continue
+            if _starts_local_tx_work(msg):
+                if stop is not None and not stop.done():
+                    await asyncio.wait((stop,))
+                if (
+                    self._closing
+                    or stop is not self._releases.stops.get(name)
+                    or (item.is_current is not None and not item.is_current())
+                ):
+                    await self._send_superseded(msg.get("id", ""))
+                    continue
+            scope = received_work_is_current.set(item.is_current)
+            doubt = received_in_doubt.set(item.in_doubt)
             try:
-                await self._handle_message(msg, ptt_release=ptt_release)
+                await self._handle_message(msg, ptt_key=ptt_key)
             finally:
-                if is_press:
-                    self._pending_ptt_presses -= 1
+                received_in_doubt.reset(doubt)
+                received_work_is_current.reset(scope)
+                if ptt_key is not None and self._managed_tx_authority is not None:
+                    self._managed_tx_authority.drop_key(ptt_key)
 
     async def _event_sender_loop(self) -> None:
-        """Drain event queue and forward events to WebSocket."""
+        """Drain event queue and forward events to WebSocket.
+
+        A data channel accepts every message at once, so on a slow link state
+        updates would pile up in front of heartbeat ACKs and replies. Past
+        ``_STATE_BACKLOG_BYTES`` they are dropped instead, and the client gets
+        one full state when the last one sent has left the channel (MOR-6805).
+        Every other event is always sent, and none of them keeps the state away:
+        the channel waits for all channels of the peer, so a radio that reports
+        in many small events never lets it run empty.
+        """
+        source = self._ws if isinstance(self._ws, BackpressureSource) else None
+        # ``accepted_bytes`` behind the last state sent, at first the initial one.
+        state_end = 0 if source is None else source.accepted_bytes()
+        baseline_owed = False
+        holds = 0
         try:
             while True:
+                if source is not None and baseline_owed:
+                    # Events already queued go first: a full state must neither
+                    # delay a transmit notice nor push it out of a full queue.
+                    try:
+                        event = self._event_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        if _state_may_follow(source, state_end):
+                            # Raises while the radio connection is being replaced.
+                            with contextlib.suppress(RuntimeError):
+                                self._server.enqueue_control_state_baseline(
+                                    self._event_queue
+                                )
+                                baseline_owed = False
+                                continue
+                        # Wait on the queue, so that a new event goes out at once.
+                        try:
+                            async with asyncio.timeout(_STATE_DRAIN_POLL_S):
+                                event = await self._event_queue.get()
+                        except TimeoutError:
+                            continue
+                    if event.get("type") != "state_update":
+                        await self._forward_event(event)
+                    continue
                 event = await self._event_queue.get()
-                msg_type = event.get("type")
-                if msg_type == "notification":
-                    await self._send_json(event)
-                elif msg_type == "state_update":
-                    # Always forward state updates (clients need fresh state)
-                    await self._send_json(event)
-                elif (
-                    msg_type == "event"
-                    and event.get("name") == "managed_transmit_changed"
-                ):
-                    # Always forward managed-transmit invalidation (clients
-                    # refresh canonical state); no stream subscription needed.
-                    await self._send_json(event)
-                elif (
-                    "state" in self._subscribed_streams
-                    or "events" in self._subscribed_streams
-                ):
-                    await self._send_json(event)
+                if source is not None and event.get("type") == "state_update":
+                    text = encode_json(event)
+                    if source.buffered_bytes() + len(
+                        text
+                    ) > _STATE_BACKLOG_BYTES and not _state_may_follow(
+                        source, state_end
+                    ):
+                        holds += 1
+                        if holds == 1 or holds % 100 == 0:
+                            logger.warning(
+                                "control: slow link, state updates held back (#%d)",
+                                holds,
+                            )
+                        baseline_owed = True
+                        continue
+                    await self._ws.send_text(text)
+                    state_end = source.accepted_bytes()
+                    continue
+                await self._forward_event(event)
         except asyncio.CancelledError:
             pass
+
+    async def _forward_event(self, event: dict[str, Any]) -> None:
+        """Send one queued event if this client gets events of its type."""
+        msg_type = event.get("type")
+        # State updates, notifications and managed-transmit invalidations (clients
+        # refresh canonical state) need no stream subscription.
+        if (
+            msg_type in ("notification", "state_update")
+            or (msg_type == "event" and event.get("name") == "managed_transmit_changed")
+            or "state" in self._subscribed_streams
+            or "events" in self._subscribed_streams
+        ):
+            await self._send_json(event)
 
     async def _send_hello(self) -> None:
         raw_connected = (
@@ -1468,7 +1644,7 @@ class ControlHandler:
         text: str,
         *,
         commands: asyncio.Queue[_PendingControlCommand | None] | None = None,
-        release_reply_failed: Callable[[], None] | None = None,
+        ingress_reply_failed: Callable[[], None] | None = None,
     ) -> None:
         try:
             msg = decode_json(text)
@@ -1476,60 +1652,133 @@ class ControlHandler:
             logger.debug("control: invalid JSON: %s", exc)
             return
 
-        if commands is None or msg.get("type") in ("subscribe", "unsubscribe"):
-            # Apply subscriptions on receipt so the sender can pick up the
-            # baseline even while the command worker is busy.
-            await self._handle_message(msg)
+        kind = msg.get("type")
+        if kind == "controller_heartbeat":
+            if self._closing:
+                return
+            controller = getattr(self._radio, "_controller_authority", None)
+            if self._ticket is not None:
+                controller = self._ticket.authority
+            if isinstance(controller, ControllerAuthority):
+                try:
+                    ack = encode_json(controller.heartbeat(controller.capture()))
+                except ControllerError as exc:
+                    logger.debug("control: heartbeat refused: %s", exc)
+                    return
+                except Exception:
+                    logger.exception("control: heartbeat failed")
+                    return
+                # ACKs carry only the generation. Renew every time, but a
+                # stalled write for this channel already carries that ACK.
+                if ingress_reply_failed is None:
+                    await self._send_direct(ack)
+                elif self._heartbeat_ack is None or self._heartbeat_ack.done():
+                    self._heartbeat_ack = self._start_background_response(
+                        self._send_direct(ack), on_failure=ingress_reply_failed
+                    )
             return
 
-        is_press = False
-        if msg.get("type") == "cmd":
+        stop = None
+        if kind == "cmd" and commands is not None:
             name, params = msg.get("name"), msg.get("params")
             if params is None:
                 params = {}
-            if (
-                isinstance(name, str)
-                and isinstance(params, dict)
-                and (
-                    name == "ptt_off"
+            if isinstance(name, str) and isinstance(params, dict):
+                if (
+                    name in ("ptt_off", "stop_cw_text")
                     or (name == "ptt" and params.get("state") is False)
-                )
+                    or is_tuner_stop(name, params.get("value"))
+                ):
+                    await self._dispatch_command(
+                        msg.get("id", ""),
+                        name,
+                        params,
+                        ingress_reply_failed=ingress_reply_failed,
+                    )
+                    return
+                stop = self._releases.stops.get(name)
+        if self._closing:
+            return
+        if kind == "subscribe":
+            await self._handle_subscribe(msg, enqueue=commands is not None)
+        elif kind == "unsubscribe":
+            await self._handle_unsubscribe(msg)
+        elif commands is None:
+            await self._handle_message(msg)
+        else:
+            # A plain socket has no stamps, a data channel only from a client
+            # that sends them.
+            arrival = getattr(self._ws, "arrival", None)
+            if not isinstance(arrival, Arrival):
+                arrival = None
+            if (
+                arrival is not None
+                and arrival.stale
+                and kind == "cmd"
+                and not runs_late(msg.get("name"), msg.get("params") or {})
             ):
-                await self._dispatch_command(
-                    msg.get("id", ""),
-                    name,
-                    params,
-                    release_reply_failed=release_reply_failed,
+                logger.warning(
+                    "control: %s refused, %s ms old: it crossed a break of the link",
+                    msg.get("name"),
+                    arrival.age_ms,
                 )
+                commands.put_nowait(_PendingControlCommand(msg, refused=True))
                 return
-            is_press = name == "ptt_on" or (
+            authority = self._managed_tx_authority
+            commands.put_nowait(
+                _PendingControlCommand(
+                    msg,
+                    self._receive_ptt_key(msg),
+                    stop,
+                    authority.receive_work()
+                    if authority is not None and _starts_local_tx_work(msg)
+                    else None,
+                    arrival is None  # a stamp knows better than the heartbeats
+                    and self._ticket is not None
+                    and self._ticket.authority.link_in_doubt(self._ticket),
+                )
+            )
+
+    def _receive_ptt_key(self, msg: dict[str, Any]) -> TxKey | None:
+        """Register a press before it waits behind older commands.
+
+        A release that arrives while it waits cancels it there (MOR-6862).
+        """
+        name, params = msg.get("name"), msg.get("params")
+        if msg.get("type") != "cmd" or not (
+            name == "ptt_on"
+            or (
                 name == "ptt"
                 and isinstance(params, dict)
                 and params.get("state") is True
             )
-        commands.put_nowait((msg, self._ptt_release, is_press))
-        if is_press:
-            self._pending_ptt_presses += 1
+        ):
+            return None
+        return self._register_ptt_key()
+
+    def _register_ptt_key(self) -> TxKey | None:
+        authority = self._managed_tx_authority
+        if authority is None or self._server is None or self._read_only:
+            return None
+        try:
+            generation = self._server.command_queue.capture_connection_generation()
+        except RuntimeError:  # no radio connection: refused in its turn
+            generation = None
+        return authority.receive_key(
+            self._tx_channel,
+            expires_at_monotonic=asyncio.get_running_loop().time() + 10.0,
+            connection_generation=generation,
+        )
 
     async def _handle_message(
         self,
         msg: dict[str, Any],
         *,
-        ptt_release: _PttRelease | None = None,
+        ptt_key: TxKey | None = None,
     ) -> None:
         msg_type = msg.get("type")
-        if msg_type == "subscribe":
-            await self._handle_subscribe(msg)
-        elif msg_type == "unsubscribe":
-            await self._handle_unsubscribe(msg)
-        elif msg_type == "cmd":
-            await self._handle_command(msg, ptt_release=ptt_release)
-        elif msg_type == "controller_heartbeat":
-            controller = getattr(self._radio, "_controller_authority", None)
-            if isinstance(controller, ControllerAuthority):
-                await self._send_direct(
-                    encode_json(controller.heartbeat(controller.capture()))
-                )
+        if msg_type == "cmd":
+            await self._handle_command(msg, ptt_key=ptt_key)
         elif msg_type == "ping":
             await self._send_direct(encode_json({"type": "pong"}))
         else:
@@ -1550,11 +1799,17 @@ class ControlHandler:
         """Send a JSON message to the WebSocket client."""
         await self._ws.send_text(encode_json(obj))
 
-    async def _handle_subscribe(self, msg: dict[str, Any]) -> None:
+    async def _handle_subscribe(
+        self, msg: dict[str, Any], *, enqueue: bool = False
+    ) -> None:
         streams = msg.get("streams", [])
         if isinstance(streams, list):
             self._subscribed_streams.update(str(s) for s in streams)
-        await self._send_state_snapshot()
+        if streams == ["events"]:
+            # Every client got the full state when it connected. Tens of kB more
+            # would only make the sound of a new remote session wait (MOR-6805).
+            return
+        await self._send_state_snapshot(enqueue=enqueue)
         # Yield once so the sole sender loop can begin the queued baseline
         # before an immediately-following receive/EOF tears the session down.
         await asyncio.sleep(0)
@@ -1565,7 +1820,7 @@ class ControlHandler:
             for s in streams:
                 self._subscribed_streams.discard(str(s))
 
-    async def _send_state_snapshot(self) -> None:
+    async def _send_state_snapshot(self, *, enqueue: bool = False) -> None:
         # The initial WS full state has a single canonical shape: the
         # snapshot-based envelope from the server's StateStore. When a server is
         # attached (production), that envelope is authoritative.
@@ -1586,7 +1841,10 @@ class ControlHandler:
 
         if not callable(enqueue_baseline):
             msg_out = {"type": "state_update", "data": payload}
-            await self._send_direct(encode_json(msg_out))
+            if enqueue:
+                self._event_queue.put_drop_oldest(msg_out)
+            else:
+                await self._send_direct(encode_json(msg_out))
 
         self._enqueue_current_dx_spots()
 
@@ -1670,7 +1928,7 @@ class ControlHandler:
         self,
         msg: dict[str, Any],
         *,
-        ptt_release: _PttRelease | None = None,
+        ptt_key: TxKey | None = None,
     ) -> None:
         cmd_id = msg.get("id", "")
         name = msg.get("name", "")
@@ -1737,7 +1995,10 @@ class ControlHandler:
                 self._cmd_last[key] = self._clock()
                 self._cmd_coalesced[key] = 0
                 await self._dispatch_command(pending_id, pending_name, pending_params)
-        elif name.startswith("set_") and name != "set_vfo_freq":
+        elif name.startswith("set_") and name not in (
+            "set_vfo_freq",
+            "set_tuner_status",
+        ):
             now = self._clock()
             key = self._coalesce_key(name, params)
             if name == "set_memory_mode" and params.get("recall") is True:
@@ -1757,7 +2018,7 @@ class ControlHandler:
                 return
             self._cmd_last[key] = now
 
-        await self._dispatch_command(cmd_id, name, params, ptt_release=ptt_release)
+        await self._dispatch_command(cmd_id, name, params, ptt_key=ptt_key)
 
     def _coalesce_key(self, name: str, params: dict[str, Any]) -> str:
         """Coalescing-bucket key for a SET command (MOR-1499).
@@ -1850,16 +2111,7 @@ class ControlHandler:
                     (now - last) * 1000,
                     count,
                 )
-            await self._send_direct(
-                encode_json(
-                    {
-                        "type": "response",
-                        "id": prev_cmd_id,
-                        "ok": True,
-                        "result": {"superseded": True},
-                    }
-                ),
-            )
+            await self._send_superseded(prev_cmd_id)
         self._cmd_pending[key] = (cmd_id, name, params)
         if key not in self._cmd_flush_tasks:
             delay = max(self._CMD_MIN_INTERVAL - (now - last), 0.0)
@@ -1928,74 +2180,91 @@ class ControlHandler:
         name: str,
         params: dict[str, Any],
         *,
-        ptt_release: _PttRelease | None = None,
-        release_reply_failed: Callable[[], None] | None = None,
+        ptt_key: TxKey | None = None,
+        ingress_reply_failed: Callable[[], None] | None = None,
     ) -> None:
-        """Validate, enqueue, and ACK a single command.
-
-        Shared by the immediate pass-through path and the deferred
-        coalesced flush (MOR-1427) so both produce byte-identical
-        validation/enqueue/ack behavior.
-        """
+        """Validate, enqueue, and ACK a single command."""
         if name not in self._COMMANDS:
             await self._send_unknown_command(cmd_id, name)
             return
 
-        # MOR-6205: memory commands let the next FIFO command run once
-        # queued. PTT release also replies in the background, after the
-        # reader has synchronously registered it with the authority.
-        early_release = release_reply_failed is not None
-        if (
-            early_release
-            or (
-                name == "set_memory_mode"
-                and (params.get("recall") is True or "source" in params)
-            )
-            or name in ("memory_write", "memory_clear")
-        ):
-            queued = None if early_release else asyncio.Event()
-            authority = self._managed_tx_authority
-            if (
-                early_release
-                and self._radio is not None
-                and authority is not None
-                and not self._read_only
-            ):
-                # Install the authority's same-owner cancellation before the
-                # reader yields, even if the poller can run on its next turn.
-                ptt_release = _PttRelease(
-                    authority.start_ptt_submission(False, self._tx_owner),
-                    press_pending=self._pending_ptt_presses > 0,
+        early = ingress_reply_failed is not None
+        queued = None
+        ptt_release = None
+        stop = None
+        if early and self._radio is not None:
+            if name in self._MANAGED_PTT_COMMANDS:
+                authority = self._managed_tx_authority
+                if authority is not None and not self._read_only:
+                    # In effect before this yields: it cancels every older
+                    # press of this owner, wherever it waits.
+                    ptt_release = authority.start_ptt_submission(False, self._tx_owner)
+            else:
+                # Keep the radio operation alive independently of its reply.
+                stop = asyncio.create_task(
+                    self._enqueue_command(name, params, command_id=str(cmd_id))
                 )
-                self._ptt_release = ptt_release
-                self._last_ptt_on = False
-            task = asyncio.create_task(
-                self._respond_to_command(
-                    cmd_id, name, params, recall_queued=queued, ptt_release=ptt_release
-                )
-            )
-            self._recall_response_tasks.add(task)
+                start = "send_cw_text" if name == "stop_cw_text" else name
+                self._releases.stops[start] = stop
+                self._stops.add(stop)
+                stop.add_done_callback(self._stops.discard)
+        elif (
+            name == "set_memory_mode"
+            and (params.get("recall") is True or "source" in params)
+        ) or name in ("memory_write", "memory_clear"):
+            queued = asyncio.Event()
 
-            def finish(response: asyncio.Task[None]) -> None:
-                self._recall_response_tasks.discard(response)
-                if queued is not None:
-                    queued.set()
-                if (
-                    not response.cancelled()
-                    and (exc := response.exception()) is not None
-                ):
-                    logger.debug(
-                        "control: failed to send background command response",
-                        exc_info=exc,
-                    )
-                    if release_reply_failed is not None:
-                        release_reply_failed()
-
-            task.add_done_callback(finish)
-            if queued is not None:
-                await queued.wait()
+        reply = self._respond_to_command(
+            cmd_id,
+            name,
+            params,
+            recall_queued=queued,
+            ptt_key=ptt_key,
+            ptt_release=ptt_release,
+            stop=stop,
+        )
+        if not early and queued is None:
+            await reply
             return
-        await self._respond_to_command(cmd_id, name, params, ptt_release=ptt_release)
+        self._start_background_response(
+            reply, queued=queued, on_failure=ingress_reply_failed
+        )
+        if queued is not None:
+            await queued.wait()
+
+    def _start_background_response(
+        self,
+        reply: Coroutine[Any, Any, None],
+        *,
+        queued: asyncio.Event | None = None,
+        on_failure: Callable[[], None] | None = None,
+    ) -> asyncio.Task[None]:
+        task = asyncio.create_task(reply)
+        self._recall_response_tasks.add(task)
+
+        def finish(response: asyncio.Task[None]) -> None:
+            self._recall_response_tasks.discard(response)
+            if queued is not None:
+                queued.set()
+            if not response.cancelled() and (exc := response.exception()) is not None:
+                logger.debug("control: failed to send background reply", exc_info=exc)
+                if on_failure is not None:
+                    on_failure()
+
+        task.add_done_callback(finish)
+        return task
+
+    async def _send_superseded(self, cmd_id: Any) -> None:
+        await self._send_direct(
+            encode_json(
+                {
+                    "type": "response",
+                    "id": cmd_id,
+                    "ok": True,
+                    "result": {"superseded": True},
+                }
+            )
+        )
 
     async def _respond_to_command(
         self,
@@ -2004,7 +2273,9 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         recall_queued: asyncio.Event | None = None,
+        ptt_key: TxKey | None = None,
         ptt_release: _PttRelease | None = None,
+        stop: _Stop | None = None,
     ) -> None:
         if self._radio is None:
             await self._send_direct(
@@ -2025,14 +2296,18 @@ class ControlHandler:
             )
             return
         try:
-            result = await self._enqueue_command(
-                name,
-                params,
-                command_id=str(cmd_id),
-                source="websocket",
-                recall_queued=recall_queued,
-                ptt_release=ptt_release,
-            )
+            if stop is not None:
+                result = await asyncio.shield(stop)
+            else:
+                result = await self._enqueue_command(
+                    name,
+                    params,
+                    command_id=str(cmd_id),
+                    source="websocket",
+                    recall_queued=recall_queued,
+                    ptt_key=ptt_key,
+                    ptt_release=ptt_release,
+                )
         except Exception as exc:
             await self._send_command_failure(cmd_id, name, exc)
         else:
@@ -2075,7 +2350,7 @@ class ControlHandler:
             logger.warning(
                 "control: command %r failed: %s code=%s", name, exc, exc.reason.value
             )
-        else:
+        elif not isinstance(exc, _StaleCommandRefused):
             logger.warning("control: command %r failed: %s", name, exc)
         message = str(exc)
         if isinstance(exc, CwTextSendCancelledError):
@@ -2131,19 +2406,14 @@ class ControlHandler:
 
     def _start_managed_ptt_disconnect(self) -> asyncio.Task[ManagedTxOutcome] | None:
         authority = self._managed_tx_authority
-        if authority is None or (self._session_attached and not self._last_ptt_on):
+        if authority is None:
             return None
-        # Revoke before the release task first runs.
-        authority.cancel_pending_ptt(self._tx_owner)
-        release = authority.owner_disconnect(self._tx_owner)
-        server = self._server
-        spawn = None if server is None else getattr(type(server), "_spawn", None)
-        if callable(spawn):
-            return cast(asyncio.Task[ManagedTxOutcome], spawn(server, release))
-        explicit_spawn = None if server is None else vars(server).get("_spawn")
-        if callable(explicit_spawn):
-            return cast(asyncio.Task[ManagedTxOutcome], explicit_spawn(release))
-        return asyncio.create_task(release)
+        release: asyncio.Task[ManagedTxOutcome] = (
+            authority.close_channel(self._tx_channel)
+            if self._session_attached
+            else authority.start_owner_disconnect(self._tx_owner)
+        )
+        return release
 
     def _publish_session_liveness(self, *, live: bool) -> None:
         """Publish this session's liveness on the queue the poller drains.
@@ -2157,7 +2427,9 @@ class ControlHandler:
         if not isinstance(queue, CommandQueue):
             return
         if live:
-            queue.register_session(self._session_id)
+            releases = queue.register_session(self._session_id, tx_owner=self._tx_owner)
+            if releases is not None:
+                self._releases = releases
         else:
             queue.unregister_session(self._session_id)
 
@@ -2176,11 +2448,24 @@ class ControlHandler:
         if (
             name.startswith("get_")
             or name == "stop_cw_text"
+            or (
+                self._closing
+                and self._ticket is not None
+                and is_tuner_stop(name, params.get("value"))
+            )
             or is_typed_transmission_end_command(name, params)
         ):
             # Reads, CW stop, and typed transmission ends bypass ticket capture.
             return None
         ticket = controller.capture()
+        if received_in_doubt.get() and (
+            name == "send_cw_text"
+            or (name == "set_tuner_status" and params.get("value") == 2)
+        ):
+            # Nobody holds these: the operator saw them fail in the cut, and
+            # they would go on the air seconds later (MOR-6805).
+            logger.warning("control: %s refused: sent before or in a link gap", name)
+            raise ControllerError("controller_not_ready", 503)
         # Break-in arms CW keying (MOR-3537), so enabling it is a TX start.
         # Raw CI-V and transmit_on have their own managed-TX checks.
         starts_tx = (
@@ -2233,12 +2518,19 @@ class ControlHandler:
         command_id: str | None = None,
         source: CommandSource = "websocket",
         recall_queued: asyncio.Event | None = None,
+        ptt_key: TxKey | None = None,
         ptt_release: _PttRelease | None = None,
     ) -> dict[str, Any]:
+        if self._closing and starts_transmission(name, params):
+            raise CommandError("positive TX admission was revoked")
         tx_owner = self._validate_controller_command(name, params)
         if name in self._MANAGED_PTT_COMMANDS:
             return await self._enqueue_managed_ptt(
-                name, params, source=source, ptt_release=ptt_release
+                name,
+                params,
+                source=source,
+                ptt_key=ptt_key,
+                ptt_release=ptt_release,
             )
         intent_params = dict(params)
         # MOR-3537: the executor re-checks a TX start as this owner. Server
@@ -2297,12 +2589,20 @@ class ControlHandler:
                 power_max_watts=power_max_watts,
                 power_min_watts=power_min_watts,
                 power_write_quantum=power_write_quantum,
+                publish_vfo_slot=not (
+                    isinstance(profile, RadioProfile)
+                    and profile.vfo_letter_unclaimed(control_transport_of(self._radio))
+                ),
             )
         executor = None
         if descriptor is not None and descriptor.queue_policy == "coalesced":
             executor = _ControlCommandExecutor(self, wait_for_completion=False)
-        elif recall_queued is not None or self._cw_send_ingress is not None:
-            # Keep the dedicated route's ingress on the executor recheck.
+        elif (
+            recall_queued is not None
+            or self._cw_send_ingress is not None
+            or is_tuner_stop(name, params.get("value"))
+        ):
+            # Keep the issuing channel's identity on the executor recheck.
             executor = _ControlCommandExecutor(self, recall_queued=recall_queued)
         result = await self._command_service.execute(intent, executor=executor)
         return dict(result.executor_result.details or {})
@@ -2313,6 +2613,7 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         source: CommandSource,
+        ptt_key: TxKey | None = None,
         ptt_release: _PttRelease | None = None,
     ) -> dict[str, Any]:
         if self._read_only:
@@ -2340,28 +2641,23 @@ class ControlHandler:
             if on:
                 if self._server is None:
                     raise RuntimeError("no command queue available")
-                if (
-                    ptt_release is not None
-                    and ptt_release is self._ptt_release
-                    and not ptt_release.submission.done()
-                ):
-                    # A new press follows the previous release's admission.
-                    await asyncio.wait((ptt_release.submission,))
-                loop = asyncio.get_running_loop()
-                ready: asyncio.Future[None] = loop.create_future()
-                expires_at = loop.time() + 10.0
-                connection_generation = (
-                    self._server.command_queue.capture_connection_generation()
-                )
-                if self._closing or ptt_release is not self._ptt_release:
+                if ptt_key is None:
+                    ptt_key = self._register_ptt_key()
+                    assert ptt_key is not None
+                if self._closing or not authority.key_is_registered(ptt_key):
                     raise CommandError("positive TX admission was revoked")
-                # Set before submission so EOF releases a key still in flight.
-                self._last_ptt_on = True
+                connection_generation = ptt_key.connection_generation
+                if connection_generation is None:
+                    raise RuntimeError("no radio connection when the key arrived")
+                ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                expires_at = ptt_key.expires_at_monotonic
+                assert expires_at is not None
                 pending = authority.start_ptt_submission(
                     True,
                     self._tx_owner,
                     ready=ready,
                     expires_at_monotonic=expires_at,
+                    key=ptt_key,
                 )
                 submission = await self._server.enqueue_managed_positive_tx(
                     ready=ready,
@@ -2372,11 +2668,10 @@ class ControlHandler:
                     connection_generation=connection_generation,
                 )
             elif ptt_release is None:
-                self._last_ptt_on = False
                 submission = await authority.submit_ptt(False, self._tx_owner)
             else:
                 # Cancelling the reply task must leave the release in flight.
-                submission = await asyncio.shield(ptt_release.submission)
+                submission = await asyncio.shield(ptt_release)
         except (CommandError, RuntimeError, TimeoutError) as exc:
             if isinstance(exc, ManagedTxActuationRefused):
                 raise _ManagedPttRefused(
@@ -2401,9 +2696,9 @@ class ControlHandler:
             ):
                 reason = submission_refusal_reason(pending.result(), self._tx_owner)
             if (
-                on
+                ptt_key is not None
+                and ptt_key.superseded
                 and reason is ManagedTxRefusalReason.OTHER
-                and ptt_release is not self._ptt_release
             ):
                 # A press revoked before admission may have no receipt.
                 # Preserve the holder refusal if another owner still holds TX.
@@ -2431,20 +2726,12 @@ class ControlHandler:
                 )
             reason = submission_refusal_reason(submission, self._tx_owner)
             if (
-                on
+                ptt_key is not None
+                and ptt_key.superseded
                 and reason is ManagedTxRefusalReason.OTHER
-                and ptt_release is not self._ptt_release
             ):
                 return {"superseded": True}
-            if not (
-                not on
-                and ptt_release is not None
-                and ptt_release.press_pending
-                and submission.outcome is ManagedTxOutcome.REJECTED
-                and reason is ManagedTxRefusalReason.OTHER
-                and submission.transition.state.intent.kind is ManagedTxIntentKind.RX
-            ):
-                raise _ManagedPttRefused("managed PTT admission rejected", reason)
+            raise _ManagedPttRefused("managed PTT admission rejected", reason)
         server, radio = self._server, self._radio
         if (
             on
@@ -2516,22 +2803,28 @@ class ControlHandler:
             # No await between this guard and executor-result delivery: another
             # selection may have run after the poller's transaction lock released.
             store = self._server.command_state_store
-            try:
-                field = store.snapshot().field(FieldPath.active_slot("0"))
-            except KeyError as exc:
-                raise CommandRejectedError(
-                    "VFO identity lost before readback delivery"
-                ) from exc
             if (
                 queue.capture_connection_generation() != vfo_generation
                 or store.provider_generation != params["provider_generation"]
-                or field.provider_generation != params["provider_generation"]
-                or field.freshness is not FreshnessState.FRESH
-                or field.value != params["expected_active_slot"]
             ):
                 raise CommandRejectedError(
                     "VFO identity changed before readback delivery"
                 )
+            if params["expected_active_slot"] != "selected":
+                try:
+                    field = store.snapshot().field(FieldPath.active_slot("0"))
+                except KeyError as exc:
+                    raise CommandRejectedError(
+                        "VFO identity lost before readback delivery"
+                    ) from exc
+                if (
+                    field.provider_generation != params["provider_generation"]
+                    or field.freshness is not FreshnessState.FRESH
+                    or field.value != params["expected_active_slot"]
+                ):
+                    raise CommandRejectedError(
+                        "VFO identity changed before readback delivery"
+                    )
             return CommandExecutionResult(
                 observations=() if observation is None else (observation,),
                 details=result,
@@ -2700,6 +2993,33 @@ class ControlHandler:
         if handler is None:
             return None
         return await handler(self, params, radio)
+
+    async def _apply_digital_voice(
+        self,
+        params: dict[str, Any],
+        radio: "Radio | None",  # noqa: ARG002
+    ) -> dict[str, Any]:
+        """Admit ``set_digital_voice`` (MOR-3139).
+
+        Server-owned like monitor mute: the flag lives on the web server,
+        not in the radio, so it bypasses the radio queue — the web page
+        sends the ordinary ``set_mode`` command itself. Read-only sessions
+        keep the same permission as a mode change: this never keys, so it
+        stays out of ``_TX_COMMANDS``.
+        """
+        enabled = params.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("set_digital_voice 'enabled' must be a boolean")
+        rx = _int_param(params.get("receiver", 0), "receiver")
+        _refuse_unsupported_receiver(self._radio, rx, operation="set_digital_voice")
+        server = self._server
+        if server is None:
+            raise RuntimeError("no command queue available")
+        set_voice = getattr(server, "set_digital_voice", None)
+        if not callable(set_voice):
+            raise RuntimeError("digital voice is not available")
+        result: dict[str, Any] = set_voice(enabled=enabled, receiver=rx)
+        return result
 
     async def _apply_monitor_mute(
         self, params: dict[str, Any], radio: "Radio | None"
@@ -2925,7 +3245,10 @@ class ControlHandler:
             completion: asyncio.Future[object] = (
                 asyncio.get_running_loop().create_future()
             )
-            put_ordered(command, future=completion)
+            if value == 0 and self._ticket is not None:
+                put_ordered(command, future=completion, session_id=self._session_id)
+            else:
+                put_ordered(command, future=completion)
             outcome = await asyncio.wait_for(
                 completion, timeout=_COMMAND_BATCH_STEP_TIMEOUT
             )
@@ -3062,6 +3385,7 @@ class ControlHandler:
         "get_civ_output_ant": _ro_get_civ_output_ant,
         "get_af_mute": _ro_get_af_mute,
         "set_monitor_mute": _apply_monitor_mute,
+        "set_digital_voice": _apply_digital_voice,
         "get_tuning_step": _ro_get_tuning_step,
         "get_utc_offset": _ro_get_utc_offset,
         "get_band_edge_freq": _ro_get_band_edge_freq,

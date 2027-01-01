@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
@@ -37,6 +37,7 @@ from rigplane.commands import (
 )
 from rigplane.commands._frame import decode_wire_tuple
 from rigplane.core.radio_protocol import RelativeVfoState
+from rigplane.core.radio_state import VfoSlotState
 from rigplane.core.radio_transport import RadioTransport, control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.commands import (
@@ -103,7 +104,8 @@ def _relative_vfo_routing_available(
     if (
         selected_mode
         and profile.set_mode_via_selected
-        and _vfo_readback_for_transport(profile, transport) != "absolute"
+        and _vfo_readback_for_transport(profile, transport)
+        not in ("absolute", "unlabeled")
     ):
         return True
     if split_tx_routes_unselected_selector(profile):
@@ -392,6 +394,18 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._last_vfo = None
         self._selection_known_since = None
         self._absolute_vfo_slot = None
+        if self._profile.vfo_letter_unclaimed(control_transport_of(self)):
+            self._clear_relative_vfo_cache()
+
+    def _clear_relative_vfo_cache(self) -> None:
+        """Neither role can replay a reading from before a selection or reconnect."""
+        self._state_cache.invalidate_freq()
+        self._state_cache.invalidate_mode()
+        self._state_cache.invalidate_data_mode()
+        main = self._radio_state.main
+        main.active_slot = None
+        main.selected_vfo = VfoSlotState()
+        main.unselected_vfo = VfoSlotState()
 
     def _sub_direct_route(self, receiver: int, *command_names: str) -> bool:
         """Whether profile data address SUB directly via the 0x25/0x26 selector.
@@ -409,9 +423,22 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         )
 
     async def _get_frequency_main(
-        self, *, bypass_cache: bool = False, update_cache: bool = True
+        self,
+        *,
+        bypass_cache: bool = False,
+        update_cache: bool = True,
+        own: bool = False,
     ) -> int:
-        """Read MAIN receiver frequency with optional cache updates."""
+        """Read MAIN receiver frequency with optional cache updates.
+
+        ``own``: by 25 00, MAIN's own address, where the cache, which plain
+        answers of the other receiver reach too, does not stand in.
+        """
+        if own:
+            freq = await self._get_selected_freq(dedupe=not bypass_cache)
+            if update_cache:
+                self._state_cache.update_freq(freq)
+            return freq
         civ = self._commands.get_freq(to_addr=self._radio_addr)
         try:
             resp = await self._send_civ_expect(
@@ -442,8 +469,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self, freq_hz: int, *, update_cache: bool = True
     ) -> None:
         """Set MAIN receiver frequency with optional cache updates."""
-        if _absolute_vfo_frequency_readback(self._profile, control_transport_of(self)):
-            await self._set_absolute_slot_frequency(freq_hz)
+        transport = control_transport_of(self)
+        absolute = _absolute_vfo_frequency_readback(self._profile, transport)
+        if absolute or self._profile.vfo_registers_unlabeled(transport):
+            await self._set_absolute_slot_frequency(freq_hz, remember_slot=absolute)
             return
         civ = self._commands.set_freq(
             freq_hz, to_addr=self._radio_addr, receiver=RECEIVER_MAIN
@@ -455,36 +484,67 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     def _absolute_slot_command(
         self, action: str, slot: str
     ) -> tuple[int, int | None, bytes]:
-        # On an absolute A/B profile selector 00/01 of the 0x25 frequency
-        # commands is VFO A/B, so the selected/unselected keys name slots.
+        # The selected/unselected command-map keys supply selectors 00/01.
+        # Only an absolute link identifies those registers as VFO A/B.
         key = f"{action}_{'selected' if slot == 'A' else 'unselected'}_freq"
         cmd_map = self._profile.command_map
         if cmd_map is None or not cmd_map.has(key):
             raise CommandError(f"profile {self._profile.model} declares no {key}")
         return decode_wire_tuple(cmd_map.get(key))
 
+    def _absolute_slot_label(self, slot: str) -> str:
+        if self._profile.vfo_registers_unlabeled(control_transport_of(self)):
+            return "CI-V register 25 00" if slot == "A" else "CI-V register 25 01"
+        return f"VFO {slot}"
+
     async def _read_absolute_slot_frequency(self, slot: str) -> int:
         opcode, sub, data = self._absolute_slot_command("get", slot)
         reply = await self.send_civ(opcode, sub, data=data, wait_response=True)
         if reply is None:
-            raise CommandError(f"VFO {slot} frequency read was not answered")
+            raise CommandError(
+                f"{self._absolute_slot_label(slot)} frequency read was not answered"
+            )
         selector, freq = _parse_selected_freq_response(reply)
         if selector != (0 if slot == "A" else 1):
             raise CommandError(
-                f"VFO {slot} frequency read answered selector {selector}"
+                f"{self._absolute_slot_label(slot)} frequency read answered selector {selector}"
             )
         return freq
 
-    async def _write_absolute_slot_frequency(self, slot: str, freq_hz: int) -> CivFrame:
+    async def _write_absolute_slot_frequency(
+        self,
+        slot: str,
+        freq_hz: int,
+        *,
+        is_current: Callable[[], bool] | None = None,
+    ) -> CivFrame:
         opcode, sub, prefix = self._absolute_slot_command("set", slot)
-        response = await self.send_civ(
-            opcode, sub, data=prefix + bcd_encode(freq_hz), wait_response=True
-        )
+        # The LAN transport asks this guard again before it resends a packet:
+        # a write that is over must not reach the radio after a later selection.
+        waiting = True
+
+        def still_wanted() -> bool:
+            return waiting and (is_current is None or is_current())
+
+        try:
+            response = await self.send_civ(
+                opcode,
+                sub,
+                data=prefix + bcd_encode(freq_hz),
+                wait_response=True,
+                is_current=still_wanted,
+            )
+        finally:
+            waiting = False
         ack = None if response is None else parse_ack_nak(response)
         if ack is False:
-            raise CommandRejectedError(f"Radio rejected VFO {slot} frequency {freq_hz}")
+            raise CommandRejectedError(
+                f"Radio rejected {self._absolute_slot_label(slot)} frequency {freq_hz}"
+            )
         if ack is not True:
-            raise CommandError(f"VFO {slot} frequency {freq_hz} was not acknowledged")
+            raise CommandError(
+                f"{self._absolute_slot_label(slot)} frequency {freq_hz} was not acknowledged"
+            )
         assert response is not None
         return response
 
@@ -546,15 +606,14 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 self._state_store.apply(observation)
             )
 
-    async def _set_absolute_slot_frequency(self, freq_hz: int) -> None:
-        """Write the selected VFO on an absolute A/B readback profile (MOR-5291).
+    async def _set_absolute_slot_frequency(
+        self, freq_hz: int, *, remember_slot: bool
+    ) -> None:
+        """Write the selected VFO through the two frequency registers (MOR-5291).
 
-        The 0x25 frequency SET there addresses VFO A or B, not the selected
-        VFO. The selected slot is the one this CI-V generation selected and the
-        radio acknowledged; otherwise the radio is asked: the selected
-        frequency (``get_freq``) names the slot holding it, and when both slots
-        hold it, writing A and reading the selected frequency back tells (A is
-        restored if it was not the selected one).
+        An absolute link can remember the acknowledged A/B selection. Otherwise
+        use 0x03 to find which register holds the selected frequency. If both
+        match, probe selector 00 and restore it if the selected readout stays put.
         """
         civ_epoch = self._civ_epoch
         epoch = self._vfo_selection_epoch
@@ -564,13 +623,15 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     freq_hz,
                     civ_epoch=civ_epoch,
                     selection_epoch=epoch,
+                    slot=self._absolute_vfo_slot if remember_slot else None,
                 )
             except BaseException:
-                self._remember_absolute_slot(
-                    None, civ_epoch=civ_epoch, selection_epoch=epoch
-                )
+                if remember_slot:
+                    self._remember_absolute_slot(
+                        None, civ_epoch=civ_epoch, selection_epoch=epoch
+                    )
                 raise
-            if written is None:
+            if written is None or not remember_slot:
                 return
             slot, verified_ack = written
             self._remember_absolute_slot(
@@ -587,9 +648,13 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         *,
         civ_epoch: int,
         selection_epoch: int,
+        slot: str | None,
     ) -> tuple[str, CivFrame] | None:
+        def same_session() -> bool:
+            return self._civ_epoch == civ_epoch
+
         def selection_current() -> bool:
-            return self._civ_epoch == civ_epoch and not self._vfo_selection_epoch_moved(
+            return same_session() and not self._vfo_selection_epoch_moved(
                 selection_epoch
             )
 
@@ -599,15 +664,18 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     "the VFO selection changed during the frequency write"
                 )
 
-        slot = self._absolute_vfo_slot
+        # Known only when both registers were just read; a remembered slot's
+        # stored frequency may be older than the radio's own dial.
+        previous_hz: int | None = None
         if slot is None:
             selected = await self._read_selected_frequency()
             slot_a = await self._read_absolute_slot_frequency("A")
             slot_b = await self._read_absolute_slot_frequency("B")
             if selected not in (slot_a, slot_b):
                 raise CommandError(
-                    f"the selected frequency {selected} Hz is neither VFO A "
-                    f"({slot_a} Hz) nor VFO B ({slot_b} Hz)"
+                    f"the selected frequency {selected} Hz is neither "
+                    f"{self._absolute_slot_label('A')} ({slot_a} Hz) nor "
+                    f"{self._absolute_slot_label('B')} ({slot_b} Hz)"
                 )
             if slot_a != slot_b:
                 slot = "A" if selected == slot_a else "B"
@@ -617,7 +685,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             else:
                 require_selection()
                 try:
-                    probe_ack = await self._write_absolute_slot_frequency("A", freq_hz)
+                    probe_ack = await self._write_absolute_slot_frequency(
+                        "A", freq_hz, is_current=same_session
+                    )
                     probed = await FrequencyReadback.settle(
                         freq_hz, self._read_selected_frequency
                     )
@@ -625,22 +695,28 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                         return "A", probe_ack
                     if await self._read_absolute_slot_frequency("A") != freq_hz:
                         raise CommandError(
-                            f"VFO A did not take {freq_hz} Hz during the selection probe"
+                            f"{self._absolute_slot_label('A')} did not take {freq_hz} Hz "
+                            "during the selection probe"
                         )
                 except BaseException:
                     # The probe's own failure is the one reported; a failed
                     # restoration is logged by the helper.
                     with suppress(Exception):
-                        await self._restore_absolute_slot_frequency("A", slot_a)
+                        await self._restore_absolute_slot_frequency(
+                            "A", slot_a, civ_epoch=civ_epoch
+                        )
                     raise
-                await self._restore_absolute_slot_frequency("A", slot_a)
+                await self._restore_absolute_slot_frequency(
+                    "A", slot_a, civ_epoch=civ_epoch
+                )
                 slot = "B"
+            previous_hz = slot_a if slot == "A" else slot_b
         require_selection()
-        ack = await self._write_absolute_slot_frequency(slot, freq_hz)
 
         def mismatch(observed: int) -> CommandError:
             return CommandError(
-                f"VFO {slot} took {freq_hz} Hz but the selected VFO reads "
+                f"{self._absolute_slot_label(slot)} took {freq_hz} Hz but "
+                "the selected VFO reads "
                 f"{observed} Hz: the VFO selection changed on the radio"
             )
 
@@ -650,15 +726,36 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 raise mismatch(observed)
             return observed
 
-        observed = await FrequencyReadback.settle(freq_hz, read_selected)
-        if observed != freq_hz:
-            raise mismatch(observed)
+        try:
+            ack = await self._write_absolute_slot_frequency(
+                slot, freq_hz, is_current=same_session
+            )
+            observed = await FrequencyReadback.settle(freq_hz, read_selected)
+            if observed != freq_hz:
+                raise mismatch(observed)
+        except BaseException:
+            # The failed write must not leave the new frequency behind:
+            # put the slot back to its old value and report the failure.
+            if previous_hz is not None and previous_hz != freq_hz:
+                with suppress(Exception):
+                    await self._restore_absolute_slot_frequency(
+                        slot, previous_hz, civ_epoch=civ_epoch
+                    )
+            raise
         return slot, ack
 
-    async def _restore_absolute_slot_frequency(self, slot: str, freq_hz: int) -> None:
-        """Put a probed slot back; a cancellation waits for it to finish."""
+    async def _restore_absolute_slot_frequency(
+        self, slot: str, freq_hz: int, *, civ_epoch: int
+    ) -> None:
+        """Put a slot back; a cancellation waits for it to finish.
+
+        Never sent on a later CI-V session: on an unlabeled link the register
+        may stand for the other VFO there.
+        """
         restore = asyncio.ensure_future(
-            self._write_absolute_slot_frequency(slot, freq_hz)
+            self._write_absolute_slot_frequency(
+                slot, freq_hz, is_current=lambda: self._civ_epoch == civ_epoch
+            )
         )
         try:
             await asyncio.shield(restore)
@@ -667,34 +764,45 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 await restore
             except Exception:
                 logger.warning(
-                    "VFO %s could not be restored to %d Hz",
-                    slot,
+                    "%s could not be restored to %d Hz",
+                    self._absolute_slot_label(slot),
                     freq_hz,
                     exc_info=True,
                 )
             raise
         except Exception:
             logger.warning(
-                "VFO %s could not be restored to %d Hz", slot, freq_hz, exc_info=True
+                "%s could not be restored to %d Hz",
+                self._absolute_slot_label(slot),
+                freq_hz,
+                exc_info=True,
             )
             raise
 
     async def _get_mode_info_main(
-        self, *, update_cache: bool = True
+        self, *, update_cache: bool = True, own: bool = False
     ) -> tuple[Mode, int | None]:
-        """Read MAIN receiver mode/filter with optional cache updates."""
+        """Read MAIN receiver mode/filter with optional cache updates.
+
+        ``own``: by 26 00, as in :meth:`_get_frequency_main`.
+        """
         civ = self._commands.get_mode(to_addr=self._radio_addr)
         try:
-            resp = await self._send_civ_expect(civ, label="get_mode_info_main")
-            mode, filt = parse_mode_response(resp)
+            if own:
+                mode, filt = await self._get_selected_mode()
+            else:
+                resp = await self._send_civ_expect(civ, label="get_mode_info_main")
+                mode, filt = parse_mode_response(resp)
             if update_cache:
                 if filt is not None:
                     self._filter_width = filt
                 self._state_cache.update_mode(mode.name, filt)
             return mode, filt
         except TimeoutError:
-            if update_cache and self._state_cache.is_fresh(
-                "mode", self._cache_ttl_mode
+            if (
+                update_cache
+                and not own
+                and self._state_cache.is_fresh("mode", self._cache_ttl_mode)
             ):
                 logger.debug(
                     "get_mode_info: timeout, returning cached %s",
@@ -764,10 +872,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     # Selected / Unselected receiver freq & mode (0x25 / 0x26)
     # ------------------------------------------------------------------
 
-    async def _get_selected_freq(self) -> int:
+    async def _get_selected_freq(self, *, dedupe: bool = False) -> int:
         """Read the selected (active) receiver frequency via CI-V 0x25 0x00."""
         civ = self._commands.get_selected_freq(to_addr=self._radio_addr)
-        resp = await self._send_civ_expect(civ, label="get_selected_freq")
+        resp = await self._send_civ_expect(
+            civ, key="get_selected_freq", dedupe=dedupe, label="get_selected_freq"
+        )
         _rcvr, freq = _parse_selected_freq_response(resp)
         return freq
 
@@ -1230,13 +1340,13 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 "profile declares no swap_ab_code. "
                 "For MAIN↔SUB exchange use swap_main_sub()."
             )
+        civ = build_civ_frame(
+            self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
+        )
         # The A/B opcode acts on the selected receiver: admitted only for it,
         # never by selecting ``receiver`` first (MOR-3591).
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation="swap_vfo_ab"
-        )
-        civ = build_civ_frame(
-            self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
         )
         with self._vfo_selection_change():
             await self._send_civ_raw(civ, wait_response=False)
@@ -1258,13 +1368,13 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 "profile declares no equal_ab_code. "
                 "For MAIN→SUB copy use equalize_main_sub()."
             )
+        civ = build_civ_frame(
+            self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
+        )
         # The A/B opcode acts on the selected receiver: admitted only for it,
         # never by selecting ``receiver`` first (MOR-3591).
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation="equalize_vfo_ab"
-        )
-        civ = build_civ_frame(
-            self._radio_addr, CONTROLLER_ADDR, _CMD_VFO, data=bytes([code])
         )
         with self._vfo_selection_change():
             await self._send_civ_raw(civ, wait_response=False)
@@ -1374,22 +1484,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 f"for receiver_count={count}"
             )
 
-    async def get_vfo_slot(self, receiver: int = 0) -> str:
-        """Return the active VFO slot (``"A"`` or ``"B"``) for ``receiver``.
-
-        Reads cached :attr:`ReceiverState.active_slot` (poller-populated).
-        Single-RX rigs only accept ``receiver == 0``; out-of-range indices
-        raise :class:`ValueError`.
-        """
+    async def get_vfo_slot(self, receiver: int = 0) -> str | None:
+        """Relative readback identifies the selected VFO only by its role."""
         self._check_vfo_slot_receiver(receiver, operation="get_vfo_slot")
-        if self.receiver_count > 1:
-            rx_state = (
-                self._radio_state.sub if receiver == 1 else self._radio_state.main
-            )
-        else:
-            rx_state = self._radio_state.main
-        slot = getattr(rx_state, "active_slot", "A")
-        return "B" if str(slot).upper() == "B" else "A"
+        if self._profile.vfo_letter_unclaimed(control_transport_of(self)):
+            return None
+        return self._radio_state.receiver(_receiver_name(receiver)).active_slot
 
     async def set_vfo_slot(self, slot: str, receiver: int = 0) -> None:
         """Make ``slot`` (``"A"`` or ``"B"``) the active VFO on ``receiver``.
@@ -1415,39 +1515,54 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     ) -> None:
         # MOR-5291: an absolute A/B profile remembers the selected slot for
         # frequency writes, so it is only taken from the radio's ACK.
-        absolute = _absolute_vfo_frequency_readback(
-            self._profile, control_transport_of(self)
-        )
-        confirmed = confirmed or absolute
+        transport = control_transport_of(self)
+        absolute = _absolute_vfo_frequency_readback(self._profile, transport)
+        unlabeled = self._profile.vfo_registers_unlabeled(transport)
+        confirmed = confirmed or absolute or unlabeled
         operation = "set_vfo_slot_confirmed" if confirmed else "set_vfo_slot"
 
         self._check_connected()
         self._check_vfo_slot_receiver(receiver, operation=operation)
         norm_slot = self._normalize_vfo_slot(slot)
         slot_code = 0x00 if norm_slot == "A" else 0x01
+        civ = build_civ_frame(
+            self._radio_addr,
+            CONTROLLER_ADDR,
+            _CMD_VFO,
+            data=bytes([slot_code]),
+        )
 
         async def emit() -> None:
-            civ = build_civ_frame(
-                self._radio_addr,
-                CONTROLLER_ADDR,
-                _CMD_VFO,
-                data=bytes([slot_code]),
-            )
             response: CivFrame | None = None
             if confirmed:
-                response = await self._send_civ_expect(civ, label=operation)
+                # As in `_write_absolute_slot_frequency`: no late resend of a
+                # selection that is over.
+                waiting = True
+                try:
+                    response = await self._send_civ_expect(
+                        civ, label=operation, is_current=lambda: waiting
+                    )
+                finally:
+                    waiting = False
                 if parse_ack_nak(response) is not True:
                     raise CommandError(f"Radio rejected VFO slot {norm_slot}")
             else:
                 await self._send_civ_raw(civ, wait_response=False)
-            rx_state = (
-                self._radio_state.sub
-                if (receiver == 1 and self.receiver_count > 1)
-                else self._radio_state.main
-            )
-            rx_state.active_slot = norm_slot
-            if civ_epoch == self._civ_epoch:
-                self._note_vfo_slot_selected(response)
+            if civ_epoch != self._civ_epoch:
+                return
+            if self._profile.vfo_letter_unclaimed(control_transport_of(self)):
+                # The relative pair is MAIN's: a choice on SUB leaves it alone.
+                if receiver == RECEIVER_MAIN:
+                    self._clear_relative_vfo_cache()
+                    self._civ_runtime._notify_state_store_changed(
+                        self._state_store.reset_relative_vfo_retention(
+                            generation=self._state_store.provider_generation
+                        )
+                    )
+            else:
+                rx_state = self._radio_state.receiver(_receiver_name(receiver))
+                rx_state.active_slot = norm_slot
+            self._note_vfo_slot_selected(response)
             if absolute:
                 self._remember_absolute_slot(
                     norm_slot,
@@ -1459,8 +1574,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         self._require_cmd29_route(
             _CMD_VFO, None, receiver=receiver, operation=operation
         )
-        civ_epoch = self._civ_epoch
-        with self._vfo_selection_change():
-            if absolute:
-                self._publish_absolute_slot(None)
-            await emit()
+        # On an unlabeled link the registers follow this session's selection, so
+        # a selection waits until a running frequency write (and its restore)
+        # is done with them.
+        async with self._absolute_frequency_lock if unlabeled else nullcontext():
+            civ_epoch = self._civ_epoch
+            with self._vfo_selection_change():
+                if absolute:
+                    self._publish_absolute_slot(None)
+                await emit()

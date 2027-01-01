@@ -20,7 +20,7 @@ import inspect
 import logging
 import re
 import time
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from ..core.acquisition_drain import AcquisitionDrain
@@ -57,9 +57,13 @@ from ..runtime._state_queries import (
     scope_fixed_edge_slot,
     wire_parts_for_query,
 )
-from ..runtime._poller_types import CommandQueue
-from ..runtime.managed_tx_authority import ATTEMPT_TIMEOUT_S, RETRY_DELAY_S
-from ..runtime.managed_tx_state import ManagedTxOutcome
+from ..runtime._poller_types import CommandQueue, _rigctl_channel_closed
+from ..runtime.managed_tx_authority import (
+    ATTEMPT_TIMEOUT_S,
+    RETRY_DELAY_S,
+    TxChannel,
+)
+from ..runtime.managed_tx_state import ActuationResult, ManagedTxOutcome
 from ..runtime.managed_tx_submission import (
     ManagedPttTracker,
     release_managed_session_tx,
@@ -80,6 +84,7 @@ from .contract import (  # noqa: TID251
     data_mode_withheld,
     is_ptt_off,
 )
+from .handler import runs_late  # noqa: TID251
 from .protocol import ArgumentCountError  # noqa: TID251
 from .routing import resolved_radio_profile  # noqa: TID251
 from .utils import get_mode_reader  # noqa: TID251
@@ -87,7 +92,7 @@ from .utils import get_mode_reader  # noqa: TID251
 if TYPE_CHECKING:
     from ..core.command_service import CommandService
     from ..radio_protocol import Radio
-    from ..runtime.managed_tx_authority import ManagedTxAuthority, ManagedTxSubmission
+    from ..runtime.managed_tx_authority import ManagedTxAuthority
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +106,7 @@ __all__ = ["RigctldServer", "run_rigctld_server"]
 # ``test_external_cat_session_stands_the_cadence_down_but_not_a_user_read``.
 _POLICY_CADENCE_REASON = "policy-cadence"
 _MAX_PENDING_CLIENT_RESPONSES = 64
+_MAX_RIGCTL_CHANNELS_PER_SESSION = 4
 
 # MOR-2890: cross-protocol HTTP guard. A web page can issue a no-cors POST
 # to the rigctld port; without this check the request line and headers each
@@ -236,8 +242,7 @@ class RigctldServer:
         self._state_diagnostics = getattr(radio, "_state_diagnostics", None)
         # Per-client sliding window for rate limiting: client_id → timestamps
         self._rate_windows: dict[int, list[float]] = {}
-        # MOR-3536: owners with a live open_channel connection.
-        self._channel_owners: set[str] = set()
+        self._channel_owners: dict[str, int] = {}
         # MOR-2890: peer host → monotonic time of its last logged HTTP
         # refusal; throttles the per-connection WARNING below.
         self._http_refusal_logged_at: dict[str, float] = {}
@@ -288,6 +293,30 @@ class RigctldServer:
             return cast(Coroutine[Any, Any, Any], execute(cmd, **kwargs))
         return cast(Coroutine[Any, Any, Any], execute(cmd))
 
+    async def _late_key_accepted(
+        self, cmd: Any, submission: asyncio.Task[Any] | None
+    ) -> bool:
+        """Whether a key that ran out of its time here is on the air.
+
+        It may have been written just in time and answered just after it. The
+        program must hear of it, or it never sends ``T 0``. The authority ends
+        each attempt, so this wait is bounded.
+        """
+        if (
+            cmd is None
+            or self._is_managed_off(cmd)
+            or submission is None
+            or not submission.done()
+            or submission.cancelled()
+            or submission.exception() is not None
+        ):
+            return False
+        receipt = submission.result()
+        if receipt.outcome is not ManagedTxOutcome.ACCEPTED:
+            return False
+        settled = await receipt.wait_settlement()
+        return settled is not None and settled.result is ActuationResult.ACCEPTED
+
     def _is_managed_off(self, cmd: Any) -> bool:
         return self._managed_tx_authority is not None and is_ptt_off(cmd)
 
@@ -296,8 +325,12 @@ class RigctldServer:
             self._managed_tx_authority is not None and cmd.long_cmd == "set_ptt"
         )
 
-    async def _release_session_tx(self, session_id: str) -> None:
+    async def _release_session_tx(
+        self, session_id: str, *, handback: asyncio.Task[Any] | None = None
+    ) -> None:
         """Give a departing client's managed TX lease back at teardown.
+
+        ``handback`` is a release already in effect; then this only waits.
 
         The connection id is the owner identity the handler keys under
         (MOR-1014), and this is the teardown hook that makes it releasable: a
@@ -331,8 +364,17 @@ class RigctldServer:
         # choreography lives in ``runtime.managed_tx_submission``.
         # ``SESSION_TX_HANDBACK_TIMEOUT_S`` is read at call time so tests
         # pinning the bound keep patching this module.
+        release = getattr(self._rig_handler, "release_session_tx", None)
+        if handback is not None:
+            running = handback
+
+            def join(_session_id: str) -> Awaitable[Any]:
+                return running
+
+            release = join
+
         await release_managed_session_tx(
-            getattr(self._rig_handler, "release_session_tx", None),
+            release,
             session_id,
             handback_timeout_s=SESSION_TX_HANDBACK_TIMEOUT_S,
         )
@@ -1093,23 +1135,41 @@ class RigctldServer:
         and a writer (``write``, ``drain``, ``close``, ``wait_closed``,
         ``get_extra_info``). Its lines run through the same loop as a TCP
         client, with ``owner`` (the controller session the channel joined) as
-        the managed-TX owner instead of a minted ``rigctld-client-N``; teardown
-        uses the channel's key/unkey history to decide whether to release TX
-        (MOR-3562). Counts against ``max_clients``. One connection per
-        owner: the owner is also its command-queue session, which a second
-        one's teardown would end.
+        the managed-TX owner instead of a minted ``rigctld-client-N``. Channels
+        share that queue session until the last one ends and each counts against
+        ``max_clients``.
         Call it in the session's controller context, which the task copies.
         Returns ``None`` when refused.
         """
-        if self._server is None or owner in self._channel_owners:
+        count = self._channel_owners.get(owner, 0)
+        if self._server is None or count >= _MAX_RIGCTL_CHANNELS_PER_SESSION:
             return None
+        # The transport can fence queued work as soon as it observes EOF,
+        # before cancellation unwinds the connection coroutine.
+        channel_closed = writer.get_extra_info("rigctl_channel_closed", None)
+        if not isinstance(channel_closed, asyncio.Event):
+            channel_closed = asyncio.Event()
         task = self._admit(
-            writer, lambda: self._handle_client(reader, writer, owner=owner)
+            writer,
+            lambda: self._handle_client(
+                reader, writer, owner=owner, channel_closed=channel_closed
+            ),
         )
         if task is not None:
-            self._channel_owners.add(owner)
-            task.add_done_callback(lambda _: self._channel_owners.discard(owner))
+            self._channel_owners[owner] = count + 1
+            if count == 0 and self._command_queue is not None:
+                self._command_queue.register_session(owner)
+            task.add_done_callback(lambda _: self._on_channel_done(owner))
         return task
+
+    def _on_channel_done(self, owner: str) -> None:
+        remaining = self._channel_owners[owner] - 1
+        if remaining:
+            self._channel_owners[owner] = remaining
+        else:
+            del self._channel_owners[owner]
+            if self._command_queue is not None:
+                self._command_queue.unregister_session(owner)
 
     def _admit(
         self,
@@ -1198,6 +1258,7 @@ class RigctldServer:
         writer: asyncio.StreamWriter,
         *,
         owner: str | None = None,
+        channel_closed: asyncio.Event | None = None,
         wire_protocol: Any = None,
     ) -> None:
         """Manage one client while receipt and ordered retirement stay separate."""
@@ -1215,7 +1276,7 @@ class RigctldServer:
         # owner identity rather than a throwaway request id (MOR-1014). A
         # channel opened for a controller session keys as that session.
         session_id = owner or f"rigctld-client-{client_id}"
-        if self._command_queue is not None:
+        if owner is None and self._command_queue is not None:
             self._command_queue.register_session(session_id)
         logger.info("client #%d connected from %s", client_id, session.peername)
 
@@ -1226,42 +1287,68 @@ class RigctldServer:
         previous_retirement.set_result(None)
         response_tasks: set[asyncio.Task[None]] = set()
         ptt_submissions: set[asyncio.Task[Any]] = set()
+        # On WebSocket EOF, keep unkey execution alive and cancel reply I/O.
+        websocket_unkeys: dict[asyncio.Task[None], asyncio.Future[None]] = {}
+        close_waiter = (
+            loop.create_task(channel_closed.wait())
+            if channel_closed is not None
+            and not writer.get_extra_info("rigctl_datachannel", True)
+            else None
+        )
         ptt_tracker = ManagedPttTracker()
         abort_link_hold: asyncio.Future[None] = loop.create_future()
+        authority = self._managed_tx_authority
+        tx_channel = TxChannel(session_id, cat=True, closed=channel_closed)
+        tx_handback: asyncio.Task[Any] | None = None
         graceful_quit = False
-        # MOR-3562: a channel keys as its controller session, which outlives
-        # it; a managed CAT key needs handback until a subsequent unkey is
-        # accepted. A rigctld TCP client always releases; the TS-2000
-        # allowlist cannot acquire TX ownership.
+        # A TCP client always hands back its own owner. A managed channel
+        # hands back only what it keyed itself.
         release_on_close = owner is None and wire_protocol is None
-        unkeys: set[asyncio.Task[ManagedTxSubmission]] = set()
         # MOR-2890: the HTTP guard inspects only the first non-blank line.
         first_command_line = True
 
+        def peer_closed() -> bool:
+            return (
+                channel_closed is not None
+                and channel_closed.is_set()
+                and not graceful_quit
+            )
+
+        def end_tx() -> None:
+            """Cancel this connection's keys and end what it keyed, at once."""
+            nonlocal tx_handback
+            if tx_handback is None and authority is not None:
+                tx_handback = authority.close_channel(tx_channel)
+
+        # The transport reports its close before the reader below gets to it.
+        close_watch = (
+            loop.create_task(channel_closed.wait())
+            if channel_closed is not None
+            else None
+        )
+        if close_watch is not None:
+            close_watch.add_done_callback(
+                lambda watch: None if watch.cancelled() else end_tx()
+            )
+
         def response_task_done(task: asyncio.Task[None]) -> None:
             response_tasks.discard(task)
+            websocket_unkeys.pop(task, None)
             error = None if task.cancelled() else task.exception()
             if error is not None:
                 logger.debug("client #%d response task failed: %s", client_id, error)
                 writer.close()
 
         def submission_done(task: asyncio.Task[Any]) -> None:
-            nonlocal release_on_close
             ptt_submissions.discard(task)
-            error = None if task.cancelled() else task.exception()
-            if task in unkeys:
-                unkeys.discard(task)
-                if (
-                    not task.cancelled()
-                    and error is None
-                    and (task.result().outcome is ManagedTxOutcome.ACCEPTED)
-                ):
-                    release_on_close = False
+            if not task.cancelled():
+                task.exception()
 
         def schedule_response(
             cmd: Any | None,
             *,
             immediate_error: HamlibError | None = None,
+            immediate_response: RigctldResponse | None = None,
             ptt_submission: asyncio.Task[Any] | None = None,
             ptt_ready: asyncio.Future[None] | None = None,
         ) -> None:
@@ -1288,6 +1375,7 @@ class RigctldServer:
                     client_id=client_id,
                     cmd=cmd,
                     immediate_error=immediate_error,
+                    immediate_response=immediate_response,
                     predecessor_execution=previous_execution,
                     predecessor_retirement=predecessor_retirement,
                     execution=execution,
@@ -1295,20 +1383,29 @@ class RigctldServer:
                     ptt_submission=ptt_submission,
                     ptt_ready=ptt_ready,
                     wire_protocol=wire_protocol,
+                    peer_closed=peer_closed if channel_closed is not None else None,
                     abort_link_hold=abort_link_hold,
                 )
             )
             task.add_done_callback(settle_unstarted)
             response_tasks.add(task)
+            if close_waiter is not None and cmd is not None and is_ptt_off(cmd):
+                websocket_unkeys[task] = execution
             task.add_done_callback(response_task_done)
             previous_execution = execution
             previous_retirement = retirement
 
+        queue_scope = _rigctl_channel_closed.set(channel_closed)
         try:
             while True:
-                while len(response_tasks) > _MAX_PENDING_CLIENT_RESPONSES:
+                while len(response_tasks) > _MAX_PENDING_CLIENT_RESPONSES and not (
+                    close_waiter is not None and peer_closed()
+                ):
+                    waiters = tuple(response_tasks)
+                    if close_waiter is not None:
+                        waiters += (close_waiter,)
                     await asyncio.wait(
-                        response_tasks,
+                        waiters,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 at_capacity = len(response_tasks) >= _MAX_PENDING_CLIENT_RESPONSES
@@ -1330,9 +1427,12 @@ class RigctldServer:
                 except ValueError as exc:
                     # Line too long or malformed framing — close connection.
                     logger.warning("client #%d framing error: %s", client_id, exc)
+                    if close_waiter is not None and peer_closed():
+                        continue
                     break
 
-                if raw is None:
+                closing = peer_closed()
+                if raw is None or (closing and close_waiter is None):
                     logger.info("client #%d EOF", client_id)
                     break
 
@@ -1352,6 +1452,8 @@ class RigctldServer:
                     cmd = proto.parse_line(raw, session)
                 except ValueError as exc:
                     logger.debug("client #%d unknown/bad command: %s", client_id, exc)
+                    if closing:
+                        continue
                     if at_capacity:
                         logger.warning(
                             "client #%d response capacity reached", client_id
@@ -1366,12 +1468,19 @@ class RigctldServer:
                     continue
                 except Exception as exc:
                     logger.warning("client #%d parse error: %s", client_id, exc)
+                    if closing:
+                        continue
                     if at_capacity:
                         logger.warning(
                             "client #%d response capacity reached", client_id
                         )
                         break
                     schedule_response(None, immediate_error=HamlibError.EPROTO)
+                    continue
+
+                # WebSocket EOF leaves buffered lines available for unkey only.
+                ptt_off = is_ptt_off(cmd)
+                if closing and not ptt_off:
                     continue
 
                 # ── quit ─────────────────────────────────────────────
@@ -1387,7 +1496,6 @@ class RigctldServer:
                 # under ``--rate-limit`` and to close the connection at
                 # response capacity. The unkey counts in the window like
                 # every command.
-                ptt_off = is_ptt_off(cmd)
                 if at_capacity and not ptt_off:
                     logger.warning("client #%d response capacity reached", client_id)
                     break
@@ -1400,6 +1508,20 @@ class RigctldServer:
                         self._config.command_rate_limit,
                     )
                     schedule_response(None, immediate_error=HamlibError.EIO)
+                    continue
+
+                # Only a data channel's reader has it, from a client that
+                # stamps what it sends (MOR-6982).
+                arrival = getattr(reader, "arrival", None)
+                if arrival is not None and arrival.stale and not runs_late(cmd):
+                    logger.warning(
+                        "client #%d %s refused, %s ms old: it crossed a break "
+                        "of the link",
+                        client_id,
+                        cmd.long_cmd,
+                        arrival.age_ms,
+                    )
+                    schedule_response(cmd, immediate_error=HamlibError.ERJCTED)
                     continue
 
                 if wire_protocol is None and not can_hold_for_link(cmd):
@@ -1438,12 +1560,19 @@ class RigctldServer:
                         pass
                     else:
                         assert self._command_queue is not None
-                        assert self._managed_tx_authority is not None
+                        assert authority is not None
+                        if (
+                            ptt_on
+                            and owner is not None
+                            and authority.sibling_cat_key(tx_channel)
+                        ):
+                            schedule_response(cmd, immediate_error=HamlibError.ERJCTED)
+                            continue
                         # Only a key-down captures the connection generation:
                         # an unkey never touches the queue, so it must keep
                         # working after the consumer unbinds (MOR-3821).
                         ptt_submission, ptt_ready = ptt_tracker.begin_key(
-                            self._managed_tx_authority,
+                            authority,
                             owner=session_id,
                             on=ptt_on,
                             expires_at_monotonic=(
@@ -1454,13 +1583,8 @@ class RigctldServer:
                                 if ptt_on
                                 else None
                             ),
+                            channel=tx_channel,
                         )
-                        if owner is not None:
-                            if ptt_on:
-                                release_on_close = True
-                                unkeys.clear()
-                            elif release_on_close:
-                                unkeys.add(ptt_submission)
 
                 schedule_response(
                     cmd,
@@ -1478,13 +1602,27 @@ class RigctldServer:
             )
         finally:
             abort_link_hold.set_result(None)
+            _rigctl_channel_closed.reset(queue_scope)
+            closing = peer_closed()
+            if channel_closed is not None:
+                channel_closed.set()
+            if close_watch is not None:
+                close_watch.cancel()
+            try:
+                end_tx()
+            except Exception:
+                logger.exception("client #%d: managed TX release failed", client_id)
             self._rate_windows.pop(client_id, None)
-            if self._command_queue is not None:
+            if owner is None and self._command_queue is not None:
                 self._command_queue.unregister_session(session_id)
             tasks = tuple(response_tasks | ptt_submissions)
+            if close_waiter is not None:
+                tasks += (close_waiter,)
+            closing_unkeys = websocket_unkeys if closing else {}
             if not graceful_quit:
                 for task in tuple(response_tasks):
-                    if not task.done():
+                    execution = closing_unkeys.get(task)
+                    if not task.done() and (execution is None or execution.done()):
                         task.cancel()
             # The retirement below must survive the cancellation ``stop()``
             # sends: awaited bare, a cancel landing on the gather inside it
@@ -1495,7 +1633,9 @@ class RigctldServer:
             retirement = loop.create_task(
                 self._retire_client_connection(
                     session_id=session_id,
-                    release_tx=lambda: release_on_close,
+                    release_tx=release_on_close,
+                    tx_handback=tx_handback,
+                    unkeys=tuple(closing_unkeys.values()),
                     client_id=client_id,
                     tasks=tasks,
                     writer=writer,
@@ -1511,7 +1651,9 @@ class RigctldServer:
         self,
         *,
         session_id: str,
-        release_tx: Callable[[], bool],
+        release_tx: bool,
+        tx_handback: asyncio.Task[Any] | None,
+        unkeys: tuple[asyncio.Future[Any], ...],
         client_id: int,
         tasks: tuple[asyncio.Task[Any], ...],
         writer: asyncio.StreamWriter,
@@ -1522,11 +1664,14 @@ class RigctldServer:
         handback, both of which complete on their own; nothing here waits on
         the peer.
         """
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            # Submission callbacks can discharge handback during retirement.
-            if release_tx():
+            if tx_handback is not None:
+                await self._release_session_tx(session_id, handback=tx_handback)
+            if unkeys:
+                await asyncio.gather(*unkeys, return_exceptions=True)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if release_tx:
                 await self._release_session_tx(session_id)
         finally:
             # Unconditional, and nested so no failure above can skip it:
@@ -1555,14 +1700,19 @@ class RigctldServer:
         retirement: asyncio.Future[None],
         ptt_submission: asyncio.Task[Any] | None,
         ptt_ready: asyncio.Future[None] | None,
+        immediate_response: RigctldResponse | None = None,
         wire_protocol: Any = None,
+        peer_closed: Callable[[], bool] | None = None,
         abort_link_hold: asyncio.Future[None] | None = None,
     ) -> None:
         """Execute one received line, then retire its reply in wire order."""
         proto = self._protocol if wire_protocol is None else wire_protocol
         started = time.monotonic()
-        resp = None
+        resp = immediate_response
         out = None
+        websocket = peer_closed is not None and not writer.get_extra_info(
+            "rigctl_datachannel", True
+        )
         try:
             try:
                 if immediate_error is not None:
@@ -1570,7 +1720,7 @@ class RigctldServer:
                         out = proto.format_error(immediate_error)
                     else:
                         resp = RigctldResponse(error=immediate_error)
-                else:
+                elif resp is None:
                     assert cmd is not None
                     managed_off = self._is_managed_off(cmd)
                     handler_task: asyncio.Task[Any] | None = None
@@ -1578,8 +1728,14 @@ class RigctldServer:
                         if not managed_off:
                             await asyncio.shield(predecessor_execution)
 
-                        def dispatch(inner: Any) -> Coroutine[Any, Any, Any]:
-                            return self._handler_execute_call(
+                        async def dispatch(inner: Any) -> Any:
+                            if (
+                                peer_closed is not None
+                                and peer_closed()
+                                and (not websocket or not is_ptt_off(inner))
+                            ):
+                                raise asyncio.CancelledError
+                            return await self._handler_execute_call(
                                 inner,
                                 session_id=session_id,
                                 predecessor=predecessor_execution,
@@ -1620,7 +1776,10 @@ class RigctldServer:
                             client_id,
                             cmd.short_cmd,
                         )
-                        out = proto.format_error(HamlibError.ETIMEOUT)
+                        if await self._late_key_accepted(cmd, ptt_submission):
+                            resp = RigctldResponse(error=HamlibError.OK)
+                        else:
+                            out = proto.format_error(HamlibError.ETIMEOUT)
                     except Exception as exc:
                         logger.error("client #%d handler error: %s", client_id, exc)
                         out = proto.format_error(HamlibError.EIO)
@@ -1646,12 +1805,16 @@ class RigctldServer:
                             if cancelled:
                                 raise asyncio.CancelledError
 
+                if websocket and peer_closed is not None and peer_closed():
+                    return
                 await asyncio.shield(predecessor_execution)
             finally:
                 if not execution.done():
                     execution.set_result(None)
 
             await asyncio.shield(predecessor_retirement)
+            if websocket and peer_closed is not None and peer_closed():
+                return
             if resp is not None:
                 if cmd.long_cmd == "chk_vfo" and resp.values == ["1"]:
                     session.vfo_mode = True

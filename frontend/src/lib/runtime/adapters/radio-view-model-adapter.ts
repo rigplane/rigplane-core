@@ -52,7 +52,7 @@ import { shiftFromDirection } from '$lib/radio/repeater-transitions';
 import { getFrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
 import {
   relativeVfoIdentityUnknown, hasFrequencyOnlySlots,
-  resolveFilterModeConfig,
+  resolveFilterModeConfig, isActiveRadioAfObserved,
   modeHasTwinPbt, memoryChannelTag,
 } from '$lib/runtime/props/panel-props';
 import {
@@ -2014,6 +2014,16 @@ export interface RxAudioSnapshot {
   volume: number;
   /** Audio-WS link health (`runtime.connectionAudio`). */
   connected: boolean;
+  /** MOR-1822: the first RX frame of the current LIVE request has arrived
+   *  (`runtime.rxAudioStreaming`). `false` while LIVE is selected and nothing
+   *  was live yet. Absent when the caller states nothing — then no request is
+   *  called "connecting" and a down link reads as before. */
+  streaming?: boolean;
+  /** MOR-1822: the App's recorded end of the RX attempt
+   *  (`runtime.audio.rxAttemptFailed`): refused, recovery gave up, or the
+   *  close scheduled no retry — so the request is over and the link reads
+   *  lost, never connecting. Absent/false keeps the old reading. */
+  rxAttemptFailed?: boolean;
   /** MOR-2792: server RX capture is bit-exact digital silence. */
   rxSilent?: boolean;
   routing?: { focus?: AudioFocus; splitStereo?: boolean } | null;
@@ -2076,12 +2086,26 @@ function deriveRxAudio(
     : audio.rxEnabled && hasLiveAudio ? 'live' : 'local';
   const onSub = state?.active === 'SUB';
   const rx = onSub ? state?.sub : state?.main;
-  const afObserved = state !== null && topFieldAvailable(state, onSub ? 'sub.afLevel' : 'main.afLevel');
+  // MOR-6872: the same `isActiveRadioAfObserved` freshness check the shipped
+  // panel props use — one shared function, not a second copy of the gate.
+  const afObserved = isActiveRadioAfObserved(state);
   // In `live` mode AF is the browser volume the App already owns, so it is
   // known by construction; otherwise it is the radio's own gated field — and
   // `unknown` when unobserved, where the shipped panel substitutes 0.5.
   const live = monitorMode === 'live';
   const afLevel = live ? numOrUndef(audio.volume / 100) : (afObserved ? numOrUndef(rx?.afLevel) : undefined);
+  // MOR-1822: LIVE is selected and the App states that this request has
+  // delivered no frame yet — nothing was live, so a down link is a
+  // connection in progress. Stated only then: a stream that was live, a
+  // caller that says nothing, or an ended attempt (refused, recovery gave
+  // up, or the close scheduled no retry) keeps the plain availability —
+  // the failure reads lost, never connecting. The station's retained
+  // restore failure ends the wait the same way: the station gave up
+  // rebuilding receive audio (`core_rx_restore_failed`), so even an open
+  // socket will never deliver this request's first frame.
+  const restoreFailed = state?.audioReceive?.failure?.code === 'core_rx_restore_failed';
+  const connecting = live && audio.streaming === false && audio.rxAttemptFailed !== true
+    && !restoreFailed;
   // MOR-2579: outside `live` the AF control is the radio's own. The server
   // serves `af_level_sub` only when the radio admits `set_af_level` for
   // receiver 1 (`web/runtime_helpers.py: projected_af_level_sub_tag`), and only
@@ -2095,7 +2119,11 @@ function deriveRxAudio(
   const source = modInputSource.status === 'known' ? modInputSource.source : undefined;
   return {
     monitorMode,
-    liveAudio: { structural: hasLiveAudio, operational: hasLiveAudio && audio.connected },
+    liveAudio: {
+      structural: hasLiveAudio,
+      operational: hasLiveAudio && audio.connected,
+      ...(connecting ? { connecting: true } : {}),
+    },
     // `txAuxField` is the shared `{reading, availability}` builder — `RxAudioField`
     // IS `TxAuxField` (see the contract's alias), so there is one builder, not a fork.
     afLevel: txAuxField(hasAfLevel, live || afObserved, afLevel, fieldMessage(state, onSub ? 'sub.afLevel' : 'main.afLevel')),
@@ -2261,11 +2289,16 @@ function deriveRadioViewModel(
   const modInputSource = projectModInputSource(state);
   const facts = deriveTxCapabilities(caps, { txTarget: observedTarget, modInputSource });
   const target = facts.txTarget;
+  const split = boolFact(state, 'split', state?.split);
   const txTarget = target.status === 'known'
     ? {
       status: 'known' as const, receiver: target.receiver, frequencyHz: target.frequencyHz,
-      slot: (target.slot === null
-        ? { kind: 'unslotted' } : { kind: 'slotted', id: target.slot }) as Slot,
+      slot: (target.slot !== null ? { kind: 'slotted', id: target.slot }
+        : caps.vfoScheme !== 'ab' || caps.vfoReadback !== 'selected_unselected'
+          ? { kind: 'unslotted' }
+          : split.status === 'known'
+            ? { kind: 'relative', role: split.value ? 'unselected' : 'selected' }
+            : { kind: 'unknown' }) as Slot,
     }
     : { status: 'unknown' as const, reason: target.reason };
   const txPermit = facts.frequencyPermit;
@@ -2385,7 +2418,6 @@ function deriveRadioViewModel(
     });
   });
 
-  const split = boolFact(state, 'split', state?.split);
   const dualWatch = boolFact(state, 'dualWatch', state?.dualWatch);
   // Structural = the model has it. Operational = usable right now: the
   // hardware scope needs an observed scope-control block, the audio FFT needs
@@ -2437,7 +2469,6 @@ function deriveRadioViewModel(
       disabledReasons.push({ field: `receiver.${receiverId}`, code: 'capability-unavailable' });
     }
   }
-
   // Conditional spread, not a plain `txAux: deriveTxAux(...)` property: an
   // object literal assigning a key to `undefined` still shows up in
   // `Object.keys()`, which would make "no TX capability" indistinguishable

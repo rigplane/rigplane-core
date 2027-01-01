@@ -22,7 +22,9 @@ from rigplane.core.tx_observation import (
     project_observed_ptt,
 )
 from rigplane.profiles import get_radio_profile
+from rigplane.exceptions import TimeoutError as CivTimeoutError
 from rigplane.radio import IcomRadio
+from rigplane.runtime.tx_interlock import RfState, resolve_rf_state
 from rigplane.testing.timing import await_until
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -96,7 +98,11 @@ async def test_blocking_write_via_send_civ_succeeds_against_echo_radio(
             )
             assert result is not None
             assert parse_ack_nak(result) is True
-            assert await radio.get_rf_power() == 200
+            # The wire byte itself: ``get_rf_power`` converts it for a radio
+            # with its own LAN power scale (G7250, MOR-6506).
+            readback = await radio.send_civ(0x14, 0x0A)
+            assert readback is not None
+            assert readback.data == _bcd2(200)
         finally:
             await radio.disconnect()
     finally:
@@ -225,9 +231,11 @@ async def test_ptt_write_confirmation_and_readback_have_distinct_sources(
             assert released is not None and parse_ack_nak(released) is True
             assert sim.ptt_on is stays_keyed
             if confirmation == "echo":
+                # MOR-7035: the echo says that the OFF arrived, not that the
+                # radio obeyed. Only the radio's own answer below clears TX.
                 snapshot = radio.state_store.snapshot()
-                assert project_observed_ptt(snapshot) is ObservedPtt.OFF
-                assert snapshot.field(OBSERVED_PTT_PATH).source.source == "write_echo"
+                assert project_observed_ptt(snapshot) is ObservedPtt.ON
+                assert resolve_rf_state(snapshot) is RfState.TX
             assert "tx.meters.start" not in caplog.text
             reading = await radio.read_transmit_state()
             assert reading.verified_readback and reading.value is stays_keyed
@@ -236,9 +244,100 @@ async def test_ptt_write_confirmation_and_readback_have_distinct_sources(
                 ObservedPtt.ON if stays_keyed else ObservedPtt.OFF
             )
             assert snapshot.field(OBSERVED_PTT_PATH).source.source == "poll_response"
+            assert resolve_rf_state(snapshot) is (
+                RfState.TX if stays_keyed else RfState.RX
+            )
             assert ("tx.meters.start" in caplog.text) is stays_keyed
         finally:
             unsubscribe()
+            sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
+            await radio.disconnect()
+    finally:
+        await sim.stop()
+
+
+@pytest.mark.asyncio
+async def test_the_old_ptt_mirror_is_cleared_by_the_radios_answer_only() -> None:
+    """MOR-7035: ``RadioState.ptt`` never ages, so an echoed off may not clear it.
+
+    rigctld falls back to it, and the scope session waits for its receive.
+    """
+    profile = get_radio_profile("G7250")
+    sim = MockIcomRadio(
+        radio_addr=profile.civ_addr,
+        write_confirmation="echo",
+        stateful_ptt=True,
+        unsolicited_civ=False,
+    )
+    sim.model_id = bytes([profile.civ_addr])
+    await sim.start()
+    try:
+        radio = await _connect(sim, model="G7250")
+        try:
+            await radio.send_civ(0x1C, 0x00, data=b"\x01")
+            assert sim.ptt_on and radio.radio_state.ptt
+            await radio.send_civ(0x1C, 0x00, data=b"\x00")
+            assert not sim.ptt_on
+            assert radio.radio_state.ptt
+            assert (await radio.read_transmit_state()).value is False
+            assert not radio.radio_state.ptt
+        finally:
+            sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
+            await radio.disconnect()
+    finally:
+        await sim.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stays_keyed", [False, True], ids=["releases", "stays-keyed"])
+async def test_a_lost_echo_of_the_off_never_shows_receive_early(
+    stays_keyed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-7035: without the echo, too, only the radio's answer clears TX.
+
+    The answer to a PTT read in receive has the same bytes as the echo of the
+    OFF, so a lost echo must neither swallow that answer nor stand in for it.
+    """
+    profile = get_radio_profile("G7250")
+    sim = MockIcomRadio(
+        radio_addr=profile.civ_addr,
+        write_confirmation="echo",
+        stateful_ptt=True,
+        unsolicited_civ=False,
+    )
+    sim.model_id = bytes([profile.civ_addr])
+    dispatch = sim._dispatch_civ  # noqa: SLF001
+
+    def lose_the_echo(cmd: int, payload: bytes, from_addr: int) -> bytes | None:
+        reply = dispatch(cmd, payload, from_addr)
+        return None if (cmd, payload) == (0x1C, b"\x00\x00") else reply
+
+    monkeypatch.setattr(sim, "_dispatch_civ", lose_the_echo)
+    await sim.start()
+    try:
+        radio = await _connect(sim, model="G7250")
+        try:
+            await radio.send_civ(0x1C, 0x00, data=b"\x01")
+            assert sim.ptt_on
+            if stays_keyed:
+                sim.ignored_civ_commands.add((0x1C, 0x00))
+            with pytest.raises(CivTimeoutError):
+                await radio.send_civ(0x1C, 0x00, data=b"\x00")
+            sim.ignored_civ_commands.clear()
+            assert sim.ptt_on is stays_keyed
+            snapshot = radio.state_store.snapshot()
+            assert project_observed_ptt(snapshot) is not ObservedPtt.OFF
+            assert resolve_rf_state(snapshot) is not RfState.RX
+
+            reading = await radio.read_transmit_state()
+
+            assert reading.verified_readback and reading.value is stays_keyed
+            snapshot = radio.state_store.snapshot()
+            assert project_observed_ptt(snapshot) is (
+                ObservedPtt.ON if stays_keyed else ObservedPtt.OFF
+            )
+            assert snapshot.field(OBSERVED_PTT_PATH).source.source == "poll_response"
+        finally:
             sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
             await radio.disconnect()
     finally:

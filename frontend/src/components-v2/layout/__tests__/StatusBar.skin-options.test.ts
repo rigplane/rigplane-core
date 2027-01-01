@@ -110,6 +110,7 @@ describe('StatusBar skinOptions (MOR-1257 F1)', () => {
     }
   });
 
+
   it.each([null, 'desktop-v2'])('shows Standard when a hidden layout falls back to %s', fallbackLayoutId => {
     const originalFallback = sdrTestLayout.fallbackLayoutId;
     Object.assign(sdrTestLayout, { fallbackLayoutId });

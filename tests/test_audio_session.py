@@ -284,7 +284,7 @@ async def test_lease_push_arms_tx_only_on_full_duplex() -> None:
     The digital-TX (FT8/WSJT-X over the companion) path: a bare lease defers,
     but the first ``push`` converges the lone TX leg into TX_ONLY so the frame
     reaches the radio instead of being rejected (push converges, never
-    rejects). Exclusive/atomic transports keep deferring (no TX_ONLY mode)."""
+    rejects). A shared USB device does the same: see the MOR-7119 tests."""
     radio = LanLikeRadio()
     session = AudioSession(radio)
     lease = await session.acquire_tx("wsjtx")

@@ -965,6 +965,10 @@ class MockIcomRadio(AudioPortMixin):
         # command builders.
         self.capture_civ_frames: bool = capture_civ_frames
         self.civ_frames_received: list[bytes] = []
+        # Monotonic stamp of each captured frame (same order): the exact
+        # dispatch boundary for leg-timing tests, which must not read it
+        # through their own poll loop (a late wake moves time across legs).
+        self.civ_frames_received_at: list[float] = []
         # Opt-in retention of client audio-frame payloads (default off):
         # ``audio_tx_frames`` entries carry the bytes after the 0x18 header
         # in ``payload`` (``b""`` when off, so long soaks retain no payload
@@ -1008,8 +1012,13 @@ class MockIcomRadio(AudioPortMixin):
         self.civ_silent_after_open_s: float = max(0.0, civ_silent_after_open_s)
         self._civ_silent_armed_for: object = None
         self._civ_silence_token = 0
-        # Power-off notice window (recording w2): after the 0x90 notice the
-        # radio still answers discovery/pings until this deadline, then goes dark.
+        # Power-off notice window (recording w2): non-zero from the 0x90
+        # notice until ``_begin_dark`` runs — in that span the radio answers
+        # discovery and pings only, then goes dark (``_on_packet``). It is a
+        # state, not a wall-clock deadline: the dark phase starts with a loop
+        # timer, and a gate that expired on the clock let a login or token-ack
+        # sent between the recorded ~0.02 s and the timer's run be answered
+        # by a radio that is already dark (MOR-6908).
         self._poweroff_notice_until: float = 0.0
         # Held-open notice window: the (down_for, busy_for) of the dark phase
         # that ``end_notice_window`` starts.
@@ -1049,6 +1058,9 @@ class MockIcomRadio(AudioPortMixin):
         self._unsolicited_task: asyncio.Task[None] | None = None
         # Last CI-V client (set on OpenClose(open)) — target for unsolicited frames.
         self._civ_owner_addr: tuple[str, int] | None = None
+        # The owner's address is kept after its stream ends (sequence tracking),
+        # so this says whether autonomous frames may still be sent to it.
+        self._civ_stream_open: bool = False
         self._civ_owner_id: int = 0
         # Scope output belongs to a currently open CI-V owner epoch. The
         # legacy owner address remains after graceful close for other paths.
@@ -1119,6 +1131,12 @@ class MockIcomRadio(AudioPortMixin):
         # Callers of ``wait_session_released``, woken by ``_release_session``.
         self._release_waiters: list[asyncio.Future[str]] = []
         self._login_count: int = 0  # accepted logins
+        # Control-plane trail (test diagnostics, MOR-6908): ``(clock, text)``
+        # of what the control port did about a session — logins it answered
+        # with the token each carried, releases and token epochs it ended,
+        # conninfo it accepted, refused or ignored — newest last. A handshake
+        # test that timed out prints it to say which side went quiet.
+        self.control_events: deque[tuple[float, str]] = deque(maxlen=128)
         self._openclose_open_count: int = 0  # CI-V OpenClose(open) received
         self._audio_init()  # audio-port state (RX streamer, TX sink)
 
@@ -1231,6 +1249,10 @@ class MockIcomRadio(AudioPortMixin):
         """True when a session is currently owned (single-owner mode)."""
         return self._owner is not None
 
+    def _note_control(self, text: str) -> None:
+        """Append one line to :attr:`control_events` (test diagnostics)."""
+        self.control_events.append((self.clock(), text))
+
     async def wait_session_released(self) -> str | None:
         """Wait for the held session to end; return why (``last_release_reason``).
 
@@ -1309,6 +1331,8 @@ class MockIcomRadio(AudioPortMixin):
         """The simulator's own values for *receiver*, whichever is selected."""
         if receiver == "SUB" and not self._dual_receiver:
             raise ValueError("this simulated radio has no SUB receiver")
+        if receiver == "MAIN_UNSELECTED" and self._dual_receiver:
+            raise ValueError("MAIN_UNSELECTED is for a radio without SUB")
         if receiver == self.selected_receiver:
             frequency, mode = self._frequency, self._mode
         else:
@@ -1385,6 +1409,7 @@ class MockIcomRadio(AudioPortMixin):
     def clear_captured_civ_frames(self) -> None:
         """Drop all CI-V frames recorded so far (test helper)."""
         self.civ_frames_received.clear()
+        self.civ_frames_received_at.clear()
 
     # ------------------------------------------------------------------
     # Scheduled events (reboot / keepalive silence / drop_session)
@@ -1506,6 +1531,7 @@ class MockIcomRadio(AudioPortMixin):
     def _begin_dark(self, down_for: float, busy_for: float) -> None:
         """Start the powered-off window (and the busy window after it)."""
         now = time.monotonic()
+        self._poweroff_notice_until = 0.0  # the notice window is over: dark
         self._down_until = now + down_for
         self._busy_until = self._down_until + busy_for
 
@@ -1594,10 +1620,12 @@ class MockIcomRadio(AudioPortMixin):
         if self._keepalive_timer is not None:
             self._keepalive_timer.cancel()
             self._keepalive_timer = None
+        self._civ_stream_open = False
         self._audio_end_session(reason)
         if self._owner is not None:
             logger.debug("Mock: session released (%s) owner=%s", reason, self._owner)
             self._owner = None
+            self._note_control(f"release ({reason})")
             self.released_count += 1
             self.last_release_reason = reason
             waiters, self._release_waiters = self._release_waiters, []
@@ -1625,8 +1653,10 @@ class MockIcomRadio(AudioPortMixin):
         the CI-V stream owner's OpenClose close, hold expiry,
         ``drop_session`` and reboot — while a bare login never does.
         """
-        self._retired_tokens.add(self.token)
-        self.token = (self.token + 0x9E3779B9) & 0xFFFFFFFF
+        old = self.token
+        self._retired_tokens.add(old)
+        self.token = (old + 0x9E3779B9) & 0xFFFFFFFF
+        self._note_control(f"retire 0x{old:08X} -> 0x{self.token:08X}")
 
     def _renewal_live(self, token: int) -> bool:
         """True when a renewal token names the current token epoch.
@@ -1941,12 +1971,13 @@ class MockIcomRadio(AudioPortMixin):
         _log_packet_diagnostic("in", label, data)
         if time.monotonic() < self._down_until:
             return  # reboot window: the radio is "powered off"
-        if (
-            time.monotonic() < self._poweroff_notice_until
-            and not self._poweroff_notice_packet(data)
-        ):
-            # Recorded power-off window (recording w2): right after the 0x90
-            # notice only discovery and pings are still answered.
+        if self._poweroff_notice_until and not self._poweroff_notice_packet(data):
+            # Recorded power-off window (recording w2): from the 0x90 notice
+            # until the dark phase actually begins (``_begin_dark``, a loop
+            # timer) only discovery and pings are answered. The gate ends
+            # with that timer, not with the recorded ~0.02 s on the clock:
+            # in the span between the two a login was accepted and the
+            # conninfo that followed it went dark unheard (MOR-6908).
             return
         if label == "audio":
             # The fault plan covers control/CI-V only (``faults.py``:
@@ -2063,10 +2094,14 @@ class MockIcomRadio(AudioPortMixin):
 
         # Token packets (other than renewals, answered above) and conninfo
         # carrying a retired token: ignored.
-        if n in (0x40, 0x90) and struct.unpack_from("<I", data, 0x1C)[0] in (
-            self._retired_tokens
-        ):
-            return
+        if n in (0x40, 0x90):
+            token = struct.unpack_from("<I", data, 0x1C)[0]
+            if token in self._retired_tokens:
+                self._note_control(
+                    f"ignore {'conninfo' if n == 0x90 else 'token packet'} "
+                    f"sender=0x{sender_id:08X}: token 0x{token:08X} is retired"
+                )
+                return
 
         # Are You There → I Am Here
         if n == _HEADER_SIZE and ptype == _PT_ARE_YOU_THERE:
@@ -2107,6 +2142,9 @@ class MockIcomRadio(AudioPortMixin):
                 self._login_count += 1
                 self._last_login = (addr, sender_id)
                 self._logged_in.add(self._last_login)
+                self._note_control(
+                    f"login sender=0x{sender_id:08X}: token 0x{self.token:08X}"
+                )
                 # An accepted login starts a new radio session: past
                 # CI-V numbering no longer applies (MOR-3361).
                 self._civ_gap.clear()
@@ -2135,6 +2173,11 @@ class MockIcomRadio(AudioPortMixin):
                 if self._owner == (addr, sender_id):
                     self._release_session("token_remove")
                     self._retire_token()
+                else:
+                    self._note_control(
+                        f"token remove sender=0x{sender_id:08X}: no-op, "
+                        f"owner={self._owner}"
+                    )
             else:
                 # No owned session here (default mode): the token is the
                 # credential, not the sender id — the production client
@@ -2189,6 +2232,19 @@ class MockIcomRadio(AudioPortMixin):
                     self._audio_tx_format = TxAudioFormat(
                         codec=data[0x73], sample_rate=tx_sample_rate
                     )
+            error = struct.unpack_from("<I", reply, 0x30)[0]
+            civ_port = struct.unpack_from(">H", reply, 0x42)[0]
+            verdict = (
+                f"busy reject (0x{error:08X})"
+                if error != _ERR_OK
+                else f"accepted civ={civ_port}"
+                if civ_port
+                else "not-ready (civ_port=0)"
+            )
+            self._note_control(
+                f"conninfo sender=0x{sender_id:08X} token="
+                f"0x{struct.unpack_from('<I', data, 0x1C)[0]:08X} -> {verdict}"
+            )
             self._send(proto, reply, addr, "ctrl")
             return
 
@@ -2198,6 +2254,7 @@ class MockIcomRadio(AudioPortMixin):
             self._discovered_control_ids.discard(sender_id)
             self._logged_in.discard((addr, sender_id))
             self._declared_civ_addrs.pop((addr, sender_id), None)
+            self._note_control(f"disconnect sender=0x{sender_id:08X}")
             if self.single_owner and self._owner == (addr, sender_id):
                 self._release_session("disconnect")
                 self._retire_token()
@@ -2373,6 +2430,7 @@ class MockIcomRadio(AudioPortMixin):
                     self._scope_end_session()
                 self._civ_owner_addr = addr
                 self._civ_owner_id = sender_id
+                self._civ_stream_open = True
                 if self._scope_stream:
                     self._scope_owner_open = True
                 event["decision"] = "accepted_open"
@@ -2418,6 +2476,7 @@ class MockIcomRadio(AudioPortMixin):
                     self._civ_owner_id,
                 ):
                     self._scope_end_session()
+                    self._civ_stream_open = False
                     event["decision"] = "accepted_close"
                 else:
                     event["decision"] = "ignored_foreign_close"
@@ -2455,8 +2514,12 @@ class MockIcomRadio(AudioPortMixin):
                     self._civ_gap_drain(key, proto)
             return
 
-        # Disconnect
+        # Disconnect. A client can leave without OpenClose(close); the radio
+        # still stops sending to it (MOR-7078).
         if n == _HEADER_SIZE and ptype == _PT_DISCONNECT:
+            if (addr, sender_id) == (self._civ_owner_addr, self._civ_owner_id):
+                self._scope_end_session()
+                self._civ_stream_open = False
             return
 
         # Idle keepalive (0x10 type-0): tracked for gap purposes, never
@@ -2517,6 +2580,7 @@ class MockIcomRadio(AudioPortMixin):
 
         if self.capture_civ_frames:
             self.civ_frames_received.append(bytes(civ))
+            self.civ_frames_received_at.append(time.monotonic())
 
         if self.lan_civ_echo:
             # Recorded IC-7610 LAN behaviour: the request CI-V frame comes
@@ -2837,7 +2901,7 @@ class MockIcomRadio(AudioPortMixin):
                 if time.monotonic() < self._down_until:
                     continue  # rebooted: the radio is "powered off"
                 addr = self._civ_owner_addr
-                if addr is None:
+                if addr is None or not self._civ_stream_open:
                     continue
                 # Drift state and broadcast a freq report (transceive style).
                 self._frequency += 10
@@ -3660,7 +3724,10 @@ class MockIcomRadio(AudioPortMixin):
 
         Same ``(cmd, sub|None)`` matching as :meth:`_civ_refused`; a
         matched frame is confirmed without running any handler (MOR-4436).
+        A bare ``1C xx`` carries no value, so it is a read and is answered.
         """
+        if cmd == _CMD_PTT and len(payload) == 1:
+            return False
         return self._hook_matches(self.ignored_civ_commands, cmd, payload)
 
     def _civ_frame(

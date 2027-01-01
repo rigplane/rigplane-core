@@ -64,6 +64,7 @@ def _conform(payload: str, obj: Any) -> None:
             continue
         assert (
             (wire_type == "string | null" and (value is None or isinstance(value, str)))
+            or (wire_type == "integer | null" and (value is None or type(value) is int))
             or (wire_type.startswith('"') and value == wire_type.strip('"'))
             or (wire_type == "integer" and type(value) is int)
             or (wire_type == "boolean" and isinstance(value, bool))
@@ -111,6 +112,19 @@ def test_payload_contracts_conform_to_real_parsers_and_encoders() -> None:
     assert ApiRequestHead.parse(b'{"method": "GET", "path": "/"}').path == "/"
     with pytest.raises(ValueError):  # the required origin-form path
         ApiRequestHead.parse(b'{"method": "GET", "path": "api"}')
+    # sent_ms rides the head only when set; a mistyped value is malformed.
+    assert ApiRequestHead.parse(b'{"method": "GET", "path": "/"}').sent_ms is None
+    stamped = ApiRequestHead.parse(b'{"method": "GET", "path": "/", "sent_ms": 12}')
+    assert stamped.sent_ms == 12
+    _conform("request_head", json.loads(stamped.encode()))
+    for bad in (
+        b'{"method": "GET", "path": "/", "sent_ms": "12"}',
+        b'{"method": "GET", "path": "/", "sent_ms": true}',
+        b'{"method": "GET", "path": "/", "sent_ms": 1.5}',
+    ):
+        with pytest.raises(ValueError):
+            ApiRequestHead.parse(bad)
+    assert "sent_ms" not in json.loads(ApiRequestHead("GET", "/", {}, {}).encode())
     # attach_frame: keyed channels demand a key; the keyless "api"
     # channel also accepts null or omitted — the row must say that.
     keyed = {
@@ -124,6 +138,10 @@ def test_payload_contracts_conform_to_real_parsers_and_encoders() -> None:
             json.dumps(keyed).encode(), require_key=require_key
         ) == ClientChannelParams("a-session-key", "primary", 2)
     _conform("attach_frame", keyed)
+    asking = ClientChannelParams(
+        "a-session-key", text_deflate=True, sent_clock=True
+    ).to_attach_frame()
+    _conform("attach_frame", json.loads(asking))
     for keyless in ({"type": "attach", "controller_key": None}, {"type": "attach"}):
         ClientChannelParams.from_attach_frame(
             json.dumps(keyless).encode(), require_key=False
@@ -135,7 +153,9 @@ def test_payload_contracts_conform_to_real_parsers_and_encoders() -> None:
         row for row in payloads["attach_frame"].fields if row[0] == "controller_key"
     )
     assert (key_row[1], key_row[2]) == ("string | null", False), key_row
-    assert {row[0] for row in payloads["attach_frame"].fields} == set(keyed)
+    assert {row[0] for row in payloads["attach_frame"].fields} == set(
+        json.loads(asking)
+    )
     # control_hello: the control handler's own typed producer conforms to
     # the exported rows — the declaration order is the wire key order and
     # the builder owns the capability sort — and a hello missing a

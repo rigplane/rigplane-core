@@ -16,6 +16,7 @@ from rigplane.radio import IcomRadio
 from rigplane.profiles import resolve_radio_profile
 from rigplane.scope.hub import HubSubscription
 from rigplane.scope.models import FollowView, Subscription, View
+from rigplane.testing.timing import ManualClock
 from rigplane.testing.timing import await_until as _await_until
 from rigplane.web.protocol import (
     decode_scope_frame_v2,
@@ -90,6 +91,18 @@ async def _receive_ws(ws, timeout=_STUCK_S, *, detail=None):
 @asynccontextmanager
 async def web(radio):
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    # MOR-5212: the controller session's lease runs on the fixture's beat
+    # count, not on the wall clock. The heartbeat task lives on this same
+    # loop as the server, so its beat is never late in loop time; on the
+    # real clock a stalled host (GC, a loaded runner) held the loop past
+    # one TTL (ControllerAuthority.TTL_MS, 6 s) between the POST and the
+    # first scope attach or between two beats, ControllerAuthority._expire
+    # ended the session, and the next /api/v1/scope upgrade answered 403
+    # controller_invalid. The lease itself is covered on an injected clock
+    # in tests/test_controller_authority.py; here each beat moves the
+    # lease clock by exactly the advertised interval.
+    lease_clock = ManualClock()
+    server._controller._clock = lease_clock  # noqa: SLF001
     await server.start()
     base = f"http://127.0.0.1:{server._server.sockets[0].getsockname()[1]}"
     try:
@@ -112,6 +125,9 @@ async def web(radio):
                         if control.closed:
                             return
                         try:
+                            # One beat is one interval of lease time, however
+                            # long the host took to run it.
+                            lease_clock.advance(heartbeat_s)
                             await control.send_json({"type": "controller_heartbeat"})
                         except (ConnectionError, aiohttp.ClientError):
                             return
@@ -119,6 +135,12 @@ async def web(radio):
                 heartbeat = asyncio.create_task(_heartbeat())
                 try:
                     yield server, client, base, protocols, control
+                except BaseException:
+                    # A refused key does not say why its session ended; the lapses do
+                    # (expired, or the control channel went).
+                    lapses = list(server._controller._recent_lapses)  # noqa: SLF001
+                    print("controller lapses:", lapses)
+                    raise
                 finally:
                     heartbeat.cancel()
                     await asyncio.gather(heartbeat, return_exceptions=True)
@@ -439,9 +461,28 @@ async def test_sub_fixed_slot_capture_preserves_main_selected_edge(sdk):
             assert '"error"' not in message.data
             # A grant can precede the radio write: a session that is not ready yet
             # defers it (MOR-6789). Wait for the write and the MAIN reselect.
-            assert await await_until(
-                lambda: sim.views[1][2] == 2 and radio._scope_controls().receiver == 0
-            )
+            try:
+                assert await await_until(
+                    lambda: (
+                        sim.views[1][2] == 2 and radio._scope_controls().receiver == 0
+                    )
+                )
+            except AssertionError as exc:
+                # MOR-7105: seen once in CI with no session warning. A bare
+                # timeout does not say which gate held the write, so report
+                # the radio and session state that matters on failure.
+                session = radio.scope_session()
+                raise AssertionError(
+                    "SUB fixed write never observed within "
+                    f"{_STUCK_S}s: sim.views={sim.views} "
+                    "selected_receiver="
+                    f"{radio._scope_controls().receiver} "
+                    f"ready={session._ready} "
+                    f"tx={session.transmitting} "
+                    f"paused={session._paused} "
+                    f"desired={session._desired} "
+                    f"applied={session._applied}"
+                ) from exc
             assert radio._scope_controls().edge == sim.views[0][2] == 1
 
 
@@ -1618,8 +1659,8 @@ async def test_restore_keeps_span_adopted_after_span_rewrite(windowed_sdk, monke
     # preset (#4565 — no 0x14 mode flip, the radio stays in SCROLL-C and
     # the grant is the radio-reported window), so a display CENTER
     # write captures mode AND span for restoration, and the restore
-    # loop's mode write (held below) leaves a window for the external
-    # span change to land mid-restore.
+    # loop's mode write (held below) is where the external span change
+    # lands, mid-restore.
     sim.views[0] = (2, 3, 1)
     async with web(radio) as (_, client, base, protocols, _):
         ws = await client.ws_connect(base + "/api/v1/scope", protocols=protocols)
@@ -1635,31 +1676,50 @@ async def test_restore_keeps_span_adopted_after_span_rewrite(windowed_sdk, monke
         await radio.scope_session().set_center(14_100_000, 50_000, 0)
         await _frame_with(ws, (14_050_000, 14_150_000))
         assert sim.views[0] == (0, presets.index(50_000), 1)
-        # Hold the restore's first write (mode) in flight so the external
-        # span change lands while the restore loop is between iterations.
+        # Hold the restore's last write (mode) in flight until the external
+        # span change has been adopted. The hold is an event this test sets,
+        # not a timer: on a timer (0.3 s before) a stalled host let the
+        # restore run to its end before the change landed, and the stale
+        # order failed the row (MOR-5212).
         send = radio._send_civ_raw
+        mode_held = asyncio.Event()
+        release_mode = asyncio.Event()
 
-        async def slow_mode_ack(payload, **kwargs):
+        async def held_mode_write(payload, **kwargs):
             frame = parse_civ_frame(payload)
             if (
                 frame.command == 0x27
                 and frame.sub == 0x14
                 and frame.data == b"\x00\x02"
             ):
-                await asyncio.sleep(0.3)
+                mode_held.set()
+                # The bound only ends a stuck run; the release is the event.
+                await asyncio.wait_for(release_mode.wait(), _STUCK_S)
             return await send(payload, **kwargs)
 
-        monkeypatch.setattr(radio, "_send_civ_raw", slow_mode_ack)
+        monkeypatch.setattr(radio, "_send_civ_raw", held_mode_write)
         await ws.close()
         session = radio.scope_session()
         assert await await_until(lambda: session.restoring)
-        # The span rewrite (pre-subscribe snapshot) lands first — wait
-        # for it, so the external change deterministically lands BETWEEN
-        # the two restore writes.
-        assert await await_until(lambda: sim.views[0] == (0, presets.index(25_000), 1))
+        # The span rewrite (pre-subscribe snapshot) lands first; the mode
+        # write is held from then on, so the external change lands BETWEEN
+        # the two restore writes however long the host takes.
+        assert await await_until(
+            lambda: mode_held.is_set() and sim.views[0] == (0, presets.index(25_000), 1)
+        )
         n15_before_push = len([w for w in _viewport_writes(sim) if w.sub == 0x15])
         sim.views[0] = (0, presets.index(100_000), 1)
         sim.push_scope_setting(b"\x15\x00" + bcd_encode(100_000))
+        # The adoption retires the stale span from the restore set
+        # (ScopeSession._adopt_external pops the snapshot entry): wait for
+        # that fact, then let the held write go.
+        assert await await_until(
+            lambda: (
+                session._applied.get((0, "span")) == presets.index(100_000)
+                and (0, "span") not in session._previous
+            )
+        )
+        release_mode.set()
         assert await await_until(lambda: not session.active)
         # The adopted span survives; restore wrote span (its pre-subscribe
         # value, before the adoption) then mode (back to SCROLL-C) — and

@@ -1,5 +1,5 @@
 import type { ScopeEnableResult, ScopeGranted } from '../runtime/scope-view';
-import type { AudioReceivePublic } from './state';
+import type { AudioReceivePublic, DigitalVoicePublic } from './state';
 
 // WebSocket protocol types
 
@@ -78,6 +78,8 @@ export interface InfoResponse {
   uptime: number;
   /** MOR-5389: the retained RX-start or RX-restoration failure record. */
   audioReceive?: AudioReceivePublic | null;
+  /** MOR-3139: FreeDV receive state (off-state record while switched off). */
+  digitalVoice?: DigitalVoicePublic | null;
 }
 
 /** /api/v1/controller: runtime/controller_authority.py: ControllerStatus. */

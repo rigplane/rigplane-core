@@ -101,6 +101,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onMount } from 'svelte';
   import { Radio, Cable, Activity, Volume2, ArrowDownUp, Power, Unplug, Palette, Monitor, Tv, SlidersHorizontal, Bug } from 'lucide-svelte';
@@ -494,7 +495,7 @@
 
   <div class="status-info">
     {#if nowPlaying}
-      <button type="button" class="now-playing" onclick={() => (nowPlayingExpanded = !nowPlayingExpanded)} onkeydown={(e) => { if (e.key === 'Escape') nowPlayingExpanded = false; }} aria-expanded={nowPlayingExpanded} aria-haspopup="dialog">
+      <button type="button" class="now-playing" title={controlTooltip('nowPlaying')} onclick={() => (nowPlayingExpanded = !nowPlayingExpanded)} onkeydown={(e) => { if (e.key === 'Escape') nowPlayingExpanded = false; }} aria-expanded={nowPlayingExpanded} aria-haspopup="dialog">
         <span class="np-icon">📻</span>
         <span class="np-station">{nowPlaying.station}</span>
         <span class="np-lang">{nowPlaying.city ? `${nowPlaying.city}, ${nowPlaying.state}` : nowPlaying.language_name}</span>
@@ -602,7 +603,7 @@
         class:power-unknown={radioPowerOn === null}
         disabled={radioPowerOn === null}
         onclick={handlePowerToggle}
-        title={powerTooltip || undefined}
+        title={powerTooltip || t('core.settings.power.disabledReason')}
         aria-label={radioPowerOn === null ? undefined : powerTooltip}
       >
         <Power size={14} strokeWidth={2} />
@@ -643,7 +644,9 @@
      than the red fault tone used for a real disconnect. */
   .bad-link-label {
     font-size: 9px;
-    color: var(--v2-accent-yellow, #facc15);
+    /* MOR-6393: the words take a readable theme colour in light themes;
+       the dot and icon keep the state colour (unchanged in dark themes). */
+    color: light-dark(var(--v2-text-bright), var(--v2-accent-yellow, #facc15));
     font-weight: 700;
     margin-left: 2px;
     text-transform: uppercase;
@@ -657,13 +660,18 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     white-space: nowrap;
+    /* MOR-6393: the words take a readable theme colour in light themes;
+       the dark branch keeps today's inherited state colour exactly. */
+    color: light-dark(var(--v2-text-bright), var(--indicator-color));
   }
 
   /* MOR-1791: TX codec fallback — a working state, so it borrows the
      yellow "degraded" tone rather than the red fault tone. */
   .codec-fallback-label {
     font-size: 9px;
-    color: var(--v2-accent-yellow, #facc15);
+    /* MOR-6393: the words take a readable theme colour in light themes;
+       the dot and icon keep the state colour (unchanged in dark themes). */
+    color: light-dark(var(--v2-text-bright), var(--v2-accent-yellow, #facc15));
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.05em;
@@ -806,20 +814,19 @@
     border: 0;
   }
 
-  .control-btn:hover {
+  .control-btn:hover:not(:disabled) {
     background: var(--v2-bg-card, #252540);
     border-color: var(--v2-accent-cyan, #06b6d4);
     color: var(--v2-text-primary, #fff);
   }
 
-  .control-btn:active {
+  .control-btn:active:not(:disabled) {
     transform: scale(0.95);
   }
 
   .control-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
-    pointer-events: none;
   }
 
   .power-toggle-btn {
@@ -929,7 +936,7 @@
   .np-schedule {
     font-size: 8px;
     font-weight: 700;
-    color: var(--v2-text-dim, #888);
+    color: var(--v2-text-schedule);
     background: var(--v2-bg-input, #1a1a2e);
     padding: 1px 4px;
     border-radius: 2px;
@@ -949,7 +956,9 @@
     top: calc(var(--rp-chrome-top, 0px) + 36px); /* MOR-3845 */
     left: 50%;
     transform: translateX(-50%);
-    background: var(--v2-bg-primary, #0f0f1a);
+    /* MOR-6686: Safari 17.4 and older drops light-dark(); those words take this. */
+    color: var(--v2-text-primary, #ccc);
+    background: var(--v2-bg-card);
     border: 1px solid rgba(192, 132, 252, 0.4);
     border-radius: 8px;
     padding: 0;
@@ -967,7 +976,8 @@
     border-bottom: 1px solid rgba(192, 132, 252, 0.2);
     font-size: 13px;
     font-weight: 600;
-    color: #C084FC;
+    /* MOR-6393 / MOR-6436: a readable violet in light themes, today's purple in dark ones. */
+    color: light-dark(var(--v2-text-violet), #C084FC);
   }
 
   .np-close {
@@ -980,7 +990,7 @@
   }
 
   .np-close:hover {
-    color: #ff4444;
+    color: var(--v2-text-danger);
   }
 
   .np-source {

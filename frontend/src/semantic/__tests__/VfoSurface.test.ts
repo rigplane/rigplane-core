@@ -1064,7 +1064,7 @@ describe('VFO selection intent', () => {
     const b = target.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="B"]')!;
     expect(a.textContent).toBe('Select VFO A');
     expect(b.textContent).toBe('Select VFO B');
-    expect(a.title).toBe('Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.');
+    expect(a.title).toBe('The radio does not report the A/B letter of the selected VFO.');
     b.click();
     flushSync();
     a.click();
@@ -1586,7 +1586,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     });
     for (const op of ['equalize', 'swap'] as const) {
       const button = target.querySelector<HTMLButtonElement>(`[data-vfo-${op}]`)!;
-      expect(button.title, op).toBe('');
+      expect(button.title, op).not.toContain('\n');
       expect(button.hasAttribute('aria-describedby'), op).toBe(false);
     }
   });
@@ -1609,12 +1609,12 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     for (const op of ['equalize', 'swap'] as const) {
       const button = target.querySelector<HTMLButtonElement>(`[data-vfo-${op}]`)!;
       expect(button.disabled, op).toBe(false);
-      expect(button.title, op).toBe('');
+      expect(button.title, op).not.toContain('\n');
       button.click();
     }
     expect(onEqualizeVfos).toHaveBeenCalledOnce();
     expect(onSwapVfos).toHaveBeenCalledOnce();
-    const expected = 'The radio has not confirmed which VFO is A and which is B yet — press Select VFO A or Select VFO B first.';
+    const expected = 'The radio does not report the A/B letter of the selected VFO.';
     expect(target.querySelector('[data-testid="vfo-ops"]')!.getAttribute('title')).toBe(expected);
   });
 
@@ -1642,7 +1642,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     setLocale('ru-RU');
     try {
       const target = mountSurface({ viewModel: model });
-      const expected = 'Радио ещё не подтвердило, какой VFO — A, а какой — B. Сначала нажмите Select VFO A или Select VFO B.';
+      const expected = 'Радио не сообщает букву A или B выбранного VFO.';
       expect(target.querySelector('[data-testid="vfo-ops"]')!.getAttribute('title')).toBe(expected);
     } finally {
       _resetLocale();
@@ -1653,9 +1653,9 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const model = validateRadioViewModel({ ...withRadioWide(), split: { status: 'unknown' } });
     const target = mountSurface({ viewModel: model });
     // Neither equalize nor swap depends on split — neither carries this reason.
-    expect(target.querySelector<HTMLButtonElement>('[data-vfo-equalize]')!.title).toBe('');
+    expect(target.querySelector<HTMLButtonElement>('[data-vfo-equalize]')!.title).not.toContain('\n');
     const toggle = target.querySelector<HTMLButtonElement>('[data-vfo-split]')!;
-    expect(toggle.title).toBe('The radio has not confirmed the split state yet.');
+    expect(toggle.title.split('\n')[1]).toBe('The radio has not confirmed the split state yet.');
     expect(describedText(target, toggle)).toBe('The radio has not confirmed the split state yet.');
   });
 
@@ -1663,7 +1663,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const model = validateRadioViewModel({ ...withRadioWide(), dualWatch: { status: 'unknown' } });
     const target = mountSurface({ viewModel: model });
     const toggle = target.querySelector<HTMLButtonElement>('[data-vfo-dual-watch]')!;
-    expect(toggle.title).toBe('The radio has not confirmed the dual watch state yet.');
+    expect(toggle.title.split('\n')[1]).toBe('The radio has not confirmed the dual watch state yet.');
     expect(describedText(target, toggle)).toBe('The radio has not confirmed the dual watch state yet.');
   });
 
@@ -1677,7 +1677,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const button = target.querySelectorAll<HTMLButtonElement>('[data-vfo-select]')[0];
     const expected = "The radio has not confirmed this VFO's A/B identity yet, so it can't be selected.";
     expect(button.disabled).toBe(true);
-    expect(button.title).toBe(expected);
+    expect(button.title.split('\n')[1]).toBe(expected);
     expect(describedText(target, button)).toBe(expected);
   });
 
@@ -1686,7 +1686,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const button = target.querySelectorAll<HTMLButtonElement>('[data-vfo-select]')[0];
     const expected = "This receiver is not available right now, so it can't be selected.";
     expect(button.disabled).toBe(true);
-    expect(button.title).toBe(expected);
+    expect(button.title.split('\n')[1]).toBe(expected);
     expect(describedText(target, button)).toBe(expected);
   });
 
@@ -1694,7 +1694,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     const target = mountSurface({ viewModel: base });
     const button = target.querySelector<HTMLButtonElement>('[data-vfo-select]')!;
     expect(button.disabled).toBe(false);
-    expect(button.title).toBe('');
+    expect(button.title).not.toContain('\n');
     expect(button.hasAttribute('aria-describedby')).toBe(false);
   });
 
@@ -1750,7 +1750,7 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
       const a = target.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="A"]')!;
       expect(a.disabled).toBe(false);
       expect(a.title).toBe(
-        'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.',
+        'The radio does not report the A/B letter of the selected VFO.',
       );
       expect(a.hasAttribute('aria-describedby')).toBe(false);
     });
@@ -2925,6 +2925,96 @@ describe('MOR-2342 historical instrument presentations', () => {
     relative.querySelector<HTMLElement>('.panel-header')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     expect(onSelectVfo).not.toHaveBeenCalled();
   });
+
+  it('keeps the A and B keys in place while the letters are unknown (MOR-6630)', () => {
+    const onSelectVfo = vi.fn();
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const root = mountSurface({ viewModel, appearance: 'standard', onSelectVfo });
+    const keys = root.querySelectorAll<HTMLButtonElement>('[data-standard-select-vfo]');
+    expect(keys).toHaveLength(2);
+    expect(keys[0].getAttribute('data-vfo-select-absolute')).toBe('A');
+    expect(keys[1].getAttribute('data-vfo-select-absolute')).toBe('B');
+    for (const key of keys) {
+      expect(key.getAttribute('data-active')).toBe('false');
+      expect(key.title).toBe(
+        'The radio does not report the A/B letter of the selected VFO.',
+      );
+    }
+    keys[1].click();
+    expect(onSelectVfo).toHaveBeenCalledExactlyOnceWith({ receiver: 'MAIN', slot: { kind: 'slotted', id: 'B' } });
+  });
+
+  it('still withholds the unknown-identity keys when the Standard face suppresses them', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const root = mountSurface({ viewModel, appearance: 'standard', suppressIdentitySelectors: true });
+    expect(root.querySelectorAll('[data-standard-select-vfo]')).toHaveLength(0);
+    expect(root.querySelectorAll('[data-vfo-select-absolute]')).toHaveLength(0);
+  });
+
+  it('reserves the Standard header label place only where A/B can drop (MOR-6630)', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    // MOR-6630: the count follows the CURRENT locale like roleLabel — in
+    // English the known "MAIN A" label and the active word are both 6
+    // characters (6ch + 6 * 0.1em), never a font measurement.
+    const unknownIdentity = mountSurface({ viewModel, appearance: 'standard' });
+    expect(unknownIdentity.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style'))
+      .toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
+    expect(unknownIdentity.querySelector('.vfo-label-measure')).toBeNull();
+    for (const label of unknownIdentity.querySelectorAll<HTMLElement>('.panel-header .vfo-label')) {
+      expect(label.getAttribute('style')).toBe('min-width: var(--vfo-panel-label-width);');
+    }
+  });
+
+  it('sets no label reservation where the label can never be empty (MOR-6630)', () => {
+    const root = mountSurface({ viewModel: topologyFixtures['2/main_sub'], appearance: 'standard' });
+    const style = root.querySelector('[data-vfo-appearance="standard"]')?.getAttribute('style') ?? '';
+    // MAIN/SUB labels never drop to empty, so the panel window stays exactly
+    // as on main — no inline custom property at all.
+    expect(style).not.toContain('--vfo-panel-label-width');
+    expect(root.querySelector('.panel-header .vfo-label')).not.toBeNull();
+  });
+
+  it('re-derives the reservation on a locale switch, like roleLabel (MOR-6630)', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+    const surface = mountSurface({ viewModel, appearance: 'standard' })
+      .querySelector<HTMLElement>('[data-vfo-appearance="standard"]')!;
+    expect(surface.getAttribute('style')).toContain('--vfo-panel-label-width: calc(6ch + 6 * 0.1em)');
+    setLocale('ru-RU');
+    flushSync();
+    try {
+      expect(surface.getAttribute('style')).toContain('--vfo-panel-label-width: calc(7ch + 7 * 0.1em)');
+    } finally {
+      _resetLocale();
+    }
+  });
 });
 
 
@@ -3186,5 +3276,179 @@ describe('MOR-2688 S4c — the Standard chips read through the entry points', ()
     const mainRfg = main.querySelector<HTMLElement>('[data-indicator-fact="rfg"]')!;
     expect(mainRfg.textContent).toBe('RFG 0%');
     expect(mainRfg.getAttribute('data-lit')).toBe('true');
+  });
+});
+
+// ── MOR-4565 — a link that does not report a VFO change made on the radio ──
+//
+// The Xiegu G7250 over LAN answers the VFO that was selected when the
+// session connected, and a later A/B press on the panel reaches no LAN read
+// (bench 2026-12-25). The fact arrives as a PLAIN boolean from the caller
+// (`frontPanelVfoChangeUnreported`, the `hasDualReceiver` precedent: this
+// surface is capability-blind), and this surface does exactly one thing
+// with it: a `title` on the frequency readout and on the VFO name, stated
+// ahead of the resolver keys' own unknown-identity reason (MOR-6630's path).
+// No badge, no text in the window, and nothing disabled.
+describe('MOR-4565 — a link that does not report a VFO change made on the radio', () => {
+  const LINK_KEY = 'core.vfo.link.vfoChangeUnreported';
+  const LINK = 'The network link does not report a VFO change made on the radio. '
+    + 'Check the VFO on the radio before you transmit.';
+  // MOR-4565: the resolver keys' own reason is core#5577's identityUnknownReason, read through the catalog.
+  const UNKNOWN_IDENTITY = t('core.vfo.ops.identityUnknownReason');
+
+  /** One receiver, two VFOs, no A/B identity: the shape the LAN link serves. */
+  function unknownIdentity(): RadioViewModel {
+    const base = withReceiverIndicators('1/ab');
+    return {
+      ...base,
+      vfos: [
+        { ...base.vfos[0], slot: { kind: 'relative', role: 'selected' } },
+        { ...base.vfos[1], slot: { kind: 'relative', role: 'unselected' } },
+      ],
+    };
+  }
+  const titles = (root: HTMLElement, selector: string): string[] =>
+    Array.from(root.querySelectorAll<HTMLElement>(selector), (node) => node.title);
+  /** The VFO name: the tile's role plaque, or the Standard card's header. */
+  const names = (root: HTMLElement): string[] => titles(root, '.vfo-role, .panel-header');
+  /** Every frequency readout of the surface. */
+  const readouts = (root: HTMLElement): string[] => titles(root, '[data-vfo-freq]');
+
+  it('ships the one required sentence in every catalog', () => {
+    const en = enUS as unknown as Record<string, string>;
+    const ru = ruRU as unknown as Record<string, string>;
+    const ja = jaJP as unknown as Record<string, string>;
+    expect(en[LINK_KEY]).toBe(LINK);
+    // "VFO" is a glossary token and stays; the rig is радио, never трансивер.
+    expect(ru[LINK_KEY]).toBe('Сетевое подключение не сообщает о смене VFO, '
+      + 'сделанной на самом радио. Перед передачей проверьте VFO на радио.');
+    expect(ja[LINK_KEY]).toBeTruthy();
+    expect(ja[LINK_KEY]).not.toBe(LINK);
+    expect(ru[LINK_KEY]).not.toMatch(/трансивер|радиостанц/iu);
+  });
+
+  it('puts the sentence on the readout and the VFO name, and nowhere else', () => {
+    const root = mountSurface({ viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true });
+    expect(names(root)).toEqual([LINK, LINK]);
+    expect(readouts(root)).toEqual([LINK, LINK]);
+    // A tooltip is an attribute, never text in the window: no badge, no
+    // banner, no second copy of the words.
+    expect(root.textContent).not.toContain('network link');
+  });
+
+  it('states the link ahead of the resolver keys\' own unknown-identity reason', () => {
+    const onSelectVfo = vi.fn();
+    const root = mountSurface({
+      viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true, onSelectVfo,
+    });
+    const keys = root.querySelectorAll<HTMLButtonElement>('[data-vfo-select-absolute]');
+    expect(keys).toHaveLength(2);
+    for (const key of keys) {
+      expect(key.title).toBe(LINK);
+      expect(key.title).not.toBe(UNKNOWN_IDENTITY);
+      // A tooltip only: the key stays enabled.
+      expect(key.disabled).toBe(false);
+    }
+    // ... and its intent is the one it had before (MOR-6630).
+    keys[1].click();
+    expect(onSelectVfo).toHaveBeenCalledExactlyOnceWith({
+      receiver: 'MAIN', slot: { kind: 'slotted', id: 'B' },
+    });
+  });
+
+  it('keeps a disabled or pending key\'s own reason ahead of the link', () => {
+    const pending = mountSurface({
+      viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true, onSelectVfo: vi.fn(),
+    });
+    pending.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="A"]')!.click();
+    flushSync();
+    const key = pending.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="B"]')!;
+    expect(key.disabled).toBe(true);
+    expect(key.title).toBe(t('core.vfo.select.pendingReason'));
+
+    const off = mountSurface({
+      viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true, disabled: true,
+    });
+    const offKey = off.querySelector<HTMLButtonElement>('[data-vfo-select-absolute="B"]')!;
+    expect(offKey.disabled).toBe(true);
+    expect(offKey.title).toBe(t('core.vfo.select.receiverUnavailableReason'));
+  });
+
+  it.each(['standard', 'sdr'] as const)(
+    'carries the sentence on the %s face name, readout and resolver keys',
+    (appearance) => {
+      const root = mountSurface({
+        viewModel: unknownIdentity(), appearance, frontPanelVfoChangeUnreported: true,
+      });
+      // Two fixed cards (MOR-2342) on the Standard face, two tiles on the
+      // SDR face: each one name, each one readout.
+      expect(names(root)).toEqual([LINK, LINK]);
+      expect(readouts(root)).toEqual([LINK, LINK]);
+      // The name is drawn, not replaced: the tooltip rides on it, and no
+      // letter is invented. (A tile also keeps an sr-only copy of its
+      // record label for assistive tech; that is not the drawn name.)
+      const drawn = Array.from(
+        root.querySelectorAll('.vfo-role, .panel-header .vfo-label'),
+        (node) => node.textContent?.trim(),
+      );
+      expect(drawn).toContain(t('core.vfo.role.active'));
+      expect(drawn.some((label) => /[AB]$/.test(label ?? ''))).toBe(false);
+      expect(titles(root, '[data-vfo-select-absolute]')).toEqual([LINK, LINK]);
+      expect(root.textContent).not.toContain('network link');
+    },
+  );
+
+  it('lets the link sentence replace the Standard header\'s identity-unknown reason only', () => {
+    const base = withReceiverIndicators('1/ab');
+    const viewModel: RadioViewModel = {
+      ...base,
+      vfos: [base.vfos[0], { ...base.vfos[1], slot: { kind: 'unknown' } }],
+    };
+    const root = mountSurface({
+      viewModel, appearance: 'standard', frontPanelVfoChangeUnreported: true,
+    });
+    // A header that cannot be selected keeps its own reason, like a
+    // disabled resolver key.
+    const unknownHeader = root.querySelector<HTMLElement>('[data-vfo-slot="unknown"] .panel-header')!;
+    expect(unknownHeader.title).toBe(t('core.vfo.select.unknownSlotReason'));
+    expect(unknownHeader.title).not.toBe(LINK);
+    // The readout of the same card has no reason of its own: it says the link.
+    expect(readouts(root)).toEqual([LINK, LINK]);
+  });
+
+  it('adds nothing on a link where the profile makes no claim', () => {
+    const onSelectVfo = vi.fn();
+    const root = mountSurface({ viewModel: unknownIdentity(), onSelectVfo });
+    expect(names(root)).toEqual(['', '']);
+    expect(readouts(root)).toEqual(['', '']);
+    expect(titles(root, '[data-vfo-select-absolute]')).toEqual([UNKNOWN_IDENTITY, UNKNOWN_IDENTITY]);
+    // The Standard face keeps MOR-6630's look exactly: the header still
+    // says the identity is unknown, the readout says nothing.
+    const standard = mountSurface({
+      viewModel: unknownIdentity(), appearance: 'standard', onSelectVfo,
+    });
+    expect(names(standard)).toEqual([
+      t('core.vfo.ops.identityUnknownReason'), t('core.vfo.ops.identityUnknownReason'),
+    ]);
+    expect(readouts(standard)).toEqual(['', '']);
+    expect(titles(standard, '[data-vfo-select-absolute]')).toEqual([UNKNOWN_IDENTITY, UNKNOWN_IDENTITY]);
+  });
+
+  it('follows the active locale, like every other reason of this surface', () => {
+    const root = mountSurface({ viewModel: unknownIdentity(), frontPanelVfoChangeUnreported: true });
+    expect(names(root)).toEqual([LINK, LINK]);
+    setLocale('ru-RU');
+    flushSync();
+    try {
+      const ru = (ruRU as unknown as Record<string, string>)[LINK_KEY];
+      expect(ru).not.toBe(LINK);
+      expect(names(root)).toEqual([ru, ru]);
+      expect(readouts(root)).toEqual([ru, ru]);
+      expect(titles(root, '[data-vfo-select-absolute]')).toEqual([ru, ru]);
+    } finally {
+      _resetLocale();
+    }
+    flushSync();
+    expect(names(root)).toEqual([LINK, LINK]);
   });
 });

@@ -375,8 +375,12 @@ class TestVfoScopeMapFallbackParityAcrossProfiles:
                 maps[model] = cmd_map
         return maps
 
-    def test_get_dual_watch_declared_by_ic7610_and_ic9700(self) -> None:
-        assert set(self._maps_declaring("get_dual_watch")) == {"IC-7610", "IC-9700"}
+    def test_get_dual_watch_declared_by_ic7110_ic7610_and_ic9700(self) -> None:
+        assert set(self._maps_declaring("get_dual_watch")) == {
+            "IC-7110",
+            "IC-7610",
+            "IC-9700",
+        }
 
     def test_get_dual_watch_on_ic7610(self) -> None:
         cmd_map = self._maps_declaring("get_dual_watch")["IC-7610"]
@@ -394,8 +398,9 @@ class TestVfoScopeMapFallbackParityAcrossProfiles:
         mapped = commands.get_dual_watch(cmd_map=cmd_map)
         assert mapped.endswith(b"\x16\x59\xfd")
 
-    def test_get_main_sub_band_declared_by_ic7610_and_ic9700(self) -> None:
+    def test_get_main_sub_band_declared_by_ic7110_ic7610_and_ic9700(self) -> None:
         assert set(self._maps_declaring("get_main_sub_band")) == {
+            "IC-7110",
             "IC-7610",
             "IC-9700",
         }
@@ -405,12 +410,15 @@ class TestVfoScopeMapFallbackParityAcrossProfiles:
             mapped = commands.get_main_sub_band(cmd_map=cmd_map)
             assert mapped.endswith(b"\x07\xd2\xfd"), model
 
-    def test_get_scope_center_type_declared_by_all_six_scope_profiles(self) -> None:
-        # IC-7300MK2 and IC-905 declare the same 0x27 0x1C read the other four
-        # scope profiles declare (their CI-V guides' 0x27 command tables;
-        # single receiver, no cmd29 routing).
+    def test_get_scope_center_type_declared_by_all_seven_scope_profiles(
+        self,
+    ) -> None:
+        # IC-7300MK2, IC-905 and IC-7110 declare the same 0x27 0x1C read the
+        # other four scope profiles declare (their CI-V guides' 0x27 command
+        # tables; single receiver, no cmd29 routing).
         assert set(self._maps_declaring("get_scope_center_type")) == {
             "IC-705",
+            "IC-7110",
             "IC-7300",
             "IC-7300MK2",
             "IC-7610",

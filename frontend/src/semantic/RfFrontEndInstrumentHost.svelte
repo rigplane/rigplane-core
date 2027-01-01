@@ -23,6 +23,7 @@
   path; a click while pending still dispatches the CLICKED (explicit) value.
 -->
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
@@ -568,7 +569,7 @@
         <DualParamRenderer binding={pair} showValues={false}
           variant={hardware ? 'hardware-illuminated' : 'modern'}
           issuedStatusPresentation={pairIssuedStatus}
-          title={disabledFieldReasonText(rf?.rfGain) ?? disabledFieldReasonText(rf?.squelch)} />
+          title={controlTooltip('rfSql', disabledFieldReasonText(rf?.rfGain) ?? disabledFieldReasonText(rf?.squelch), rfGainShortcut())} />
       {/key}
     </div>
     {#each PAIR_LANES as lane (lane)}
@@ -606,7 +607,7 @@
             accentColor={hardware ? 'var(--v2-accent-cyan-alt)' : 'var(--v2-accent-cyan)'}
             displayFn={(value) => valueText(value, (v) => rawToPercent(field, v))} issuedStatusPresentation={scalarIssuedStatuses[field]}
             shortcutHint={field === 'rfGain' ? rfGainShortcut() : undefined}
-            title={disabledFieldReasonText(current) ?? (field === 'rfGain' ? rfGainShortcut() ?? undefined : undefined)}
+            title={controlTooltip(field, disabledFieldReasonText(current), field === 'rfGain' ? rfGainShortcut() : null)}
             accessibility={{ description: disabledFieldReasonText(current) ?? null }}
           />
         {/key}
@@ -631,7 +632,7 @@
       <div
         class="rf-front-end-row" role="radiogroup" aria-label="Preamp"
         data-testid="rf-front-end-preamp"
-        data-shortcut-hint={preShortcut() ?? undefined} title={preampReasonText() ?? preShortcut() ?? undefined}
+        data-shortcut-hint={preShortcut() ?? undefined} title={controlTooltip('preamp', preampReasonText(), preShortcut())}
         data-observed={usable(rf.preamp)}
         data-disabled-reason={preampDisabledReason()?.code}
         data-preamp-status={pendingPreamp !== null ? 'pending' : 'confirmed'}
@@ -647,7 +648,7 @@
               type="button" role="radio" class="rf-front-end-choice"
               data-testid={`rf-front-end-preamp-${value}`}
               data-shortcut-hint={preShortcut() ?? undefined}
-              aria-checked={preampBehavior.isSelected(value)} title={preampReasonText()}
+              aria-checked={preampBehavior.isSelected(value)} title={controlTooltip('preamp', preampReasonText(), preShortcut())}
               data-pending={pendingPreamp === value}
               disabled={!preampBehavior.available}
               onclick={() => preampBehavior.invoke(value)}
@@ -690,7 +691,7 @@
         class="rf-front-end-row" role={compact ? undefined : 'radiogroup'} aria-label="Attenuator"
         data-testid="rf-front-end-attenuator"
         data-observed={usable(rf.attenuator)}
-        data-shortcut-hint={attShortcut() ?? undefined} title={attenuatorReasonText() ?? attShortcut() ?? undefined}
+        data-shortcut-hint={attShortcut() ?? undefined} title={controlTooltip('attenuator', attenuatorReasonText(), attShortcut())}
         data-disabled-reason={attenuatorDisabledReason()?.code}
         data-att-status={pendingAtt !== null ? 'pending' : 'confirmed'}
         aria-describedby={[
@@ -709,7 +710,7 @@
               testIdPrefix="rf-front-end-attenuator"
               ariaLabel="Attenuator"
               shortcutHint={attShortcut()}
-              title={attenuatorReasonText() ?? attShortcut()}
+              title={controlTooltip('attenuator', attenuatorReasonText(), attShortcut())}
             />
           </fieldset>
         {:else}
@@ -719,7 +720,7 @@
                 type="button" role="radio" class="rf-front-end-choice"
                 data-testid={`rf-front-end-attenuator-${value}`}
                 data-shortcut-hint={attShortcut() ?? undefined}
-                aria-checked={attenuatorBehavior.isSelected(value)} title={attenuatorReasonText()}
+                aria-checked={attenuatorBehavior.isSelected(value)} title={controlTooltip('attenuator', attenuatorReasonText(), attShortcut())}
                 disabled={!attenuatorBehavior.available || attenuatorDisabledReason() !== undefined}
                 onclick={() => attenuatorBehavior.invoke(value)}
               >{attenuatorChoiceText(value)}</button>
@@ -769,7 +770,7 @@
       <button
         type="button" class="rf-front-end-toggle"
         data-testid={`rf-front-end-${field}`} data-observed={usable(current)}
-        title={disabledFieldReasonText(current)}
+        title={controlTooltip(field, disabledFieldReasonText(current))}
         aria-pressed={behavior.confirmed}
         disabled={!behavior.available}
         onclick={() => behavior.invoke()}

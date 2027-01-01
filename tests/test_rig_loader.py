@@ -1366,7 +1366,8 @@ class TestTxBandsCoverRegionalAllocations:
 
     def test_tx_bands_cover_the_regional_allocations(self):
         tomls = sorted(p for p in RIGS_DIR.glob("*.toml") if not p.name.startswith("_"))
-        assert len(tomls) == 12, "shipped rig count changed; re-run the ruling"
+        assert len(tomls) == 13, "shipped rig count changed; re-run the ruling"
+        # Band rows flagged rx_only contribute no TX band below by design.
         for toml_path in tomls:
             bands = self._tx_bands(load_rig(toml_path).to_profile())
             for name, points in self._REQUIRED_POINTS.items():
@@ -2031,6 +2032,7 @@ choices = [
             "break_in_delay",
         },
         "ic705.toml": {"rit"},
+        "ic7110.toml": {"rit"},
         "ic7300.toml": {"rit"},
         "ic7300mk2.toml": {"rit"},
         "ic905.toml": {"rit"},
@@ -3491,7 +3493,7 @@ class TestScopeFixedEdgeRanges:
             assert bool(rig.to_profile().scope_fixed_edge_ranges) is (
                 path.stem == "ic7610"
             ), path.name
-        assert checked == 6
+        assert checked == 7
         g7250 = tomllib.loads((RIGS_DIR / "g7250.toml").read_text())
         assert "get_scope_fixed_edge" not in g7250.get("commands", {})
         ic905 = load_rig(RIGS_DIR / "ic905.toml")
@@ -3854,6 +3856,7 @@ _SHIPPED_RX_ONLY_BANDS = {
     "ftx1.toml": (),
     "g7250.toml": (),
     "ic705.toml": ("2200m", "630m", "WFM", "Air", "Gen"),
+    "ic7110.toml": ("2200m", "630m", "WFM", "Air", "Gen"),
     "ic7300.toml": (),
     "ic7300mk2.toml": (),
     "ic7610.toml": (),
@@ -4016,6 +4019,7 @@ _HAMLIB_MODEL_ID_BY_TOML = {
     "ftx1.toml": 1051,  # RIG_MODEL_FTX1
     "g7250.toml": None,  # no Hamlib entry
     "ic705.toml": 3085,  # RIG_MODEL_IC705
+    "ic7110.toml": None,  # no Hamlib entry
     "ic7300.toml": 3073,  # RIG_MODEL_IC7300
     "ic7300mk2.toml": 3094,  # RIG_MODEL_IC7300MK2
     "ic7610.toml": 3078,  # RIG_MODEL_IC7610

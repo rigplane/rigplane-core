@@ -20,7 +20,7 @@ import socket as _socket
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace as _replace_dataclass
-from typing import TYPE_CHECKING, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar, cast
 
 if TYPE_CHECKING:
     from typing import Any
@@ -71,7 +71,11 @@ from rigplane.runtime._civ_rx import (
 )
 from rigplane.runtime._dual_rx_runtime import DualRxRuntimeMixin
 from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
-from rigplane.runtime.callable_support import supports_callable
+from rigplane.runtime.callable_support import (
+    main_has_own_read,
+    selector_zero_is_main,
+    supports_callable,
+)
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
@@ -86,6 +90,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxRefusalReason,
 )
+
 
 # Import split modules
 from rigplane.runtime._connection_state import RadioConnectionState
@@ -104,7 +109,8 @@ from rigplane.runtime.session_lifecycle import (
     LifecycleState,
 )
 from rigplane.audio import AudioPacket, AudioState, AudioStream
-from rigplane.core.civ import CivRequestTracker
+from rigplane.core.civ import CivRequestKey, CivRequestTracker
+from rigplane.core.command_service import power_scale_for_radio
 from rigplane.commands.commander import IcomCommander, Priority
 from rigplane.commands import (
     _SUB_REPEATER_TONE,
@@ -296,6 +302,8 @@ __all__ = [
 
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 _AUDIO_CAPABILITIES = get_audio_capabilities()
@@ -564,6 +572,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._ctrl_transport = IcomTransport()
         self._civ_transport: IcomTransport | None = None
         self._audio_transport: IcomTransport | None = None
+        # Session-owned until the first successful RX/TX adoption.
+        self._audio_standby: IcomTransport | None = None
         # Single-flight lock for ``_ensure_audio_transport`` (MOR-3400): the
         # whole rebuild runs under it; no teardown ever takes it.
         self._audio_ensure_lock = asyncio.Lock()
@@ -726,6 +736,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             model=model,
             radio_addr=radio_addr,
         )
+        if self._profile.vfo_letter_unclaimed(control_transport_of(self)):
+            self._radio_state.main.active_slot = None
         # Bound once, at construction (MOR-2003 Step 3,
         # docs/plans/2026-08-29-profile-driven-command-bytes.md §3.1/§4). A
         # hand-built profile with no ``command_map`` (e.g. a test fixture
@@ -1894,6 +1906,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 if self._audio_transport is audio_t:
                     self._audio_transport = None
 
+            standby_cancelled = await self._civ_runtime.defer_pump_cancellation(
+                self._control_phase._close_audio_standby()
+            )
             # Stop CI-V
             pump_cancelled = False
             if self._civ_transport:
@@ -1924,7 +1939,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 self._host,
                 self._port,
             )
-            if pump_cancelled:
+            if pump_cancelled or standby_cancelled:
                 raise asyncio.CancelledError
 
     async def _force_cleanup_civ(self) -> None:
@@ -2289,8 +2304,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         receiver (MOR-3591).
         """
         admission = RECEIVER_ADMISSION.get()
+        RECEIVER_ADMISSION.set(None)
         if admission is not None:
-            RECEIVER_ADMISSION.set(None)
             frame = parse_civ_frame(civ_frame)
             if frame.receiver is not None or not admission.matches(
                 frame.command, frame.sub
@@ -2611,7 +2626,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         radio is busy streaming scope data.
 
         A read never switches the selection (MOR-3591). SUB is read through
-        selector 01 where profile data make that the physical SUB. Otherwise
+        selector 01 where profile data make that the physical SUB, and MAIN
+        through selector 00 where that is its own read
+        (``main_has_own_read``; no cached value stands in there) or where
+        this radio is known to answer it (``_read_answered_main``). Otherwise
         the plain command is used only while ``receiver`` is the selected
         receiver; for a receiver that is not selected the value last
         observed while it was selected is returned, and with none
@@ -2624,7 +2642,35 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_freq")
         if self._sub_direct_route(receiver, "get_unselected_freq"):
             return await self._get_unselected_freq()
-        if await self._establish_receiver_selection() == receiver:
+        # MAIN's own read does not need the selection, but the meters' answers
+        # are filed by it and nothing else asks for it on a plain connection.
+        selected = await self._establish_receiver_selection()
+        if receiver == RECEIVER_MAIN and main_has_own_read(
+            self._profile, control_transport_of(self)
+        ):
+            return await self._get_selected_freq()
+        if selected == receiver:
+            if receiver == RECEIVER_MAIN:
+                main_freq = await self._read_answered_main(
+                    0x25,
+                    "get_freq",
+                    lambda: self._get_frequency_main(
+                        bypass_cache=bypass_cache, own=True
+                    ),
+                    lambda: int(
+                        cast(
+                            int,
+                            self._observed_freq_mode(
+                                receiver,
+                                "freq_hz",
+                                "get_freq",
+                                own_read=(0x25, self._cache_ttl_freq),
+                            ),
+                        )
+                    ),
+                )
+                if main_freq is not None:
+                    return main_freq
             # The plain read answers for the selected receiver: admitted for
             # it and re-checked at wire dispatch like a guarded write.
             self._require_cmd29_route(
@@ -2637,7 +2683,54 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             return parse_frequency_response(resp)
         return int(cast(int, self._observed_freq_mode(receiver, "freq_hz", "get_freq")))
 
-    def _observed_freq_mode(self, receiver: int, name: str, operation: str) -> object:
+    async def _read_answered_main(
+        self,
+        command: int,
+        operation: str,
+        read: Callable[[], Awaitable[_T]],
+        last: Callable[[], _T],
+    ) -> _T | None:
+        """Read MAIN by 25 00 / 26 00, or ``None``: read it plainly as before.
+
+        A plain 03 / 04 answers for the receiver selected on the panel, which
+        may have changed unseen since MAIN was last seen selected (MOR-7005).
+        MAIN's own address takes its place only where the profile says that
+        selector 00 is MAIN and this radio already answered *command* in this
+        CI-V generation (the state poll asks it), so firmware that never
+        answers it costs no wait, and while the poll's own question is not
+        open: a direct repeat would wait behind it. Like the plain read it is
+        refused when the selection changes before the wire. A refusal (IC-9700 in satellite mode) means
+        a plain read; after a lost answer ``last`` gives the value MAIN's own
+        address last answered.
+        """
+        if not (
+            selector_zero_is_main(self._profile, control_transport_of(self))
+            and self._selected_read_fallback.selected_answered(command)
+        ) or self._civ_request_tracker.sink_awaits_answer(
+            CivRequestKey(command, None, data_prefix=b"\x00")
+        ):
+            return None
+        self._require_cmd29_route(
+            command, None, receiver=RECEIVER_MAIN, operation=operation
+        )
+        try:
+            return await read()
+        except CommandRejectedError:
+            return None
+        except TimeoutError:
+            try:
+                return last()
+            except (ReceiverNotSelectedError, KeyError):
+                pass  # no recent own answer, or a mode without a name
+            raise
+
+    def _observed_freq_mode(
+        self,
+        receiver: int,
+        name: str,
+        operation: str,
+        own_read: tuple[int, float] | None = None,
+    ) -> object:
         """Last observed ``freq_mode`` value of a receiver that is not selected.
 
         Plain frequency/mode answers are filed under the receiver selected
@@ -2653,6 +2746,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         still unanswered and ``radio_ready`` can already be True -- the
         v3.3.0rc1 rehearsal run 44869231087 window) means no receiver can
         be addressed yet, which is not a receiver being not selected.
+
+        ``own_read`` (command, age limit): only a value that command answered,
+        not older than that; a plain answer may be the other receiver's.
         """
         if self._selection_known_since is None:
             if self._never_answered_since_connect():
@@ -2670,6 +2766,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             or field.value is None
             or known_since is None
             or field.last_observed_monotonic < known_since
+            or (
+                own_read is not None
+                and (
+                    not str(field.source.native_id).startswith(f"civ:{own_read[0]:02x}")
+                    or field.source.source == "write_echo"
+                    or time.monotonic() - field.last_observed_monotonic > own_read[1]
+                )
+            )
         ):
             raise ReceiverNotSelectedError(
                 f"{operation} receiver={receiver}: profile {self._profile.model} "
@@ -2759,7 +2863,23 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_mode_info")
         if self._sub_direct_route(receiver, "get_unselected_mode"):
             return await self._get_unselected_mode()
-        if await self._establish_receiver_selection() == receiver:
+        selected = await self._establish_receiver_selection()
+        if receiver == RECEIVER_MAIN and main_has_own_read(
+            self._profile, control_transport_of(self)
+        ):
+            return await self._get_selected_mode()
+        if selected == receiver:
+            if receiver == RECEIVER_MAIN:
+                main_mode = await self._read_answered_main(
+                    0x26,
+                    "get_mode_info",
+                    lambda: self._get_mode_info_main(own=True),
+                    lambda: self._observed_mode_info(
+                        receiver, own_read=(0x26, self._cache_ttl_mode)
+                    ),
+                )
+                if main_mode is not None:
+                    return main_mode
             # As in get_freq: admitted for the selected receiver and
             # re-checked at wire dispatch.
             self._require_cmd29_route(
@@ -2770,9 +2890,19 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             civ = self._commands.get_mode(to_addr=self._radio_addr)
             resp = await self._send_civ_expect(civ, label="get_mode_info_selected")
             return parse_mode_response(resp)
-        mode_name = str(self._observed_freq_mode(receiver, "mode", "get_mode_info"))
+        return self._observed_mode_info(receiver)
+
+    def _observed_mode_info(
+        self, receiver: int, own_read: tuple[int, float] | None = None
+    ) -> tuple[Mode, int | None]:
+        """Last observed mode and filter of a receiver (``_observed_freq_mode``)."""
+        mode_name = str(
+            self._observed_freq_mode(receiver, "mode", "get_mode_info", own_read)
+        )
         try:
-            filt = self._observed_freq_mode(receiver, "filter_num", "get_mode_info")
+            filt = self._observed_freq_mode(
+                receiver, "filter_num", "get_mode_info", own_read
+            )
         except ReceiverNotSelectedError:
             return Mode[mode_name], None
         return Mode[mode_name], cast("int | None", filt)
@@ -2988,10 +3118,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         return parse_data_mode_response(resp)
 
     async def set_data_mode_with_filter(
-        self, on: int | bool, *, filter_width: int
+        self, on: int | bool, *, filter_width: int, receiver: int = 0
     ) -> None:
         """Apply DATA with an explicit filter using the declared value variant."""
-        await self.set_data_mode(on, filter_width=filter_width)
+        await self.set_data_mode(on, receiver=receiver, filter_width=filter_width)
 
     async def set_data_mode(
         self, on: int | bool, receiver: int = 0, *, filter_width: int | None = None
@@ -3110,6 +3240,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     async def get_rf_power(self) -> int:
         """Get the RF power level (0-255).
 
+        The public profile-level value on every transport (MOR-6506): the
+        reply's wire byte is decoded through the connection's transport
+        map, so the same watts read the same number over LAN and USB.
         On timeout falls back to the state cache if populated.
         """
         self._check_connected()
@@ -3118,7 +3251,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             resp = await self._send_civ_expect(
                 civ, key="get_rf_power", dedupe=True, label="get_rf_power"
             )
-            level = _level_bcd_decode(resp.data)
+            wire = _level_bcd_decode(resp.data)
+            scale = power_scale_for_radio(self)
+            level = scale.public_raw_for_wire(wire) if scale is not None else wire
             self._state_cache.update_rf_power(level / 255.0)
             return level
         except TimeoutError:
@@ -3134,6 +3269,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     async def set_rf_power(self, level: int) -> None:
         """Set the RF power level (0-255).
 
+        The public profile-level value on every transport (MOR-6506): a
+        transport whose wire map differs converts the byte at this CI-V
+        edge, so an int 13 (5 W) goes out as raw 0 over G7250 LAN and as
+        13 over USB. The raw CI-V transaction endpoint stays raw.
+
         Args:
             level: Power level 0-255.
         """
@@ -3141,7 +3281,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             raise ValueError(f"RF power must be 0-255, got {level}")
         self._check_connected()
         self._require_capability("power_control", operation="set_rf_power")
-        civ = self._commands.set_rf_power(level, to_addr=self._radio_addr)
+        scale = power_scale_for_radio(self)
+        wire = scale.wire_raw_for_public(level) if scale is not None else level
+        civ = self._commands.set_rf_power(wire, to_addr=self._radio_addr)
         await self._send_civ_raw(civ, wait_response=False)
 
     async def get_rf_gain(self, receiver: int = 0) -> int:
@@ -4445,6 +4587,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
             return ActuationResult.ACCEPTED
         started = time.monotonic()
+        unsent: StaleBeforeWireError | None = None
         try:
             reply = await self._send_civ_raw(
                 civ,
@@ -4452,8 +4595,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 wait_response=True,
                 is_current=is_current,
             )
-        except (TimeoutError, StaleBeforeWireError):
+        except TimeoutError:
             reply = None
+        except StaleBeforeWireError as exc:
+            reply, unsent = None, exc
         acknowledged = None if reply is None else parse_ack_nak(reply)
         unclaimed = self._civ_request_tracker.ack_unclaimed_at
         if acknowledged is None or (
@@ -4472,6 +4617,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         return ActuationResult.ACCEPTED
                 except Exception as exc:
                     logger.debug("PTT release readback failed: %s", type(exc).__name__)
+            if unsent is not None:
+                raise unsent
             return ActuationResult.UNCERTAIN
         return ActuationResult.ACCEPTED if acknowledged else ActuationResult.REJECTED
 
@@ -4834,7 +4981,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             self._forget_commanded_tuning_state()
 
     async def set_split(self, on: bool) -> None:
-        """Enable or disable split mode (CI-V ``0x0F``)."""
+        """Enable or disable split mode (CI-V ``0x0F``).
+
+        MOR-7029: an accepted write makes the last split reading old, so it
+        is dropped and announced at once; the target stays unknown until the
+        next ordinary 0F poll. No extra read holds the command slot.
+        """
         self._check_connected()
         civ = self._commands.set_split(on, to_addr=self._radio_addr)
         resp = await self._send_civ_expect(civ, label="set_split")
@@ -4842,6 +4994,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         if ack is False:
             raise CommandError(f"Radio rejected split {'on' if on else 'off'}")
         self._last_split = on
+        changeset = self._state_store.discard([FieldPath.global_("tx_state", "split")])
+        self._civ_runtime._notify_state_store_changed(changeset)
 
     async def read_split(self) -> bool:
         """Read current split truth without falling back to cached ACK state."""

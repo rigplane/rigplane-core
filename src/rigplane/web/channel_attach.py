@@ -21,6 +21,8 @@ control attach lands or the 5 s attach bound closes the channel.
 from __future__ import annotations
 
 import json
+import struct
+import zlib
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, Self, cast, get_args
@@ -34,6 +36,7 @@ __all__ = [
     "DATA_CHANNELS",
     "RIGCTL_MAX_FRAME_BYTES",
     "RIGCTL_VERSIONS",
+    "TEXT_DEFLATE_MAX_BYTES",
     "ChannelAttachedAck",
     "ChannelKind",
     "ClientChannelParams",
@@ -47,7 +50,11 @@ __all__ = [
     "TransportKind",
     "data_channel_spec",
     "data_channels_for",
+    "decode_deflated_text",
     "decode_rigctl_attach_result",
+    "decode_sent_mark",
+    "encode_deflated_text",
+    "encode_sent_mark",
 ]
 
 #: Client channel kinds shared by the transport adapters.
@@ -115,7 +122,7 @@ ATTACH_ACK_VERSION: Final = 1
 #: Kinds which acknowledge a data-channel attach. Rigctl additionally
 #: waits for the rigctld connection to be admitted before sending its ack.
 ATTACH_ACK_KINDS: Final = frozenset({"scope", "audio", "rigctl"})
-RIGCTL_VERSIONS: Final = (1,)
+RIGCTL_VERSIONS: Final = (1, 2)
 RIGCTL_MAX_FRAME_BYTES: Final = 16 * 1024
 
 RigctlAttachErrorCode = Literal[
@@ -219,6 +226,68 @@ def decode_rigctl_attach_result(
     if type(version) is not int or type(channel) is not str or type(code) is not str:
         raise ValueError("invalid rigctl attach error fields")
     return RigctlAttachErrorV1(code, version, channel)
+
+
+#: The longest text :func:`decode_deflated_text` unpacks. A full state is about
+#: 56 kB; the limit only keeps a broken message from filling the memory.
+TEXT_DEFLATE_MAX_BYTES: Final = 4 * 1024 * 1024
+
+
+def encode_deflated_text(text: str) -> bytes:
+    """The binary form of a control text for a client that attached with
+    ``text_deflate``: its UTF-8 bytes, zlib-compressed."""
+    return zlib.compress(text.encode("utf-8"), 1)
+
+
+#: A send mark: the client's monotonic milliseconds, unsigned big-endian.
+#: A client that negotiated stamps sends one 8-byte binary message before
+#: each text message; it marks the NEXT text message only. A channel that
+#: negotiated stamps reads every 8-byte binary message as a mark (nothing
+#: else on it is binary client to server).
+_SENT_MARK_FORMAT: Final = struct.Struct(">Q")
+
+
+def encode_sent_mark(sent_ms: int) -> bytes:
+    """The binary mark of a stamped text message (the offerer side).
+
+    ``sent_ms`` is the client's own monotonic milliseconds at send time;
+    it is never compared across machines — the answerer only differences
+    it against its own receipt times.
+    """
+    return _SENT_MARK_FORMAT.pack(sent_ms)
+
+
+def decode_sent_mark(payload: bytes) -> int:
+    """The client monotonic milliseconds in a send-mark binary message.
+
+    Raises :class:`ValueError` for anything but the exact 8-byte mark; the
+    caller ignores a malformed mark instead of closing the channel.
+    """
+    if len(payload) != _SENT_MARK_FORMAT.size:
+        raise ValueError(
+            f"invalid send mark: {len(payload)} bytes, want {_SENT_MARK_FORMAT.size}"
+        )
+    sent_ms: int = _SENT_MARK_FORMAT.unpack_from(payload)[0]
+    return sent_ms
+
+
+def decode_deflated_text(payload: bytes) -> str:
+    """The text in a binary message on a ``control`` channel attached with
+    ``text_deflate`` (the offerer side of :func:`encode_deflated_text`).
+
+    Raises :class:`ValueError` for anything else, a text over
+    :data:`TEXT_DEFLATE_MAX_BYTES` included.
+    """
+    unpacker = zlib.decompressobj()
+    try:
+        text = unpacker.decompress(payload, TEXT_DEFLATE_MAX_BYTES)
+    except zlib.error as exc:
+        raise ValueError(f"invalid compressed text: {exc}") from exc
+    if not unpacker.eof or unpacker.unused_data:
+        raise ValueError(
+            "invalid compressed text: incomplete, too long or trailing data"
+        )
+    return text.decode("utf-8")
 
 
 #: Per-transport tag carried explicitly from the adapter into the shared
@@ -331,12 +400,21 @@ class ClientChannelParams:
     (``"primary"`` default); the shared resolve forces ``"auxiliary"``
     for non-control channels exactly as the WebSocket path always did.
     ``state_delta`` is ``2`` for MOR-4206 leaf deltas, else ``1``.
+    ``text_deflate`` (``control`` data channel only, attach field of the same
+    name): the client also takes a text as a binary message and reads it with
+    :func:`decode_deflated_text`. A WebSocket has permessage-deflate for this.
+    ``sent_clock`` (``control`` data channel only, attach field of the same
+    name): the client sends, before each of its text messages, one binary
+    message of 8 bytes — its monotonic milliseconds, unsigned big-endian
+    (see :func:`encode_sent_mark`) — marking the NEXT text message only.
     """
 
     controller_key: str | None
     controller_role: ControllerRole = "primary"
     state_delta: int = 1
     rigctl_version: int | None = None
+    text_deflate: bool = False
+    sent_clock: bool = False
 
     @classmethod
     def from_ws(
@@ -435,6 +513,8 @@ class ClientChannelParams:
             controller_role=cast(ControllerRole, role),
             state_delta=raw_delta,
             rigctl_version=rigctl_version,
+            text_deflate=obj.get("text_deflate") is True,
+            sent_clock=obj.get("sent_clock") is True,
         )
 
     def to_attach_frame(self) -> str:
@@ -449,6 +529,10 @@ class ClientChannelParams:
             "role": self.controller_role,
             "state_delta": self.state_delta,
         }
+        if self.text_deflate:
+            obj["text_deflate"] = True
+        if self.sent_clock:
+            obj["sent_clock"] = True
         if self.rigctl_version is not None:
             if (
                 type(self.rigctl_version) is not int

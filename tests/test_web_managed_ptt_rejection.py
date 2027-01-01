@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from support.key_registry import KeyRegistry
 from test_managed_tx_authority import FakeConfigStore, FakeFence, FakeLane
 
 from rigplane.core.exceptions import CommandError, CommandRejectedError
@@ -493,9 +494,15 @@ async def test_queue_exception_translates_only_the_admission_rejection(
 
     receipt = ManagedTxSubmission(transition, asyncio.create_task(completion()))
 
-    class _Authority:
+    class _Authority(KeyRegistry):
         def start_ptt_submission(
-            self, on: bool, owner: str, *, ready: Any, expires_at_monotonic: Any
+            self,
+            on: bool,
+            owner: str,
+            *,
+            ready: Any,
+            expires_at_monotonic: Any,
+            key: Any,
         ) -> Any:
             async def deliver() -> ManagedTxSubmission:
                 return receipt
@@ -737,12 +744,13 @@ async def test_ws_rekey_during_an_unconfirmed_release_is_admitted(
         await _release(stack.authority)
 
 
-async def test_ptt_off_is_taken_only_for_the_owners_own_owed_release() -> None:
-    """MOR-5777: the link was lost while A held PTT, then A lets go.
+async def test_ptt_off_during_an_owed_release_is_taken_and_writes_nothing() -> None:
+    """MOR-5777, MOR-6828: the link was lost while A held PTT, then A lets go.
 
     The station already ended A's transmission and owes its release: A's
-    ``ptt_off`` is taken and writes nothing. It never reaches a newer
-    transmission of somebody else (MOR-5400).
+    ``ptt_off`` is taken and writes nothing. So is anybody else's, because
+    nothing of theirs is keyed. Neither reaches a newer transmission of
+    somebody else (MOR-5400), and the owed release stays on the books.
     """
     stack = _QueueStack()
     try:
@@ -766,7 +774,7 @@ async def test_ptt_off_is_taken_only_for_the_owners_own_owed_release() -> None:
         await stack.authority.provider_unavailable()
         assert await snapshot() == (ManagedTxIntent.rx(), True)
         written = list(stack.lane.effects)
-        assert await send("c", "2", "ptt_off") == (False, "other")
+        assert await send("c", "2", "ptt_off") == (True, None)
         assert await send("a", "3", "ptt_off") == (True, None)
         assert await snapshot() == (ManagedTxIntent.rx(), True)
         assert stack.lane.effects == written
@@ -782,12 +790,41 @@ async def test_ptt_off_is_taken_only_for_the_owners_own_owed_release() -> None:
 
         # The link is lost again: the release on the books is B's, not A's.
         await stack.authority.provider_unavailable()
-        assert await send("a", "6", "ptt_off") == (False, "other")
+        assert await send("a", "6", "ptt_off") == (True, None)
         assert await send("b", "7", "ptt_off") == (True, None)
         assert stack.lane.effects == written
 
         await stack.authority.provider_available(9)
         assert await snapshot() == (ManagedTxIntent.rx(), False)
+    finally:
+        await _release(stack.authority)
+
+
+@pytest.mark.parametrize(
+    ("name", "params", "result"),
+    (("ptt_off", {}, {}), ("ptt", {"state": False}, {"state": False})),
+    ids=("ptt_off", "ptt_alias"),
+)
+async def test_ws_ptt_off_with_nothing_keyed_is_an_accepted_no_op(
+    name: str, params: dict[str, Any], result: dict[str, Any]
+) -> None:
+    """MOR-6828: a release with nothing keyed is taken, and nothing is written.
+
+    A client's safety release arrives with nothing of its own keyed (a slow
+    link, a refused press); it used to be refused with ``other``.
+    """
+    stack = _QueueStack()
+    try:
+        ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
+        handler = stack.handler("a", ws=ws)
+        await handler._dispatch_command("idle-1", name, params)
+        envelope: dict[str, Any] = decode_json(ws.send_text.await_args.args[0])
+        assert envelope["id"] == "idle-1"
+        assert envelope["ok"] is True
+        assert envelope["result"] == result
+        assert stack.authority.tx_holder_nowait() is None
+        assert stack.lane.effects == []
+        stack.radio.set_ptt.assert_not_awaited()
     finally:
         await _release(stack.authority)
 

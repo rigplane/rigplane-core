@@ -27,6 +27,7 @@ import functools
 import gzip as _gzip
 import ipaddress
 import binascii
+import contextlib
 import hashlib
 import json
 import logging
@@ -114,11 +115,13 @@ from ..runtime.controller_authority import (
     ControllerTicket,
     without_controller_ticket,
 )
+from ..runtime.local_tx_work import ReceivedWork, running_received_work
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
     ManagedTxActuationRefused,
     ManagedTxIntentKind,
+    ManagedTxOutcome,
     ManagedTxRefusalReason,
     submission_refusal_reason,
 )
@@ -161,7 +164,7 @@ from ..runtime.scope_session import (
 from ..diagnostics.breadcrumbs import add_breadcrumb
 from ..audio.scope_source import AudioFftSource
 from ..radio_state import RadioState
-from ..capabilities import CAP_AUDIO, CAP_MOD_INPUT_ROUTING
+from ..capabilities import CAP_AUDIO, CAP_DIGITAL_VOICE, CAP_MOD_INPUT_ROUTING
 from ..exceptions import TimeoutError as RigplaneTimeoutError
 from ..audio.session import AudioSession, AudioSessionEvent
 from ..audio.usb_driver import bounded_portaudio_pool
@@ -182,6 +185,7 @@ from .api_contract import (  # noqa: TID251
     CivIngressPayload,
     ConnectionIdentityRecord,
     ConnectionSessionRecord,
+    FrontPanelVfoChangeCapability,
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
     MemoryCapability,
@@ -216,6 +220,8 @@ from .handlers import (  # noqa: TID251
 from .handlers.audio import (  # noqa: TID251
     LISTENING_VOICE_MODES,
     ListeningPipelineFactory,
+    VoiceDemodStatus,
+    VoiceDemodulatorFactory,
     browser_tx_audio_facts,
     listening_settings_factory,
 )
@@ -891,6 +897,31 @@ def _serialize_cw_text(profile: "RadioProfile", radio: object) -> dict[str, obje
     }
 
 
+def _serialize_vfo_readback(profile: "RadioProfile", radio: object) -> str:
+    effective: str = profile.vfo_readback_for_transport(control_transport_of(radio))
+    # Keep the existing presentation for absolute frequency-only links.
+    if effective == "unlabeled" or (
+        effective == "absolute" and profile.vfo_readback == "none"
+    ):
+        return "none"
+    return effective
+
+
+def _serialize_front_panel_vfo_change(
+    profile: "RadioProfile", radio: object
+) -> FrontPanelVfoChangeCapability:
+    """Publish the profile's VFO-change fact for the live link (MOR-4565).
+
+    ``frontPanelVfoChangeUnreported`` is present, and ``True``, only when
+    ``[vfo].front_panel_vfo_change_by_transport`` says ``"unreported"`` for
+    the control transport of the radio in use, never from the model name
+    or ``has_lan``. A link with no entry gets no key.
+    """
+    if not profile.front_panel_vfo_change_unreported(control_transport_of(radio)):
+        return {}
+    return {"frontPanelVfoChangeUnreported": True}
+
+
 def _serialize_filter_config(profile: "RadioProfile") -> dict[str, dict[str, object]]:
     config = profile.filter_config or {}
     result: dict[str, dict[str, object]] = {}
@@ -944,6 +975,18 @@ def _serialize_agc_s_meter_stop(profile: "RadioProfile") -> dict[str, int]:
     """The AGC mode that can stop the S-meter, only for radios that declare it."""
     mode = profile.agc_s_meter_stops_mode
     return {} if mode is None else {"agcSMeterStopsMode": mode}
+
+
+def _serialize_computer_voice(
+    profile: "RadioProfile", transport: RadioTransport
+) -> dict[str, bool]:
+    """Said only for a link that carries the computer's voice with DATA on.
+
+    The page then keys after its TX sound has started, so the key is known to
+    carry it and DATA is switched on before the key (MOR-4822).
+    """
+    needed = profile.computer_voice_needs_data_on(transport)
+    return {"computerVoiceNeedsData": True} if needed else {}
 
 
 def _serialize_scan_domains(profile: "RadioProfile") -> dict[str, object]:
@@ -1362,6 +1405,11 @@ class WebConfig:
     # Band plan data directory (also holds the persisted ``_config.toml``);
     # None = the bundled ``band-plans/`` (``bundled_band_plans_dir``). Tests inject a copy.
     band_plans_dir: pathlib.Path | None = None
+    # Voice demodulator factory (FreeDV receive, MOR-3139). ``None`` means
+    # the station cannot decode: Core then offers no digital voice. Wired
+    # exactly like ``listening_pipeline_factory``. Kept last so adding it
+    # never shifts the position of an earlier field.
+    voice_demodulator_factory: VoiceDemodulatorFactory | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.iq_source, SoapySourceSpec) and self.sdr_config is None:
@@ -1516,6 +1564,10 @@ def _log_late_managed_tx_rebind(task: "asyncio.Task[Any]") -> None:
         logger.warning("reconnect: managed TX rebind failed late", exc_info=error)
 
 
+def _is_state_update(event: dict[str, Any]) -> bool:
+    return event.get("type") == "state_update"
+
+
 def _is_managed_tx_invalidation(event: dict[str, Any]) -> bool:
     return (
         event.get("type") == "event" and event.get("name") == "managed_transmit_changed"
@@ -1597,6 +1649,15 @@ class _ClientTasks(dict[asyncio.Task[None], str | None]):
 
     def __sub__(self, other: set[asyncio.Task[None]]) -> set[asyncio.Task[None]]:
         return self.keys() - other
+
+
+def _is_accepted(submission: asyncio.Task[Any]) -> bool:
+    return (
+        submission.done()
+        and not submission.cancelled()
+        and submission.exception() is None
+        and submission.result().outcome is ManagedTxOutcome.ACCEPTED
+    )
 
 
 class WebServer:
@@ -1696,7 +1757,17 @@ class WebServer:
             on_rx_start_status_change=self._on_rx_start_status_change,
             adaptive_egress=self._config.audio_adaptive_egress,
             listening_pipeline_factory=self._config.listening_pipeline_factory,
+            voice_demodulator_factory=self._config.voice_demodulator_factory,
+            on_digital_voice_change=self._on_digital_voice_change,
+            on_digital_voice_notice=self._on_digital_voice_notice,
         )
+        # FreeDV receive state (MOR-3139): whether the station decoder is
+        # switched on and for which receiver. The server never touches the
+        # radio mode: the page sends ``set_mode`` itself, and the panel
+        # shows "radio is not in USB" from the observed mode instead of
+        # the server guarding it.
+        self._digital_voice_enabled = False
+        self._digital_voice_receiver = 0
         self._hardware_scope_available = _supports_scope(radio)
         # Gated WebRTC transport session manager (A2.3 / MOR-307). Lazily
         # constructed on first use so the import stays out of the no-extra path.
@@ -1999,7 +2070,16 @@ class WebServer:
             raise
 
     def _projected_runtime_capabilities(self) -> set[str]:
-        return projected_runtime_capabilities(self._radio, self._config.radio_model)
+        caps = projected_runtime_capabilities(self._radio, self._config.radio_model)
+        # Digital voice (MOR-3139): offered only when the station has a
+        # working decoder (a factory is configured) and the radio's RX
+        # audio is PCM — Opus-native radios have no PCM to decode.
+        if (
+            self._config.voice_demodulator_factory is not None
+            and self._audio_broadcaster.rx_pcm_tap_source is not None
+        ):
+            caps.add(CAP_DIGITAL_VOICE)
+        return caps
 
     def _bootstrap_state_acquisition(self) -> None:
         """Attach shared StateStore-backed acquisition services when profiled."""
@@ -2528,11 +2608,16 @@ class WebServer:
             positive_tx_submission=submission,
         )
         try:
-            await asyncio.wait_for(
-                completion,
-                timeout=max(0.0, expires_at_monotonic - loop.time()),
+            await asyncio.wait(
+                (completion,), timeout=max(0.0, expires_at_monotonic - loop.time())
             )
+            if not (completion.done() or _is_accepted(submission)):
+                raise TimeoutError
+            # The deadline is for admission. An admitted key answers with what
+            # the radio did, which the authority's attempt timeout bounds.
+            await completion
         except BaseException:
+            completion.cancel()
             if not submission.done():
                 submission.cancel()
             await asyncio.gather(submission, return_exceptions=True)
@@ -2626,6 +2711,18 @@ class WebServer:
             return
         self._spawn(self._read_managed_tx_keyed(authority))
 
+    async def reread_managed_tx_keyed(self) -> None:
+        """Take ``tx_active_hint`` from the authority now.
+
+        For the end of :meth:`stop`, which detaches the change listener before
+        the last release: without this the hint keeps the old key (MOR-7062).
+        """
+        authority = self._managed_tx_authority()
+        if authority is None:
+            self._managed_tx_keyed = False
+            return
+        await self._read_managed_tx_keyed(authority)
+
     async def _read_managed_tx_keyed(self, authority: object) -> None:
         try:
             projection = await authority.snapshot()  # type: ignore[attr-defined]
@@ -2669,9 +2766,33 @@ class WebServer:
             # A newer change notification already built a fresher document;
             # never queue an older record behind it.
             return
+        # The page now shows this reading: the next broadcast compares with it.
+        self._last_announced_observed_ptt = ObservedPtt(
+            document["txObservation"]["observedPtt"]
+        )
         event = {"type": "event", "name": "managed_transmit_changed", "data": document}
         for q in list(self._control_event_queues):
-            q.replace_matching_with_front(event, _is_managed_tx_invalidation)
+            if (
+                not q.full()
+                or q.has(_is_managed_tx_invalidation)
+                or not q.has(_is_state_update)
+            ):
+                q.replace_matching_with_front(event, _is_managed_tx_invalidation)
+                continue
+            # The notice would push out the oldest entry, a state delta nobody
+            # would miss. One full state goes in place of the queued updates
+            # (MOR-6805).
+            baseline: list[dict[str, Any]] = []
+            with contextlib.suppress(RuntimeError):
+                full = self._publish_control_state_baseline(
+                    q, peers=self._control_event_queues - {q}
+                )
+                baseline = [{"type": "state_update", "data": full}]
+            q.replace_matching_with_front(
+                event,
+                _is_state_update if baseline else _is_managed_tx_invalidation,
+                then=baseline,
+            )
 
     def _broadcast_ws_client_state_update(
         self,
@@ -2702,6 +2823,122 @@ class WebServer:
             return
         self._last_state_broadcast = 0.0
         self._broadcast_state_update()
+
+    def set_digital_voice(self, *, enabled: bool, receiver: int) -> dict[str, Any]:
+        """Run the ``set_digital_voice`` command (MOR-3139).
+
+        Server-owned: the flag and the demodulator live on the web
+        server, not in the radio, so the radio is never touched — the
+        command only stores the switch and creates the demodulator as
+        today. A missing or broken provider fails the command; a missing
+        factory or an Opus-native radio is refused with a clear command
+        error. Set the radio to USB with ``set_mode`` first: the server
+        does not guard the mode, the panel shows "radio is not in USB"
+        instead. A new enable while the server is stopping is refused —
+        the final switch-off already ran.
+        """
+        if enabled and self._stopping:
+            raise ValueError("set_digital_voice is not available: server is stopping")
+        if enabled:
+            if self._config.voice_demodulator_factory is None:
+                raise ValueError(
+                    "set_digital_voice is not available: "
+                    "this station has no voice demodulator"
+                )
+            if self._audio_broadcaster.rx_pcm_tap_source is None:
+                raise ValueError(
+                    "set_digital_voice is not available: "
+                    "this radio's RX audio is Opus, not PCM"
+                )
+            self._audio_broadcaster.set_digital_voice(True, receiver)
+            self._digital_voice_enabled = True
+            self._digital_voice_receiver = receiver
+        else:
+            self._audio_broadcaster.set_digital_voice(False, receiver)
+            self._digital_voice_enabled = False
+        if not self._stopping and self._control_event_queues:
+            self._last_state_broadcast = 0.0
+            self._broadcast_state_update()
+        return {"enabled": enabled, "receiver": receiver}
+
+    def _on_digital_voice_change(self) -> None:
+        """Deliver a public-state update when ``digitalVoice`` changed.
+
+        Mirrors :meth:`_on_rx_start_status_change`: demodulator status
+        polls (at most twice a second) and provider-failure switch-offs
+        reach control clients through the normal delivery key, so an
+        unchanged record stays silent.
+        """
+        if not self._audio_broadcaster.digital_voice_enabled:
+            self._digital_voice_enabled = False
+        if self._stopping:
+            return
+        if not self._control_event_queues:
+            return
+        self._last_state_broadcast = 0.0
+        self._broadcast_state_update()
+
+    _DIGITAL_VOICE_NOTICES = {
+        "provider_error": (
+            "FreeDV switched off: the voice decoder failed, the radio sound continues"
+        ),
+        "receiver_not_in_stream": (
+            "FreeDV has no audio to decode: the requested receiver "
+            "is not in the current RX stream, the radio sound continues"
+        ),
+    }
+
+    def _on_digital_voice_notice(self, key: str) -> None:
+        """Toast a demodulator episode the state alone cannot carry (MOR-3139)."""
+        message = self._DIGITAL_VOICE_NOTICES.get(key)
+        if message is None:
+            return
+        self.broadcast_notification(
+            "warning",
+            message,
+            "system",
+            code="digitalVoiceSwitchedOff",
+            params={"reason": key},
+        )
+
+    def _digital_voice_available(self) -> bool:
+        """Whether the station offers digital voice at all (MOR-3139).
+
+        Only when a demodulator factory is configured: without one the
+        state documents carry no ``digitalVoice`` leaf at all, so pages
+        built before the feature keep validating — a missing leaf reads
+        as off. Callers guard both the payload and its delivery-key
+        share with this, the way optional domains stay invisible.
+        """
+        return self._config.voice_demodulator_factory is not None
+
+    def _digital_voice_payload(
+        self, status: VoiceDemodStatus | None = None
+    ) -> dict[str, Any]:
+        """The ``digitalVoice`` state object (MOR-3139).
+
+        ``enabled``/``receiver`` say whether the station decoder is
+        switched on and for which receiver; the rest is the demodulator
+        status (the off-state record while switched off). Pass the
+        status fetched for this publication so one payload never reads
+        the demodulator twice. While switched off the off-state record
+        is used without touching the demodulator at all. Only called
+        when :meth:`_digital_voice_available` holds.
+        """
+        enabled = bool(
+            self._digital_voice_enabled
+            and self._audio_broadcaster.digital_voice_enabled
+        )
+        if not enabled or status is None:
+            status = self._audio_broadcaster.digital_voice_status()
+        return {
+            "enabled": enabled,
+            "receiver": self._digital_voice_receiver,
+            "sync": status["sync"],
+            "snr_db": status["snr_db"],
+            "tune_hint": status["tune_hint"],
+            "overloaded": status["overloaded"],
+        }
 
     def _broadcast_state_update(
         self,
@@ -2774,13 +3011,21 @@ class WebServer:
         # subscribed (a connecting client gets initial state on connect via force=True).
         if not force and not self._control_event_queues:
             return
-        body = self._build_public_state_from_snapshot(snapshot)
+        voice_status = (
+            self._audio_broadcaster.digital_voice_status()
+            if self._digital_voice_available()
+            else None
+        )
+        body = self._build_public_state_from_snapshot(
+            snapshot, digital_voice_status=voice_status
+        )
         if self.command_state_store.provider_generation != snapshot.provider_generation:
             logger.warning("state broadcast skipped: provider generation changed")
             return
         state_key = self._public_state_delivery_key(
             snapshot,
             health_revision=int(body.get("healthRevision", 0)),
+            digital_voice_status=voice_status,
         )
         last_key = self._last_broadcast_state_key
         if not force and state_key == last_key:
@@ -2828,13 +3073,22 @@ class WebServer:
         queue_baseline: bool = False,
     ) -> StateUpdateFrame:
         """Encode once, fan out normally, and derive one client's full base."""
-        snapshot, body = self._build_public_state_for_delivery()
+        voice_status = (
+            self._audio_broadcaster.digital_voice_status()
+            if self._digital_voice_available()
+            else None
+        )
+        snapshot, body = self._build_public_state_for_delivery(
+            digital_voice_status=voice_status
+        )
         if self.command_state_store.provider_generation != snapshot.provider_generation:
             raise RuntimeError("provider generation changed before state encoding")
         encoded = self._encode_state_update(snapshot, body)
         self._mark_state_delivered(
             self._public_state_delivery_key(
-                snapshot, health_revision=int(body.get("healthRevision", 0))
+                snapshot,
+                health_revision=int(body.get("healthRevision", 0)),
+                digital_voice_status=voice_status,
             ),
             time.monotonic(),
         )
@@ -2843,7 +3097,8 @@ class WebServer:
         if queue_baseline:
             q.replace_matching_with_front(
                 {"type": "state_update", "data": baseline},
-                lambda queued: queued.get("type") == "state_update",
+                _is_state_update,
+                keep=_is_managed_tx_invalidation,
             )
         return baseline
 
@@ -2876,7 +3131,8 @@ class WebServer:
                         "type": "state_update",
                         "data": self._derive_full_state_update(encoded, body),
                     },
-                    lambda queued: queued.get("type") == "state_update",
+                    _is_state_update,
+                    keep=_is_managed_tx_invalidation,
                 )
 
     @staticmethod
@@ -2953,6 +3209,7 @@ class WebServer:
         snapshot: StateSnapshot,
         *,
         health_revision: int,
+        digital_voice_status: VoiceDemodStatus | None = None,
     ) -> PublicStateDeliveryKey:
         liveness = connection_liveness_payload(self._radio)
         frame_stamp = connection_reply_stamp(self._radio)
@@ -2977,6 +3234,11 @@ class WebServer:
         identity = self._connection_identity_payload()
         session = self._connection_session_payload()
         audio_receive = self._audio_broadcaster.rx_start_status()
+        digital_voice = (
+            self._digital_voice_payload(digital_voice_status)
+            if self._digital_voice_available()
+            else None
+        )
         return PublicStateDeliveryKey(
             content=(
                 self.monitor_mute.on,
@@ -2984,6 +3246,7 @@ class WebServer:
                 _stable_record_key(identity),
                 _stable_record_key(session),
                 _stable_record_key(audio_receive),
+                _stable_record_key(digital_voice),
                 snapshot.state_revision,
                 snapshot.freshness_revision,
                 snapshot.provider_generation,
@@ -3046,11 +3309,19 @@ class WebServer:
         snapshot: StateSnapshot,
         *,
         updated_at: str | None = None,
+        digital_voice_status: VoiceDemodStatus | None = None,
     ) -> dict[str, Any]:
         health = self._build_radio_health()
+        # One demodulator status read per publication: the delivery key
+        # and the body below share it, so the demodulator is never read
+        # twice for one payload (MOR-3139).
+        voice_status: VoiceDemodStatus | None = digital_voice_status
+        if voice_status is None and self._digital_voice_available():
+            voice_status = self._audio_broadcaster.digital_voice_status()
         cache_key = self._public_state_delivery_key(
             snapshot,
             health_revision=self._health_revision,
+            digital_voice_status=voice_status,
         )
         liveness = connection_liveness_payload(self._radio)
         public_state_seq = self._public_state_seq_for_key(
@@ -3133,6 +3404,8 @@ class WebServer:
         payload["connection"]["identity"] = self._connection_identity_payload()
         payload["connection"]["session"] = self._connection_session_payload()
         payload["audioReceive"] = self._audio_broadcaster.rx_start_status()
+        if self._digital_voice_available():
+            payload["digitalVoice"] = self._digital_voice_payload(voice_status)
         if updated_at is None:
             self._cached_public_state_key = cache_key
             self._cached_public_state_payload = copy_state_tree(payload)
@@ -3156,12 +3429,15 @@ class WebServer:
         self,
         *,
         updated_at: str | None = None,
+        digital_voice_status: VoiceDemodStatus | None = None,
     ) -> tuple[StateSnapshot, dict[str, Any]]:
         """Build a public body only from a still-current Store generation."""
         for _attempt in range(_DELIVERY_EPOCH_ATTEMPTS):
             snapshot = self._snapshot_for_delivery()
             body = self._build_public_state_from_snapshot(
-                snapshot, updated_at=updated_at
+                snapshot,
+                updated_at=updated_at,
+                digital_voice_status=digital_voice_status,
             )
             if (
                 self.command_state_store.provider_generation
@@ -3351,29 +3627,38 @@ class WebServer:
                     default=getattr(default_receiver, attr),
                     legacy_key=f"{receiver_key}.{attr}",
                 )
-            for slot_name, slot, default_slot in (
-                ("A", receiver.vfo_a, default_receiver.vfo_a),
-                ("B", receiver.vfo_b, default_receiver.vfo_b),
-            ):
-                slot_key = f"{receiver_key}.vfo_{slot_name.lower()}"
+            if receiver.active_slot is None:
                 for attr, name in _LEGACY_VFO_SLOT_FIELDS:
                     append_if_changed(
-                        path=FieldPath.vfo_slot(
-                            receiver_id,
-                            slot_name,
-                            "freq_mode",
-                            name,
-                        ),
-                        value=getattr(slot, attr),
-                        default=getattr(default_slot, attr),
-                        legacy_key=f"{slot_key}.{attr}",
+                        path=FieldPath.unselected(receiver_id, "freq_mode", name),
+                        value=getattr(receiver.unselected_vfo, attr),
+                        default=getattr(default_receiver.unselected_vfo, attr),
+                        legacy_key=f"{receiver_key}.unselected_vfo.{attr}",
                     )
-            append_if_changed(
-                path=FieldPath.active_slot(receiver_id),
-                value=receiver.active_slot,
-                default=default_receiver.active_slot,
-                legacy_key=f"{receiver_key}.active_slot",
-            )
+            else:
+                for slot_name, slot, default_slot in (
+                    ("A", receiver.vfo_a, default_receiver.vfo_a),
+                    ("B", receiver.vfo_b, default_receiver.vfo_b),
+                ):
+                    slot_key = f"{receiver_key}.vfo_{slot_name.lower()}"
+                    for attr, name in _LEGACY_VFO_SLOT_FIELDS:
+                        append_if_changed(
+                            path=FieldPath.vfo_slot(
+                                receiver_id,
+                                slot_name,
+                                "freq_mode",
+                                name,
+                            ),
+                            value=getattr(slot, attr),
+                            default=getattr(default_slot, attr),
+                            legacy_key=f"{slot_key}.{attr}",
+                        )
+                append_if_changed(
+                    path=FieldPath.active_slot(receiver_id),
+                    value=receiver.active_slot,
+                    default=default_receiver.active_slot,
+                    legacy_key=f"{receiver_key}.active_slot",
+                )
             for attr, name, max_age in _LEGACY_RECEIVER_METER_FIELDS:
                 append_if_changed(
                     path=FieldPath.receiver(receiver_id, "meters", name),
@@ -3890,6 +4175,10 @@ class WebServer:
             and isinstance(self._radio_poller, RadioPoller)
         ):
             self._radio_poller.reset_vfo_session()
+        elif name == "state_store_changed" and isinstance(
+            self._radio_poller, RadioPoller
+        ):
+            self._radio_poller.refresh_relative_tx_target(data.get("paths", []))
         self.broadcast_event(name, data)
         self._broadcast_state_update()
         if name == "connection_state":
@@ -5069,12 +5358,8 @@ class WebServer:
                     "filterWidthMax": profile.filter_width_max,
                     "filterConfig": _serialize_filter_config(profile),
                     "vfoScheme": profile.vfo_scheme,
-                    # MOR-5463: the published readback stays the profile-level
-                    # value; per-transport 0x25 semantics are resolved
-                    # server-side against the live backend, and the slot /
-                    # unselected leaves in the state payload carry the
-                    # transport's own meaning.
-                    "vfoReadback": profile.vfo_readback,
+                    "vfoReadback": _serialize_vfo_readback(profile, self._radio),
+                    **_serialize_front_panel_vfo_change(profile, self._radio),
                     "hasLan": profile.has_lan,
                     "attValues": (
                         list(profile.att_values) if profile.att_values else None
@@ -5150,6 +5435,11 @@ class WebServer:
             attenuator = attenuator_steps(self._radio)
             if attenuator is not None:
                 capabilities["attValues"] = list(attenuator)
+        # Digital voice (MOR-3139): the leaf exists only when the station
+        # offers it — a missing ``digitalVoice`` reads as off.
+        digital_voice: dict[str, Any] = {}
+        if self._digital_voice_available():
+            digital_voice["digitalVoice"] = self._digital_voice_payload()
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
@@ -5160,6 +5450,7 @@ class WebServer:
                 # New structured fields
                 "model": model,
                 "audioReceive": self._audio_broadcaster.rx_start_status(),
+                **digital_voice,
                 "audioRoute": (
                     asdict(resolve_audio_route(self._radio))
                     if self._radio is not None
@@ -6027,8 +6318,8 @@ class WebServer:
                     "cwText": _serialize_cw_text(profile, self._radio),
                     **_serialize_memory(profile),
                     "vfoScheme": profile.vfo_scheme,
-                    # MOR-5463: profile-level value, as above.
-                    "vfoReadback": profile.vfo_readback,
+                    "vfoReadback": _serialize_vfo_readback(profile, self._radio),
+                    **_serialize_front_panel_vfo_change(profile, self._radio),
                     "freqRanges": freq_ranges,
                     **(
                         {"ctcssTones": list(profile.ctcss_tones_centihz)}
@@ -6074,6 +6365,9 @@ class WebServer:
                         profile.data_mode_labels if profile.data_mode_labels else {}
                     ),
                     "dataModeInputs": _serialize_mod_inputs(
+                        profile, control_transport_of(self._radio)
+                    ),
+                    **_serialize_computer_voice(
                         profile, control_transport_of(self._radio)
                     ),
                     "keyboard": _serialize_keyboard_config(profile),
@@ -7116,6 +7410,22 @@ class WebServer:
             server=server if server is not None else self,
             read_only=self._config.read_only,
             managed_tx_authority=self._managed_tx_authority(),
+        )
+
+    def note_received_work(self, key: object) -> ReceivedWork:
+        """Judge a request that arrives now from the controller session ``key``."""
+        authority = self._managed_tx_authority()
+        controller = getattr(self, "_controller", None)
+        in_doubt = False
+        if key is not None and isinstance(controller, ControllerAuthority):
+            # A key that names no session is refused by the controller gate.
+            with contextlib.suppress(ControllerError):
+                in_doubt = controller.link_in_doubt(controller.credential(key))
+        return ReceivedWork(
+            authority.receive_work()
+            if isinstance(authority, ManagedTxAuthority)
+            else None,
+            in_doubt,
         )
 
     async def _handle_http_commands(
@@ -8456,6 +8766,16 @@ class WebServer:
         except ControllerError as exc:
             await self._send_controller_error(writer, exc)
             return
+        except TxInterlockRefusal as exc:
+            # Like the neighbouring command handlers: an interlock refusal is
+            # a 403 with its stable reason, never a 500 command_failed.
+            await self._send_json(
+                writer,
+                403,
+                "Forbidden",
+                {"error": exc.reason_code, "message": str(exc)},
+            )
+            return
         except RadioSessionHeldError as exc:
             logger.warning("web: radio control %s refused: %s", path, exc)
             await self._send_json(
@@ -8619,9 +8939,13 @@ class WebServer:
         from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
 
         try:
-            # The session outlives this request: negotiate without its
-            # ticket, so no session task ever starts with it.
-            with without_controller_ticket():
+            # The session outlives this request: negotiate without its ticket
+            # and what was judged on its arrival, so no session task ever
+            # starts with them.
+            with (
+                without_controller_ticket(),
+                running_received_work(ReceivedWork(None, False)),
+            ):
                 result = await self._webrtc_session_manager().negotiate(
                     offer.sdp,
                     offer.type,

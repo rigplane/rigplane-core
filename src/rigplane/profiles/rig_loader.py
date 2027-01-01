@@ -56,7 +56,7 @@ from rigplane.profiles.control_domain import (
     _public_decimal,
     validate_control_raw_value,
 )
-from rigplane.profiles.probe_checks import RadioFacts, parse_probe_checks
+from rigplane.profiles.probe_checks import RadioFacts, parse_probe_section
 
 __all__ = [
     "RigConfig",
@@ -77,8 +77,11 @@ from rigplane.commands.command_spec import (
 )
 from rigplane.profiles import (
     SELECTED_VFO_READ_FALLBACK_PAIRS,
+    VALID_FRONT_PANEL_VFO_CHANGE,
+    VALID_COMPUTER_VOICE_VALUES,
     VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
     BandInfo,
+    ComputerVoiceByTransport,
     ControlDomainSpec,
     ControlLookupPoint,
     ControlSpec,
@@ -88,6 +91,8 @@ from rigplane.profiles import (
     FilterWidthRule,
     FilterWidthSegment,
     FreqRangeInfo,
+    FrontPanelVfoChange,
+    FrontPanelVfoChangeByTransport,
     IqLanSpec,
     KeyboardBinding,
     KeyboardConfig,
@@ -96,8 +101,10 @@ from rigplane.profiles import (
     ModeEntry,
     PowerOnByCommand,
     PowerOnByCommandByTransport,
+    PowerScaleByTransport,
     PowerWriteQuantum,
     RadioProfile,
+    RfPowerScale,
     RuleSpec,
     SelectedVfoReadFallback,
     SpanPresetSemantics,
@@ -147,6 +154,7 @@ _CONTROL_KEYS = {
     "decode_quantum",
     "encode_rounding",
     "write_quantum_w",
+    "scale_by_transport",
     "mapping",
     "quantization",
     "restoration",
@@ -170,7 +178,7 @@ VALID_KEYBOARD_MODIFIERS = {"SHIFT", "CTRL", "ALT", "META"}
 VALID_AUDIO_SAMPLE_RATES_HZ = {8000, 12000, 16000, 24000, 48000}
 VALID_BROWSER_RX_TRANSPORTS = {"auto", "pcm", "opus"}
 VALID_RX_AUDIO_CHANNELS = {"mix", "left", "right"}
-VALID_VFO_READBACK = {"absolute", "selected_unselected", "none"}
+VALID_VFO_READBACK = {"absolute", "unlabeled", "selected_unselected", "none"}
 VALID_SPLIT_TX_TARGETS = {"none", "main_unselected", "sub_receiver"}
 # How a transceiver-wide reply (no receiver of its own) names the
 # transmitting receiver. ``main_unless_split``: MAIN, or SUB while a FRESH
@@ -478,6 +486,28 @@ def _parse_control_spec(
                 f"{prefix}.write_quantum_w requires the declared raw band "
                 f"(raw_min/raw_max); missing {missing_band!r}"
             )
+    # MOR-6506: the per-transport RF power storage map. Validated here next
+    # to the quantum it refines; the typed fact is parsed after [power]
+    # (it composes the link span with [power].max_watts), and the key is
+    # stripped from the published control entry — consumers read
+    # normalized levels only and never learn about scales.
+    if "scale_by_transport" in raw:
+        if control_name != "rf_power":
+            raise RigLoadError(
+                f"{prefix}.scale_by_transport is only valid on [controls.rf_power]"
+            )
+        if "write_quantum_w" not in raw:
+            raise RigLoadError(f"{prefix}.scale_by_transport requires write_quantum_w")
+        if set(raw) & _EXPLICIT_CONTROL_DOMAIN_KEYS:
+            raise RigLoadError(
+                f"{prefix}.scale_by_transport is a legacy-band key and cannot be "
+                "combined with an explicit domain"
+            )
+        if not isinstance(raw["scale_by_transport"], dict):
+            raise RigLoadError(
+                f"{prefix}.scale_by_transport must be a table keyed by "
+                "transport (serial, lan)"
+            )
 
     for first, last, integer in (
         ("range_min", "range_max", True),
@@ -568,7 +598,12 @@ def _parse_control_spec(
 
     explicit = bool(set(raw) & _EXPLICIT_CONTROL_DOMAIN_KEYS)
     if not explicit:
-        return cast(ControlSpec, dict(raw)), None
+        # MOR-6506: the per-transport power scale is a typed loader fact,
+        # not a published control entry — consumers read normalized levels
+        # and never learn about scales.
+        public = dict(raw)
+        public.pop("scale_by_transport", None)
+        return cast(ControlSpec, public), None
     if "mapping" not in raw:
         raise RigLoadError(f"{prefix}.mapping is required for an explicit domain")
 
@@ -938,6 +973,17 @@ class RigConfig:
     vfo_readback_by_transport: VfoReadbackByTransport = field(
         default_factory=VfoReadbackByTransport
     )
+    # MOR-4565: ``[vfo].front_panel_vfo_change_by_transport``; see
+    # ``FrontPanelVfoChangeByTransport``. Keyword-only: added after callers
+    # that build a ``RigConfig`` positionally up to here.
+    front_panel_vfo_change_by_transport: FrontPanelVfoChangeByTransport = field(
+        default_factory=FrontPanelVfoChangeByTransport, kw_only=True
+    )
+    # MOR-4822: ``[data_mode].computer_voice_by_transport``; see
+    # ``ComputerVoiceByTransport``.
+    computer_voice_by_transport: ComputerVoiceByTransport = field(
+        default_factory=ComputerVoiceByTransport
+    )
     filter_width_first_code: int = 0
     # ``[filters].radio_default_code``: the writeable code for the radio's
     # own mode-dependent width default (MOR-2535). ``None`` when the TOML
@@ -950,6 +996,12 @@ class RigConfig:
     # MOR-4352: ``[controls.rf_power].write_quantum_w`` lifted beside the
     # other power facts. ``None`` for every radio that declares none.
     power_write_quantum: PowerWriteQuantum | None = None
+    # MOR-6506: ``[controls.rf_power].scale_by_transport`` lifted beside
+    # the other power facts. All-``None`` for every radio that declares
+    # no table.
+    power_scale_by_transport: PowerScaleByTransport = field(
+        default_factory=PowerScaleByTransport
+    )
     # MOR-5021: ``[power].power_on_by_command``; see ``PowerOnByCommand``.
     power_on_by_command: PowerOnByCommandByTransport = field(
         default_factory=PowerOnByCommandByTransport
@@ -1055,7 +1107,13 @@ class RigConfig:
     # Typed ``[[probe.checks]]`` write checks (MOR-4464 B1), from the
     # optional top-level ``[probe]`` section. Empty when not declared.
     # Keyword-only so no positional argument shifts.
+    probe_declared_only: bool = field(default=False, kw_only=True)
     probe_checks: tuple[ProbeCheck, ...] = field(default=(), kw_only=True)
+    # MOR-7003: ``[radio].experimental`` — an explicit-name-only profile
+    # whose hardware is unverified. Implies the declared-only probe limit
+    # and keeps the profile out of address/discovery/default selection.
+    # Keyword-only so no positional argument shifts.
+    experimental: bool = field(default=False, kw_only=True)
     # MOR-4437: per-transport capability gaps
     # (``[capabilities.transport_gaps]``). All-empty (the default) keeps
     # the declared capability set on every transport. Keyword-only so no
@@ -1198,6 +1256,9 @@ class RigConfig:
             vfo_scheme=self.vfo_scheme,
             vfo_readback=self.vfo_readback,
             vfo_readback_by_transport=self.vfo_readback_by_transport,
+            front_panel_vfo_change_by_transport=(
+                self.front_panel_vfo_change_by_transport
+            ),
             tx_receiver_rule=self.tx_receiver_rule,
             split_tx_target=self.split_tx_target,
             tx_func=self.tx_func,
@@ -1234,6 +1295,7 @@ class RigConfig:
             max_watts=self.max_watts,
             min_watts=self.min_watts,
             power_write_quantum=self.power_write_quantum,
+            power_scale_by_transport=self.power_scale_by_transport,
             power_on_by_command=self.power_on_by_command,
             selected_vfo_read_fallback=self.selected_vfo_read_fallback,
             att_values=self.att_values,
@@ -1272,6 +1334,7 @@ class RigConfig:
             data_mode_inputs=self.data_mode_inputs,
             network_mod_input_source=self.network_mod_input_source,
             data_mode_modes=self.data_mode_modes,
+            computer_voice_by_transport=self.computer_voice_by_transport,
             # isinstance, not membership: a declared-absent entry
             # (AbsentCommandSpec, MOR-2005 step 4a) is a dict key too, but
             # it means the opposite of "the radio has this command" — see
@@ -1328,6 +1391,7 @@ class RigConfig:
             xiegu_model_id=self.xiegu_model_id,
             iq_lan=self.iq_lan,
             transport_capability_gaps=self.transport_capability_gaps,
+            experimental=self.experimental,
         )
 
     def to_command_map(self) -> CommandMap:
@@ -3201,6 +3265,169 @@ def _parse_vfo_readback_by_transport(
     return VfoReadbackByTransport(serial=values["serial"], lan=values["lan"])
 
 
+_COMPUTER_VOICE_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_computer_voice_by_transport(
+    filename: str,
+    data_mode_section: Any,
+    *,
+    has_lan: bool,
+    has_data_mode_feature: bool,
+) -> ComputerVoiceByTransport:
+    """Parse ``[data_mode].computer_voice_by_transport`` (MOR-4822).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out — and the whole table when absent — carries no
+    claim, so every profile without it behaves exactly as before. A closed
+    key and value set (``VALID_COMPUTER_VOICE_VALUES``): an unknown key or
+    value is a load error, exactly as for the sibling transport tables. A
+    ``lan`` entry needs ``[radio].has_lan = true``, and any entry needs
+    the ``data_mode`` feature.
+    """
+    where = f"{filename}: [data_mode].computer_voice_by_transport"
+    raw: Any = {}
+    if isinstance(data_mode_section, dict):
+        raw = data_mode_section.get("computer_voice_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    if raw and not has_data_mode_feature:
+        raise RigLoadError(f"{where} requires the data_mode feature")
+    _reject_unknown_keys(
+        filename,
+        "[data_mode].computer_voice_by_transport",
+        raw,
+        frozenset(_COMPUTER_VOICE_TRANSPORTS),
+    )
+    values: dict[str, str | None] = {}
+    for transport in _COMPUTER_VOICE_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if not isinstance(value, str) or value not in VALID_COMPUTER_VOICE_VALUES:
+            raise RigLoadError(
+                f"{key} must be one of "
+                f"{sorted(VALID_COMPUTER_VOICE_VALUES)}, got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = value
+    return ComputerVoiceByTransport(serial=values["serial"], lan=values["lan"])
+
+
+_POWER_SCALE_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_power_scale_by_transport(
+    filename: str,
+    rf_power: dict[str, Any] | None,
+    *,
+    max_watts: int | float | None,
+    has_lan: bool,
+) -> PowerScaleByTransport:
+    """Parse ``[controls.rf_power].scale_by_transport`` (MOR-6506).
+
+    An inline table keyed by control transport (``serial``, ``lan``); each
+    entry is a table holding the stored watts of raw 0 on that link
+    (``min_watts``), whose span runs to ``[power].max_watts`` — the same
+    top both links share. A transport left out keeps the profile-level
+    (USB) storage map, and so does the whole table when absent. A closed
+    key set: an unknown transport, an unknown entry key, or a non-table
+    entry is a load error, exactly as for the sibling transport tables. A
+    ``lan`` entry needs ``[radio].has_lan = true``. The scale refines the
+    whole-watt write quantum, so an entry without ``write_quantum_w``
+    (checked in ``_parse_control_spec``) or without ``[power].max_watts``
+    is a load error rather than a second, unquantized storage model.
+    """
+    where = f"{filename}: [controls.rf_power].scale_by_transport"
+    raw: Any = (rf_power or {}).get("scale_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[controls.rf_power].scale_by_transport",
+        raw,
+        frozenset(_POWER_SCALE_TRANSPORTS),
+    )
+    if not raw:
+        return PowerScaleByTransport()
+    if max_watts is None:
+        raise RigLoadError(f"{where} requires [power].max_watts")
+    values: dict[str, RfPowerScale | None] = {}
+    for transport in _POWER_SCALE_TRANSPORTS:
+        entry = raw.get(transport)
+        key = f"{where}.{transport}"
+        if entry is None:
+            values[transport] = None
+            continue
+        if not isinstance(entry, dict):
+            raise RigLoadError(f"{key} must be a table holding min_watts")
+        _reject_unknown_keys(
+            filename,
+            f"[controls.rf_power].scale_by_transport.{transport}",
+            entry,
+            frozenset({"min_watts"}),
+        )
+        if "min_watts" not in entry:
+            raise RigLoadError(f"{key} requires min_watts")
+        min_watts = _control_number(entry["min_watts"], f"{key}.min_watts")
+        if not 0 <= min_watts < max_watts:
+            raise RigLoadError(
+                f"{key}.min_watts must satisfy 0 <= min_watts < "
+                f"[power].max_watts ({max_watts!r}), got {min_watts!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} requires [radio].has_lan = true")
+        values[transport] = RfPowerScale(
+            min_watts=float(min_watts), max_watts=float(max_watts)
+        )
+    return PowerScaleByTransport(serial=values["serial"], lan=values["lan"])
+
+
+def _parse_front_panel_vfo_change_by_transport(
+    filename: str,
+    vfo: dict[str, Any],
+    *,
+    has_lan: bool,
+) -> FrontPanelVfoChangeByTransport:
+    """Parse ``[vfo].front_panel_vfo_change_by_transport`` (MOR-4565).
+
+    The same shape and rules as ``[vfo].readback_by_transport``: an inline
+    table keyed by control transport (``serial``, ``lan``); a transport
+    left out, and the whole table when absent, claims nothing. A closed key
+    and value set (``VALID_FRONT_PANEL_VFO_CHANGE``): an unknown key or
+    value is a load error. A ``lan`` entry needs ``[radio].has_lan = true``.
+    """
+    where = f"{filename}: [vfo].front_panel_vfo_change_by_transport"
+    raw: Any = vfo.get("front_panel_vfo_change_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(f"{where} must be a table keyed by transport (serial, lan)")
+    _reject_unknown_keys(
+        filename,
+        "[vfo].front_panel_vfo_change_by_transport",
+        raw,
+        frozenset(_VFO_READBACK_TRANSPORTS),
+    )
+    values: dict[str, FrontPanelVfoChange | None] = {}
+    for transport in _VFO_READBACK_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if not isinstance(value, str) or value not in VALID_FRONT_PANEL_VFO_CHANGE:
+            raise RigLoadError(
+                f"{key} must be one of {sorted(VALID_FRONT_PANEL_VFO_CHANGE)}, "
+                f"got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = cast(FrontPanelVfoChange, value)
+    return FrontPanelVfoChangeByTransport(serial=values["serial"], lan=values["lan"])
+
+
 _SELECTED_VFO_READ_FALLBACK_NOTE = "firmware_note"
 
 
@@ -3813,6 +4040,15 @@ def load_rig(path: Path) -> RigConfig:
     else:
         civ_addr = 0
 
+    # MOR-7003: [radio].experimental marks an explicit-name-only profile
+    # whose hardware is unverified. Strict boolean, default false: an
+    # integer 0/1 must not opt a profile in or out by accident.
+    experimental = radio.get("experimental", False)
+    if not isinstance(experimental, bool):
+        raise RigLoadError(
+            f"{filename}: [radio].experimental must be a boolean, got {experimental!r}"
+        )
+
     # [radio].xiegu_model_id (MOR-4352): optional integer whose big-endian
     # bytes are the radio's 0x1D 0x19 reply (0x7250 -> b"\x72\x50").
     xiegu_model_id_raw = radio.get("xiegu_model_id")
@@ -3924,6 +4160,9 @@ def load_rig(path: Path) -> RigConfig:
             f"{sorted(VALID_VFO_READBACK)}, got {vfo_readback!r}"
         )
     vfo_readback_by_transport = _parse_vfo_readback_by_transport(
+        filename, vfo, has_lan=bool(radio["has_lan"])
+    )
+    front_panel_vfo_change_by_transport = _parse_front_panel_vfo_change_by_transport(
         filename, vfo, has_lan=bool(radio["has_lan"])
     )
     tx_receiver_rule = vfo.get("tx_receiver_rule", "none")
@@ -4687,6 +4926,15 @@ def load_rig(path: Path) -> RigConfig:
         network_mod_input_source = None
         data_mode_modes = None
 
+    # MOR-4822: the per-transport computer-voice claim lives in the same
+    # [data_mode] table; absent (every shipped profile but one) is no claim.
+    computer_voice_by_transport = _parse_computer_voice_by_transport(
+        filename,
+        data_mode_section if isinstance(data_mode_section, dict) else {},
+        has_lan=bool(radio["has_lan"]),
+        has_data_mode_feature=has_data_mode_feature,
+    )
+
     # Parse [controls] (optional)
     controls_raw = data.get("controls")
     controls: dict[str, ControlSpec] | None = None
@@ -4944,6 +5192,15 @@ def load_rig(path: Path) -> RigConfig:
             f"{filename}: [controls.rf_power].write_quantum_w requires "
             "[power].max_watts"
         )
+    # MOR-6506: the per-transport RF power storage map, from the raw
+    # control table (the published entry no longer carries the key).
+    rf_power_raw = (controls_raw or {}).get("rf_power")
+    power_scale_by_transport = _parse_power_scale_by_transport(
+        filename,
+        rf_power_raw if isinstance(rf_power_raw, dict) else None,
+        max_watts=max_watts,
+        has_lan=bool(radio["has_lan"]),
+    )
     _validate_band_max_power(filename, freq_ranges_data, max_watts)
 
     state_acquisition = _parse_state_acquisition(
@@ -5037,6 +5294,23 @@ def load_rig(path: Path) -> RigConfig:
         filter_config,
     )
 
+    probe_section = parse_probe_section(
+        filename,
+        data.get("probe"),
+        facts=RadioFacts(
+            protocol=protocol_type,
+            commands=commands,
+            modes=tuple(modes),
+            mode_codes=None if mode_codes is None else tuple(mode_codes),
+            cmd29_routes=frozenset(cmd29_routes),
+            swap_ab=vfo_swap_ab,
+            swap_main_sub=vfo_swap_main_sub,
+            unselected_is_sub=selector_one_is_sub(receiver_count, split_tx_target),
+            data_modes=data_mode_count,
+            freq_ranges=tuple((r["start_hz"], r["end_hz"]) for r in freq_ranges_data),
+        ),
+    )
+
     return RigConfig(
         id=radio["id"],
         radio_owned_modes=parse_radio_owned_modes(data.get("radio_owned_modes", [])),
@@ -5065,11 +5339,13 @@ def load_rig(path: Path) -> RigConfig:
         max_watts=max_watts,
         min_watts=min_watts,
         power_write_quantum=power_write_quantum,
+        power_scale_by_transport=power_scale_by_transport,
         power_on_by_command=power_on_by_command,
         selected_vfo_read_fallback=selected_vfo_read_fallback,
         vfo_scheme=scheme,
         vfo_readback=vfo_readback,
         vfo_readback_by_transport=vfo_readback_by_transport,
+        front_panel_vfo_change_by_transport=front_panel_vfo_change_by_transport,
         tx_receiver_rule=tx_receiver_rule,
         split_tx_target=split_tx_target,
         vfo_main_select=vfo_main,
@@ -5116,6 +5392,7 @@ def load_rig(path: Path) -> RigConfig:
         data_mode_inputs=data_mode_inputs,
         network_mod_input_source=network_mod_input_source,
         data_mode_modes=data_mode_modes,
+        computer_voice_by_transport=computer_voice_by_transport,
         protocol_type=protocol_type,
         protocol_address=protocol_address,
         protocol_baud=protocol_baud,
@@ -5156,24 +5433,12 @@ def load_rig(path: Path) -> RigConfig:
         cw_text=cw_text,
         usb_identity=usb_identity,
         iq_lan=iq_lan,
-        probe_checks=parse_probe_checks(
-            filename,
-            data.get("probe"),
-            facts=RadioFacts(
-                protocol=protocol_type,
-                commands=commands,
-                modes=tuple(modes),
-                mode_codes=None if mode_codes is None else tuple(mode_codes),
-                cmd29_routes=frozenset(cmd29_routes),
-                swap_ab=vfo_swap_ab,
-                swap_main_sub=vfo_swap_main_sub,
-                unselected_is_sub=selector_one_is_sub(receiver_count, split_tx_target),
-                data_modes=data_mode_count,
-                freq_ranges=tuple(
-                    (r["start_hz"], r["end_hz"]) for r in freq_ranges_data
-                ),
-            ),
-        ),
+        probe_checks=probe_section.checks,
+        # MOR-7003: an experimental profile is probed declared-only even
+        # without its own [probe] section — its hardware is unverified, so
+        # the probe stays limited to the declared identity/freq/mode reads.
+        probe_declared_only=probe_section.declared_only or experimental,
+        experimental=experimental,
         transport_capability_gaps=transport_capability_gaps,
     )
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy } from 'svelte';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import ManagedTotControl from './ManagedTotControl.svelte';
@@ -24,6 +25,7 @@
     type="button"
     class="managed-tot-trigger"
     data-testid="managed-tot-trigger"
+    title={controlTooltip('tot')}
     aria-expanded={open}
     aria-haspopup="dialog"
     onclick={() => (open = !open)}
@@ -122,7 +124,7 @@
     padding: 10px 12px 12px;
     border: 1px solid var(--v2-border, #2a2a3e);
     border-radius: 5px;
-    background: var(--v2-bg-primary, #0f0f1a);
+    background: var(--v2-bg-card);
     box-shadow: 0 12px 40px rgb(0 0 0 / 60%);
   }
 

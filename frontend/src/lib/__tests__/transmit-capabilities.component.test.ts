@@ -655,6 +655,8 @@ describe('timeout, microphone path and emergency power-off', () => {
       link.click();
       flushSync();
       expect(target.querySelector('.tx-modal')).toBeNull();
+      // MOR-6325: unchanged on the phone — the mobile sheet owns its context
+      // and moves focus to its own inline microphone home.
       expect(document.activeElement).toBe(target.querySelector('#settings-tx-audio'));
       for (const testId of ['tx-mic-processing', 'tx-input-device']) {
         expect(target.querySelectorAll(`[data-testid="${testId}"]`)).toHaveLength(1);
@@ -664,7 +666,7 @@ describe('timeout, microphone path and emergency power-off', () => {
     }
   });
 
-  it('groups the desktop Settings into locale-keyed sections with one transmit home and returns focus', async () => {
+  it('groups the desktop Settings into a menu with one transmit home and returns focus', async () => {
     // The input-device picker renders only where the browser offers a device
     // list (jsdom has none): stub it before mount, like the picker tests do.
     const undo = offerInputDevices();
@@ -675,19 +677,30 @@ describe('timeout, microphone path and emergency power-off', () => {
       gear.click();
       flushSync();
       await tick();
-      const modal = target.querySelector<HTMLElement>('.settings-modal')!;
-      expect([...modal.querySelectorAll('.settings-content > .collapsible-panel > .panel-header-row .title')]
-        .map((title) => title.textContent))
-        .toEqual([t('core.settings.section.appearance'), t('core.settings.section.transmit')]);
+      const dialog = target.querySelector<HTMLElement>('[data-testid="settings-dialog"]')!;
+      // MOR-6325: Transmit first, then Appearance and tuning; the first item
+      // is chosen on a plain open.
+      expect([...dialog.querySelectorAll('[data-testid="settings-menu"] button')]
+        .map((button) => button.textContent?.trim()))
+        .toEqual([t('core.settings.section.transmit'), t('core.settings.section.appearance')]);
+      const transmit = dialog.querySelector('[data-testid="settings-page-transmit"]')!;
+      expect(dialog.querySelector('[data-testid="settings-menu"] button[aria-current="true"]')?.textContent?.trim())
+        .toBe(t('core.settings.section.transmit'));
       for (const testId of ['tx-mic-processing', 'tx-input-device']) {
         const controls = target.querySelectorAll(`[data-testid="${testId}"]`);
         expect(controls).toHaveLength(1);
-        expect(modal.querySelector('[data-panel-id="desktop-tx-audio"]')!.contains(controls[0]!)).toBe(true);
+        expect(transmit.contains(controls[0]!)).toBe(true);
       }
-      expect(document.activeElement).toBe(modal);
-      target.querySelector<HTMLButtonElement>('.settings-close')!.click();
+      // Plain open: UiDialog autofocus lands on the first menu item.
+      expect(document.activeElement).toBe(
+        dialog.querySelector('[data-testid="settings-menu"] button'),
+      );
+      target.querySelector<HTMLElement>('[data-testid="ui-dialog-close"]')!.click();
       flushSync();
-      expect(target.querySelector('.settings-modal')).toBeNull();
+      // The return focus lands a microtask after unmount (the shared dialog
+      // contract), not inside the click's flush.
+      await tick();
+      expect(target.querySelector('[data-testid="settings-dialog"]')).toBeNull();
       expect(document.activeElement).toBe(gear);
     } finally {
       undo();
@@ -720,7 +733,7 @@ describe('timeout, microphone path and emergency power-off', () => {
       // Fallback proof: no semantic deck, the sidebar TX twin on screen.
       expect(target.querySelector('[data-testid="rx-tx-surface"]')).toBeNull();
       expect(target.querySelector('.tx-panel')).not.toBeNull();
-      expect(target.querySelector('[data-panel-id="desktop-tx-audio"]')).toBeNull();
+      expect(target.querySelector('[data-testid="settings-page-transmit"]')).toBeNull();
       target.querySelector<HTMLButtonElement>('.tx-panel .tx-button-grid > button:last-child')!.click();
       flushSync();
       const dialog = target.querySelector('.tx-modal')!;
@@ -728,18 +741,20 @@ describe('timeout, microphone path and emergency power-off', () => {
       expect(link.textContent).toBe(t('core.settings.txAudio.openLink'));
       link.click();
       flushSync();
+      // MOR-6325: the title focus lands a macrotask after UiDialog's own
+      // autofocus, so the intent wins it.
+      await new Promise((resolve) => setTimeout(resolve, 0));
       await tick();
       expect(target.querySelector('.tx-modal')).toBeNull();
-      const sections = target.querySelectorAll('[data-panel-id="desktop-tx-audio"]');
-      expect(sections).toHaveLength(1);
+      const transmit = target.querySelector('[data-testid="settings-page-transmit"]');
+      expect(transmit).not.toBeNull();
       for (const testId of ['tx-mic-processing', 'tx-input-device']) {
         const controls = target.querySelectorAll(`[data-testid="${testId}"]`);
         expect(controls).toHaveLength(1);
-        expect(sections[0].contains(controls[0])).toBe(true);
+        expect(transmit!.contains(controls[0])).toBe(true);
       }
-      // Reachable: the tx-audio intent moves focus into the Transmit section.
-      expect(document.activeElement).not.toBeNull();
-      expect(document.activeElement!.closest('[data-panel-id="desktop-tx-audio"]')).not.toBeNull();
+      // Reachable: the tx-audio intent moves focus onto the Transmit title.
+      expect(document.activeElement?.classList.contains('st-page-title')).toBe(true);
     } finally {
       undo();
     }

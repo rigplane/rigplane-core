@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { Snippet } from 'svelte';
   import { HardwareButton } from '$lib/Button';
   import { t } from '$lib/i18n';
@@ -56,12 +57,14 @@
     <button
       class="band-tab"
       class:active={shownMode === 'ham'}
+      title={controlTooltip('bandTabHam')}
       onclick={(e: MouseEvent) => { bandMode = 'ham'; (e.currentTarget as HTMLElement)?.blur(); }}
     >HAM</button>
   {/if}
   <button
     class="band-tab"
     class:active={shownMode === 'broadcast'}
+    title={controlTooltip('bandTabBroadcast')}
     onclick={(e: MouseEvent) => { bandMode = 'broadcast'; (e.currentTarget as HTMLElement)?.blur(); }}
   >{t('core.band.tab.broadcast')}</button>
 </div>
@@ -77,7 +80,7 @@
           active={isActive}
           indicator="edge-left"
           color="cyan"
-          title={bandShortcut(band.bsrCode)}
+          title={controlTooltip('band', null, bandShortcut(band.bsrCode))}
           shortcutHint={bandShortcut(band.bsrCode)}
           onclick={() => handleClick(band.name, band.defaultFreq, band.bsrCode)}
         >

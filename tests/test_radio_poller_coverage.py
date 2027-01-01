@@ -121,8 +121,9 @@ from rigplane.web.radio_poller import (
 )
 from _acquisition_query_helpers import acquisition_query, send_state_query
 from rigplane.core.capabilities import CAP_AUDIO
+from rigplane.core.tx_observation import TxStateReading
 from rigplane.web.runtime_helpers import build_public_state_payload_from_snapshot
-from rigplane.web.web_startup import stop_web_server
+from rigplane.web.web_startup import _SHUTDOWN_SCOPE_RESTORE_TIMEOUT_S, stop_web_server
 
 _TEARDOWN = ["stop_tx", "restart_rx"]
 
@@ -2773,7 +2774,7 @@ async def test_single_receiver_vfo_b_selects_slot_without_sub_receiver() -> None
     radio.set_vfo_slot.assert_not_awaited()
     radio.select_receiver.assert_not_awaited()
     assert state.active == "MAIN"
-    assert state.main.active_slot == "B"
+    assert state.main.active_slot is None
 
 
 @pytest.mark.asyncio
@@ -2932,7 +2933,7 @@ async def test_interrupted_vfo_selection_does_not_request_geometry(
             if interruption == "provider":
                 poller._state_store.begin_provider_generation()  # noqa: SLF001
             else:
-                poller._vfo_binding_generation += 1  # noqa: SLF001
+                poller._vfo_command_generation += 1  # noqa: SLF001
             return RelativeVfoState(14_200_000, "USB", 1, 0)
 
         radio.read_relative_vfo.side_effect = interrupted_read
@@ -2948,7 +2949,7 @@ async def test_interrupted_vfo_selection_does_not_request_geometry(
 
 
 @pytest.mark.asyncio
-async def test_relative_vfo_ack_maps_selected_and_complement_then_rebinds() -> None:
+async def test_relative_ack_refreshes_roles_without_letters() -> None:
     state = RadioState()
     state.active = "MAIN"
     radio = _make_radio(model="IC-7300")
@@ -2966,15 +2967,15 @@ async def test_relative_vfo_ack_maps_selected_and_complement_then_rebinds() -> N
     assert "receiver.0.vfo.active_slot" not in store.snapshot().as_dict()
     await poller._execute(SelectVfo("B"))  # noqa: SLF001
     first = store.snapshot()
-    assert first.field("receiver.0.vfo.active_slot").value == "B"
-    assert first.field("receiver.0.slot.B.freq_mode.freq_hz").value == 14_200_000
-    assert first.field("receiver.0.slot.A.freq_mode.freq_hz").value == 7_100_000
+    assert "receiver.0.vfo.active_slot" not in first.as_dict()
+    assert first.field("receiver.0.active.freq_mode.freq_hz").value == 14_200_000
+    assert first.field("receiver.0.unselected.freq_mode.freq_hz").value == 7_100_000
 
     await poller._execute(SelectVfo("A"))  # noqa: SLF001
     second = store.snapshot()
-    assert second.field("receiver.0.vfo.active_slot").value == "A"
-    assert second.field("receiver.0.slot.A.freq_mode.freq_hz").value == 7_200_000
-    assert second.field("receiver.0.slot.B.freq_mode.freq_hz").value == 14_250_000
+    assert "receiver.0.vfo.active_slot" not in second.as_dict()
+    assert second.field("receiver.0.active.freq_mode.freq_hz").value == 7_200_000
+    assert second.field("receiver.0.unselected.freq_mode.freq_hz").value == 14_250_000
     assert radio._set_vfo_slot_confirmed.await_args_list == [
         call("B", receiver=0),
         call("A", receiver=0),
@@ -3018,6 +3019,7 @@ async def test_stale_select_vfo_preserves_replacement_generation_identity(
     task = asyncio.create_task(poller._execute(SelectVfo("B")))  # noqa: SLF001
     await entered.wait()
     replacement_generation = store.begin_provider_generation()
+    state.main.active_slot = "A"
     expected = {
         FieldPath.active_slot("0"): "A",
         FieldPath.vfo_slot("0", "A", "freq_mode", "freq_hz"): 7_100_000,
@@ -3072,7 +3074,7 @@ async def test_relative_vfo_failed_select_leaves_identity_unknown(
 
 
 @pytest.mark.asyncio
-async def test_relative_vfo_readback_failure_retains_ack_identity_only() -> None:
+async def test_relative_vfo_readback_failure_does_not_publish_ack_as_identity() -> None:
     radio = _make_radio(model="IC-7300")
     radio._radio_state = RadioState()
     radio.read_relative_vfo.side_effect = RigplaneTimeoutError("read timeout")
@@ -3083,7 +3085,7 @@ async def test_relative_vfo_readback_failure_retains_ack_identity_only() -> None
         await poller._execute(SelectVfo("B"))  # noqa: SLF001
 
     snapshot = store.snapshot()
-    assert snapshot.field("receiver.0.vfo.active_slot").value == "B"
+    assert "receiver.0.vfo.active_slot" not in snapshot.as_dict()
     assert "receiver.0.slot.B.freq_mode.freq_hz" not in snapshot.as_dict()
 
 
@@ -6014,6 +6016,7 @@ def _shutdown_server(
         else None,
         _scope_enabled=scope_enabled,
         _scope_enable_failed=scope_enable_failed,
+        reread_managed_tx_keyed=AsyncMock(),
     )
 
 
@@ -6136,6 +6139,146 @@ async def test_shutdown_scope_restore_failure_never_delays_final_unkey(
     expected = "timed out" if failure == "timeout" else "failed"
     assert expected in caplog.text
     assert "state remains pending" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# MOR-7062: shutdown scope restore after a release that missed its answer.
+# ---------------------------------------------------------------------------
+
+
+async def _stale_tx_scope_poller(read_transmit_state):
+    """A panorama to restore while the last PTT reading still says transmit.
+
+    ``read_transmit_state`` gets a function that changes what the session sees
+    as the radio's last answer, as the receive path does for a solicited read.
+    """
+    from rigplane.runtime.scope_session import ScopeSession, ScopeState
+
+    radio = _Radio()
+    radio.capabilities.add(CAP_SCOPE)
+    radio.restore_scope_session_state = AsyncMock()
+    transmitting = False
+
+    def answered(value: bool) -> None:
+        nonlocal transmitting
+        transmitting = value
+
+    async def read():
+        return ScopeState(True, False)
+
+    async def write(name, value, receiver):
+        if name == "output_on" and not value:
+            await radio.restore_scope_session_state((True, False))
+
+    session = ScopeSession(read, write, ready=True, tx_probe=lambda: transmitting)
+    radio.scope_session = lambda: session
+    await session.set_output(True)
+    answered(True)
+    session.suspend()  # as WebServer.stop() does first
+    radio.expire = lambda: answered(False)
+
+    async def solicited_read() -> TxStateReading:
+        return await read_transmit_state(answered)
+
+    radio.read_transmit_state = AsyncMock(side_effect=solicited_read)
+    radio.calls.clear()
+    queue = CommandQueue()
+    queue.put(PttOff(), command_id="shutdown-off", source="websocket")
+    poller = RadioPoller(radio, queue)
+    return _shutdown_server(poller, [], scope_enabled=True), radio
+
+
+@pytest.mark.asyncio
+async def test_a_release_and_a_close_at_once_still_restore_the_panorama() -> None:
+    async def receive(answered) -> TxStateReading:
+        # The session may write nothing before this answer, not even through
+        # a grace that runs out meanwhile.
+        assert not server._radio_scope_session._ready  # noqa: SLF001
+        answered(False)
+        return TxStateReading(value=False, verified_readback=True)
+
+    server, radio = await _stale_tx_scope_poller(receive)
+
+    await stop_web_server(server)  # type: ignore[arg-type]
+
+    radio.read_transmit_state.assert_awaited_once()
+    radio.restore_scope_session_state.assert_awaited_once_with((True, False))
+    assert radio.calls == ["set_ptt(False)", *_TEARDOWN]
+    assert not server._radio_scope_session.active
+
+
+@pytest.mark.parametrize("answer", ["transmit", "none", "expired", "error", "never"])
+@pytest.mark.asyncio
+async def test_without_a_receive_answer_the_shutdown_writes_no_panorama_setting(
+    answer: str, caplog: pytest.LogCaptureFixture, virtual_clock: VirtualClock
+) -> None:
+    async def read(answered) -> TxStateReading:
+        if answer == "transmit":
+            return TxStateReading(value=True, verified_readback=True)
+        if answer == "error":
+            raise RadioConnectionError("link down")
+        if answer == "never":
+            await asyncio.Event().wait()
+        if answer == "expired":
+            # The old transmit reading ran out while the radio kept silent.
+            answered(False)
+        return TxStateReading(value=None, failure="timeout")
+
+    server, radio = await _stale_tx_scope_poller(read)
+
+    with caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"):
+        stop = asyncio.create_task(stop_web_server(server))  # type: ignore[arg-type]
+        await virtual_clock.elapse(_SHUTDOWN_SCOPE_RESTORE_TIMEOUT_S)
+        ended = stop.done()
+        stop.cancel()
+        await asyncio.gather(stop, return_exceptions=True)
+        assert ended, "the stop took longer than its limit"
+
+    radio.read_transmit_state.assert_awaited_once()
+    radio.restore_scope_session_state.assert_not_awaited()
+    assert radio.calls == ["set_ptt(False)", *_TEARDOWN]
+    assert server._radio_scope_session.active
+    assert "pending" in caplog.text
+
+
+@pytest.mark.parametrize("expires", ["before", "during"])
+@pytest.mark.asyncio
+async def test_a_transmit_reading_that_expired_is_still_asked_about(
+    expires: str,
+) -> None:
+    async def silent(_answered) -> TxStateReading:
+        return TxStateReading(value=None, failure="timeout")
+
+    server, radio = await _stale_tx_scope_poller(silent)
+    if expires == "before":
+        # The session was told of the transmission; its reading ran out since.
+        await server._radio_scope_session.set_tx(True)
+        radio.expire()
+    else:
+        # Runs between the start of the stop and the restore.
+        server._diagnostics.stop = AsyncMock(side_effect=radio.expire)
+
+    await stop_web_server(server)  # type: ignore[arg-type]
+
+    radio.read_transmit_state.assert_awaited_once()
+    radio.restore_scope_session_state.assert_not_awaited()
+    assert server._radio_scope_session.active
+
+
+@pytest.mark.asyncio
+async def test_the_shutdown_does_not_read_transmit_over_an_external_cat_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, radio = await _stale_tx_scope_poller(AsyncMock())
+    radio.external_cat_session_active = True
+
+    with caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"):
+        await stop_web_server(server)  # type: ignore[arg-type]
+
+    radio.read_transmit_state.assert_not_awaited()
+    radio.restore_scope_session_state.assert_not_awaited()
+    assert server._radio_scope_session.active
+    assert "external CAT session owns the wire" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -6283,36 +6426,15 @@ def _seed_tx_target_ready(
     store: StateStore,
     *,
     generation: int,
-    slot: str = "A",
     split: bool = False,
     active_freq: int = 14_250_000,
     unselected_freq: int = 7_150_000,
     now: float | None = None,
 ) -> None:
-    """Seed identity/split/selected+unselected freq — all four inputs.
-
-    IC-7300's ``RadioPoller.__init__`` wires
-    ``StateStore.configure_relative_vfo_retention``, which stages the
-    active/unselected ``freq_mode`` family behind a "complete tuple"
-    bootstrap: ``freq_hz`` alone never lands until its sibling ``mode`` for
-    BOTH slots also arrives within one coherence window. All six
-    observations here share one ``now`` so they land as a single bootstrap
-    batch; the retention system then owns their max_age (not a parameter
-    here — see the ``split`` staleness test for a case that bypasses it).
-    """
-
+    """Seed split and both relative tuples in a single coherence window."""
     if now is None:
-        # Same store-clock rule as ``_apply_tx_target_input`` above: the six
-        # observations below must share one "now" from the store's own clock.
         now = store.snapshot().generated_at_monotonic
     shared_now = now
-    _apply_tx_target_input(
-        store,
-        FieldPath.active_slot("0"),
-        slot,
-        generation=generation,
-        now=shared_now,
-    )
     _apply_tx_target_input(
         store,
         FieldPath.global_("tx_state", "split"),
@@ -6348,13 +6470,13 @@ async def test_tx_target_known_from_selected_freq_when_split_off() -> None:
     store = StateStore()
     generation = store.begin_provider_generation()
     _seed_tx_target_ready(
-        store, generation=generation, slot="A", split=False, active_freq=14_250_000
+        store, generation=generation, split=False, active_freq=14_250_000
     )
     poller = RadioPoller(radio, CommandQueue(), state_store=store)
 
     target = poller._compute_tx_target()  # noqa: SLF001
 
-    assert target == KnownTxTarget(receiver="MAIN", slot="A", frequency_hz=14_250_000)
+    assert target == KnownTxTarget(receiver="MAIN", slot=None, frequency_hz=14_250_000)
 
 
 @pytest.mark.asyncio
@@ -6365,13 +6487,13 @@ async def test_tx_target_known_from_unselected_freq_when_split_on() -> None:
     store = StateStore()
     generation = store.begin_provider_generation()
     _seed_tx_target_ready(
-        store, generation=generation, slot="A", split=True, unselected_freq=7_150_000
+        store, generation=generation, split=True, unselected_freq=7_150_000
     )
     poller = RadioPoller(radio, CommandQueue(), state_store=store)
 
     target = poller._compute_tx_target()  # noqa: SLF001
 
-    assert target == KnownTxTarget(receiver="MAIN", slot="B", frequency_hz=7_150_000)
+    assert target == KnownTxTarget(receiver="MAIN", slot=None, frequency_hz=7_150_000)
 
 
 @pytest.mark.asyncio
@@ -6384,7 +6506,6 @@ async def test_tx_target_follows_split_flip() -> None:
     _seed_tx_target_ready(
         store,
         generation=generation,
-        slot="B",
         split=False,
         active_freq=21_050_000,
         unselected_freq=3_573_000,
@@ -6393,7 +6514,7 @@ async def test_tx_target_follows_split_flip() -> None:
 
     off_target = poller._compute_tx_target()  # noqa: SLF001
     assert off_target == KnownTxTarget(
-        receiver="MAIN", slot="B", frequency_hz=21_050_000
+        receiver="MAIN", slot=None, frequency_hz=21_050_000
     )
 
     _apply_tx_target_input(
@@ -6401,24 +6522,19 @@ async def test_tx_target_follows_split_flip() -> None:
     )
 
     on_target = poller._compute_tx_target()  # noqa: SLF001
-    assert on_target == KnownTxTarget(receiver="MAIN", slot="A", frequency_hz=3_573_000)
+    assert on_target == KnownTxTarget(
+        receiver="MAIN", slot=None, frequency_hz=3_573_000
+    )
+    poller.refresh_relative_tx_target(["global.tx_state.split"])
+    assert store.snapshot().field("global.tx_state.tx_target").value == on_target
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "missing", ("identity", "split", "freq"), ids=("identity", "split", "freq")
-)
+@pytest.mark.parametrize("missing", ("split", "freq"))
 async def test_tx_target_unknown_when_one_input_not_observed(missing: str) -> None:
-    """Any single required input missing (identity/split/freq) fails the
-    whole derivation closed — the other two alone are never enough."""
-
     radio = _make_radio(model="IC-7300")
     store = StateStore()
     generation = store.begin_provider_generation()
-    if missing != "identity":
-        _apply_tx_target_input(
-            store, FieldPath.active_slot("0"), "A", generation=generation
-        )
     if missing != "split":
         _apply_tx_target_input(
             store, FieldPath.global_("tx_state", "split"), False, generation=generation
@@ -6444,7 +6560,7 @@ async def test_tx_target_degrades_to_stale_when_input_goes_stale() -> None:
     the input went ``stale`` and republishes accordingly.
 
     Ages out ``split`` (plain global field, ``max_age=1.0``) while leaving
-    identity/frequency alone (their own multi-second retention max_age, see
+    frequency alone (its own multi-second retention max_age, see
     ``_seed_tx_target_ready``'s docstring) — isolating that ANY one stale
     input fails the whole derivation, not a coincidental simultaneous decay.
     """
@@ -6456,7 +6572,6 @@ async def test_tx_target_degrades_to_stale_when_input_goes_stale() -> None:
     _seed_tx_target_ready(
         store,
         generation=generation,
-        slot="A",
         split=False,
         active_freq=14_250_000,
         now=10.0,
@@ -6473,7 +6588,7 @@ async def test_tx_target_degrades_to_stale_when_input_goes_stale() -> None:
 
     fresh_target = poller._compute_tx_target()  # noqa: SLF001
     assert fresh_target == KnownTxTarget(
-        receiver="MAIN", slot="A", frequency_hz=14_250_000
+        receiver="MAIN", slot=None, frequency_hz=14_250_000
     )
 
     clock.advance(2.0)
@@ -6601,7 +6716,6 @@ async def test_publish_tx_target_skips_noop_but_writes_on_change_or_ttl() -> Non
     _seed_tx_target_ready(
         store,
         generation=generation,
-        slot="A",
         split=False,
         active_freq=14_250_000,
         now=10.0,
@@ -6624,7 +6738,7 @@ async def test_publish_tx_target_skips_noop_but_writes_on_change_or_ttl() -> Non
     seq_after_change = store.snapshot().observation_seq
     assert seq_after_change > seq_after_first
     assert store.snapshot().field("global.tx_state.tx_target").value == KnownTxTarget(
-        receiver="MAIN", slot="B", frequency_hz=7_150_000
+        receiver="MAIN", slot=None, frequency_hz=7_150_000
     )
 
     poller._publish_tx_target()  # noqa: SLF001 — unchanged again: no-op
@@ -6656,7 +6770,6 @@ async def test_tx_target_projection_degrades_to_stale_without_republish() -> Non
     _seed_tx_target_ready(
         store,
         generation=generation,
-        slot="A",
         split=False,
         active_freq=14_250_000,
         now=10.0,
@@ -6669,7 +6782,7 @@ async def test_tx_target_projection_degrades_to_stale_without_republish() -> Non
     )
     assert (
         fresh_payload["txTarget"]
-        == KnownTxTarget(receiver="MAIN", slot="A", frequency_hz=14_250_000).to_dict()
+        == KnownTxTarget(receiver="MAIN", slot=None, frequency_hz=14_250_000).to_dict()
     )
 
     clock.advance(3.5)  # past tx_target's 3.0s TTL; inputs' own TTL is longer
@@ -6716,7 +6829,6 @@ async def test_tx_target_stays_known_across_several_ttl_periods_on_healthy_radio
     _seed_tx_target_ready(
         store,
         generation=generation,
-        slot="A",
         split=False,
         active_freq=14_250_000,
         now=10.0,
@@ -6742,7 +6854,6 @@ async def test_tx_target_stays_known_across_several_ttl_periods_on_healthy_radio
             _seed_tx_target_ready(
                 store,
                 generation=generation,
-                slot="A",
                 split=False,
                 active_freq=14_250_000,
                 now=clock.now(),

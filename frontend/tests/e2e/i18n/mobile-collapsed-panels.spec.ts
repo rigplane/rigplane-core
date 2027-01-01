@@ -13,6 +13,14 @@ import type { LocalExtensionDescriptor } from '../../../src/lib/local-extensions
  * centre of the PTT button must hit PTT, every pill must stay short, and
  * every pill bottom must stay at or above the bar top — before and after
  * a reload, and with the TX settings sheet hiding the pills entirely.
+ *
+ * MOR-6398 — the pills then still covered the scroller's last row and the
+ * step picker's lowest rows, and an EXPANDED panel opened over the bottom
+ * bar / the landscape PTT bar. The later tests pin: the last scroller
+ * control and the picker's lowest row end above the pills; an expanded
+ * panel ends above the bar (portrait) or starts below the landscape
+ * overlay bar, stays inside the viewport, scrolls inside itself, and the
+ * PTT centre hits PTT.
  */
 
 // Fakes built from the real manifest types (`manifest.ts`): the host only
@@ -35,13 +43,12 @@ const dockLayoutV1: ExtensionPageOptions['layout'] = {
 
 test.use({ hasTouch: true, isMobile: true });
 
-const prepare = (page: Page) => prepareExtensionPage(page, { extensions: EXTENSIONS, layout: dockLayoutV1 });
-
-async function settled(page: Page) {
-  await expect(page.locator('.m-layout')).toBeVisible();
+async function settled(page: Page, pills = 2, layoutRoot = '.m-layout') {
+  await expect(page.locator(layoutRoot)).toBeVisible();
+  await expect(page.locator('.m-ls-ptt, .m-tuning-strip .ptt-fab')).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
-  // Both extensions registered and rendered as collapsed pills.
-  await expect(page.locator('.local-extension-pill')).toHaveCount(2);
+  // The extensions registered; `pills` of them rendered as collapsed pills.
+  await expect(page.locator('.local-extension-pill')).toHaveCount(pills);
 }
 
 type Clearance = {
@@ -59,10 +66,10 @@ function clearanceScript(): Clearance {
   if (!strip) throw new Error('the .m-tuning-strip bar is missing');
   const pttRect = ptt.getBoundingClientRect();
   const hit = document.elementFromPoint(pttRect.left + pttRect.width / 2, pttRect.top + pttRect.height / 2);
-  // The visible button is the panel section (border and rounded background);
-  // the inner `.local-extension-pill` stays 32px even when the section is 180px.
-  const pills = Array.from(document.querySelectorAll<HTMLElement>('.local-extension-panel--collapsed'));
-  if (pills.length !== 2) throw new Error(`expected 2 collapsed panels, found ${pills.length}`);
+  // The visible button is the pill; a collapsed panel stays laid out but
+  // hidden (MOR-6341), so it takes no pointer and is not measured.
+  const pills = Array.from(document.querySelectorAll<HTMLElement>('.local-extension-pill'));
+  if (pills.length !== 2) throw new Error(`expected 2 collapsed pills, found ${pills.length}`);
   return {
     pttHitsPtt: hit instanceof Element && hit.closest('.ptt-fab') !== null,
     hitHtml: hit instanceof Element ? (hit.outerHTML ?? '').slice(0, 120) : String(hit),
@@ -86,7 +93,7 @@ async function expectClearance(page: Page, where: string) {
 }
 
 test('collapsed extension pills stay clear of the PTT button (MOR-6379)', async ({ page }) => {
-  const writes = await prepare(page);
+  const writes = await prepareExtensionPage(page, { extensions: EXTENSIONS, layout: dockLayoutV1 });
   for (const viewport of [{ width: 390, height: 844 }, { width: 600, height: 1100 }]) {
     const size = `${viewport.width}×${viewport.height}`;
     await page.setViewportSize(viewport);
@@ -102,7 +109,7 @@ test('collapsed extension pills stay clear of the PTT button (MOR-6379)', async 
 });
 
 test('open TX settings sheet hides the pills, closing shows them (MOR-6379)', async ({ page }) => {
-  await prepare(page);
+  await prepareExtensionPage(page, { extensions: EXTENSIONS, layout: dockLayoutV1 });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
   await settled(page);
@@ -125,4 +132,202 @@ test('open TX settings sheet hides the pills, closing shows them (MOR-6379)', as
   await expect(page.locator('.m-sheet-backdrop')).toHaveCount(0);
   await expect(pills.first()).toBeVisible();
   await expect(pills.nth(1)).toBeVisible();
+});
+
+test('collapsed pills leave the last scroller row and the step picker reachable (MOR-6398)', async ({ page }) => {
+  await prepareExtensionPage(page, { extensions: EXTENSIONS, layout: dockLayoutV1 });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await settled(page);
+
+  const pillTop = await page.locator('.local-extension-pill').evaluateAll((pills) =>
+    Math.min(...pills.map((pill) => pill.getBoundingClientRect().top)));
+  const scroller = page.locator('.m-content');
+  await scroller.evaluate((el) => { el.scrollTop = 0; });
+  const scrollBox = (await scroller.boundingBox())!;
+  expect(scrollBox.y + scrollBox.height, 'the scrollport ends above the pills at scroll top')
+    .toBeLessThanOrEqual(pillTop + 1);
+
+  await scroller.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const essentials = scroller.locator('#m-chip-panel-essentials');
+  for (const name of ['NB', 'NR', 'NOTCH']) {
+    const box = (await essentials.getByRole('button', { name, exact: true }).boundingBox())!;
+    expect(box.y, `${name} can scroll into the scrollport`).toBeGreaterThanOrEqual(scrollBox.y - 1);
+    expect(box.y + box.height, `${name} is fully inside the scrollport`)
+      .toBeLessThanOrEqual(scrollBox.y + scrollBox.height + 1);
+  }
+
+  await page.locator('.m-tune-step').click();
+  const lastStep = page.locator('.m-step-option').last();
+  await lastStep.scrollIntoViewIfNeeded();
+  const stepBox = (await lastStep.boundingBox())!;
+  expect(stepBox.y + stepBox.height, 'the last tuning step ends above the pills').toBeLessThanOrEqual(pillTop + 1);
+  await lastStep.click();
+  await expect(page.locator('.m-step-picker')).toHaveCount(0);
+});
+
+test('the scroller and step picker keep their normal spacing without collapsed pills (MOR-6398)', async ({ page }) => {
+  await prepareExtensionPage(page, { extensions: [] });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await settled(page, 0);
+
+  await expect(page.locator('.m-content')).toHaveCSS('margin-bottom', '0px');
+  await page.locator('.m-tune-step').click();
+  await expect(page.locator('.m-step-picker')).toHaveCSS('margin-bottom', '4px');
+});
+
+const openPanel = '.local-extension-panel:not(.local-extension-panel--collapsed)';
+
+async function expectPhoneSheet(page: Page, landscape: boolean) {
+  const panel = page.locator(openPanel);
+  await expect(panel).toHaveCount(1);
+  await expect(panel.locator('.local-extension-content > div')).toHaveCount(1);
+  await expect(panel.locator('[aria-label^="Dock "], [aria-label^="Float "], [data-local-extension-resize]'))
+    .toHaveCount(0);
+  await expect.poll(() => panel.evaluate((sheet, horizontal) => {
+    const bounds = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+    const box = sheet.getBoundingClientRect();
+    const pills = bounds('.local-extension-pills');
+    const content = sheet.querySelector('.local-extension-content')!;
+    const keys = horizontal ? ['.m-ls-ptt', '.m-ls-unkey'] : ['.m-tuning-strip .ptt-fab'];
+    return {
+      keys: keys.every((selector) => {
+        const key = document.querySelector(selector)!;
+        const r = key.getBoundingClientRect();
+        return key.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      }),
+      scrolls: content.clientHeight > 0 && content.scrollHeight > content.clientHeight,
+      clearAbove: box.top >= bounds(horizontal ? '.m-ls-overlay' : '.m-content').bottom - 1,
+      clearBelow: box.bottom <= pills.top + 1
+        && pills.bottom <= (horizontal ? innerHeight : bounds('.m-tuning-strip').top) + 1,
+      fullWidth: box.width >= innerWidth - 32,
+    };
+  }, landscape)).toEqual({ keys: true, scrolls: true, clearAbove: true, clearBelow: true, fullWidth: true });
+}
+
+for (const [width, height] of [[390, 844], [844, 390], [700, 390]]) {
+  test(`saved placement becomes a single scrollable phone sheet at ${width}×${height}`, async ({ page }) => {
+    const landscape = width > height;
+    await prepareExtensionPage(page, {
+      extensions: EXTENSIONS, contentHeight: 1200,
+      layout: { version: 2, extensions: {
+        assistant: { mode: 'floating', position: { x: 420, y: 0 }, size: { width: 600, height: 800 } },
+        'cw-console': { mode: 'dock-bottom' },
+      } },
+    });
+    await page.setViewportSize({ width, height });
+    await page.goto('/');
+    await settled(page, 1, landscape ? '.m-landscape' : '.m-layout');
+    await expectPhoneSheet(page, landscape);
+    await page.getByRole('button', { name: 'Restore CW CONSOLE' }).click();
+    await expect(page.getByRole('button', { name: 'Restore ASSISTANT' })).toBeVisible();
+    await expectPhoneSheet(page, landscape);
+  });
+}
+
+test('700×800 keeps both desktop panels stacked, then switches live to one phone sheet', async ({ page }) => {
+  let send: ((frame: unknown) => void) | undefined;
+  await prepareExtensionPage(page, {
+    extensions: EXTENSIONS, contentHeight: 1200, onControl: (control) => { send = control; },
+    layout: { version: 1, extensions: {
+      assistant: { mode: 'dock-left' }, 'cw-console': { mode: 'dock-right' },
+    } },
+  });
+  const panels = page.locator(openPanel);
+  await page.setViewportSize({ width: 700, height: 800 });
+  await page.goto('/');
+  // The spectrum toolbar carries the same face class once it has mounted.
+  await expect(page.locator('.radio-layout.desktop-control-face')).toBeVisible();
+  await expect(panels).toHaveCount(2);
+  await expect.poll(() => panels.evaluateAll(([first, second]) => {
+    const a = first.getBoundingClientRect();
+    const b = second.getBoundingClientRect();
+    return a.height > 0 && b.height > 0 && a.bottom <= b.top;
+  })).toBe(true);
+
+  await page.setViewportSize({ width: 700, height: 390 });
+  await settled(page, 1, '.m-landscape');
+  await expectPhoneSheet(page, true);
+  const before = (await panels.boundingBox())!;
+  await expect.poll(() => !!send).toBe(true);
+  send!({ type: 'event', name: 'audio_session', data: { state: 'recovering' } });
+  await expect(page.getByTestId('rx-audio-restoring')).toBeVisible();
+  await expect.poll(async () => (await panels.boundingBox())!.y).toBeGreaterThan(before.y);
+  await expectPhoneSheet(page, true);
+  send!({ type: 'event', name: 'audio_session', data: { state: 'rx_only' } });
+  await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
+  await expect.poll(async () => (await panels.boundingBox())!.y).toBeCloseTo(before.y, 0);
+  await page.evaluate(async () => {
+    if (document.fullscreenElement) await document.exitFullscreen();
+  });
+  await page.setViewportSize({ width: 700, height: 800 });
+  await expect(panels).toHaveCount(2);
+});
+
+test('collapsed pills stay in one row on a narrow phone (MOR-6398)', async ({ page }) => {
+  await prepareExtensionPage(page, {
+    extensions: [...EXTENSIONS,
+      { id: 'extra', entry: '/ext/extra.js', mount: 'floating-overlay', title: 'EXTRA LONG CONSOLE TITLE FOR OVERFLOW' }],
+    layout: {
+      version: 1,
+      extensions: {
+        assistant: { mode: 'collapsed' },
+        'cw-console': { mode: 'collapsed' },
+        extra: { mode: 'collapsed' },
+      },
+    },
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await settled(page, 3);
+
+  // A wrapped second row would cover the bottom controls; extra pills
+  // scroll inside the single row instead.
+  const tops = await page.locator('.local-extension-pill').evaluateAll((pills) =>
+    pills.map((pill) => pill.getBoundingClientRect().top));
+  expect(tops).toHaveLength(3);
+  for (const top of tops) {
+    expect(top, 'every pill stays in the single row').toBeCloseTo(tops[0], 0);
+  }
+  const row = page.locator('.local-extension-pills');
+  expect(await row.evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true);
+  await page.getByRole('button', { name: /^Restore EXTRA/ }).click();
+  await expect(page.getByRole('button', { name: /^Collapse EXTRA/ })).toBeVisible();
+});
+
+test('the landscape step picker opens above an open panel (MOR-6398)', async ({ page }) => {
+  await prepareExtensionPage(page, {
+    extensions: EXTENSIONS,
+    layout: {
+      version: 1,
+      extensions: {
+        assistant: { mode: 'dock-right' },
+        'cw-console': { mode: 'collapsed' },
+      },
+    },
+    contentHeight: 1200,
+  });
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.goto('/');
+  await settled(page, 1, '.m-landscape');
+
+  const step = page.locator('.m-ls-step-btn');
+  const picker = page.locator('.m-ls-step-picker');
+  const collapse = page.getByRole('button', { name: 'Collapse ASSISTANT' });
+  await expectPhoneSheet(page, true);
+  const box = (await page.locator(openPanel).boundingBox())!;
+  const point = { x: box.x + 24, y: box.y + 24 };
+  expect(await page.evaluate(({ x, y }) =>
+    !!document.elementFromPoint(x, y)?.closest('.local-extension-panel'), point)).toBe(true);
+  await step.tap();
+  await expect(picker).toBeVisible();
+  expect(await page.evaluate(({ x, y }) =>
+    document.elementFromPoint(x, y)?.classList.contains('m-step-picker-backdrop'), point)).toBe(true);
+  await page.touchscreen.tap(point.x, point.y);
+  await expect(picker).toHaveCount(0);
+  await expect(collapse).toBeVisible();
+  await step.click();
+  await picker.locator('.m-step-option').last().click();
+  await expect(picker).toHaveCount(0);
 });

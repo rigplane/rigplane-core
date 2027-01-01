@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { CanvasSurfaceFacts } from '$lib/canvas/canvas-surface.svelte';
   import { audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
@@ -302,15 +303,15 @@
       }] : []),
       ...(hasCap('nb') && rxAvailable(rxKey, 'nb') ? [{
         id: 'nb' as const,
-        label: (rxState?.nb ?? false) || (rxState?.nbLevel ?? 0) > 0
+        label: (rxState?.nb ?? false)
           ? `NB ${rxState?.nbLevel ?? 0}` : 'NB',
-        active: (rxState?.nb ?? false) || (rxState?.nbLevel ?? 0) > 0,
+        active: (rxState?.nb ?? false),
       }] : []),
       ...(hasCap('nr') && rxAvailable(rxKey, 'nr') ? [{
         id: 'nr' as const,
-        label: (rxState?.nr ?? false) || (rxState?.nrLevel ?? 0) > 0
+        label: (rxState?.nr ?? false)
           ? `NR ${rxState?.nrLevel ?? 0}` : 'NR',
-        active: (rxState?.nr ?? false) || (rxState?.nrLevel ?? 0) > 0,
+        active: (rxState?.nr ?? false),
       }] : []),
       ...(hasCap('contour') && rxAvailable(rxKey, 'contour') ? [{
         id: 'cont' as const, label: 'CONT',
@@ -533,8 +534,8 @@
         ? sMeterStopTitle(sMeterStop(caps, vfoAActive ? rx : radioState?.main)) : undefined}>
         <AmberSmeter value={mainMeterValue} txActive={managedTxActive} source={mainMeterSource} />
         {#if vfoAActive}
-          <!-- The row's AGC-off note belongs to the meter, not to this key. -->
-          <button class="lcd-meter-src-btn" title="" onclick={cycleMeterSource}>{mainMeterSource}</button>
+          <!-- The row's AGC-off note belongs to the meter; this key has its own tooltip. -->
+          <button class="lcd-meter-src-btn" title={controlTooltip('meterSource')} onclick={cycleMeterSource}>{mainMeterSource}</button>
         {/if}
       </div>
 

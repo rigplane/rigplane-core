@@ -52,6 +52,8 @@ import re
 import string
 from typing import Any
 
+from rigplane.profiles import is_data_mode_name
+
 __all__ = [
     "CatFormatError",
     "CatParseError",
@@ -64,7 +66,7 @@ __all__ = [
 
 def is_data_mode(mode: str) -> bool:
     """Return whether a Yaesu mode name denotes DATA mode."""
-    return mode.endswith("-D") or "DATA" in mode.upper()
+    return is_data_mode_name(mode)
 
 
 # ---------------------------------------------------------------------------

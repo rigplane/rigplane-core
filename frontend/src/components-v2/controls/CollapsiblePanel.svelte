@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onMount } from 'svelte';
   import { readPanelCollapsed, savePanelCollapsed } from '$lib/stores/panel-collapse';
 
@@ -149,6 +150,7 @@
       onpointercancel={onHeaderPointerCancel}
       onpointerleave={onHeaderPointerUp}
       disabled={!collapsible}
+      title={collapsible ? controlTooltip('panelHeader') : undefined}
     >
       {#if collapsible}
         <span class="chevron" aria-hidden="true">{effectiveCollapsed ? '▸' : '▾'}</span>
@@ -160,6 +162,7 @@
         type="button"
         class="drag-handle"
         aria-label="Drag to reorder"
+        title={controlTooltip('panelDrag')}
         onpointerdown={(e) => onDragStart?.(panelId, e)}
       >⠿</button>
     {/if}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { HardwareButton } from '$lib/Button';
   import { buildAgcOptions } from './agc-utils';
   import { deriveAgcProps, getAgcHandlers, getAgcArmed } from '$lib/runtime/adapters/panel-adapters';
@@ -33,6 +34,7 @@
           color="cyan"
           armed={isArmed}
           describedBy={isArmed ? armedId : undefined}
+          title={controlTooltip('agcMode')}
           onclick={() => handlers.onAgcModeChange(option.value)}
         >
           {option.label}

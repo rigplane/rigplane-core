@@ -27,7 +27,12 @@ from typing import Any
 from ..core.command_dispatch import prepare_command_intent
 from ..core.state_pipeline_contracts import CommandSource
 from ._poller_types import CommandQueue
-from .managed_tx_authority import ManagedTxAuthority, ManagedTxSubmission
+from .managed_tx_authority import (
+    ManagedTxAuthority,
+    ManagedTxSubmission,
+    TxChannel,
+    TxKey,
+)
 from .managed_tx_state import ManagedTxOutcome
 
 logger = logging.getLogger(__name__)
@@ -141,6 +146,8 @@ class ManagedPttTracker:
         expires_at_monotonic: float,
         connection_generation: object | None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
+        channel: TxChannel | None = None,
+        key: TxKey | None = None,
     ) -> tuple[asyncio.Task[ManagedTxSubmission], ManagedPttReady | None]:
         """Start one managed key/unkey submission with membership installed.
 
@@ -151,6 +158,10 @@ class ManagedPttTracker:
         queue-captured ``connection_generation`` — an unkey passes None
         and never touches the queue — so a missing generation fails
         closed at execution (``ManagedKeySetupError``), never here.
+
+        ``channel`` names the connection when several key as one owner; a
+        release has taken effect when this returns. ``key`` is what the
+        ingress registered when the frame was read.
         """
         if not on:
             self._revocation.set()
@@ -166,8 +177,10 @@ class ManagedPttTracker:
         extra: dict[str, Any] = {}
         if before_on is not None:
             extra["before_on"] = before_on
-        # One call site: without a hook (the rigctld path) the authority
-        # sees exactly the origin/main arguments (MOR-3821 fix round).
+        if channel is not None:
+            extra["channel"] = channel
+        if key is not None:
+            extra["key"] = key
         submission = authority.start_ptt_submission(
             on,
             owner,

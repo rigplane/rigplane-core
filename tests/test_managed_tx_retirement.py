@@ -351,6 +351,10 @@ async def test_cancel_before_off_finishes_owner_close_then_propagates(
         assert not stopping.done()
         stopping.cancel()
         await clock.elapse(0)
+        if kind == "serial":
+            # A waiter cannot cancel the shared close or its owed OFF.
+            assert not stopping.done()
+            await clock.elapse(5.0)
         with pytest.raises(asyncio.CancelledError):
             await stopping
         assert "off" not in events
@@ -467,10 +471,13 @@ class RigctldWire(Path):
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
         tier: ExchangeTier | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
         del urgent, tier
         assert self.connected
         assert is_current is None or is_current()
+        if on_written is not None:
+            on_written()
         if command in ("T 1", "T 0"):
             self.events.append("on" if command == "T 1" else "off")
 

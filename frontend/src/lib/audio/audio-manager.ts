@@ -18,7 +18,8 @@ import {
   type RxNoiseSuppressionAck, type RxNoiseSuppressionSettings, type RxNoiseSuppressionState,
 } from './rx-noise-suppression';
 import { setAudioConnected } from '../stores/connection.svelte';
-import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
+import { setRxAudioStreaming } from '../stores/rx-silence.svelte';
+import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setRxAttemptFailed, setTxError } from '../stores/audio.svelte';
 import { ControllerClientError, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from '../transport/controller-client';
 import { authenticatedWsUrl } from '../transport/ws-url';
 import type { ControllerRole } from '../transport/message-transport';
@@ -183,6 +184,9 @@ const RX_FAILURE_DETAIL_REASON = /^[a-z][a-z0-9_]{0,31}$/;
 // MOR-5389: how long the read behind an unclassified refusal may take before
 // the advice is shown without its reason.
 const RX_FAILURE_DETAIL_READ_MS = 5_000;
+/** How long a press waits for the station to take its TX sound. Later than
+ *  this the key would surprise the operator, so the start fails instead. */
+const TX_ADMISSION_MS = 5_000;
 // Typed capture-failure code → toast reason code. English failure text is
 // never matched: the code classifies, the `reason` is display-only.
 const TX_FAILURE_TOAST_CODES: Readonly<Record<TxCaptureFailureCode, string>> = {
@@ -535,9 +539,12 @@ class AudioManager {
     this.nextRxStartAutomatic = options?.automatic === true;
     this.rxStartGeneration += 1;
     setRxEnabled(true);
+    // MOR-1822: a new LIVE request — nothing of it was live yet.
+    setRxAudioStreaming(false);
     // MOR-3753: a new attempt supersedes a latched refusal; a fresh refusal
     // below re-latches it.
     setRxError(false);
+    setRxAttemptFailed(false);
     const audioCfg = getCapabilities()?.audioConfig;
     if (audioCfg?.jitterFloorMs !== undefined && audioCfg?.jitterCeilingMs !== undefined) {
       this.rxPlayer.setJitterBounds(audioCfg.jitterFloorMs, audioCfg.jitterCeilingMs);
@@ -551,7 +558,7 @@ class AudioManager {
     this.notify();
   }
 
-  stopRx(options?: { automatic?: boolean }): void {
+  stopRx(options?: { automatic?: boolean; keepContext?: boolean }): void {
     this._clearRxDiagnosticOverlay();
     this._lastRxResumeError = null;
     // A new RX session starts the silent-while-fed diff from scratch.
@@ -563,16 +570,26 @@ class AudioManager {
     if (!options?.automatic) {
       this.controller?.attached?.(this);
       setRxError(false);
+      setRxAttemptFailed(false);
       this.rxStartGeneration += 1;
     }
-    if (!this._rxEnabled) return;
+    if (!this._rxEnabled) {
+      // LIVE already off: the only thing left is a parked kept context.
+      if (!options?.keepContext && this.rxPlayer.kept) this.rxPlayer.stop();
+      return;
+    }
     this._rxEnabled = false;
     this.rxNoiseAck = null;
     setRxEnabled(false);
     if (this.ws?.state === 'open') {
       this.ws.send(JSON.stringify({ type: 'audio_stop', direction: 'rx' }));
     }
-    this.rxPlayer.stop();
+    if (options?.keepContext === true) {
+      // Link or radio away while LIVE is still wanted: park the graph.
+      this.rxPlayer.stop({ keepContext: true });
+    } else {
+      this.rxPlayer.stop();
+    }
     this.maybeDisconnect();
     this.notify();
   }
@@ -727,10 +744,21 @@ class AudioManager {
     }
     if (!this.txMic.active) return 'TX MIC: capture stopped before start completed';
     let admission: Promise<string | null> | null = null;
-    if (this.controller?.remote()) {
-      let resolve!: (error: string | null) => void;
-      admission = new Promise((settle) => { resolve = settle; });
-      this.txAdmission = { promise: admission, resolve };
+    // The key travels on another socket. Where the radio needs DATA on for
+    // this sound, the station must know the sound before the key (MOR-4822).
+    if (this.controller?.remote() || getCapabilities()?.computerVoiceNeedsData) {
+      let settle!: (error: string | null) => void;
+      const pending = new Promise<string | null>((done) => { settle = done; });
+      const expiry = setTimeout(() => {
+        if (this.txAdmission?.promise === pending) {
+          this._failTxAudio('TX MIC: the station did not take the sound in time');
+        }
+      }, TX_ADMISSION_MS);
+      admission = pending;
+      this.txAdmission = {
+        promise: pending,
+        resolve: (error) => { clearTimeout(expiry); settle(error); },
+      };
     }
     this._txEnabled = true;
     this.txControllerEpoch = epoch;
@@ -745,11 +773,10 @@ class AudioManager {
     return admission;
   }
 
-  /** ``audio_start direction=tx`` followed at once by the facts of the open
-   *  capture (MOR-5829). The two travel together because the server forgets
-   *  the previous transmission's facts at every start. */
+  /** `audio_start direction=tx` with the microphone mark (MOR-7091) plus the
+   *  open capture's facts (MOR-5829), which the server forgets at each start. */
   private _sendTxStart(ws: MessageTransport): void {
-    ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+    ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx', source: 'microphone' }));
     const facts = this.txMic.inputFacts;
     if (facts) {
       const uplink: AudioTxInputUplink = { type: 'audio_tx_input', ...facts };
@@ -827,6 +854,9 @@ class AudioManager {
   // ── WS lifecycle ──
 
   private async _reauthAndRetry(epoch: number): Promise<void> {
+    // MOR-1822: the probe settles after LIVE was turned off and on again —
+    // its verdict belongs to the superseded attempt, never the new one.
+    const attempt = this.rxStartGeneration;
     const outcome = await this.controller?.recover?.(this, epoch, (error) => {
       this._notifyKeyedRefusal(error instanceof ControllerClientError ? error.code : null);
     });
@@ -834,7 +864,7 @@ class AudioManager {
     // unsent: another probe is scheduled first, and only its verdict re-opens
     // the audio upgrade. A stop is terminal — the operator is told once.
     if (outcome === 'inconclusive') { this._scheduleRecoveryProbe(epoch); return; }
-    if (typeof outcome === 'object') { this._recoveryStopped(outcome.stopped); return; }
+    if (typeof outcome === 'object') { this._recoveryStopped(outcome.stopped, attempt === this.rxStartGeneration); return; }
     if ((!this._rxEnabled && !this._txEnabled) || this.ws !== null || this.reconnectTimer !== null) return;
     const delay = this.backoff;
     this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
@@ -856,7 +886,10 @@ class AudioManager {
   }
 
   /** MOR-5837: recovery was given up — one notice, then the audio stays down until demanded again. */
-  private _recoveryStopped(stop: RecoveryStop): void {
+  private _recoveryStopped(stop: RecoveryStop, currentAttempt: boolean): void {
+    // MOR-1822: nothing will retry this attempt by itself — a LIVE request
+    // still waiting for its first frame reads lost from here on.
+    if (currentAttempt) setRxAttemptFailed(true);
     if (stop === 'unauthorized') this._notifyKeyedRefusal(RECOVERY_STOP_REASON.unauthorized);
     else this._operatorNotifier?.('error', ATTACH_FAILURE_ADVICE.text, ATTACH_FAILURE_ADVICE.code);
   }
@@ -928,6 +961,7 @@ class AudioManager {
       // The link is back under live demand: a fault latched while it was
       // down no longer holds. A fresh refusal re-latches per direction.
       if (this._rxEnabled) setRxError(false);
+      if (this._rxEnabled) setRxAttemptFailed(false);
       if (this._txEnabled) setTxError(false);
       console.log('[audio-ws] connected');
       if (this._rxEnabled) {
@@ -956,7 +990,12 @@ class AudioManager {
       if (this.ws !== ws || (protocols.length > 0 && this.controller?.current(epoch) !== true)) return;
       if (this._rxEnabled && this.rxStartFailureCodes.size > 0) this._clearRxStartFailures(data);
       if (this.rxHeldForTx) return;
-      this.rxPlayer.feed(data);
+      // MOR-1822: the first frame of this LIVE request — from here on the
+      // stream was live, so a later drop is a loss, not a connection still
+      // in progress. Only a frame the player accepts as RX audio ends the
+      // wait: a binary packet the parser rejects is not a stream. A held or
+      // superseded frame above never reached the player and does not count.
+      if (this.rxPlayer.feed(data) && this._rxEnabled) setRxAudioStreaming(true);
     });
 
     ws.onText((text) => {
@@ -1018,7 +1057,13 @@ class AudioManager {
       this._setTxCodecFallback(false);
       this.notify();
       if (reauthOwnsReconnect) return;  // the re-auth retry owns the reconnect
-      if ((!this._rxEnabled && !this._txEnabled) || !canReconnectChannel()) return;
+      if ((!this._rxEnabled && !this._txEnabled) || !canReconnectChannel()) {
+        // MOR-1822: this close schedules no retry while RX is demanded — the
+        // attempt is over, so a request still waiting for its first frame
+        // reads lost from here on, never connecting.
+        if (this._rxEnabled) setRxAttemptFailed(true);
+        return;
+      }
       // Reconnect with backoff
       const delay = this.backoff;
       this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
@@ -1083,6 +1128,10 @@ class AudioManager {
         const automatic = this.rxStartAutomatic;
         this.stopRx();
         setRxError(true);
+        // MOR-1822: the refusal ended the attempt — demand is gone and no
+        // retry follows, so a request that never got its first frame reads
+        // lost, never connecting.
+        setRxAttemptFailed(true);
         if (automatic && this._rxStartNotifications?.retryPending()) return;
         // MOR-3823: the frame's `reason` is the publishable category. A USB
         // pairing refusal is actionable only on the station computer, but no
@@ -1457,7 +1506,10 @@ class AudioManager {
   destroy(options?: { automatic?: boolean }): void {
     this.capabilitiesUnsubscribe?.();
     this.capabilitiesUnsubscribe = null;
-    this.stopRx(options);
+    // MOR-7168: an automatic destroy parks the receive context while LIVE
+    // is still wanted (a later start() reuses it); an explicit destroy()
+    // closes it. Transmit teardown and close() stay as they are.
+    this.stopRx(options?.automatic === true ? { automatic: true, keepContext: true } : options);
     this.stopTx(options);
     this.close();
   }

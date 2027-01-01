@@ -1,9 +1,8 @@
 """Audio tracked-packet numbering across a rebuild of the audio transport.
 
 A rebuild that keeps the radio session resumes the numbering of the transport
-it replaces; a fresh login starts at 0. The transport under test is the real
-``IcomTransport``: its ``send_tracked`` and its ``connect`` counter reset run
-unmodified. Discovery, the keep-alive loops and the UDP send are replaced, so
+it replaces. A fresh login starts at 0. Both use the real tracked send path.
+Discovery, the keep-alive loops and the UDP send are replaced, so
 the sequence asserted on a rebuilt transport is read from the header bytes
 ``send_tracked`` produced, not from its ``send_seq`` attribute.
 """
@@ -131,7 +130,7 @@ def _rebuild_stubs(radio: IcomRadio) -> Iterator[None]:
         )
         stack.enter_context(
             patch(
-                "rigplane.runtime._audio_runtime_mixin.IcomTransport",
+                "rigplane.runtime._control_phase.IcomTransport",
                 _OfflineAudioTransport,
             )
         )
@@ -160,14 +159,20 @@ def _rebuild_stubs(radio: IcomRadio) -> Iterator[None]:
 async def test_rebuild_on_a_kept_session_resumes_the_old_numbering() -> None:
     radio = _kept_session_radio()
     old = _OfflineAudioTransport()
+    await old.connect(radio._host, radio._audio_port, local_host=radio._local_bind_host)
+    assert old._udp_transport is not None
+    radio._audio_local_port = old._udp_transport.get_extra_info("sockname")[1]
     old.send_seq = _OLD_NEXT_SEQ
     radio._audio_transport = old
     radio._audio_stream = None
     with _rebuild_stubs(radio):
         await radio._control_phase.soft_reconnect()
         assert radio._audio_resume_seq == _OLD_NEXT_SEQ
-        new = radio._audio_transport
+        new = radio._audio_standby
         assert isinstance(new, _OfflineAudioTransport)
+        assert radio._audio_transport is None
+        await radio._ensure_audio_transport()
+        assert radio._audio_transport is new
         try:
             # The rebuild targets the session's CI-V and audio ports.
             civ = radio._civ_transport
@@ -250,23 +255,17 @@ async def test_fresh_login_starts_the_audio_numbering_at_zero() -> None:
         with (
             _ConnectOnceStubs(radio),
             patch(
-                "rigplane.runtime._audio_runtime_mixin.IcomTransport",
+                "rigplane.runtime._control_phase.IcomTransport",
                 _OfflineAudioTransport,
             ),
             patch.object(radio, "probe_connection_identity", new=AsyncMock()),
             patch.object(radio, "_start_audio_watchdog"),
         ):
             await radio._control_phase._connect_once()
-        assert radio._audio_resume_seq is None
-        with (
-            patch(
-                "rigplane.runtime._audio_runtime_mixin.IcomTransport",
-                _OfflineAudioTransport,
-            ),
-            patch.object(radio, "_start_audio_watchdog"),
-        ):
+            assert radio._audio_resume_seq is None
+            new = radio._audio_standby
             await radio._ensure_audio_transport()
-        new = radio._audio_transport
+            assert radio._audio_transport is new
         assert isinstance(new, _OfflineAudioTransport)
         assert len(new.wire) == 1
         assert new.wire[0][0x15] == _OPENCLOSE_OPEN

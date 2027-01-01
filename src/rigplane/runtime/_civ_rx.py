@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from .managed_tx_composition import release_managed_tx_before_retirement
+from .managed_tx_effect_lane import holds_after_write, note_written
 from typing import TYPE_CHECKING, Any, cast
 from typing import Literal
 
@@ -71,6 +72,7 @@ from rigplane.core.exceptions import (
     StaleBeforeWireError,
     TimeoutError,
 )
+from rigplane.core.command_service import power_scale_for_radio
 from rigplane.core.transport import IcomTransport
 from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.serial_health import SerialLinkHealth, SerialResponse
@@ -111,6 +113,7 @@ from rigplane.runtime._dual_rx_runtime import _relative_vfo_routing_available
 from rigplane.runtime.callable_support import (
     _absolute_vfo_frequency_readback,
     _vfo_readback_for_transport,
+    main_has_own_read,
 )
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
@@ -2526,6 +2529,15 @@ class CivRuntime:
             ),
             record_response=record_response,
         )
+        if (
+            write_echo
+            and frame.command == 0x1C
+            and frame.sub == 0x00
+            and frame.data == b"\x00"
+        ):
+            # MOR-7035: nor does the echo of a PTT-off clear the mirrors below:
+            # they never age, so receive would stand for good.
+            return
 
         host = self._host
         _rs = getattr(host, "_radio_state", None)
@@ -2537,7 +2549,9 @@ class CivRuntime:
                 _rx_name = _rs.active
             _rx = _rs.receiver(_rx_name)
         try:
-            if frame.command in (0x03, 0x00):
+            if self._plain_frame_names_no_receiver(frame):
+                pass  # the cache is MAIN's
+            elif frame.command in (0x03, 0x00):
                 # Frequency: 0x03 = response to GET, 0x00 = unsolicited (e.g. VFO knob)
                 if len(frame.data) != _FREQ_BCD_LEN:
                     # Truncated/partial freq frame (flaky serial). Skip quietly
@@ -2748,6 +2762,17 @@ class CivRuntime:
             and frame.sub == 0x00
             and frame.data not in (b"\x00", b"\x01")
         )
+        if (
+            write_echo
+            and frame.command == 0x1C
+            and frame.sub == 0x00
+            and frame.data == b"\x00"
+        ):
+            # MOR-7035: the echo of a PTT-off says that the OFF arrived, not
+            # that the radio obeyed. TX stands until the radio's own answer,
+            # as on a radio that confirms with FB. The echo of an ON stays:
+            # it may set TX at once.
+            observations = ()
         qualifies_liveness = (
             not malformed_ptt
             and decoded
@@ -2784,6 +2809,8 @@ class CivRuntime:
         if (
             frame.command in (0x00, 0x01, 0x03, 0x04, 0x25, 0x26)
             and self._vfo_readback() == "selected_unselected"
+            # The relative pair is MAIN's: SUB's dial goes the common way.
+            and not any(item.path.receiver_id == "1" for item in observations)
         ):
             changeset = self._host._state_store.apply_relative_vfo_observations(
                 observations,
@@ -2836,6 +2863,45 @@ class CivRuntime:
                         provider_generation=store_provider_generation,
                     ),
                 )
+
+        if frame.command == 0x0F and len(observations) > 1:
+            # MOR-7029: one 0F reply carries the split and repeater-shift
+            # halves of a single reading (plus an occasional power-on
+            # re-stamp). Applying them one by one notifies between the
+            # two: with split ON and a fresh simplex reading, a DUP-
+            # reply first publishes split OFF, combines it with the old
+            # simplex reading and publishes RX as the known transmit
+            # frequency, and only the shift half corrects it afterwards.
+            # One batch, one notification.
+            pending: list[Observation] = []
+            for observation in observations:
+                try:
+                    self.flush_due_meter_observations(
+                        now=observation.timestamp_monotonic
+                    )
+                    if self._record_coalesced_meter_observation(observation):
+                        continue
+                    pending.append(observation)
+                except Exception:
+                    logger.warning(
+                        "civ-rx: state-store apply failed for %s",
+                        observation.path,
+                        exc_info=True,
+                    )
+            try:
+                changeset = self._host._state_store.apply_batch(tuple(pending))
+                for observation in pending:
+                    self._record_scheduler_result_for_observation(
+                        observation,
+                        changeset,
+                    )
+                self._notify_state_store_changed(changeset)
+            except Exception:
+                logger.warning(
+                    "civ-rx: state-store batch apply failed for 0x0F",
+                    exc_info=True,
+                )
+            return
 
         for observation in observations:
             try:
@@ -3155,6 +3221,17 @@ class CivRuntime:
                 for observation in observations
             )
 
+        if self._plain_frame_files_main(frame):
+            # Says nothing about MAIN, but the radio did speak: the same
+            # decoders tell a whole frame from a damaged one (ValueError).
+            if frame.command in (0x01, 0x04):
+                self._mode_status(frame)
+                return observations, True
+            if len(frame.data) != _FREQ_BCD_LEN:
+                return observations, False
+            parse_frequency_response(frame)
+            return observations, True
+
         from rigplane.commands._frame import decode_wire_tuple
 
         command_map = self._host._profile.command_map
@@ -3188,10 +3265,12 @@ class CivRuntime:
             and getattr(self._host, "_relative_vfo_observations_suspended", False)
             is True
         ):
-            # An explicit slot-select owns this short causal window. Its
-            # transaction-bound readback is published by RadioPoller; dropping
-            # ambient responses here prevents pre-ACK tuples being bound to the
-            # newly selected absolute slot.
+            # The poller publishes the transaction's post-ACK readback.
+            return ()
+
+        # Replies to unlabeled register queries belong to the write-routing
+        # transaction. The selected readout comes from 0x03/0x04.
+        if frame.command in (0x25, 0x26) and self._vfo_readback() == "unlabeled":
             return ()
 
         if (
@@ -3199,6 +3278,9 @@ class CivRuntime:
             and frame.data[:1] == b"\x01"
             and self._other_vfo_unreadable()
         ):
+            return ()
+
+        if self._plain_frame_files_main(frame):
             return ()
 
         if frame.command in (0x00, 0x03):
@@ -3269,12 +3351,7 @@ class CivRuntime:
                         frame=frame,
                     ),
                 )
-            relative = getattr(
-                self._host._profile, "split_tx_target", "none"
-            ) == "main_unselected" or (
-                self._vfo_readback() == "selected_unselected"
-                and self._host._profile.receiver_count == 1
-            )
+            relative = self._relative_on_main()
             path = (
                 FieldPath.unselected("0", "freq_mode", "freq_hz")
                 if relative and frame.data[0] == 0x01
@@ -3290,12 +3367,7 @@ class CivRuntime:
                 )
             )
         elif frame.command == 0x26 and len(frame.data) >= 2 and frame.data[0] in (0, 1):
-            relative = getattr(
-                self._host._profile, "split_tx_target", "none"
-            ) == "main_unselected" or (
-                self._vfo_readback() == "selected_unselected"
-                and self._host._profile.receiver_count == 1
-            )
+            relative = self._relative_on_main()
 
             def path_for(name: str) -> FieldPath:
                 if relative and frame.data[0] == 0x01:
@@ -3371,7 +3443,10 @@ class CivRuntime:
                     raw_value = self._decode_level(frame.data)
                     value: int | float = raw_value
                     if sub14 in _NORMALIZED_CMD14_OBSERVATION_SUBS:
-                        value = raw_value / 255.0
+                        if sub14 == 0x0A:
+                            value = self._decode_power_level(raw_value)
+                        else:
+                            value = raw_value / 255.0
                     observations.append(
                         self._observation(
                             self._field_path(mapping, receiver_id=receiver_id),
@@ -3880,6 +3955,13 @@ class CivRuntime:
             return "none"
         return _vfo_readback_for_transport(profile, control_transport_of(self._host))
 
+    def _relative_on_main(self) -> bool:
+        profile = self._host._profile
+        return getattr(profile, "split_tx_target", "none") == "main_unselected" or (
+            self._vfo_readback() == "selected_unselected"
+            and profile.receiver_count == 1
+        )
+
     def _absolute_vfo_readback(self) -> bool:
         """Whether 0x25 answers are absolute A/B slots on this connection."""
         profile = getattr(self._host, "_profile", None)
@@ -3902,6 +3984,26 @@ class CivRuntime:
 
         return receiver_id, receiver_name
 
+    def _plain_frame_names_no_receiver(self, frame: CivFrame) -> bool:
+        """Whether this is a plain 00/01/03/04 frame that says nothing about
+        MAIN (``main_has_own_read``): it is the panel-selected receiver's,
+        without saying which."""
+        profile = getattr(self._host, "_profile", None)
+        return (
+            profile is not None
+            and frame.receiver is None
+            and frame.command in (0x00, 0x01, 0x03, 0x04)
+            and main_has_own_read(profile, control_transport_of(self._host))
+        )
+
+    def _plain_frame_files_main(self, frame: CivFrame) -> bool:
+        """Whether such a frame would be filed under MAIN; one that resolves
+        to SUB is still filed as SUB."""
+        if not self._plain_frame_names_no_receiver(frame):
+            return False
+        receiver_id, _ = self._receiver_context(frame)
+        return receiver_id == "0"
+
     def _tx_receiver_for_transceiver_wide_reply(
         self, selected: TxReceiver
     ) -> tuple[TxReceiver, None] | tuple[None, TxTargetUnknownReason]:
@@ -3912,7 +4014,8 @@ class CivRuntime:
         ``tx_receiver_rule = "main_unless_split"`` the TX band is MAIN, or
         SUB while the ``0F`` split readback is FRESH and ON. Without a
         declared rule the selected band labels the reply, which is exact
-        for single-receiver radios.
+        for single-receiver radios; with ``split_tx_target =
+        "main_unselected"`` both transmit VFOs are MAIN's, so it is MAIN.
 
         Returns ``(receiver, None)`` to label the reply, or
         ``(None, reason)`` when the split fact cannot license a label —
@@ -3923,10 +4026,10 @@ class CivRuntime:
         withdrawn immediately.
         """
 
-        if (
-            getattr(self._host._profile, "tx_receiver_rule", "none")
-            != "main_unless_split"
-        ):
+        profile = self._host._profile
+        if getattr(profile, "split_tx_target", "none") == "main_unselected":
+            return "MAIN", None
+        if getattr(profile, "tx_receiver_rule", "none") != "main_unless_split":
             return selected, None
         store = getattr(self._host, "_state_store", None)
         snapshot = store.snapshot() if store is not None else None
@@ -3977,6 +4080,22 @@ class CivRuntime:
         from rigplane.commands import _level_bcd_decode
 
         return _level_bcd_decode(data)
+
+    def _decode_power_level(self, raw_value: int) -> float:
+        """Normalized power level for a ``14 0A`` raw byte (MOR-6506).
+
+        The reply's wire byte decodes through the connection's real
+        transport storage map (``power_scale_for_radio``) into the shared
+        public scale — the profile-level (USB) number for the same watts —
+        so the published level means the same watts on LAN and on USB, and
+        write and readback of one watt agree exactly. A link without a
+        declared scale keeps ``raw / 255``. Shared by
+        ``_observations_from_frame`` (the StateStore source of truth).
+        """
+        scale = power_scale_for_radio(self._host)
+        if scale is None:
+            return raw_value / 255.0
+        return scale.readback_level(raw_value)
 
     def _decode_filter_width(self, frame: CivFrame) -> int:
         """Decode a 0x1A/0x03 filter-width frame to Hz.
@@ -4166,6 +4285,8 @@ class CivRuntime:
         rs: "RadioState",
     ) -> None:
         # cmd 0x03 (GET freq response) and 0x00 (unsolicited freq).
+        if self._plain_frame_files_main(frame):
+            return
         if len(frame.data) != _FREQ_BCD_LEN:
             # Truncated/partial freq frame (flaky serial — MOR-237). Skip quietly
             # before the 5-byte BCD decoder rather than raising/logging per poll.
@@ -4203,6 +4324,8 @@ class CivRuntime:
         rs: "RadioState",
     ) -> None:
         # cmd 0x04 (GET mode response) and 0x01 (unsolicited mode).
+        if self._plain_frame_files_main(frame):
+            return
         rx.mode, filt = self._mode_status(frame)
         if filt is not None:
             rx.filter = filt
@@ -4296,7 +4419,13 @@ class CivRuntime:
             if sub in _CMD14_RECEIVER_LEVEL_FIELDS:
                 setattr(rx, _CMD14_RECEIVER_LEVEL_FIELDS[sub], raw)
             elif sub == 0x0A:
-                rs.power_level = raw
+                # The public profile-level byte (MOR-6506): the mirror
+                # publishes the USB number for the stored watts, like the
+                # StateStore observation and get_rf_power do.
+                scale = power_scale_for_radio(self._host)
+                rs.power_level = (
+                    scale.public_raw_for_wire(raw) if scale is not None else raw
+                )
             elif sub in _CMD14_GLOBAL_LEVEL_FIELDS:
                 setattr(rs, _CMD14_GLOBAL_LEVEL_FIELDS[sub], raw)
 
@@ -4486,28 +4615,35 @@ class CivRuntime:
         if len(frame.data) >= 6 and frame.data[0] in (0, 1):
             from rigplane.types import bcd_decode
 
-            if self._absolute_vfo_readback():
+            if self._absolute_vfo_readback() or self._vfo_readback() == "unlabeled":
                 return
-            rcvr_byte = frame.data[0]
-            if (
-                getattr(self._host._profile, "split_tx_target", "none")
-                == "main_unselected"
-            ):
-                main = rs.receiver("MAIN")
-                slot = main.active_slot
-                if rcvr_byte == 0x01:
-                    slot = "B" if slot == "A" else "A"
-                attr = "vfo_b" if slot == "B" else "vfo_a"
-                setattr(
-                    main,
-                    attr,
-                    _replace_dataclass(
-                        getattr(main, attr), freq_hz=bcd_decode(frame.data[1:6])
-                    ),
-                )
-                return
-            which = "MAIN" if rcvr_byte == 0x00 else "SUB"
-            rs.receiver(which).freq = bcd_decode(frame.data[1:6])
+            self._update_selector(
+                rs, frame.data[0], freq_hz=bcd_decode(frame.data[1:6])
+            )
+
+    def _update_selector(self, rs: "RadioState", selector: int, **fields: Any) -> None:
+        if selector == 0 or not self._relative_on_main():
+            rx = rs.receiver("SUB" if selector else "MAIN")
+            rx.update_selected(**fields)
+            if selector == 0 and rx.active_slot is None:
+                cache = self._host._state_cache
+                if "freq_hz" in fields:
+                    cache.update_freq(rx.freq)
+                if "data_mode" in fields:
+                    cache.update_data_mode(bool(rx.data_mode))
+                if "mode" in fields:
+                    if rx.mode == UNKNOWN_STATUS:
+                        cache.invalidate_mode()
+                    else:
+                        cache.update_mode(rx.mode, rx.filter)
+        elif rs.main.active_slot is None:
+            rs.main.unselected_vfo = _replace_dataclass(
+                rs.main.unselected_vfo, **fields
+            )
+        elif rs.main.active_slot == "B":
+            rs.main.vfo_a = _replace_dataclass(rs.main.vfo_a, **fields)
+        else:
+            rs.main.vfo_b = _replace_dataclass(rs.main.vfo_b, **fields)
 
     def _handle_26(
         self,
@@ -4518,30 +4654,14 @@ class CivRuntime:
         # cmd 0x26: dual-RX mode by receiver ID + optional data_mode + filter
         # (selector 00/01 only).
         if len(frame.data) >= 2 and frame.data[0] in (0, 1):
-            rcvr_byte = frame.data[0]
-            if (
-                getattr(self._host._profile, "split_tx_target", "none")
-                == "main_unselected"
-            ):
-                main = rs.receiver("MAIN")
-                slot = main.active_slot
-                if rcvr_byte == 0x01:
-                    slot = "B" if slot == "A" else "A"
-                attr = "vfo_b" if slot == "B" else "vfo_a"
-                fields: dict[str, Any] = {"mode": self._observed_mode(frame.data[1])}
-                if len(frame.data) >= 3:
-                    fields["data_mode"] = frame.data[2]
-                if len(frame.data) >= 4:
-                    fields["filter_num"] = frame.data[3]
-                setattr(main, attr, _replace_dataclass(getattr(main, attr), **fields))
+            if self._vfo_readback() == "unlabeled":
                 return
-            which = "MAIN" if rcvr_byte == 0x00 else "SUB"
-            tgt = rs.receiver(which)
-            tgt.mode = self._observed_mode(frame.data[1])
+            fields: dict[str, Any] = {"mode": self._observed_mode(frame.data[1])}
             if len(frame.data) >= 3:
-                tgt.data_mode = frame.data[2]
+                fields["data_mode"] = frame.data[2]
             if len(frame.data) >= 4:
-                tgt.filter = frame.data[3]
+                fields["filter_num"] = frame.data[3]
+            self._update_selector(rs, frame.data[0], **fields)
 
     def _handle_27(
         self,
@@ -5285,7 +5405,12 @@ class CivRuntime:
         tracker = self._host._civ_request_tracker
         epoch = self._host._civ_epoch
 
-        def current_error(*, pre_wire: bool = False) -> ConnectionError | None:
+        # Once the frame is written, a limit on its write no longer counts.
+        still = is_current
+
+        def current_error(
+            check: Callable[[], bool] | None, *, pre_wire: bool = False
+        ) -> ConnectionError | None:
             if (
                 self._host._civ_transport is not transport
                 or self._host._civ_request_tracker is not tracker
@@ -5294,7 +5419,7 @@ class CivRuntime:
                 error_type = StaleBeforeWireError if pre_wire else ConnectionError
                 return error_type("CI-V execution belongs to a retired session")
             try:
-                current = is_current is None or is_current()
+                current = check is None or check()
             except Exception:
                 current = False
             if current:
@@ -5312,11 +5437,11 @@ class CivRuntime:
             return ConnectionError("managed TX attempt is stale")
 
         def check_current(*, pre_wire: bool = False) -> None:
-            if error := current_error(pre_wire=pre_wire):
+            if error := current_error(still, pre_wire=pre_wire):
                 raise error
 
         def write_is_current() -> bool:
-            return current_error() is None
+            return current_error(is_current) is None
 
         guard = {"is_current": write_is_current} if is_current is not None else {}
 
@@ -5460,13 +5585,19 @@ class CivRuntime:
             )
             try:
                 await self._send_ptt_accounted(
-                    transport, pkt, parsed_frame, is_current, guard.get("is_current")
+                    transport,
+                    pkt,
+                    parsed_frame,
+                    is_current,
+                    guard.get("is_current"),
                 )
             except CommandError:
                 # The transport refused before writing: the one failure
                 # behind the call still provably pre-wire.
                 sent = False
                 raise
+            note_written(is_current)
+            still = holds_after_write(is_current)
             check_current()
             self._host._last_civ_send_monotonic = time.monotonic()
             assert pending is not None

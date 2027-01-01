@@ -294,7 +294,7 @@ test('L6: a local-mode station advertising momentary PTT shows a hold label and 
   const key = page.getByTestId('rx-tx-key');
   await expect(key.getByText('Hold to talk', { exact: true })).toBeVisible();
   await expect(key).toHaveAccessibleName('Hold to talk');
-  await expect(key).toHaveAttribute('title', 'Hold to talk');
+  await expect(key).toHaveAttribute('title', 'Transmits while held; release to receive.');
   await expect(key).toBeEnabled();
   await key.screenshot({ path: testInfo.outputPath('hold-to-talk.png') });
   await key.focus();

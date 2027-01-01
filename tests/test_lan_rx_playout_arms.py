@@ -316,7 +316,8 @@ def test_full_rate_source_is_unchanged() -> None:
         "discarded_though_arrived_seconds": 0.0,
         "silence_pct_of_wall": 0.0,
         "underrun_count": 1.0,
-        "gap_count": 83.0,
+        # Silence units after the end, now as long as the lost fragments (MOR-6858).
+        "gap_count": 49.0,
         "stale_count": 0.0,
         "max_real_gap_ms": 14.2083,
         "target_ms_max": 120.0,

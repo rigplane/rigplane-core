@@ -149,7 +149,9 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip, type ControlTooltipName } from '$lib/i18n/control-tooltip';
   import { HardwareButton } from '$lib/Button';
+  import { disabledFieldReasonText } from './disabled-reason';
   import { t } from '$lib/i18n';
   import { bindChoiceInstrument } from '../primitives/control-instruments/control-instrument-behavior';
   import type { RadioViewModel } from './radio-view-model';
@@ -211,6 +213,10 @@
     }
     if (usable(dsp[field])) onLevelChange?.(field, value);
   }
+  const LEVEL_TOOLTIPS = {
+    nrLevel: 'nrLevel', nbLevel: 'nbLevel', nbDepth: 'nbDepth', nbWidth: 'nbWidth',
+    notchFreq: 'notchPosition', manualNotchWidth: 'notchWidth', agcTimeConstant: 'agcTimeLevel',
+  } as const satisfies Record<DspLevelField, ControlTooltipName>;
   const showsLevel = (field: DspLevelField): boolean => part === 'all'
     || (part === 'dsp' && field !== 'agcTimeConstant');
   const hardwareScalar: Readonly<DspScalarPresentation> = {
@@ -234,6 +240,7 @@
       {@render widthChoices()}
     {:else}
       <label class="dsp-level" data-testid={`dsp-${field}`} data-field={field}
+        title={controlTooltip(LEVEL_TOOLTIPS[field], (nr ? nr.usable : usable(dsp[field])) ? null : disabledFieldReasonText(dsp[field]))}
         data-disabled-reason={nr ? (nr.usable ? undefined : 'field-not-observed') : reasonOf(dsp[field])}>
         <span class="dsp-name">{label}</span>
         <input type="range" min={nr?.min ?? notch?.min ?? min} max={nr?.max ?? notch?.max ?? max}
@@ -250,7 +257,7 @@
 {#snippet widthChoices()}
   {#if dsp?.manualNotchWidth.availability.structural}
     {@const widthPendingId = `${pendingId}-notchWidth`}
-    <div class="dsp-level" role="radiogroup" aria-label="Notch width" data-testid="dsp-manualNotchWidth"
+    <div class="dsp-level" role="radiogroup" aria-label="Notch width" title={controlTooltip('notchWidth', disabledFieldReasonText(dsp.manualNotchWidth))} data-testid="dsp-manualNotchWidth"
       data-field="manualNotchWidth"
       data-notch-width-status={pendingNotchWidth !== null ? 'pending' : 'confirmed'}
       aria-describedby={pendingNotchWidth !== null ? widthPendingId : undefined}
@@ -326,7 +333,7 @@
       {/if}
       {#if dsp.agcTimeConstant.availability.structural}
         <div class="dsp-agc-time" data-expanded={settingsPanel === 'agc'}>
-          <HardwareButton indicator="edge-left" color="gray" title="AGC Time — click for settings"
+          <HardwareButton indicator="edge-left" color="gray" title={controlTooltip('agcTime')}
             disabled={!usable(dsp.agcTimeConstant)}
             ariaLabel="AGC time settings" ariaExpanded={settingsPanel === 'agc'}
             ariaControls="dsp-agc-settings"

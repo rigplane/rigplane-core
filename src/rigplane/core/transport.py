@@ -35,6 +35,7 @@ __all__ = [
     "RENUMBER_JUMP",
     "REORDER_WINDOW",
     "RxOrderStats",
+    "build_control_packet",
 ]
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,26 @@ PACKET_QUEUE_MAXSIZE = 4096
 # Non-scope overflow must not log once per packet. The first eviction logs
 # immediately; while evictions continue, at most one summary per interval.
 _OVERFLOW_LOG_INTERVAL = 5.0
+
+
+def build_control_packet(
+    *, ptype: int, seq: int, sender_id: int, remote_id: int
+) -> bytes:
+    """Build a 0x10-byte control packet: the one layout of the Icom LAN header.
+
+    ``size | ptype | seq | sender_id | remote_id``, all little-endian
+    (:class:`rigplane.core.types.PacketType` names *ptype*).
+    :meth:`IcomTransport._build_control` fills the ids from a live session;
+    the discovery probes (:mod:`rigplane.backends.discovery`), which own no
+    transport, pass theirs. Both send the same DISCONNECT this way (MOR-6784).
+    """
+    pkt = bytearray(CONTROL_SIZE)
+    struct.pack_into("<I", pkt, 0, CONTROL_SIZE)
+    struct.pack_into("<H", pkt, 4, ptype)
+    struct.pack_into("<H", pkt, 6, seq)
+    struct.pack_into("<I", pkt, 8, sender_id)
+    struct.pack_into("<I", pkt, 0x0C, remote_id)
+    return bytes(pkt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +145,7 @@ class _UdpProtocol(asyncio.DatagramProtocol):
         # inherit from asyncio.DatagramTransport (CPython quirk), but it
         # has sendto() — so we skip the isinstance check.
         self._owner._udp_transport = transport  # type: ignore[assignment]
+        self._owner._standby_sock = None
         peer = transport.get_extra_info("peername")
         if isinstance(peer, tuple) and len(peer) >= 2:
             self._owner._udp_peer_addr = (str(peer[0]), int(peer[1]))
@@ -218,6 +240,8 @@ class IcomTransport:
         self._ping_task: asyncio.Task[None] | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self._retransmit_task: asyncio.Task[None] | None = None
+        self._standby_task: asyncio.Task[None] | None = None
+        self._standby_sock: socket.socket | None = None
         self._packet_queue: BoundedQueue[bytes] = BoundedQueue(
             maxsize=PACKET_QUEUE_MAXSIZE
         )
@@ -396,13 +420,24 @@ class IcomTransport:
                 self._packet_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+
         self.state = ConnectionState.CONNECTING
+        if sock is not None:
+            sock.connect((host, port))
+            sock.setblocking(False)
+        await self._open_channel(host, port, local_host, local_port, sock)
+
+    async def _open_channel(
+        self,
+        host: str,
+        port: int,
+        local_host: str | None,
+        local_port: int,
+        sock: socket.socket | None,
+    ) -> None:
         loop = asyncio.get_running_loop()
         self._udp_close_event = asyncio.Event()
         if sock is not None:
-            # Caller reserved this socket earlier; connect + hand off.
-            sock.connect((host, port))
-            sock.setblocking(False)
             await loop.create_datagram_endpoint(
                 lambda: _UdpProtocol(self),
                 sock=sock,
@@ -423,14 +458,57 @@ class IcomTransport:
                 lport = info[1] if isinstance(info, tuple) else 0
                 self.my_id = (lport & 0xFFFF) | 0x10000
         logger.info("UDP open to %s:%d, my_id=0x%08X", host, port, self.my_id)
+        await self._handshake()
 
-        # Phase 1: Are You There → I Am Here
+    async def _handshake(self) -> None:
         await self._discover()
-
-        # Phase 2: Are You Ready
         await self._ready_handshake()
-
         logger.info("Discovery complete, remote_id=0x%08X", self.remote_id)
+        if self._standby_task is not None and self._udp_transport is not None:
+            self.state = ConnectionState.CONNECTED
+            self.start_ping_loop()
+
+    def attach_standby(self, host: str, port: int, *, sock: socket.socket) -> None:
+        """Claim a reserved audio socket on a fresh transport before yielding."""
+        sock.connect((host, port))
+        sock.setblocking(False)
+        self._discard_data_packets = True
+        self.state = ConnectionState.CONNECTING
+        self._standby_sock = sock
+        self._standby_task = asyncio.create_task(
+            self._run_standby(host, port, sock), name="icom-audio-standby"
+        )
+
+    async def _run_standby(self, host: str, port: int, sock: socket.socket) -> None:
+        try:
+            await self._open_channel(host, port, None, 0, sock)
+        except Exception as exc:
+            # Keep the advertised endpoint serving late PINGs until retirement.
+            self.state = ConnectionState.DISCONNECTED
+            logger.warning(
+                "LAN audio channel unavailable at %s:%d (%s); CAT continues without audio",
+                host,
+                port,
+                exc,
+            )
+            raise
+
+    def rediscover_standby(self) -> asyncio.Task[None]:
+        """Start one fresh handshake owned by the channel, even if demand cancels."""
+        task = self._standby_task
+        assert task is not None
+        # Before endpoint registration finishes, discovery has yet to start.
+        if self._udp_transport is None or not self.my_id:
+            return task
+        task.cancel()
+        self._standby_task = asyncio.create_task(self._restart_discovery(task))
+        return self._standby_task
+
+    async def _restart_discovery(self, previous: asyncio.Task[None]) -> None:
+        await asyncio.gather(previous, return_exceptions=True)
+        self.remote_id = 0
+        self.discard_pending_audio()
+        await self._handshake()
 
     async def reconnect(
         self,
@@ -619,7 +697,12 @@ class IcomTransport:
         """
         tasks = [
             task
-            for task in (self._ping_task, self._idle_task, self._retransmit_task)
+            for task in (
+                self._ping_task,
+                self._idle_task,
+                self._retransmit_task,
+                self._standby_task,
+            )
             if task is not None and task is not asyncio.current_task()
         ]
         for task in tasks:
@@ -673,6 +756,11 @@ class IcomTransport:
                         logger.debug(
                             "keepalive task raised during disconnect", exc_info=True
                         )
+            # Cancellation before the standby task starts leaves the
+            # reserved socket here instead of handing it to asyncio.
+            if self._standby_sock is not None:
+                self._standby_sock.close()
+                self._standby_sock = None
             if close_error is not None:
                 raise close_error
             logger.info("Disconnected")
@@ -794,13 +882,9 @@ class IcomTransport:
 
     def _build_control(self, *, ptype: int, seq: int) -> bytes:
         """Build a 0x10-byte control packet."""
-        pkt = bytearray(CONTROL_SIZE)
-        struct.pack_into("<I", pkt, 0, CONTROL_SIZE)
-        struct.pack_into("<H", pkt, 4, ptype)
-        struct.pack_into("<H", pkt, 6, seq)
-        struct.pack_into("<I", pkt, 8, self.my_id)
-        struct.pack_into("<I", pkt, 0x0C, self.remote_id)
-        return bytes(pkt)
+        return build_control_packet(
+            ptype=ptype, seq=seq, sender_id=self.my_id, remote_id=self.remote_id
+        )
 
     def _build_ping(self) -> bytes:
         """Build a 0x15-byte ping request packet."""
@@ -1023,6 +1107,8 @@ class IcomTransport:
 
         reply_flag = data[0x10]
         if reply_flag == 0x00:
+            if self._standby_task is not None and not self.remote_id:
+                self.remote_id = sender_id
             # Ping request from radio — send reply
             reply = bytearray(PING_SIZE)
             struct.pack_into("<I", reply, 0, PING_SIZE)
@@ -1040,8 +1126,7 @@ class IcomTransport:
             # remote_id through the data path, so the guard must not
             # require remote_id == 0 — only that a discovery is active
             # (the event exists solely inside _discover()) and no sender
-            # was recorded yet. The reply above is unchanged; only the
-            # first sender is kept.
+            # was recorded yet.
             if self._discovery_ping_sender is None:
                 ping_event = self._discover_ping_event
                 if ping_event is not None:
@@ -1059,7 +1144,12 @@ class IcomTransport:
         """Track the sequence of a data packet, then route it (in order)."""
         # Number 0 is untracked where packets pass on as they arrive; where
         # they are ordered it is the number after 0xFFFF like any other.
-        if ptype == 0x00 and (seq != 0 or self.ordered_ingress):
+        # Standby audio has no retransmit loop to retire gaps before adoption.
+        if (
+            ptype == 0x00
+            and (seq != 0 or self.ordered_ingress)
+            and (self._standby_task is None or self._retransmit_task is not None)
+        ):
             last = self.rx_last_seq
             arrived_after_later = (
                 last is not None and 0 < ((last - seq) & 0xFFFF) < 0x8000
@@ -1228,14 +1318,16 @@ class IcomTransport:
             self._token_reply_callback(data)
             return
 
+        # Learn the radio's id from any data packet, even while discarding:
+        # a standby audio transport (MOR-6892) discards everything yet must
+        # still learn remote_id from the radio's DATA.
+        if self.remote_id == 0 and sender_id != 0:
+            self.remote_id = sender_id
+
         # Discard data packets when queue consumer is absent (control transport
         # after setup).  Pings and retransmits are already handled above.
         if self._discard_data_packets and ptype == 0x00:
             return
-
-        # Update remote_id if needed
-        if self.remote_id == 0 and sender_id != 0:
-            self.remote_id = sender_id
 
         if ptype == 0x00 and self._audio_rx_callback is not None:
             self._audio_rx_callback(data)

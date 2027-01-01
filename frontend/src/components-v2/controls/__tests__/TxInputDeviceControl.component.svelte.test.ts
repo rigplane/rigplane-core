@@ -24,7 +24,7 @@ vi.mock('../../../lib/audio/rx-player', () => ({
 vi.mock('../../../lib/stores/connection.svelte', () => ({ setAudioConnected: vi.fn() }));
 vi.mock('../../../lib/stores/audio.svelte', () => ({
   setRxEnabled: vi.fn(), setTxEnabled: vi.fn(), setTxCodecFallback: vi.fn(),
-  setRxError: vi.fn(), setTxError: vi.fn(),
+  setRxError: vi.fn(), setRxAttemptFailed: vi.fn(), setTxError: vi.fn(),
 }));
 vi.mock('$lib/stores/capabilities.svelte', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/stores/capabilities.svelte')>(),
@@ -416,5 +416,23 @@ describe('TX input device: control -> AudioManager -> getUserMedia (MOR-5701)', 
     await loadPage();
     expect(target.querySelector('[data-testid="tx-input-device"]')).toBeNull();
     expect(enumerateDevices).not.toHaveBeenCalled();
+  });
+
+  it('both looks (phone sheet and bare dialog) render exactly one chevron next to the select (MOR-6325)', async () => {
+    const { Control } = await loadPage();
+    const bareRoot = document.createElement('div');
+    document.body.append(bareRoot);
+    const bareMount = svelte.mount(Control, { target: bareRoot, props: { bare: true } });
+    await settle();
+
+    for (const root of [target, bareRoot]) {
+      const chevrons = root.querySelectorAll('.tx-input-device-chevron');
+      expect(chevrons).toHaveLength(1);
+      const selectElement = root.querySelector<HTMLSelectElement>('[data-testid="tx-input-device-select"]')!;
+      expect(selectElement.nextElementSibling).toBe(chevrons[0]);
+    }
+
+    svelte.unmount(bareMount);
+    bareRoot.remove();
   });
 });

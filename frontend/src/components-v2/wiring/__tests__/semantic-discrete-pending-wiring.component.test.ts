@@ -520,10 +520,13 @@ describe('discrete pending markers reach the mounted DOM over the real wiring pa
     expect(q('[data-testid="dsp-notchMode"]')!.dataset.notchStatus).toBe('pending');
     expect(q('[data-testid="dsp-notchMode-off"]')!.dataset.pending).toBe('true');
     expect(q('[data-testid="dsp-notchMode-auto"]')!.dataset.pending).toBe('false');
+    // MOR-2633: three off strands — the manual-off from the AUTO choice
+    // plus the MOR-1541 OFF pair. The off-pending read above already proves
+    // the pair itself (a lone off strand reads null, never 'off').
     const offCommands = getCommandLifecycles().filter((command) =>
       (command.name === 'set_auto_notch' || command.name === 'set_manual_notch')
       && command.params.on === false);
-    expect(offCommands).toHaveLength(2);
+    expect(offCommands).toHaveLength(3);
   });
 
   // Leg 1 parity (MOR-1441's original `pendingFrequencyHz`) — same wiring

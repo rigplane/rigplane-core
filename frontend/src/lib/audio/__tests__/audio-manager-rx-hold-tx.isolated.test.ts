@@ -71,9 +71,10 @@ const audioStoreDouble = {
   setTxEnabled: vi.fn((_v: boolean) => {}),
   setTxCodecFallback: vi.fn((_v: boolean) => {}),
   setRxError: vi.fn((_v: boolean) => {}),
+  setRxAttemptFailed: vi.fn((_v: boolean) => {}),
   setTxError: vi.fn((_v: boolean) => {}),
 } satisfies Pick<typeof audioStore,
-  'setRxEnabled' | 'setTxEnabled' | 'setTxCodecFallback' | 'setRxError' | 'setTxError'>;
+  'setRxEnabled' | 'setTxEnabled' | 'setTxCodecFallback' | 'setRxError' | 'setRxAttemptFailed' | 'setTxError'>;
 const connectionStoreDouble = {
   setAudioConnected: vi.fn((_v: boolean) => {}),
 } satisfies Pick<typeof connectionStore, 'setAudioConnected'>;
@@ -336,7 +337,7 @@ describe('receive playback is held while transmitting (MOR-4591)', () => {
     try {
       controller.pttOn();
       await advance(0);
-      expect(socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+      expect(socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx', source: 'microphone' }));
       // The TX-format ack is the producer's own bytes, never a hand-typed
       // stand-in: the golden document the server's audio_tx_format_message()
       // builds is replayed through the real stack by

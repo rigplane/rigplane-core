@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onMount } from 'svelte';
   import {
     LCD_CONTRAST_PRESETS,
@@ -53,6 +54,7 @@
       role="radio"
       aria-checked={contrastPreset === p}
       aria-label="Contrast preset {p}"
+      title={controlTooltip('lcdContrast')}
       onclick={() => selectContrast(p)}
     >{p}</button>
   {/each}
@@ -83,10 +85,10 @@
   }
   .lcd-contrast-btn:hover {
     border-color: var(--v2-border-darker, rgba(200, 160, 48, 0.55));
-    color: var(--v2-text, rgba(200, 160, 48, 0.9));
+    color: color-mix(in srgb, var(--v2-text-lcd-amber) 90%, transparent);
   }
   .lcd-contrast-btn.active {
-    color: var(--v2-text, rgba(200, 160, 48, 1));
+    color: var(--v2-text-lcd-amber);
     border-color: var(--v2-border-darker, rgba(200, 160, 48, 0.7));
   }
 </style>

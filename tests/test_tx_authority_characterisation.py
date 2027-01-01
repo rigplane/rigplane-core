@@ -439,9 +439,9 @@ class TestPin4TheUnkeyIsOneSided:
     is true of the *interlock*, and only of the interlock. A different,
     ownership-based mechanism can decline an unkey today: on a managed radio,
     ``RigctldHandler._route_ptt`` (``src/rigplane/rigctld/handler.py:1991-2003``)
-    answers ``RPRT 0`` and writes nothing when the lease belongs to another
-    owner (``TxOutcome.STALE``) — deliberate, MOR-1175, and pinned by
-    ``tests/test_rigctld_managed_tx.py::test_a_declined_unkey_reports_ok_and_writes_nothing``.
+    answers ``RPRT -9`` and writes nothing when the lease belongs to another
+    owner (``TxOutcome.STALE``) — deliberate, MOR-1175 and MOR-6926, and pinned by
+    ``tests/test_rigctld_managed_tx.py::test_an_unkey_under_a_foreign_lease_is_refused_and_writes_nothing``.
     The web twin discards the same outcome at ``web/radio_poller.py:2528-2532``.
     The pin below therefore states the true scope rather than the wider claim.
     """

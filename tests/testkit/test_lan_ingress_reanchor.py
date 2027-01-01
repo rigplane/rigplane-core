@@ -43,6 +43,10 @@ _STREAM_INTERVAL_S = 0.002
 # Generous outer bound: re-anchor (~1 s of stream) plus the identity re-read
 # backoff must finish long before the 60 s CI-V data watchdog could fire.
 _READY_DEADLINE_S = 20.0
+# Bound of a stuck handshake, not a promptness claim. One lost conninfo costs a
+# connect about 12 s (2 s status wait, then the 10 s retry pause), so a 10 s
+# guard failed the reconnect row on one datagram (MOR-6908).
+_CONNECT_STUCK_S = 20.0
 # Marker frequency for the directed-reply proof: nothing on the wire has
 # carried it before the read, so only the requested reply can return it.
 _MARKER_HZ = 7_123_456
@@ -57,6 +61,30 @@ def _sim(factory, **kw) -> MockIcomRadio:
         unsolicited_interval_s=_STREAM_INTERVAL_S,
         **kw,
     )
+
+
+def _handshake_facts(sim: MockIcomRadio, radio: IcomRadio) -> str:
+    """Why a connect stalled: the simulator's control-port trail, the client's token.
+
+    The trail says which side went quiet: a conninfo the simulator never
+    shows never reached it, one it shows as ignored for a retired token
+    followed a logout it processed late, and one it answered says the reply
+    was lost or the wait itself was stalled (MOR-6908).
+    """
+    trail = sim.control_events
+    t0 = trail[0][0] if trail else 0.0
+    ctrl = radio._ctrl_transport  # noqa: SLF001
+    token = radio._token  # noqa: SLF001
+    retired = token in sim._retired_tokens  # noqa: SLF001
+    queued = ctrl._packet_queue.qsize()  # noqa: SLF001
+    lines = [f"  t={at - t0:8.3f}s  {text}" for at, text in trail]
+    lines.append(
+        f"client token=0x{token:08X} retired={retired} "
+        f"sim token=0x{sim.token:08X} logins={sim.login_count} "
+        f"busy_rejects={sim.busy_rejects} ctrl_rx={ctrl.rx_packet_count} "
+        f"ctrl_queued={queued}"
+    )
+    return "\n".join(["simulator control-port trail (t=0 at its first event):", *lines])
 
 
 async def _wait_connected(radio: IcomRadio, *, reanchored: bool = False) -> None:
@@ -168,14 +196,17 @@ async def test_reconnect_within_15s_after_clean_disconnect_answers_promptly(
     )
     try:
         with fast_connect():
-            await asyncio.wait_for(first.connect(), 10.0)
+            await asyncio.wait_for(first.connect(), _CONNECT_STUCK_S)
             await _wait_connected(first, reanchored=True)
             await first.disconnect()
             assert first.conn_state is RadioConnectionState.DISCONNECTED
-
             # The new client connects at once (well within 15 s); the radio's
             # open marker again carries a jumped-ahead number.
-            await asyncio.wait_for(second.connect(), 10.0)
+            try:
+                await asyncio.wait_for(second.connect(), _CONNECT_STUCK_S)
+            except TimeoutError:
+                # Keep the timeout's own traceback: it names where connect() waited.
+                raise AssertionError(_handshake_facts(sim, second))
             await _wait_connected(second, reanchored=True)
             freq = await asyncio.wait_for(second.get_freq(), 5.0)
         assert freq > 0
@@ -250,6 +281,8 @@ async def test_contiguous_burst_loss_stays_visible_and_civ_answers(
     from rigplane_testkit.icom.faults import FaultPlan, FaultRule
 
     sim = factory(
+        # A radio has its audio port open: the session serves it (MOR-6892).
+        enable_audio=True,
         single_owner=True,
         keepalive_hold_s=30.0,
         unsolicited_civ=True,

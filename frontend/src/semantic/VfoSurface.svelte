@@ -36,6 +36,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import enUS from '$lib/i18n/locales/en-US.json' with { type: 'json' };
@@ -215,6 +216,18 @@
    *  switches the radio's A/B selection -- the identity selectors render
    *  for that readout. False keeps the readout with no selector. */
   abSelectionOnReadout?: boolean;
+  /**
+   * MOR-4565 — a PLAIN boolean, not a capability lookup (the
+   * `hasDualReceiver` precedent: this surface stays capability-blind, so
+   * the caller that holds `runtime.caps` decides). `true` when the live
+   * link does not report a VFO change made on the radio's own front
+   * panel (the Xiegu G7250 over LAN): the readout can then be a VFO the
+   * radio has since left. The frequency readout and the VFO name carry
+   * one tooltip saying so, and the A/B resolver keys state it ahead of
+   * their own unknown-identity reason. A tooltip only: nothing here is
+   * disabled, withheld or blocked by it. Defaults to `false`.
+   */
+  frontPanelVfoChangeUnreported?: boolean;
     continuitySession?: MeterContinuitySession | null;
     frequencyLifetimeKey?: string;
     receiverInstruments?: ReceiverInstrumentHandles;
@@ -271,6 +284,7 @@
     indicatorReceiver,
     suppressIdentitySelectors = false,
     abSelectionOnReadout = false,
+    frontPanelVfoChangeUnreported = false,
     continuitySession,
     frequencyLifetimeKey,
     receiverInstruments,
@@ -308,7 +322,19 @@
         : null),
   );
   let relativeSelectionPending = $state(false);
-  const relativeSelectionHelp = 'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.';
+  const relativeSelectionHelp = $derived(t('core.vfo.ops.identityUnknownReason'));
+  const ABSOLUTE_SELECT_IDS = ['A', 'B'] as const;
+  /**
+   * MOR-4565 — the ONE localized sentence for a link that does not report a
+   * VFO change made on the radio, or `undefined` on every other link. It is
+   * the `title` of the frequency readout and of the VFO name, and the A/B
+   * resolver keys state it ahead of `relativeSelectionHelp`: a link that
+   * cannot follow the panel makes "select this VFO" a claim about the radio
+   * the operator should check first.
+   */
+  let linkReason = $derived(
+    frontPanelVfoChangeUnreported ? t('core.vfo.link.vfoChangeUnreported') : undefined,
+  );
 
   /** MOR-1481: this instance's id prefix for disabled-reason
    *  `aria-describedby` targets (mirrors `TxAuxSurface`'s `reasonIdPrefix`). */
@@ -339,14 +365,23 @@
     return undefined;
   }
 
-  /** MOR-1481 rework (R2): this is the OPS ROW's own reason — no button here
-   *  "selects a VFO" (that is what `relativeSelectionHelp` describes, and it
-   *  is correct on the Select VFO A/B resolver buttons below, which DO). On
-   *  equalize/swap the operator has not selected anything; the honest claim
-   *  is that identity itself is unresolved, so this draws from its own catalog
-   *  key instead of reusing the resolver buttons' English-only literal. */
   function identityOnlyReasonText(): string | undefined {
-    return relativeIdentityUnknown ? t('core.vfo.ops.identityUnknownReason') : undefined;
+    return relativeIdentityUnknown ? relativeSelectionHelp : undefined;
+  }
+
+  /**
+   * MOR-4565 — the Standard header's own reason (`VfoPanel` draws
+   * `headerReason ?? linkReason`). The resolver keys' order: a header that
+   * cannot be selected (an unknown slot) keeps its reason, while the
+   * identity-unknown reason gives way to the link's sentence, the more
+   * useful claim on a link that cannot follow the radio.
+   */
+  function panelHeaderReason(fixed: VfoViewModel | undefined): string | undefined {
+    if (fixed?.slot.kind === 'unknown') return selectReasonText(fixed);
+    if (fixed?.slot.kind === 'relative' && linkReason === undefined) {
+      return identityOnlyReasonText();
+    }
+    return undefined;
   }
 
   function localVfoOperationInput(): VfoOperationProjectionInput {
@@ -450,6 +485,15 @@
     // pins a degraded view with no stray receiver string in textContent).
     node.textContent = '';
     roleWidth = `${Math.ceil(widest)}px`;
+  });
+
+  // MOR-6630: the panel header label's place is reserved in characters, never
+  // measured (that raced the webfont); only a surface that can sit in the
+  // unknown-A/B state reserves it, from what the CURRENT locale can show.
+  let panelLabelWidth = $derived.by(() => {
+    if (!relativeIdentityUnknown) return undefined;
+    const chars = Math.max([...'MAIN A'].length, [...t(ACTIVE_ROLE_KEY)].length);
+    return `calc(${chars}ch + ${chars} * 0.1em)`;
   });
 
   /**
@@ -871,7 +915,7 @@
 
 </script>
 
-<div class="vfo-surface" role="group" aria-label={groupLabel ?? t('core.vfo.groupLabel')} data-testid="vfo-surface" data-vfo-appearance={appearance} style:--vfo-role-width={roleWidth}>
+<div class="vfo-surface" role="group" aria-label={groupLabel ?? t('core.vfo.groupLabel')} data-testid="vfo-surface" data-vfo-appearance={appearance} style:--vfo-role-width={roleWidth} style:--vfo-panel-label-width={panelLabelWidth}>
   <span class="vfo-role-measure" bind:this={roleMeasure} aria-hidden="true"></span>
   {#snippet activeReceiverStatus()}
   {#if showRadioWideFacts && hasDualReceiver}
@@ -923,11 +967,13 @@
           class="vfo-role"
           class:vfo-role-unlit={vfo.slot.kind === 'unknown'}
           style:min-width="var(--vfo-role-width)"
+          title={linkReason}
         >{roleLabel(vfo)}</span>
         <span
           class="vfo-freq" class:display-unknown={displayHz === null && pendingHz === null}
           class:vfo-freq-unlit={!hasDigitReadout(vfo) && displayHz === null}
           {...(appearance === 'semantic' ? freq?.attributes ?? {} : {})}
+          title={linkReason ?? (hasDigitReadout(vfo) && !readoutDisabled(vfo) ? controlTooltip('frequencyDigit') : undefined)}
           data-vfo-freq
           data-freq-tunable={!readoutDisabled(vfo)}
           data-display-state={vfo.display?.frequencyHz.state}
@@ -1001,7 +1047,7 @@
           <span class="vfo-badge vfo-badge-memory"><MemoryTag tag={memoryTag} /></span>
         {/if}
         {#if vfo.isTxTarget}
-          <span class="vfo-badge" data-vfo-tx-badge>{t('core.vfo.txTarget.label')}</span>
+          <span class="vfo-badge" data-vfo-tx-badge title={controlTooltip('txTarget')}>{t('core.vfo.txTarget.label')}</span>
         {/if}
         {#if selectable}
           {@const selectReason = selectReasonText(vfo)}
@@ -1010,7 +1056,7 @@
             class="vfo-select"
             data-vfo-select
             disabled={selectDisabled}
-            title={selectReason}
+            title={controlTooltip('vfoSelect', selectReason)}
             aria-describedby={reasonId(`select-${i}`, selectReason)}
             aria-label={t('core.vfo.selectAction', { label: vfo.label })}
             onclick={() => selectVfo(vfo)}
@@ -1046,14 +1092,14 @@
     <div class="vfo-identity-selectors" data-testid="vfo-identity-selectors">
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="A"
-        title={absoluteReason ?? relativeSelectionHelp} aria-label="Select VFO A"
+        title={absoluteReason ?? linkReason ?? relativeSelectionHelp} aria-label="Select VFO A"
         aria-describedby={absoluteReasonId}
         disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('A')}
       >Select VFO A</button>
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="B"
-        title={absoluteReason ?? relativeSelectionHelp} aria-label="Select VFO B"
+        title={absoluteReason ?? linkReason ?? relativeSelectionHelp} aria-label="Select VFO B"
         aria-describedby={absoluteReasonId}
         disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('B')}
@@ -1115,13 +1161,26 @@
           active={vfo.isActiveSlot}
           ariaLabel={`SELECT ${slot}`}
           disabled={disabled || vfo.isActiveSlot}
+          title={controlTooltip('vfoSelect')}
           data={{ 'standard-select-vfo': slot }}
           onclick={() => selectVfo(vfo)}
         >{slot}</HardwareButton>
       {/each}
     </div>
-    {:else}
-      {@render identitySelectors()}
+    {:else if !suppressIdentitySelectors && relativeReceiver !== null}
+      {@const absoluteReason = disabled ? t('core.vfo.select.receiverUnavailableReason') : relativeSelectionPending ? t('core.vfo.select.pendingReason') : undefined}
+      {@const absoluteReasonId = reasonId('select-absolute', absoluteReason)}
+      <div class="standard-vfo-selectors" aria-label="Select VFO">
+        {#each ABSOLUTE_SELECT_IDS as id (id)}
+          <HardwareButton indicator="edge-left" color="cyan" ariaLabel={`SELECT ${id}`}
+            title={absoluteReason ?? linkReason ?? relativeSelectionHelp}
+            describedBy={absoluteReasonId} disabled={disabled || relativeSelectionPending}
+            data={{ 'standard-select-vfo': id, 'vfo-select-absolute': id }}
+            onclick={() => selectAbsoluteSlot(id)}
+          >{id}</HardwareButton>
+        {/each}
+      </div>
+      {#if absoluteReason !== undefined}<span id={absoluteReasonId} class="sr-only">{absoluteReason}</span>{/if}
     {/if}
   {/snippet}
 
@@ -1197,6 +1256,7 @@
         data-vfo-tx-target={dominant?.isTxTarget}>
         <VfoPanel
           receiver={receiver === 'SUB' ? 'sub' : 'main'} receiverLabel={fixed ? roleLabel(fixed) : receiver}
+          frequencyLabel={dominant?.slot.kind === 'relative' ? dominant.label : undefined}
           frequency={receiverInstruments !== undefined && dominant && frequencyHandle
             && (fixed === undefined || fixed.isActiveSlot)
             ? hostedFrequency : undefined}
@@ -1239,9 +1299,8 @@
           }}
           onSelectHeader={fixed?.slot.kind === 'slotted' && isSelectable(fixed) && !disabled
             ? () => selectVfo(fixed) : undefined}
-          headerReason={fixed?.slot.kind === 'unknown'
-            ? selectReasonText(fixed)
-            : fixed?.slot.kind === 'relative' ? identityOnlyReasonText() : undefined}
+          headerReason={panelHeaderReason(fixed)}
+          linkReason={linkReason}
         />
       </div>
     </section>

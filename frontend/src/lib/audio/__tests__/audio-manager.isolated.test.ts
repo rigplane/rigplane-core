@@ -5,6 +5,7 @@ import type { RxAudioFocus, RxPlaybackDiagnostics, RxPlayer } from '../rx-player
 import type { TxCaptureFailure, TxCaptureFailureCode, TxInputFacts } from '../tx-mic';
 import { validateCapabilities } from '$lib/types/capabilities';
 import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
+import { AUDIO_HEADER_SIZE, CODEC_PCM16, FRAME_DURATION_MS, MSG_TYPE_RX, SAMPLE_RATE } from '../constants';
 
 const txFailure = (code: TxCaptureFailureCode, category: string, reason: string): TxCaptureFailure => ({
   code, category, reason, at: Date.now(),
@@ -13,6 +14,7 @@ const txFailure = (code: TxCaptureFailureCode, category: string, reason: string)
 const rxStart = vi.fn();
 const rxStop = vi.fn();
 const rxFlush = vi.fn();
+const rxFed = vi.fn();
 const rxSetJitterBounds = vi.fn();
 const rxConstruct = vi.fn();
 const rxDiagnosticSnapshot = vi.fn((): ReturnType<RxPlayer['diagnosticSnapshot']> => ({
@@ -45,16 +47,26 @@ let txSend: ((data: ArrayBuffer) => void) | null = null;
 // The members AudioManager consumes, taken from the producer's own class so a
 // changed RxPlayer member fails type checking here (review round 1).
 type ConsumedRxPlayer = Pick<RxPlayer,
-  'start' | 'stop' | 'flush' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot'
+  'start' | 'stop' | 'kept' | 'flush' | 'feed' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot'
   | 'setFocus' | 'setSplitStereo' | 'setChannelGainDb'
   | 'focus' | 'splitStereo' | 'mainGainDb' | 'subGainDb' | 'volume'>;
+
+// MOR-7168: the fake mirrors RxPlayer.kept — true from a kept stop until the
+// next start or a closing stop. The wrappers forward to the shared mocks so
+// existing call assertions keep working (spread preserves the arg count).
+const rxKept = { current: false };
 
 vi.mock('../rx-player', () => ({
   RxPlayer: class implements ConsumedRxPlayer {
     constructor(enabled: boolean) { rxConstruct(enabled); }
-    start = rxStart;
-    stop = rxStop;
+    start = (() => { rxKept.current = false; rxStart(); });
+    stop = ((...args: [options?: { keepContext?: boolean }]) => {
+      rxKept.current = args[0]?.keepContext === true;
+      rxStop(...args);
+    });
+    get kept(): boolean { return rxKept.current; }
     flush = rxFlush;
+    feed = rxFed;
     setJitterBounds = rxSetJitterBounds;
     stats = rxStats;
     diagnosticSnapshot = rxDiagnosticSnapshot;
@@ -99,6 +111,7 @@ vi.mock('../../stores/audio.svelte', () => ({
   setTxEnabled: vi.fn(),
   setTxCodecFallback: vi.fn(),
   setRxError: vi.fn(),
+  setRxAttemptFailed: vi.fn(),
   setTxError: vi.fn(),
 }));
 
@@ -525,7 +538,7 @@ describe('remote TX audio admission before managed PTT', () => {
     const r = await rig();
     r.controller.pttOn();
     await vi.advanceTimersByTimeAsync(0);
-    expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+    expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx', source: 'microphone' }));
     txSend?.(new ArrayBuffer(4));
     expect(r.sendPtt).not.toHaveBeenCalled();
     expect(r.socket.sent.some((frame) => frame instanceof ArrayBuffer)).toBe(false);
@@ -570,7 +583,7 @@ describe('remote TX audio admission before managed PTT', () => {
       return error;
     });
     try {
-      expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+      expect(r.socket.sent).toContain(JSON.stringify({ type: 'audio_start', direction: 'tx', source: 'microphone' }));
       txSend?.(new ArrayBuffer(4));
       expect(settled).not.toHaveBeenCalled();
       expect(r.sendPtt).not.toHaveBeenCalled();
@@ -904,6 +917,122 @@ describe('AudioManager websocket subscriptions', () => {
         preferred_rx_codec: 'pcm16',
       }),
     );
+  });
+});
+
+/* MOR-1822 — on the first press of LIVE nothing is live until the first RX
+ * frame of THAT request arrives: the socket may still be connecting, or open
+ * and waiting for audio. Until then the manager reports "not streaming" (the
+ * UI says the channel is connecting); the first frame the player accepts turns the fact on, and
+ * only a new LIVE request turns it off again — never a socket drop, so a
+ * stream that was live reads as lost, not as still connecting. The fact is
+ * read from the real store: this file doubles the connection store, and the
+ * fact deliberately does not live there (see rx-silence.svelte.ts). */
+describe('AudioManager first RX frame of a LIVE request (MOR-1822)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+    // The doubled player accepts every frame unless a test stages a refusal.
+    rxFed.mockReturnValue(true);
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5173' });
+  });
+
+  afterEach(async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.destroy();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  /** The manager and the store it reports the first frame through — one
+   *  module instance each, imported after this test's module reset. */
+  async function rig() {
+    const store = await import('../../stores/rx-silence.svelte');
+    const { audioManager } = await import('../audio-manager');
+    return { audioManager, streaming: store.isRxAudioStreaming };
+  }
+  /** One silent mono PCM16 RX frame: the smallest packet the RX parser accepts. */
+  const frame = (): { data: ArrayBuffer } => {
+    const buf = new ArrayBuffer(AUDIO_HEADER_SIZE + 2);
+    const v = new DataView(buf);
+    v.setUint8(0, MSG_TYPE_RX);
+    v.setUint8(1, CODEC_PCM16);
+    v.setUint16(4, SAMPLE_RATE / 100, true);
+    v.setUint8(6, 1);
+    v.setUint8(7, FRAME_DURATION_MS);
+    return { data: buf };
+  };
+
+  it('a new LIVE request is not streaming until its first frame — a delayed open is no frame', async () => {
+    const { audioManager, streaming } = await rig();
+
+    // First press: the request is new, nothing of it was live yet.
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    expect(ws.readyState).toBe(FakeWebSocket.CONNECTING);
+    expect(streaming()).toBe(false);
+
+    // The delayed open: the link is up and RX is subscribed, but no audio
+    // was live yet.
+    ws.open();
+    expect(rxStartMessages(ws)).toHaveLength(1);
+    expect(streaming()).toBe(false);
+    expect(rxFed).not.toHaveBeenCalled();
+
+    // The first frame of this request: the stream was live from here on.
+    ws.onmessage?.(frame());
+    expect(rxFed).toHaveBeenCalledTimes(1);
+    expect(streaming()).toBe(true);
+  });
+
+  it('a packet the player rejects is not a frame: the LIVE request keeps waiting', async () => {
+    const { audioManager, streaming } = await rig();
+
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    expect(streaming()).toBe(false);
+
+    // Zero bytes are not an RX frame: fed to the player, refused by it, and
+    // the first-frame wait stays.
+    rxFed.mockReturnValueOnce(false);
+    ws.onmessage?.({ data: new ArrayBuffer(8) });
+    expect(rxFed).toHaveBeenCalledTimes(1);
+    expect(streaming()).toBe(false);
+  });
+
+  it('a stream that was live stays streaming through a drop and a reconnect; only a new request starts over', async () => {
+    const { audioManager, streaming } = await rig();
+
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.onmessage?.(frame());
+    expect(streaming()).toBe(true);
+
+    // The link drops under demand: a stream that WAS live is lost, not a
+    // request still connecting.
+    ws.serverClose();
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = FakeWebSocket.instances[1];
+    expect(replacement).toBeDefined();
+    expect(streaming()).toBe(true);
+    // A frame of the superseded socket never reached the player and says nothing.
+    ws.onmessage?.(frame());
+    expect(rxFed).toHaveBeenCalledTimes(1);
+    expect(streaming()).toBe(true);
+
+    replacement.open();
+    expect(streaming()).toBe(true);
+
+    // A new LIVE request (LIVE off, then LIVE again): nothing of it was live.
+    audioManager.stopRx();
+    audioManager.startRx();
+    expect(streaming()).toBe(false);
   });
 });
 
@@ -1517,17 +1646,19 @@ describe('local controller session audio', () => {
     socket.onmessage?.({ data: JSON.stringify({ type: 'audio_tx_format', codec: 'opus', sample_rate: 48000 }) });
     await starting;
 
-    const expected = [
-      { type: 'audio_start', direction: 'tx' },
+    expect(txStarts(socket)).toEqual([
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
       { type: 'audio_tx_input', ...inputReport },
-    ];
-    expect(txStarts(socket)).toEqual(expected);
+    ]);
 
     socket.serverClose();
     await vi.advanceTimersByTimeAsync(500);
     const resumed = FakeWebSocket.instances[1];
     resumed.open();
-    expect(txStarts(resumed)).toEqual(expected);
+    expect(txStarts(resumed)).toEqual([
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
+      { type: 'audio_tx_input', ...inputReport },
+    ]);
   });
 
   it('sends no audio_tx_input when the capture reports no facts', async () => {
@@ -1540,7 +1671,7 @@ describe('local controller session audio', () => {
     socket.open();
     await audioManager.startTx();
 
-    expect(txStarts(socket)).toEqual([{ type: 'audio_start', direction: 'tx' }]);
+    expect(txStarts(socket)).toEqual([{ type: 'audio_start', direction: 'tx', source: 'microphone' }]);
   });
 
   it('defers the audio socket while a lost local session is re-acquired', async () => {
@@ -1562,5 +1693,147 @@ describe('local controller session audio', () => {
       const msg = JSON.parse(raw as string);
       return msg.type === 'audio_start' && msg.direction === 'rx';
     })).toBe(true);
+  });
+});
+
+describe('TX source mark (MOR-7091)', () => {
+  const notify = vi.fn();
+  const sessionKey = 'c'.repeat(64);
+
+  beforeEach(() => {
+    vi.resetModules(); vi.useFakeTimers(); vi.clearAllMocks();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('location', { protocol: 'https:', host: 'station.test' });
+  });
+  afterEach(async () => {
+    txInputFacts = null;
+    const { audioManager } = await import('../audio-manager');
+    audioManager.destroy(); vi.useRealTimers(); vi.unstubAllGlobals();
+  });
+
+  function binding(state: { ready: boolean; current: boolean }) {
+    return {
+      remote: () => false,
+      ready: () => state.ready,
+      epoch: () => 7,
+      current: (epoch: number) => epoch === 7 && state.current,
+      protocols: () => (state.ready ? [`rigplane-controller-v1.${sessionKey}`] : []),
+      role: (): ControllerRole => 'primary',
+    };
+  }
+
+  const txStarts = (socket: FakeWebSocket) => socket.sent
+    .map((raw) => JSON.parse(raw as string))
+    .filter((msg) => msg.type === 'audio_start' && msg.direction === 'tx');
+
+  async function pressedWithOpenSocket() {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.setOperatorNotifier(notify);
+    const state = { ready: true, current: true };
+    audioManager.setControllerBinding(binding(state));
+    audioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    await audioManager.startTx();
+    await vi.advanceTimersByTimeAsync(0);
+    return { audioManager, socket };
+  }
+
+  it('marks the first start with the microphone source when the socket is already open', async () => {
+    const { socket } = await pressedWithOpenSocket();
+    expect(txStarts(socket)).toEqual([
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
+    ]);
+  });
+
+  it('marks the first start with the microphone source when the socket opens for it', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.setOperatorNotifier(notify);
+    const state = { ready: true, current: true };
+    audioManager.setControllerBinding(binding(state));
+    const starting = audioManager.startTx();
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    await starting;
+    expect(txStarts(socket)).toEqual([
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
+    ]);
+  });
+
+  it('marks every transmit start, and only transmit starts', async () => {
+    const { audioManager, socket } = await pressedWithOpenSocket();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(500);
+    const resumed = FakeWebSocket.instances[1];
+    resumed.open();
+    expect(txStarts(resumed)).toEqual([
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
+    ]);
+    audioManager.stopTx();
+    await audioManager.startTx();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(txStarts(resumed)).toEqual([
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
+      { type: 'audio_start', direction: 'tx', source: 'microphone' },
+    ]);
+    const others = resumed.sent
+      .map((raw) => JSON.parse(raw as string))
+      .filter((msg) => msg.type !== 'audio_start' || msg.direction !== 'tx');
+    expect(others.every((msg) => !('source' in msg))).toBe(true);
+  });
+
+});
+
+describe('AudioManager kept RX context across automatic stops (MOR-7168)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.unstubAllGlobals();
+    vi.useFakeTimers();
+    rxKept.current = false;
+    vi.clearAllMocks();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('location', { protocol: 'http:', host: 'station.test' });
+  });
+
+  afterEach(async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.destroy();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('forwards keepContext to the player on an automatic stop while LIVE is wanted', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    rxStop.mockClear();
+    audioManager.stopRx({ automatic: true, keepContext: true });
+    expect(rxStop).toHaveBeenCalledTimes(1);
+    expect(rxStop).toHaveBeenLastCalledWith({ keepContext: true });
+  });
+
+  it('an explicit stop after a kept automatic stop closes the player', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    audioManager.stopRx({ automatic: true, keepContext: true });
+    rxStop.mockClear();
+    audioManager.stopRx();
+    expect(rxStop).toHaveBeenCalledTimes(1);
+    expect(rxStop).toHaveBeenLastCalledWith();
+  });
+
+  it('an automatic destroy parks the player, an explicit destroy closes it', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    rxStop.mockClear();
+    audioManager.destroy({ automatic: true });
+    expect(rxStop).toHaveBeenCalledTimes(1);
+    expect(rxStop).toHaveBeenLastCalledWith({ keepContext: true });
+    rxStop.mockClear();
+    audioManager.destroy();
+    expect(rxStop).toHaveBeenCalledTimes(1);
+    expect(rxStop).toHaveBeenLastCalledWith();
   });
 });

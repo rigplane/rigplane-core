@@ -22,7 +22,7 @@ vi.mock('../../../lib/audio/rx-player', () => ({
 vi.mock('../../../lib/stores/connection.svelte', () => ({ setAudioConnected: vi.fn() }));
 vi.mock('../../../lib/stores/audio.svelte', () => ({
   setRxEnabled: vi.fn(), setTxEnabled: vi.fn(), setTxCodecFallback: vi.fn(),
-  setRxError: vi.fn(), setTxError: vi.fn(),
+  setRxError: vi.fn(), setRxAttemptFailed: vi.fn(), setTxError: vi.fn(),
 }));
 vi.mock('$lib/stores/capabilities.svelte', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/stores/capabilities.svelte')>(),
@@ -134,6 +134,15 @@ describe('TX mic processing: control -> AudioManager -> getUserMedia (MOR-4596)'
     expect(await transmit(audioManager)).toMatchObject({
       echoCancellation: true, noiseSuppression: true, autoGainControl: true,
     });
+  });
+
+  it('renders both default phone rows and help with their styling hooks', async () => {
+    await loadPage();
+
+    // core-window-gaps.spec.ts checks the applied styles in Chromium.
+    const group = target.querySelector('fieldset[data-testid="tx-mic-processing"]');
+    expect(group?.querySelectorAll('label.tx-mic-processing-row')).toHaveLength(2);
+    expect(group?.querySelectorAll('p.tx-mic-processing-help')).toHaveLength(1);
   });
 
   it('gives each mounted copy its own radio group (phone sheet + nested dialog)', async () => {

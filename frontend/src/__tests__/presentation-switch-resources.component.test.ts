@@ -80,12 +80,15 @@ vi.mock('$lib/transport/ws-client', () => ({
   onControlSessionTransition: vi.fn(() => () => {}),
   getControlSession: vi.fn(() => ({ epoch: 0 })),
 }));
+// rxEnabled follows start and stop, as on the real manager: the App cleanup
+// asks for a direct stop only while receive is already stopped (MOR-7168).
+const rxAudio = vi.hoisted(() => ({ live: false }));
 vi.mock('$lib/audio/audio-manager', () => ({
   audioManager: {
     onTxAudioDied: () => () => {},
-    rxEnabled: false,
-    startRx: vi.fn(),
-    stopRx: vi.fn(),
+    get rxEnabled() { return rxAudio.live; },
+    startRx: vi.fn(() => { rxAudio.live = true; }),
+    stopRx: vi.fn(() => { rxAudio.live = false; }),
     startTx: vi.fn(),
     stopTx: vi.fn(),
     setRxVolume: vi.fn(),
@@ -412,6 +415,7 @@ async function mountApp(): Promise<void> {
 describe('MOR-1086 — resource identity across a presentation switch', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    rxAudio.live = false;
     vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
       expect(url).toBe('/api/v1/controller');
       expect(init.method ?? 'GET').toBe('GET');

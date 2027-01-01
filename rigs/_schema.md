@@ -19,6 +19,7 @@ Adding a new radio = writing one TOML file, zero Python changes.
 | `has_wifi`       | bool   | yes      | Whether the radio has built-in WiFi             |
 | `default_baud`   | int    | no       | Default serial baud rate (e.g. `115200`). Used by CLI `--model` auto-config. |
 | `hamlib_model_id` | int   | no       | Hamlib `rig_model` integer for this radio, from `rigctl -l`. A positive integer. Used by `validate --provider hamlib` (rigctld `-m`) and the rigctld `dump_state` of every radio. Omit it when Hamlib has no entry for the radio: the profile then loads `None` and Hamlib-consuming commands refuse the radio instead of inventing a number (MOR-6242). |
+| `experimental`   | bool  | no       | Explicit-name-only profile whose hardware is unverified (MOR-7003). Strict boolean, default `false`: `0`/`1` are rejected. Such a profile is selectable by model name or id exactly as any other, but never from a CI-V address, never offered by serial/network discovery, never used as a default, never lent probe commands from, and never counted for `preferred_serial_bauds`. Such a profile is probed declared-only even without its own `[probe]` section (the probe stays limited to the declared identity/frequency/mode reads) and is shown as experimental by `rigplane models`. |
 
 ## `[protocol]` — Communication Protocol
 
@@ -546,6 +547,22 @@ runtime requirement on the profile data, not a loader check.
 "DATA-U" = { hamlib = "PKTUSB", data_partner = "USB" }
 ```
 
+## `[data_mode]` — DATA Mode Overlay
+
+Optional section for radios with a separate DATA flag (the `data_mode`
+capability). `count`/`labels` describe the overlay levels, `modes` the
+`[modes].list` entries that can carry the flag (MOR-4036), `inputs` the
+modulation-input sources per DATA value (`role = "network"` marks the
+input fed by network sound).
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `count` | int | no | Number of DATA levels |
+| `labels` | table string→string | no | Level value to display label (e.g. `{ "0" = "OFF", "1" = "DATA" }`) |
+| `modes` | string[] | no | `[modes].list` entries that can carry the DATA flag |
+| `inputs` | array | no | `{ value, name }` modulation-input sources per DATA value; one entry may carry `role = "network"` |
+| `computer_voice_by_transport` | table | no | Per-transport claim that the computer's TX sound goes on the air on that link only with DATA on, keyed by control transport (`serial`, `lan`); the one allowed value is `"data_on"`. Absent = no claim. A `lan` entry needs `[radio].has_lan = true`; any entry needs the `data_mode` feature. MOR-4822: the Xiegu G7250 declares `{ serial = "data_on" }` (LIVE firmware 2.0.1, 2026-12-31, LSB over USB: DATA off, 474 frames in, power meter 0 for 9 s; DATA on, voice recorded on a second receiver). On a claimed link RigPlane turns DATA on before a key that carries the computer's sound and restores it after the release, silently; only a failed switch leaves the notice `computer_sound_needs_data_on`. |
+
 ## `[filters]` — IF Filters
 
 | Field  | Type     | Required | Description                                      |
@@ -619,6 +636,9 @@ each present base must sit above `[filters].radio_default_code`.
 | Field             | Type   | Required    | Description                                                  |
 |-------------------|--------|-------------|--------------------------------------------------------------|
 | `scheme`          | string | yes         | VFO scheme (see below)                                       |
+| `readback` | string | no | How the radio's readbacks identify VFO state: `absolute` (CI-V 0x25/0x26 selectors address VFO A/B), `selected_unselected` (the selected and the unselected VFO), `unlabeled` (CI-V 0x25 selectors have no stable VFO identity. Read the selection via 0x03/0x04 and identify the write register by matching 0x03), or `none` (no VFO identity readback). Default `none`. |
+| `readback_by_transport` | table | no | Per-transport override of `readback`, keyed by control transport (`serial`, `lan`) with the same values. A transport left out, and the whole table when absent, keeps `readback`. A `lan` entry needs `[radio].has_lan = true`. Only the G7250 declares it (MOR-5463, MOR-4565). |
+| `front_panel_vfo_change_by_transport` | table | no | Links that do not report a VFO change made on the radio's own front panel, keyed by control transport (`serial`, `lan`); the only value is `"unreported"`. A transport left out, and the whole table when absent, claims nothing. A `lan` entry needs `[radio].has_lan = true`. Served as `frontPanelVfoChangeUnreported` for the live link, so the frequency readout and the VFO name can say so (MOR-4565). Only the G7250 declares it, for `lan`. |
 | `main_select`     | int[]  | if main_sub | Wire bytes to select Main VFO (e.g. `[0xD0]`)                |
 | `sub_select`      | int[]  | if main_sub | Wire bytes to select Sub VFO (e.g. `[0xD1]`)                 |
 | `swap_ab`         | int[]  | no          | A↔B swap within the selected receiver (e.g. `[0x07, 0xB0]`)  |

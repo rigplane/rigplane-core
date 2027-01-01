@@ -65,16 +65,21 @@ RIGS_DIR = Path(__file__).resolve().parent.parent / "rigs"
 # resolves to the unselected-VFO (selector 1) read, but no IC-9700 has been
 # on the bench to confirm the radio answers that read with SUB data, so no
 # field_policies entry is added for it here.
+# IC-9700 and IC-7110 share the dual-receiver MAIN/SUB shape (MOR-7138):
+# SUB's active fields and the VFO bookkeeping are command-response only,
+# with no polling or field-policy coverage to prime them.
+_DUAL_RX_SUB_EXEMPTIONS = frozenset(
+    {
+        FieldPath.active("sub", "freq_mode", "freq_hz"),
+        FieldPath.active("sub", "freq_mode", "mode"),
+        FieldPath.global_("vfo", "last_commanded_source"),
+        FieldPath.global_("vfo", "last_recalled_group"),
+        FieldPath.global_("vfo", "last_recalled_channel"),
+    }
+)
 _UNPRIMABLE_COMMAND_RESPONSE_EXEMPTIONS: dict[str, frozenset[FieldPath]] = {
-    "IC-9700": frozenset(
-        {
-            FieldPath.active("sub", "freq_mode", "freq_hz"),
-            FieldPath.active("sub", "freq_mode", "mode"),
-            FieldPath.global_("vfo", "last_commanded_source"),
-            FieldPath.global_("vfo", "last_recalled_group"),
-            FieldPath.global_("vfo", "last_recalled_channel"),
-        }
-    ),
+    "IC-9700": _DUAL_RX_SUB_EXEMPTIONS,
+    "IC-7110": _DUAL_RX_SUB_EXEMPTIONS,
     # MOR-5759 A2: CI-V 07/08 select the VFO/memory state but no documented
     # read exists on these radios, so there is nothing prime_unobserved
     # could ask for — the fields are populated by the command's own ACK.
@@ -848,6 +853,7 @@ def test_field_policies_obey_their_cadence_class_not_their_rig() -> None:
         "FTX-1",
         "G7250",
         "IC-705",
+        "IC-7110",
         "IC-7300",
         "IC-7300MK2",
         "IC-7610",
@@ -906,6 +912,7 @@ def test_all_profiles_decay_ceiling_never_exceeds_freshness_limit() -> None:
     assert checked == {
         "G7250",
         "IC-705",
+        "IC-7110",
         "IC-7300",
         "IC-7300MK2",
         "IC-7610",
@@ -955,6 +962,7 @@ def test_every_capability_path_of_every_profile_has_a_registry_class() -> None:
         "FTX-1",
         "G7250",
         "IC-705",
+        "IC-7110",
         "IC-7300",
         "IC-7300MK2",
         "IC-7610",
@@ -1334,6 +1342,7 @@ def test_civ_observation_stamp_is_the_policy_ttl_on_every_pollable_path() -> Non
     assert checked == {
         "G7250",
         "IC-705",
+        "IC-7110",
         "IC-7300",
         "IC-7300MK2",
         "IC-7610",
@@ -2457,6 +2466,13 @@ def test_available_when_is_declared_only_for_documented_fields() -> None:
         ("IC-705", "receiver.main.operator_controls.pbt_outer"),
         ("IC-705", "receiver.main.operator_controls.manual_notch_width"),
         ("IC-705", "receiver.main.operator_controls.filter_shape"),
+        # IC-7110: the four 0x15 TX meters (Po/SWR/ALC/COMP) take the
+        # IC-9700/IC-705 tx_only PTT gate as profile policy; documented
+        # tier, no probe was run on one.
+        ("IC-7110", "global.meters.alc"),
+        ("IC-7110", "global.meters.comp"),
+        ("IC-7110", "global.meters.power"),
+        ("IC-7110", "global.meters.swr"),
         ("IC-7300", "global.meters.alc"),
         ("IC-7300", "global.meters.comp"),
         # MOR-2593: not a probe: id gets the gate the other four IC-7300 TX
@@ -2698,7 +2714,9 @@ _TX_TARGET_UNSUPPORTED: dict[str, str] = {
 def _declared_tx_target_source(profile: Any) -> str | None:
     """Name the mechanism that produces ``global.tx_state.tx_target``, if any."""
 
-    if profile.vfo_readback == "selected_unselected":
+    if profile.vfo_readback == "selected_unselected" and not profile.supports_command(
+        "get_tx_target"
+    ):
         return "RadioPoller selected/unselected derivation (MOR-1496)"
     acquisition = profile.state_acquisition
     if acquisition is None:
@@ -2785,6 +2803,7 @@ def test_every_tx_capable_profile_declares_a_tx_target_source() -> None:
     # The MOR-2540 regression subject is sourced by the radio's own read;
     # IC-9700 stays unsupported (see its entry above).
     assert sourced.get("IC-7610") == "CI-V get_tx_target read"
+    assert sourced.get("IC-7110") == "CI-V get_tx_target read"
 
 
 # ── MOR-2590 / MOR-2593 (MOR-2574 steps 4-5): overrides state their reason ───

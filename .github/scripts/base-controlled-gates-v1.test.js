@@ -134,6 +134,12 @@ test('quick v2 topology is light-runner, metadata-only, and separately published
 });
 test('workflow-run observation admits feature heads targeting main', () => assert.doesNotMatch(sources().quick, /\n  workflow_run:\n(?: {4}.*\n)* {4}branches:/u));
 
+test('quick v2 observation warns and never fails its own run for what it observes', () => {
+  const { quick } = sources();
+  assert.equal(quick.match(/core\.setFailed\(/gu), null);
+  assert.equal(quick.match(/result\.state === 'failure'\) \{ core\.warning\(result\.description\);/gu).length, 2);
+});
+
 test('quick v2 job conditions admit workflow runs and publish after observe failure', () => {
   const quick = sources().quick;
   const workflowRun = {

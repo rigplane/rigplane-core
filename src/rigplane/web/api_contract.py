@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Final, Literal, NotRequired, TypeAlias, TypedDict
+from typing import Any, Final, Literal, NotRequired, TypeAlias, TypedDict
 
 from rigplane.core.types import MemoryAddressing
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
@@ -23,6 +23,19 @@ class UnappliedWritesCapability(TypedDict, total=False):
     """
 
     unappliedWrites: dict[str, str]
+
+
+class FrontPanelVfoChangeCapability(TypedDict, total=False):
+    """Optional VFO-link fact in the capabilities body (MOR-4565).
+
+    ``frontPanelVfoChangeUnreported`` is ``True`` only when the profile
+    declares ``[vfo].front_panel_vfo_change_by_transport`` ``"unreported"``
+    for the live link's control transport: a VFO change made on the radio
+    does not reach Core over that link. Omitted when the profile claims
+    nothing for the link, which does not mean the radio reports it.
+    """
+
+    frontPanelVfoChangeUnreported: bool
 
 
 class PreampBandGroup(TypedDict):
@@ -67,6 +80,20 @@ class AudioRetryResult(TypedDict):
 
     accepted: bool
     reason: NotRequired[AudioRetryRefusalReason]
+
+
+AudioTxSource = Literal["microphone"]
+"""Marker of ``audio_start direction=tx``: the page's microphone stream.
+
+Absent or any other value keeps the legacy stream, which serves whatever
+transmission is keyed while armed."""
+
+
+def parse_audio_tx_source(msg: dict[str, Any]) -> AudioTxSource | None:
+    """Read the ``source`` marker, or ``None`` for the legacy stream."""
+    if msg.get("source") == "microphone":
+        return "microphone"
+    return None
 
 
 class ScopePeakPayload(TypedDict):
@@ -388,6 +415,24 @@ class AudioReceiveRecord(TypedDict):
     failure: AudioReceiveFailureRecord | None
 
 
+class DigitalVoiceRecord(TypedDict):
+    """The wire ``digitalVoice`` object of ``GET /api/v1/info`` and the
+    public state payload (MOR-3139).
+
+    Produced from the one station demodulator: ``enabled``/``receiver``
+    say whether the station decoder is switched on and for which
+    receiver, the rest is its status (the off-state record — no sync,
+    no SNR, no hint, not overloaded — while switched off).
+    """
+
+    enabled: bool
+    receiver: int
+    sync: bool
+    snr_db: int | None
+    tune_hint: int
+    overloaded: bool
+
+
 class ManagedTxIntentRecord(TypedDict):
     """The ``managedTransmit.intent`` object of the managed-transmit
     document. ``owner`` is present only for a PTT intent."""
@@ -432,6 +477,13 @@ class ManagedTransmitBlockRecord(TypedDict):
     intent: NotRequired[ManagedTxIntentRecord]
     releaseRequired: NotRequired[bool]
     lastError: NotRequired[str | None]
+    # Notice-only codes, never a failed state: ``radio_not_transmitting``
+    # (MOR-5433), ``tx_state_unknown`` (MOR-5433 round 2),
+    # ``release_unconfirmed`` (MOR-6189) and
+    # ``computer_sound_needs_data_on`` (MOR-4822: the DATA switch for a key
+    # carrying the computer's sound failed). A notice survives the release
+    # that follows and the next accepted key clears it; receivers tolerate
+    # unknown codes as before.
     notice: NotRequired[str | None]
     txReadback: NotRequired[Literal["supported", "unsupported"]]
     lastActuation: NotRequired[ManagedTxActuationRecord | None]
@@ -700,6 +752,9 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "rttyTones",
             "preBandGroups",
             "memory",
+            # MOR-4565: present only when the profile declares that the live
+            # link does not report a VFO change made on the radio.
+            "frontPanelVfoChangeUnreported",
         ),
     },
     "/api/v1/managed-transmit": {

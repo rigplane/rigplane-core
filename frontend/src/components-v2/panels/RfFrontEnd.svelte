@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy } from 'svelte';
   import { ValueControl } from '../controls/value-control';
   import { normalizedPercentDisplay } from '../../primitives/scalar/value-control-core';
@@ -144,7 +145,7 @@
         rfAccentColor="#22C55E"
         sqlAccentColor="#F59E0B"
         shortcutHint={rfGainShortcut}
-        title={rfGainShortcut}
+        title={controlTooltip('rfSql', null, rfGainShortcut)}
         variant="hardware-illuminated"
       />
     {:else if showRfGain}
@@ -157,7 +158,7 @@
           displayFn={displayRfGain}
           accentColor="#22C55E"
           shortcutHint={rfGainShortcut}
-          title={rfGainShortcut}
+          title={controlTooltip('rfGain', null, rfGainShortcut)}
           variant="hardware-illuminated"
         />
       </div>
@@ -172,7 +173,7 @@
           disabled={!attKnown}
           indicator="edge-left"
           color="amber"
-          title={attShortcut}
+          title={controlTooltip('attenuator', null, attShortcut)}
           shortcutHint={attShortcut}
           armed={attArmed.armed}
           describedBy={attArmed.armed ? attArmedId : undefined}
@@ -184,15 +185,15 @@
           <span id={attArmedId} class="sr-only">{t('core.rfFrontEnd.att.pendingAnnouncement')}</span>
         {/if}
       {:else}
-        <div class="control-row" data-shortcut-hint={attShortcut ?? undefined} title={attShortcut ?? undefined}>
+        <div class="control-row" data-shortcut-hint={attShortcut ?? undefined} title={controlTooltip('attenuator', null, attShortcut)}>
           <span class="control-label">ATT</span>
-          <AttenuatorControl values={attValues} selected={att} onchange={onAttChange} labels={attLabels} shortcutHint={attShortcut} title={attShortcut} />
+          <AttenuatorControl values={attValues} selected={att} onchange={onAttChange} labels={attLabels} shortcutHint={attShortcut} title={controlTooltip('attenuator', null, attShortcut)} />
         </div>
       {/if}
     {/if}
 
     {#if showPre}
-      <div class="control-row" data-shortcut-hint={preShortcut ?? undefined} title={preShortcut ?? undefined}>
+      <div class="control-row" data-shortcut-hint={preShortcut ?? undefined} title={controlTooltip('preamp', null, preShortcut)}>
         <span class="control-label">PRE</span>
         <div class="button-group">
           {#each preOptions as option}
@@ -203,7 +204,7 @@
               indicator="edge-left"
               color="cyan"
               disabled={preDisabled}
-              title={preDisabled ? preDisabledReason : preShortcut}
+              title={controlTooltip('preamp', preDisabled ? preDisabledReason : null, preShortcut)}
               shortcutHint={preShortcut}
               armed={isPreArmed}
               describedBy={isPreArmed ? preArmedId : undefined}
@@ -228,6 +229,7 @@
             disabled={!digiSelKnown}
             indicator="edge-left"
             color="green"
+            title={controlTooltip('digiSel')}
             onclick={() => onDigiSelToggle(!digiSel)}
           >
             DIGI-SEL
@@ -240,6 +242,7 @@
             disabled={!ipPlusKnown}
             indicator="edge-left"
             color="cyan"
+            title={controlTooltip('ipPlus')}
             onclick={() => onIpPlusToggle(!ipPlus)}
           >
             IP+

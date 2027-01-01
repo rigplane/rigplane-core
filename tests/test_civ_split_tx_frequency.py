@@ -140,7 +140,7 @@ async def _session(
             return isinstance(value, KnownTxTarget) and value.frequency_hz == 29_100_000
 
         await await_until(
-            ready, timeout=15.0, description="web startup A selection and TX target"
+            ready, timeout=15.0, description="web startup and unselected TX target"
         )
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=10.0)
@@ -197,7 +197,7 @@ async def test_ic7300_public_ingress_split_tx_matches_browser_golden(
             actual_set = []
             for path, expected in step["envelope"]["set"]:
                 actual = _at(payload, path)
-                if path[0] == "fieldStatus":
+                if path[0] == "fieldStatus" and expected["observed"]:
                     actual = {key: actual[key] for key in expected}
                     observed_at = actual["lastObservedMonotonic"]
                     assert isinstance(observed_at, (int, float))
@@ -212,6 +212,10 @@ async def test_ic7300_public_ingress_split_tx_matches_browser_golden(
                     assert ws_actual == actual
                 else:
                     assert _at(ws_payload, path) == actual
+                    if path[0] == "fieldStatus":
+                        # No observation or clock may be invented for an A/B alias.
+                        assert actual["observed"] is False
+                        assert "lastObservedMonotonic" not in actual
                 actual_set.append([path, actual])
             async with session.get(base + "/api/v1/managed-transmit") as response:
                 assert response.status == 200

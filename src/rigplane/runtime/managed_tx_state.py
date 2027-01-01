@@ -69,12 +69,21 @@ TX_STATE_UNKNOWN_LAST_ERROR = "tx_state_unknown"
 #: it is not a failed state and the next accepted key clears it.
 RELEASE_UNCONFIRMED_NOTICE = "release_unconfirmed"
 
+#: What a key whose computer-sound DATA switch failed leaves in
+#: ``ManagedTxState.notice`` (MOR-4822): the key command was accepted yet
+#: DATA could not be turned on for the computer's sound, so the voice may
+#: not go out. Same notice-only lifecycle as the three above: it never
+#: refuses, unkeys or blocks anything, it survives the release that
+#: follows, and the next accepted key clears it.
+COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE = "computer_sound_needs_data_on"
+
 #: Every notice code (kept name for existing importers).
 NOTICE_LAST_ERRORS = frozenset(
     {
         RADIO_NOT_TRANSMITTING_LAST_ERROR,
         TX_STATE_UNKNOWN_LAST_ERROR,
         RELEASE_UNCONFIRMED_NOTICE,
+        COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE,
     }
 )
 
@@ -223,6 +232,8 @@ class ActuationSettled:
     error: str | None = None
     refusal_reason: ManagedTxRefusalReason | None = None
     superseded: bool = False
+    #: The backend sent it and came back with a result.
+    delivered: bool = False
 
     @property
     def rejection_reason(self) -> ManagedTxRefusalReason:

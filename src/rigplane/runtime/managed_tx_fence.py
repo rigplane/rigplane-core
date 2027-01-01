@@ -15,6 +15,9 @@ class TxAbortToken:
     epoch: int
     _fence: object = field(repr=False, compare=False)
     _number: int = field(repr=False, compare=False)
+    _work_epoch: int = field(repr=False, compare=False)
+    #: What was received and waits for admission (a ``TxKey``), if anything.
+    key: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +35,9 @@ class TxAbortResult:
 class TxAbortFence:
     def __init__(self) -> None:
         self._epoch = 0
+        # Moves with every cancellation of CW and tune work, which includes
+        # every ``force_off``.
+        self._work_epoch = 0
         self._next_number = 0
         self._cancellations: dict[TxAbortToken, tuple[Cancellation, str | None]] = {}
         #: MOR-6200: whether a transmission of ours began that the managed-TX
@@ -43,13 +49,23 @@ class TxAbortFence:
     def epoch(self) -> int:
         return self._epoch
 
-    def issue(self) -> TxAbortToken:
-        token = TxAbortToken(self._epoch, self, self._next_number)
+    def issue(self, key: Any = None) -> TxAbortToken:
+        token = TxAbortToken(
+            self._epoch, self, self._next_number, self._work_epoch, key
+        )
         self._next_number += 1
         return token
 
     def is_current(self, token: TxAbortToken) -> bool:
         return token._fence is self and token.epoch == self._epoch
+
+    def is_work_current(self, token: TxAbortToken) -> bool:
+        """:meth:`is_current` for CW and tune work.
+
+        It outlives the registration on purpose: a write handed to the
+        transport may still wait there after its operation returned.
+        """
+        return token._fence is self and token._work_epoch == self._work_epoch
 
     def register(
         self,
@@ -69,9 +85,29 @@ class TxAbortFence:
     def remove(self, token: TxAbortToken) -> bool:
         return self._cancellations.pop(token, None) is not None
 
+    def is_registered(self, token: TxAbortToken) -> bool:
+        """Whether ``token`` is neither cancelled nor removed yet."""
+        return token in self._cancellations
+
+    def attach(self, token: TxAbortToken, cancellation: Cancellation) -> bool:
+        """Give a registered token its cancellation; ``False`` once it is gone."""
+        if token not in self._cancellations:
+            return False
+        self._cancellations[token] = (cancellation, self._cancellations[token][1])
+        return True
+
+    def registered(self, scope: str | None) -> tuple[TxAbortToken, ...]:
+        """The registered tokens of ``scope``."""
+        return tuple(
+            token
+            for token, (_cancellation, registered) in self._cancellations.items()
+            if registered == scope
+        )
+
     def force_off(self) -> Coroutine[Any, Any, TxAbortResult]:
         """Invalidate immediately; await the returned coroutine to finish cleanup."""
         self._epoch += 1
+        self._work_epoch += 1
         cancellations = tuple(
             (token, cancellation)
             for token, (cancellation, _scope) in self._cancellations.items()
@@ -82,13 +118,22 @@ class TxAbortFence:
     def cancel_scope(self, scope: str) -> Coroutine[Any, Any, TxAbortResult]:
         if type(scope) is not str:
             raise TypeError("scope must be a built-in str")
+        return self.cancel(self.registered(scope))
+
+    def cancel_work(self) -> Coroutine[Any, Any, TxAbortResult]:
+        """Cancel the CW and tune work, which has no owner, and nothing else."""
+        self._work_epoch += 1
+        return self.cancel(self.registered(None))
+
+    def cancel(
+        self, tokens: tuple[TxAbortToken, ...]
+    ) -> Coroutine[Any, Any, TxAbortResult]:
+        """Take ``tokens`` out at once; await the coroutine to finish cleanup."""
         cancellations = tuple(
-            (token, cancellation)
-            for token, (cancellation, registered_scope) in self._cancellations.items()
-            if registered_scope == scope
+            (token, self._cancellations.pop(token)[0])
+            for token in tokens
+            if token in self._cancellations
         )
-        for token, _cancellation in cancellations:
-            del self._cancellations[token]
         return self._cancel(self._epoch, cancellations)
 
     @staticmethod

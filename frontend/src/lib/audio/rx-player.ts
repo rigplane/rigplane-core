@@ -168,6 +168,12 @@ export function softLimitCurve(): Float32Array<ArrayBuffer> {
 
 export class RxPlayer {
   private ctx: AudioContext | null = null;
+  // MOR-7168: true while a context parked by stop({ keepContext: true })
+  // waits for the next start() — which clears it — or a closing stop().
+  private _kept = false;
+  // MOR-7168: counts stop() calls so a renewal suspended across a stop
+  // never trims the queue a restart rebuilt.
+  private _stopGeneration = 0;
   private preGain: GainNode | null = null;
   private mainGain: GainNode | null = null;
   private subGain: GainNode | null = null;
@@ -305,6 +311,11 @@ export class RxPlayer {
     return this.ctx !== null && this.ctx.state !== 'closed';
   }
 
+  /** True while a context parked by stop({ keepContext: true }) waits. */
+  get kept(): boolean {
+    return this._kept;
+  }
+
   /** Start (or resume) playback.
    *
    * MUST be called synchronously from a user-gesture handler (e.g. the LIVE
@@ -315,7 +326,14 @@ export class RxPlayer {
    * nudging a context that re-entered ``suspended``.
    */
   start(): void {
+    // Only a kept 'closed' context is ever replaced: a live or kept one
+    // (e.g. 'interrupted' on iOS mid-session) resumes by itself, so
+    // rebuilding it would drop the context the operator started by a press.
+    if (this._kept && this.ctx && this.ctx.state === 'closed') {
+      this.stop();
+    }
     if (this.ctx) {
+      this._kept = false;
       // A restart (audio_start, reconnect) is not a stall: the stream paused.
       this._lastScheduleAt = null;
       this._resume();
@@ -351,22 +369,42 @@ export class RxPlayer {
     this._renewalEngine = isWebKitGtkEngine(
       typeof navigator !== 'undefined' ? navigator.userAgent : '',
     );
+    this._kept = false;
     this._resume();
   }
 
-  stop(): void {
+  /** Stop playback. With keepContext the graph stays parked for the next
+   *  start() — which clears the park — instead of closing; a plain stop()
+   *  closes a parked context too. */
+  stop(options?: { keepContext?: boolean }): void {
     this._resumeAttempt++;
-    this._renewalEngine = false;
-    this._renewalStarted = false;
-    if (this._renewalTimer !== null) {
-      clearTimeout(this._renewalTimer);
-      this._renewalTimer = null;
-    }
+    this._stopGeneration++;
+    this._stopScheduledSources();
+    this._resetStall();
     this._playback = emptyPlayback();
     this._decodedObservation = null;
     this._decodedObservedAt = null;
     this.resetDecoder();
     this.lastCodec = null;
+    this.nextPlayTime = 0;
+    this.opusTs = 0;
+    this._droppedSuspendedFrames = 0;
+    this._underruns = 0;
+    this._droppedFrames = 0;
+    this._renewalStarted = false;
+    if (this._renewalTimer !== null) {
+      clearTimeout(this._renewalTimer);
+      this._renewalTimer = null;
+    }
+    // Parked, not closed: everything above stopped and reset exactly as on
+    // close, but the context and graph stay for the next start(). The engine
+    // flag and listeners stay, so the first chunk re-arms the renewal.
+    if (options?.keepContext === true && this.ctx !== null) {
+      this._kept = true;
+      return;
+    }
+    this._kept = false;
+    this._renewalEngine = false;
     this._detachResumeListeners();
     if (this.ctx) {
       this.ctx.close().catch(() => {});
@@ -380,13 +418,6 @@ export class RxPlayer {
       this.limiterIn = null;
       this.limiter = null;
     }
-    this.nextPlayTime = 0;
-    this.opusTs = 0;
-    this._droppedSuspendedFrames = 0;
-    this._underruns = 0;
-    this._droppedFrames = 0;
-    this._scheduledSrcs = [];
-    this._resetStall();
   }
 
   /** Link-quality snapshot for the periodic audio_stats uplink (MOR-585).
@@ -414,9 +445,12 @@ export class RxPlayer {
     };
   }
 
-  /** Best-effort resume of a suspended context. Safe to call repeatedly. */
-  private _resume(): void {
-    if (this.ctx && this.ctx.state === 'suspended') {
+  /** Best-effort resume of a suspended context — and, from a user gesture,
+   *  of an 'interrupted' one (iOS only resumes those inside a press). Safe
+   *  to call repeatedly. */
+  private _resume(fromGesture = false): void {
+    if (this.ctx && (this.ctx.state === 'suspended'
+      || (fromGesture && this.ctx.state === 'interrupted'))) {
       const context = this.ctx;
       const attempt = ++this._resumeAttempt;
       this._playback.resumeOutcome = 'pending';
@@ -452,13 +486,18 @@ export class RxPlayer {
   private async _renewContext(): Promise<void> {
     const context = this.ctx;
     if (!context) return;
+    const stopGeneration = this._stopGeneration;
     this._armRenewal(WEBKITGTK_RENEWAL_INTERVAL_MS);
     if (context.state === 'running') {
       try { await context.suspend(); } catch { /* resume below either way */ }
     }
     if (this.ctx !== context) return;  // stop() ran while suspended
+    // MOR-7168: a stop during the suspend may have parked the context and a
+    // restart may have rebuilt the queue — never trim it then. Still resume:
+    // the late suspend would otherwise leave the kept context suspended.
     this._resume();
-    if (typeof document === 'undefined' || !document.hidden) {
+    if (this._stopGeneration === stopGeneration
+      && (typeof document === 'undefined' || !document.hidden)) {
       this._trimToBounds(this._floorSec);
     }
   }
@@ -489,6 +528,18 @@ export class RxPlayer {
     this._resume();
   };
 
+  /** MOR-6872: LIVE can be demanded with no press in this document — the
+   *  remembered listening choice, restored by the runtime once the session is
+   *  ready — and WKWebView / Safari keep a context suspended until
+   *  ``resume()`` runs inside a user gesture. Neither ``focus`` nor
+   *  ``visibilitychange`` comes when the window already has focus and the
+   *  operator simply starts using the page, so a pointer or key gesture nudges
+   *  a suspended context the same way — and the only path that also resumes
+   *  an 'interrupted' one (MOR-7168). ``_resume()`` is a no-op while the
+   *  context runs and never starts one. Bound as an arrow property so
+   *  add/removeEventListener see a stable reference. */
+  private _onGesture = (): void => { this._resume(true); };
+
   private _attachResumeListeners(): void {
     if (this._resumeListenersAttached) return;
     if (typeof document !== 'undefined') {
@@ -496,6 +547,10 @@ export class RxPlayer {
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', this._onResumeEvent);
+      window.addEventListener('pointerdown', this._onGesture, { passive: true });
+      window.addEventListener('pointerup', this._onGesture, { passive: true });
+      window.addEventListener('touchend', this._onGesture, { passive: true });
+      window.addEventListener('keydown', this._onGesture, { passive: true });
     }
     this._resumeListenersAttached = true;
   }
@@ -507,6 +562,10 @@ export class RxPlayer {
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('focus', this._onResumeEvent);
+      window.removeEventListener('pointerdown', this._onGesture);
+      window.removeEventListener('pointerup', this._onGesture);
+      window.removeEventListener('touchend', this._onGesture);
+      window.removeEventListener('keydown', this._onGesture);
     }
     this._resumeListenersAttached = false;
   }
@@ -542,16 +601,22 @@ export class RxPlayer {
     return false;
   }
 
-  /** Feed a raw binary frame from WS */
-  feed(buffer: ArrayBuffer): void {
+  /** Feed a raw binary frame from WS. Returns true when the player accepts it
+   *  as a playable RX audio frame (a parseable RX header with a supported
+   *  format) — otherwise the packet is not a stream and must not end a LIVE
+   *  request's first-frame wait. */
+  feed(buffer: ArrayBuffer): boolean {
     this._playback.receivedFrames = Math.min(MAX_COUNTER, this._playback.receivedFrames + 1);
     const hdr = parseRxHeader(buffer);
-    if (!hdr) return;
-    if ((hdr.codec === CODEC_PCM16 || hdr.codec === CODEC_OPUS)
+    if (!hdr) return false;
+    // MOR-1822: a valid header with an unsupported codec reaches no playback
+    // branch below, so it must not read as the first frame either — the
+    // request is still waiting for audio.
+    const supported = (hdr.codec === CODEC_PCM16 || hdr.codec === CODEC_OPUS)
       && (hdr.channels === 1 || hdr.channels === 2) && hdr.sampleRate > 0 && hdr.payload.byteLength > 0
-      && (hdr.codec !== CODEC_PCM16 || hdr.payload.byteLength % (2 * hdr.channels) === 0)) {
-      this._playback.validFrames = Math.min(MAX_COUNTER, this._playback.validFrames + 1);
-    }
+      && (hdr.codec !== CODEC_PCM16 || hdr.payload.byteLength % (2 * hdr.channels) === 0);
+    if (!supported) return false;
+    this._playback.validFrames = Math.min(MAX_COUNTER, this._playback.validFrames + 1);
 
     if (this.lastCodec !== null && hdr.codec !== this.lastCodec) {
       // Mid-stream adaptive egress switch (MOR-588, ADR §3.6): the
@@ -570,6 +635,7 @@ export class RxPlayer {
     } else if (hdr.codec === CODEC_OPUS) {
       this.decodeOpus(hdr.payload, hdr.sampleRate, hdr.channels);
     }
+    return true;
   }
 
   /** Close the Opus decoder (if any) and restart its timestamp clock —
@@ -582,15 +648,21 @@ export class RxPlayer {
     this.opusTs = 0;
   }
 
+  /** Stop every still-tracked pending source without counting drops —
+   *  shared by flush() and the kept stop (MOR-7168). */
+  private _stopScheduledSources(): void {
+    for (const entry of this._scheduledSrcs) {
+      try { entry.src.stop(); } catch { /* already ended */ }
+    }
+    this._scheduledSrcs = [];
+  }
+
   /** Flush pipeline (e.g. on reconnect): stop every still-tracked pending
    *  source so the previous session cannot keep playing under the fresh
    *  schedule, drop the backlog WITHOUT counting it as dropped frames (the
    *  session is gone — nothing audible was skipped), then re-prime. */
   flush(): void {
-    for (const entry of this._scheduledSrcs) {
-      try { entry.src.stop(); } catch { /* already ended */ }
-    }
-    this._scheduledSrcs = [];
+    this._stopScheduledSources();
     this._resetStall();
     // A decoder that still holds pending background work would otherwise
     // deliver old audio into the freshly flushed timeline; the next Opus

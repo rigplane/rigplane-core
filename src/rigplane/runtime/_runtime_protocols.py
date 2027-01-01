@@ -128,6 +128,7 @@ class ControlPhaseHost(Protocol):
     _ctrl_transport: "IcomTransport"
     _civ_transport: "IcomTransport | None"
     _audio_transport: "IcomTransport | None"
+    _audio_standby: "IcomTransport | None"
 
     # Ports and local bind ports
     _civ_port: int

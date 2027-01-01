@@ -106,6 +106,7 @@
     "set_dial_lock": null,
     "set_digisel": null,
     "set_digisel_shift": null,
+    "set_digital_voice": null,
     "set_drive_gain": null,
     "set_dual_watch": null,
     "set_filter": null,
@@ -1031,6 +1032,22 @@
         }
       ],
       "state_field": "{receiver}.digiselShift"
+    },
+    "set_digital_voice": {
+      "effect_class": "switch",
+      "params": [
+        {
+          "kind": "boolean",
+          "name": "enabled",
+          "required": true
+        },
+        {
+          "kind": "receiver",
+          "name": "receiver",
+          "required": false
+        }
+      ],
+      "state_field": "digitalVoice"
     },
     "set_drive_gain": {
       "effect_class": "power",

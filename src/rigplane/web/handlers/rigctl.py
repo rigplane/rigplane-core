@@ -22,6 +22,7 @@ from ..channel_attach import (  # noqa: TID251
     RigctlAttachErrorV1,
 )
 from ..transport import Connection  # noqa: TID251
+from ..transport.peer_link import Arrival  # noqa: TID251
 from ...ws import WS_OP_TEXT, WebSocketError  # noqa: TID251
 
 __all__ = ["OpenRigctlChannel", "RigctlChannelHandler"]
@@ -42,40 +43,44 @@ class _LineReader:
     def __init__(
         self, limit: int = _MAX_QUEUED_LINES, *, datachannel: bool = False
     ) -> None:
-        self._lines: collections.deque[bytes] = collections.deque()
+        self._lines: collections.deque[tuple[bytes, Arrival | None]] = (
+            collections.deque()
+        )
+        #: What the client's stamp said about the line ``readline()`` returned.
+        self.arrival: Arrival | None = None
         self._limit = limit
         self._datachannel = datachannel
-        self._eof = False
+        self._eof = asyncio.Event()
         self._changed = asyncio.Event()
 
     async def _wait(self) -> None:
         self._changed.clear()
         await self._changed.wait()
 
-    async def feed(self, text: str) -> None:
+    async def feed(self, text: str, arrival: Arrival | None = None) -> None:
         lines = text.split("\n")
         if lines[-1] == "":
             lines.pop()
         for line in lines:
-            while len(self._lines) >= self._limit and not self._eof:
+            while len(self._lines) >= self._limit and not self._eof.is_set():
                 await self._wait()
-            if self._eof:
+            if self._eof.is_set():
                 return
-            self._lines.append(line.encode("utf-8") + b"\n")
+            self._lines.append((line.encode("utf-8") + b"\n", arrival))
             self._changed.set()
 
     def feed_eof(self) -> None:
-        self._eof = True
+        self._eof.set()
         if self._datachannel:
             self._lines.clear()
         self._changed.set()
 
     async def readline(self) -> bytes:
         while not self._lines:
-            if self._eof:
+            if self._eof.is_set():
                 return b""
             await self._wait()
-        line = self._lines.popleft()
+        line, self.arrival = self._lines.popleft()
         self._changed.set()
         return line
 
@@ -98,7 +103,13 @@ class _MessageWriter:
         self._buffer = bytearray()
 
     def get_extra_info(self, name: str, default: Any = None) -> Any:
-        return self._peername if name == "peername" else default
+        if name == "peername":
+            return self._peername
+        if name == "rigctl_channel_closed":
+            return self._reader._eof
+        if name == "rigctl_datachannel":
+            return self._datachannel
+        return default
 
     def write(self, data: bytes) -> None:
         if (
@@ -177,6 +188,11 @@ class RigctlChannelHandler:
             finally:
                 await self._ws.close(1013, "rigctl channel unavailable")
             return
+        on_close = getattr(self._ws, "on_close", None)
+        if not self._datachannel and callable(on_close):
+            # A stalled reply also holds up the answer to the peer's close;
+            # the release must not wait for it.
+            on_close(reader.feed_eof)
         pump: asyncio.Task[None] | None = None
         try:
             if self._datachannel:
@@ -213,13 +229,17 @@ class RigctlChannelHandler:
                     or b"\r" in payload.replace(b"\r\n", b"")
                 ):
                     raise ValueError("rigctl data channel needs complete command lines")
-                await reader.feed(payload.decode("utf-8", "replace"))
+                arrival = getattr(self._ws, "arrival", None)
+                await reader.feed(
+                    payload.decode("utf-8", "replace"),
+                    arrival if isinstance(arrival, Arrival) else None,
+                )
         except ValueError:
             self._ws.abort()
         except (EOFError, OSError, WebSocketError):
             pass
         finally:
-            server_closed = reader._eof
+            server_closed = reader._eof.is_set()
             reader.feed_eof()
             if (
                 self._datachannel

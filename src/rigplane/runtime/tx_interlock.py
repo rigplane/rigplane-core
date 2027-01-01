@@ -16,6 +16,7 @@ from rigplane.core.exceptions import CommandError
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import FreshnessState, StateSnapshot
 from rigplane.core.tx_interlock_contract import (
+    TX_STOP_BODIES,
     TX_INTERLOCK_COMMAND_FAMILY_METADATA,
     TxInterlockCommandFamily,
     TxInterlockCommandFamilyMetadata,
@@ -74,6 +75,7 @@ __all__ = [
     "evaluate_tx_interlock",
     "get_tx_interlock_command_family_metadata",
     "is_exact_raw_dekey_frame",
+    "is_exact_raw_stop_frame",
     "is_exact_raw_transmission_end_frame",
     "resolve_rf_state",
     "send_civ_frame",
@@ -633,6 +635,21 @@ def is_exact_raw_dekey_frame(frame: bytes) -> bool:
     if command == _CIV_RECEIVER_PREFIX_COMMAND:
         return len(data) == 4 and _is_exact_dekey_triple(data[1], data[2], data[3:])
     return _is_exact_dekey_triple(command, sub, data)
+
+
+def is_exact_raw_stop_frame(frame: bytes) -> bool:
+    """True when one whole well-formed frame is exactly one of the four stops.
+
+    PTT off, tuner off, voice memory stop or CW stop
+    (``TX_STOP_BODIES``), bare or inside a ``0x29`` receiver wrapper.
+    """
+
+    unwrapped = _unwrap_civ_frame(frame)
+    if unwrapped is None:
+        return False
+    command, _sub, data = unwrapped
+    wrapped = command == _CIV_RECEIVER_PREFIX_COMMAND
+    return bytes(data[1:] if wrapped else frame[4:-1]) in TX_STOP_BODIES
 
 
 def send_civ_frame(command: int, sub: int | None, data: bytes) -> bytes | None:

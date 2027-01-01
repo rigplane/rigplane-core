@@ -91,6 +91,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
@@ -906,6 +907,8 @@ _active_gather_scope: contextvars.ContextVar[set[asyncio.Task[Any]] | None] = (
 _installed: bool = False
 
 TURN_RECOVERY_TIMEOUT_S: Final = 2.0
+#: How long a relay keeps a channel binding (RFC 8656 section 12).
+TURN_CHANNEL_LIFETIME_S: Final = 600.0
 TURN_ALLOCATION_LOST: Final = "turn_allocation_lost"
 TURN_CREDENTIALS_EXPIRED: Final = "turn_credentials_expired"
 TurnFailureReason = Literal["turn_allocation_lost", "turn_credentials_expired"]
@@ -936,6 +939,15 @@ class _TurnAllocation:
     close_task: asyncio.Task[None] | None = None
     deadline: float = 0.0
     pending: int = 0
+    #: When the relay drops what it granted: each peer's channel binding, and
+    #: the allocation itself under ``None``.
+    valid_until: dict[tuple[str, int] | None, float] = field(default_factory=dict)
+
+    def renewal_deadline(self, peer: tuple[str, int] | None) -> float | None:
+        """The end of a grant that can still be renewed; ``None`` without one."""
+        end = self.valid_until.get(peer, 0.0)
+        now = asyncio.get_running_loop().time()
+        return end if end > now + TURN_RECOVERY_TIMEOUT_S else None
 
 
 _turn_failure_handler: contextvars.ContextVar[
@@ -1037,7 +1049,8 @@ def install_ice_gathering_policy() -> None:
     falling back to all kept addresses when there is no default-route
     address. A successful relay ends the server wait early; pending tasks
     are cancelled and awaited before returning the completed candidates.
-    ChannelBind and positive-lifetime Refresh share bounded TURN recovery.
+    ChannelBind and positive-lifetime Refresh share bounded TURN recovery; the
+    renewal of a grant that is still valid has until the grant ends.
     TURN attempts and the selected candidate pair are logged.
     A second call changes nothing. The hooks stay installed:
     uninstalling around an ``await`` is what let two concurrent
@@ -1282,6 +1295,33 @@ def install_ice_gathering_policy() -> None:
             if allocation is not None:
                 allocation.connection_lost.set()
 
+    def _renew_due_channel(
+        client: Any, allocation: _TurnAllocation, peer: tuple[str, int]
+    ) -> None:
+        """Renew a valid binding beside the sends; aioice would hold them up."""
+        channel = client.peer_to_channel.get(peer)
+        if (
+            channel is None
+            or time.time() <= client.channel_refresh_at[channel]
+            or allocation.renewal_deadline(peer) is None
+        ):
+            return
+        due = client.channel_refresh_at[channel]
+        client.channel_refresh_at[channel] = time.time() + client.channel_refresh_time
+
+        async def renew() -> None:
+            # The request itself reports a loss and closes the allocation.
+            with contextlib.suppress(TurnAllocationError):
+                try:
+                    await client.channel_bind(channel, peer)
+                except _TurnPeerRefused:
+                    # No answer for a peer ICE does not use: the next send asks again.
+                    client.channel_refresh_at[channel] = due
+
+        task = asyncio.create_task(renew())
+        allocation.sends.add(task)
+        task.add_done_callback(allocation.sends.discard)
+
     async def _send_turn_data(self: Any, data: bytes, addr: tuple[str, int]) -> None:
         allocation: _TurnAllocation | None = getattr(self, _TURN_ALLOCATION_ATTR, None)
         if allocation is None:
@@ -1289,6 +1329,7 @@ def install_ice_gathering_policy() -> None:
             return
         if allocation.close_task is not None or addr in allocation.refused_peers:
             return
+        _renew_due_channel(self, allocation, addr)
         task = asyncio.current_task()
         assert task is not None
         allocation.sends.add(task)
@@ -1352,18 +1393,16 @@ def install_ice_gathering_policy() -> None:
             return
         await asyncio.shield(_start_turn_close(self, allocation))
 
-    async def _locked_turn_request(
-        client: Any, request: Any, allocation: _TurnAllocation
+    async def _bounded_turn_request(
+        client: Any,
+        request: Any,
+        allocation: _TurnAllocation,
+        peer: tuple[str, int] | None,
+        deadline: float,
     ) -> Any:
-        peer = (
-            request.attributes["XOR-PEER-ADDRESS"]
-            if request.message_method == aioice_stun.Method.CHANNEL_BIND
-            else None
-        )
         if peer in allocation.refused_peers:
             raise _TurnPeerRefused
         now = asyncio.get_running_loop().time()
-        deadline = allocation.deadline
         connection = allocation.connection
         # ICE checks need a send budget even after waiting behind a silent peer.
         if (
@@ -1423,6 +1462,9 @@ def install_ice_gathering_policy() -> None:
         if retrying and error_code == 401:
             failure = TURN_CREDENTIALS_EXPIRED
 
+        if allocation.close_task is not None:
+            # Two renewals can fail together; the first one reported the loss.
+            raise asyncio.CancelledError
         logger.warning(
             "webrtc.turn.allocation_lost method=%s error_code=%s",
             method,
@@ -1443,27 +1485,44 @@ def install_ice_gathering_policy() -> None:
     async def _turn_request_with_recovery(self: Any, request: Any) -> Any:
         allocation: _TurnAllocation | None = getattr(self, _TURN_ALLOCATION_ATTR, None)
         method = request.message_method
+        lifetime = request.attributes.get("LIFETIME")
         if allocation is None or not (
-            method == aioice_stun.Method.CHANNEL_BIND
-            or (
-                method == aioice_stun.Method.REFRESH
-                and request.attributes.get("LIFETIME")
-            )
+            method == aioice_stun.Method.CHANNEL_BIND or lifetime
         ):
             return await original_turn_request(self, request)
 
-        if not allocation.pending:
-            allocation.deadline = (
-                asyncio.get_running_loop().time() + TURN_RECOVERY_TIMEOUT_S
+        started = asyncio.get_running_loop().time()
+        peer = request.attributes.get("XOR-PEER-ADDRESS")
+        if method == aioice_stun.Method.ALLOCATE:
+            result = await original_turn_request(self, request)
+        elif (renewal_deadline := allocation.renewal_deadline(peer)) is not None:
+            # A late answer costs nothing while the old grant lasts (MOR-7092),
+            # and nothing else has to wait for it: no shared budget, no lock.
+            if allocation.close_task is not None:
+                raise asyncio.CancelledError
+            result = await _bounded_turn_request(
+                self, request, allocation, peer, renewal_deadline
             )
-        allocation.pending += 1
-        try:
-            async with allocation.lock:
-                if allocation.close_task is not None:
-                    raise asyncio.CancelledError
-                return await _locked_turn_request(self, request, allocation)
-        finally:
-            allocation.pending -= 1
+        else:
+            if not allocation.pending:
+                allocation.deadline = started + TURN_RECOVERY_TIMEOUT_S
+            allocation.pending += 1
+            try:
+                async with allocation.lock:
+                    if allocation.close_task is not None:
+                        raise asyncio.CancelledError
+                    result = await _bounded_turn_request(
+                        self, request, allocation, peer, allocation.deadline
+                    )
+            finally:
+                allocation.pending -= 1
+        granted = (
+            TURN_CHANNEL_LIFETIME_S
+            if peer is not None
+            else result[0].attributes.get("LIFETIME", 0)
+        )
+        allocation.valid_until[peer] = started + granted
+        return result
 
     aioice_ice.get_host_addresses = _filtered_host_addresses
     aioice_ice.Connection.get_component_candidates = _bounded_component_candidates

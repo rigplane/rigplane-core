@@ -35,7 +35,7 @@ import tempfile
 import time
 import weakref
 from collections import Counter, deque
-from collections.abc import Iterable
+from collections.abc import Awaitable, Iterable
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -871,6 +871,17 @@ def _fd_count(pid: int) -> int | None:
         return None
 
 
+def _fd_kinds(pid: int) -> dict[str, int]:
+    """Open descriptors by kind, so a failed count says what appeared; Linux only."""
+    kinds: Counter[str] = Counter()
+    with contextlib.suppress(OSError):
+        for name in os.listdir(f"/proc/{pid}/fd"):
+            with contextlib.suppress(OSError):
+                target = os.readlink(f"/proc/{pid}/fd/{name}")
+                kinds[target.split(":[")[0]] += 1
+    return dict(kinds)
+
+
 def _socket_port(name: Any) -> int | None:
     """The port of a socket address, or None for non-internet names."""
     if isinstance(name, tuple) and len(name) >= 2 and type(name[1]) is int:
@@ -915,7 +926,15 @@ def _probe_connection_ports(transport: Any) -> frozenset[int] | None:
 def _owned_socket_fd_count(
     ports: frozenset[int], skip_ports: frozenset[int] | None = None
 ) -> int | None:
-    """Socket FDs whose local or peer port is one of ``ports``.
+    """How many socket FDs :func:`_owned_sockets` finds; None when unmeasured."""
+    sockets = _owned_sockets(ports, skip_ports=skip_ports)
+    return None if sockets is None else len(sockets)
+
+
+def _owned_sockets(
+    ports: frozenset[int], skip_ports: frozenset[int] | None = None
+) -> list[tuple[int | None, int | None]] | None:
+    """(local, peer) of the socket FDs whose local or peer port is one of ``ports``.
 
     Sockets on the harness-created ports are the run's stability signal;
     the count makes no claim about the rest of the process. ``None``
@@ -931,7 +950,7 @@ def _owned_socket_fd_count(
             names = os.listdir(fd_dir)
         except OSError:
             continue
-        count = 0
+        found: list[tuple[int | None, int | None]] = []
         for name in names:
             try:
                 fd = int(name)
@@ -964,8 +983,8 @@ def _owned_socket_fd_count(
             if local in ports or peer in ports:
                 if skip_ports and {local, peer} == skip_ports:
                     continue
-                count += 1
-        return count
+                found.append((local, peer))
+        return found
     return None
 
 
@@ -1197,6 +1216,64 @@ class ProcessMetricsSampler:
 # ---------------------------------------------------------------------------
 
 
+#: A stack-teardown step slower than this logs which step it is plus the
+#: stacks of the pending asyncio tasks, once (MOR-5546). Log-only: the step
+#: is still awaited to completion, never cancelled or bounded. (The module's
+#: existing watches -- the transient-work drain, the settle window -- all
+#: cancel or bound the watched work, so none of them fits here.)
+_TEARDOWN_STEP_WARN_S = 30.0
+
+
+def _pending_task_stacks(per_task_limit: int = 12) -> str:
+    """One headed stack per pending task, for slow-teardown diagnostics."""
+    lines: list[str] = []
+    for task in sorted(asyncio.all_tasks(), key=lambda item: item.get_name()):
+        if task.done():
+            continue
+        lines.append(f"--- pending task {task.get_name()!r}:")
+        try:
+            frames = task.get_stack(limit=per_task_limit)
+        except Exception:
+            lines.append("    <stack unavailable>")
+            continue
+        if not frames:
+            lines.append("    <no Python stack (parked outside the interpreter)>")
+            continue
+        for frame in frames:
+            code = frame.f_code
+            lines.append(
+                f"    {code.co_filename.split('/')[-1]}:"
+                f"{frame.f_lineno} in {code.co_name}"
+            )
+    return "\n".join(lines) if lines else "<no pending tasks>"
+
+
+def _log_slow_teardown_step(name: str) -> None:
+    """Log a slow teardown step plus the pending task stacks (MOR-5546)."""
+    logger.warning(
+        "soak: teardown step %r still running after %.0fs; pending tasks:\n%s",
+        name,
+        _TEARDOWN_STEP_WARN_S,
+        _pending_task_stacks(),
+    )
+
+
+async def _aclose_step(name: str, step: Awaitable[None]) -> None:
+    """Await one stack-teardown step, logging when it runs long (MOR-5546).
+
+    The warning is a bare ``call_later`` callback, so no extra task wraps
+    the step: an outer cancellation still reaches it directly, and the step
+    is awaited to completion either way.
+    """
+    handle = asyncio.get_running_loop().call_later(
+        _TEARDOWN_STEP_WARN_S, _log_slow_teardown_step, name
+    )
+    try:
+        await step
+    finally:
+        handle.cancel()
+
+
 @dataclass
 class _SimulatorStack:
     sim: MockIcomRadio
@@ -1222,14 +1299,17 @@ class _SimulatorStack:
         return len(self.web._controller._sessions)  # noqa: SLF001
 
     async def aclose(self) -> None:
-        await self.rigctld.stop()
-        await self.web.stop()
+        await _aclose_step("rigctld.stop", self.rigctld.stop())
+        await _aclose_step("web.stop", self.web.stop())
         with contextlib.suppress(Exception):
-            await self.radio.disconnect()
+            await _aclose_step("radio.disconnect", self.radio.disconnect())
         if self.composition is not None:
             with contextlib.suppress(Exception):
-                await self.composition.shutdown(termination=asyncio.Event())
-        await self.sim.stop()
+                await _aclose_step(
+                    "composition.shutdown",
+                    self.composition.shutdown(termination=asyncio.Event()),
+                )
+        await _aclose_step("sim.stop", self.sim.stop())
         if self.config_dir is not None:
             self.config_dir.cleanup()
 
@@ -2416,7 +2496,15 @@ class SoakDriver:
         )
         if diagnostics is not None:
             diagnostics.medians[phase] = _diagnostic_sample_values(result)
+        logger.info("%s fds by kind: %s", phase, _fd_kinds(os.getpid()))
+        if sockets := self._owned_socket_list():
+            # The criterion counts these; a surplus is named by its port pair.
+            logger.info("%s owned sockets (local, peer): %s", phase, sockets)
         return result
+
+    def _owned_socket_list(self) -> list[tuple[int | None, int | None]]:
+        ports = getattr(self._runtime_task_adapter, "_ports", None)
+        return sorted(_owned_sockets(ports) or [], key=repr) if ports else []
 
     async def _settle_sample(self, deadline: float) -> ProcessSample | None:
         """One settle sample, bounded by the remaining window (None past it).
@@ -2597,6 +2685,7 @@ class SoakDriver:
     async def _reconnect_cycle_inner(self) -> None:
         window_start_s = self._elapsed()
         pre = await self._stability_probe(settle_baseline=True)
+        pre_sockets = self._owned_socket_list()
         started_s = self._elapsed()
         diagnostics = self._probe_diagnostics if self._capture_cycle else None
         logger.info("soak: forced reconnect starting at +%.1fs", started_s)
@@ -2670,6 +2759,16 @@ class SoakDriver:
                 or _stability_surplus(pre, post, self._runtime_task_adapter is not None)
             ):
                 post = await self._stability_probe("post", pre=pre)
+                if pre.fds is not None and post.fds is not None and post.fds > pre.fds:
+                    # INFO does not reach the captured log of a failed run.
+                    logger.warning(
+                        "soak: descriptor surplus outlasted the settle (%s -> %s); "
+                        "owned sockets (local, peer) before=%s after=%s",
+                        pre.fds,
+                        post.fds,
+                        pre_sockets,
+                        self._owned_socket_list(),
+                    )
             entry["fdsPost"] = post.fds
             entry["tasksPost"] = post.asyncio_tasks
         entry["windowEndS"] = round(self._elapsed(), 3)
