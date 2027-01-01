@@ -105,14 +105,12 @@ class FrontendRuntime {
   /** MOR-6695: a station that never published radio state cannot say when it is ready. */
   private _rxRadioStateSeen = false;
   private _rxStartDeferred = false;
-  /** MOR-6872: the remembered listening choices applied in this tab, one
-   *  entry per remembered radio key. A single per-tab flag would let the
-   *  first radio consume the restore for every radio the server switches to
-   *  afterwards in the same tab. */
-  private _monitorChoiceRestoredKeys = new Set<string>();
-  /** MOR-7056: the radio and station LIVE runs for because nobody chose
-   *  otherwise; null for a LIVE the operator chose. */
-  private _defaultLiveKey: string | null = null;
+  /** MOR-6872: the radio (and its station, MOR-7056) the remembered listening
+   *  choice was last applied for. Each radio the server switches to in the same
+   *  tab is looked at once when it comes, also when it comes back. */
+  private _monitorChoiceKey: string | null = null;
+  /** MOR-7056: LIVE runs because nobody chose otherwise, not by a choice. */
+  private _defaultLive = false;
   private _ended = false;
   private _audioRoutingSubscribe = createSubscriber((update) => audioManager.onChange(update));
   private _controllerSubscribe = createSubscriber((update) => controllerClient.onChange(update));
@@ -503,7 +501,7 @@ class FrontendRuntime {
 
       // Re-arm a remounted App only after controller admission succeeds.
       this._ended = false;
-      this._monitorChoiceRestoredKeys.clear();
+      this._monitorChoiceKey = null;
       clearLegacyPendingModInputRestore();
       this._capabilitiesUnsubscribe = subscribeCapabilities((caps) => {
         this._configurePresentationResources(caps);
@@ -630,8 +628,8 @@ class FrontendRuntime {
 
   /**
    * MOR-6872: the listening choice remembered for this radio on this computer
-   * (`rememberMonitorChoice`, panel-commands.ts) is applied once per
-   * remembered radio in this tab, when the session is ready: the radio
+   * (`rememberMonitorChoice`, panel-commands.ts) is applied once each time
+   * this tab is served a radio, when the session is ready: the radio
    * answers, and its capabilities — which name the radio — belong to the same
    * provider generation. Only LIVE needs restoring (RADIO is the default),
    * and it is the LIVE choice itself (`selectLiveMonitor`): nothing reaches
@@ -651,12 +649,9 @@ class FrontendRuntime {
     const choiceKey = currentMonitorKey();
     if (choiceKey === null) return;
     const key = `${choiceKey}@${caps?.remoteStation ?? ''}`;
-    if (this._defaultLiveKey !== null && this._defaultLiveKey !== key) {
-      this._monitorChoiceRestoredKeys.delete(this._defaultLiveKey); // back there, it starts again
-      this.setRxLive(false);
-    }
-    if (this._monitorChoiceRestoredKeys.has(key)) return;
-    this._monitorChoiceRestoredKeys.add(key);
+    if (this._monitorChoiceKey === key) return;
+    this._monitorChoiceKey = key;
+    if (this._defaultLive) this.setRxLive(false);
     const remembered = readRememberedMonitorChoice();
     const byDefault = remembered === null && caps?.remoteStation !== undefined && caps.audio;
     if ((remembered !== 'live' && !byDefault) || this._rxAudioLease !== null) return;
@@ -672,7 +667,7 @@ class FrontendRuntime {
     // landed, keeping the restore exactly that LIVE choice.
     queueMicrotask(() => {
       selectLiveMonitor(true);
-      if (byDefault && this._rxAudioLease !== null) this._defaultLiveKey = key;
+      this._defaultLive = byDefault && this._rxAudioLease !== null;
     });
   }
 
@@ -683,7 +678,7 @@ class FrontendRuntime {
    * it is (MOR-6695), and no refusal is reported for a press nobody made.
    */
   setRxLive(live: boolean, options?: { automatic?: boolean }): void {
-    this._defaultLiveKey = null;
+    this._defaultLive = false;
     if (live) {
       if (!this._ended && this._rxAudioLease === null) {
         this._rxResourceStarted = options?.automatic === true;

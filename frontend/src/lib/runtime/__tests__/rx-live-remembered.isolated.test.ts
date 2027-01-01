@@ -597,6 +597,23 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
         await quit(page);
       });
 
+      it('a station that was muted on the first visit is looked at again on the next', async () => {
+        station.remote = 'home';
+        serverMute = { on: true, savedAf: { main: 50 / 255 } };
+        const page = await openPage();
+        expect(page.runtime.rxEnabled).toBe(false);
+        serverMute = null;
+        await nextStation(sameSocket);
+        await nextStation(sameSocket, 'home');
+        expect(page.runtime.rxEnabled).toBe(true);
+        page.choose('local');
+        await settle();
+        await nextStation(sameSocket);
+        await nextStation(sameSocket, 'home');
+        expect(page.runtime.rxEnabled).toBe(false);
+        await quit(page);
+      });
+
       it('it starts there as on any station nobody has chosen a mode for', async () => {
         station.remote = 'home';
         const page = await openPage();
