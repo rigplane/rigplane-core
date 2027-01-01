@@ -1515,27 +1515,21 @@ class ManagedTxAuthority:
             return self._transmit_owner
         return intent.owner_token
 
-    def cat_keyed_nowait(self) -> bool:
-        """Whether the page microphone must stay off a CAT channel's over.
-
-        True while the CAT channel's key is on, and while the intent is
-        receive afterwards: the block lasts until the page's own next key
-        (which replaces ``_started_by``) or a latched transmit. The release
-        debt is no part of it: a release the station gave up on
-        (``ReleaseGivenUp``) leaves the radio transmitting with nothing
-        owed, and the page microphone must still not feed it.
-        """
+    def microphone_may_feed_nowait(self) -> bool:
+        """Whether the page microphone may feed the held station transmission."""
+        intent = self._state.intent
+        if intent.kind is ManagedTxIntentKind.RX:
+            return False
+        if intent.kind is ManagedTxIntentKind.TRANSMIT:
+            return True
         started = self._started_by
         if started is None or not started[0].channel.cat:
-            return False
+            return True
         key, epoch = started
-        intent = self._state.intent
-        if intent.kind is ManagedTxIntentKind.PTT:
-            return (
-                epoch == self._state.effect_epoch
-                and intent.owner_token == key.channel.owner
-            )
-        return intent.kind is ManagedTxIntentKind.RX
+        return not (
+            epoch == self._state.effect_epoch
+            and intent.owner_token == key.channel.owner
+        )
 
     def held_by_other(self, owner: str | None) -> bool:
         """Whether the transmitter is held by an owner other than ``owner``."""

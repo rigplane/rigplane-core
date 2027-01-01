@@ -1987,17 +1987,14 @@ only the transmit attempt. Every other transmit start failure keeps its
 earlier handling (the socket closes).
 
 An `audio_start` with `direction: "tx"` may carry `source: "microphone"`
-(MOR-7091): the page's microphone stream. It never feeds a transmission a
-CAT channel started — while the CAT key is on, and afterwards until the
-page's own next key (or a latched transmit). The release debt is no part of
-the block: a CAT release the station gave up on still blocks the page
-microphone while the radio reports transmit. Such frames are dropped with a
-throttled log line, in the audio path and in the push submission guard, so
-a frame already in flight is stopped too.
+(MOR-7091): the page's microphone stream. It feeds the radio only while
+the station itself holds a transmission no CAT channel started; receive
+never feeds, and an observed ON without an intent never opens it. Dropped
+frames die in the audio path and in the push submission guard, with a
+throttled log line only under a CAT transmission.
 Absent or any other value keeps the legacy stream, which serves whatever
-transmission is keyed while it is armed (the Pro cable bridge sends one
-unmarked start per connection over many keys). Local and remote tickets
-follow the same rule.
+transmission is keyed while it is armed. Local and remote tickets follow
+the same rule.
 
 ### `/api/v1/ws` command envelope
 

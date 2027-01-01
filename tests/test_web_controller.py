@@ -998,7 +998,7 @@ async def test_mor7091_given_up_cat_release_still_blocks_page_mic(station):
         given_up = managed._reduce_locked(ReleaseGivenUp())  # noqa: SLF001
     assert given_up.outcome is ManagedTxOutcome.APPLIED
     assert not (await managed.snapshot()).state.release_required
-    assert managed.cat_keyed_nowait() is True
+    assert managed.microphone_may_feed_nowait() is False
     _set_observed_ptt(server, ObservedPtt.ON)
     assert await handler._tx_gate() is True
     await handler._handle_tx_audio(_pcm_tx_frame(b"page-after-give-up"))
@@ -1065,6 +1065,49 @@ async def test_mor7091_inflight_frame_withheld_when_cat_takes_over(
         await asyncio.gather(frame, return_exceptions=True)
         await handler._stop_tx(reason="proof cleanup")
         await managed.ptt_up(owner)
+
+
+async def test_mor7091_parked_marked_frame_withheld_after_force_off(
+    station, monkeypatch
+):
+    """A marked frame parked in the push path never survives a force-off."""
+    server, managed = station
+    key, primary = _session_key(server)
+    owner = primary.tx_owner
+    radio = _SessionLanRadio()
+    handler = _audio_on_socket(server, radio, key)
+    await _start_tx_mic(handler)
+    await _page_down(managed, server._controller, primary, owner)
+    await handler._handle_tx_audio(_pcm_tx_frame(b"first"))
+    assert radio.pushed == [b"first"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    converge = radio.audio_session._converge_for_push
+
+    async def delayed_converge():
+        entered.set()
+        await release.wait()
+        await converge()
+
+    monkeypatch.setattr(radio.audio_session, "_converge_for_push", delayed_converge)
+    frame = asyncio.create_task(handler._handle_tx_audio(_pcm_tx_frame(b"parked")))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
+        assert managed.microphone_may_feed_nowait() is False
+        _set_observed_ptt(server, ObservedPtt.ON)
+        assert await handler._tx_gate() is True
+        release.set()
+        await asyncio.wait_for(frame, 2)
+        assert radio.pushed == [b"first"]
+    finally:
+        release.set()
+        await asyncio.gather(frame, return_exceptions=True)
+        await handler._stop_tx(reason="proof cleanup")
+    plain = _audio_on_socket(server, radio, key)
+    await _start_tx(plain)
+    await plain._handle_tx_audio(_pcm_tx_frame(b"bridge-after-force-off"))
+    assert radio.pushed == [b"first", b"bridge-after-force-off"]
+    await plain._stop_tx(reason="proof cleanup")
 
 
 async def test_mor7091_hold_then_latched_transmit_keeps_sound(station):

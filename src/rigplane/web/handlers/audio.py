@@ -3767,12 +3767,26 @@ class AudioHandler:
         except Exception:
             return None
 
-    def _mic_blocked_by_cat(self) -> bool:
-        # A page microphone never feeds a CAT-started transmission.
+    def _mic_may_feed(self) -> bool:
+        """Whether the page microphone may feed the held station transmission."""
         if not self._tx_from_mic:
-            return False
+            return True
         authority = self._managed_tx_authority
-        return authority is not None and authority.cat_keyed_nowait()
+        if authority is None:
+            return True
+        return authority.microphone_may_feed_nowait()
+
+    def _mic_drop_is_cat_tx(self) -> bool:
+        """Whether a withheld mic frame fell under a CAT transmission."""
+        authority = self._managed_tx_authority
+        if authority is None:
+            return False
+        try:
+            return (
+                authority.snapshot_nowait().state.intent.kind is ManagedTxIntentKind.PTT
+            )
+        except Exception:
+            return False
 
     async def _push_tx(
         self,
@@ -3793,12 +3807,18 @@ class AudioHandler:
         remote = ticket is not None and ticket.remote
 
         async def submission_guard() -> bool:
-            if self._mic_blocked_by_cat():
-                self._warn_tx_throttled(
-                    "mic_blocked_by_cat",
-                    "audio: TX frame dropped action=mic_blocked_by_cat size=%d",
-                    len(data),
-                )
+            if not self._mic_may_feed():
+                if self._mic_drop_is_cat_tx():
+                    self._warn_tx_throttled(
+                        "mic_may_not_feed",
+                        "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                        len(data),
+                    )
+                else:
+                    logger.debug(
+                        "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                        len(data),
+                    )
                 return False
             if self._tx_gate is None:
                 return not remote
@@ -4205,12 +4225,18 @@ class AudioHandler:
             tx_currency = self._remote_tx_currency()
             if tx_currency is None:
                 return
-        if self._mic_blocked_by_cat():
-            self._warn_tx_throttled(
-                "mic_blocked_by_cat",
-                "audio: TX frame dropped action=mic_blocked_by_cat size=%d",
-                len(payload),
-            )
+        if not self._mic_may_feed():
+            if self._mic_drop_is_cat_tx():
+                self._warn_tx_throttled(
+                    "mic_may_not_feed",
+                    "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                    len(payload),
+                )
+            else:
+                logger.debug(
+                    "audio: TX frame dropped action=mic_may_not_feed size=%d",
+                    len(payload),
+                )
             return
         # MOR-2870: the web path gets the bridge's fail-closed rule — a
         # frame reaches the rig only while the managed intent is keyed or a
