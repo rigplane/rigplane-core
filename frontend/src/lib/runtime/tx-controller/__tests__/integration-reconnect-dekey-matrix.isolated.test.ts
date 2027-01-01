@@ -19,7 +19,18 @@ const h = vi.hoisted(() => ({
   restore: vi.fn(),
 }));
 vi.mock('$lib/stores/managed-transmit.svelte', () => ({
-  managedTransmitSnapshot: () => null, managedTransmitIsStale: () => true,
+  // MOR-7129: a press needs a fresh snapshot — an available receive, not the
+  // incidental always-stale projection these OFF-ordering tests used to run on.
+  managedTransmitSnapshot: () => ({
+    schemaVersion: 1, sampledAt: '2026-09-04T00:00:00Z',
+    managedTransmit: {
+      status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
+      lastError: null, lastActuation: null, abortErrors: [],
+      tot: { configuredSeconds: 180, active: false, remainingMs: null, expiresAt: null },
+    },
+    txObservation: { observedPtt: 'off' },
+  }),
+  managedTransmitIsStale: () => false,
   managedTransmitRemainingMs: () => null, refreshManagedTransmit: vi.fn(async () => {}),
   invalidateManagedTransmit: vi.fn(), submitManagedTransmit: vi.fn(async () => 'accepted'),
   setManagedTransmitTot: vi.fn(async () => {}),

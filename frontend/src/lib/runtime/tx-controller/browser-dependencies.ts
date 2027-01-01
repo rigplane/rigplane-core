@@ -181,6 +181,10 @@ export function createManagedBrowserDependencies() {
     // MOR-6111: the same liveness `sendCommand` gates a hold on, inert while
     // the control session is down (then the transport's own policy owns it).
     isLiveRadioAvailable: () => getControlSession().state !== 'connected' || isLiveRadioAvailableStore(true),
+    // MOR-7129: a station with no transmit authority answers at most
+    // `unavailable`, so the stale-start refusal skips that answer.
+    isAuthorityUnavailable: () =>
+      managedTransmitSnapshot()?.managedTransmit.status === 'unavailable',
     refresh: () => refreshManagedTransmit(),
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,

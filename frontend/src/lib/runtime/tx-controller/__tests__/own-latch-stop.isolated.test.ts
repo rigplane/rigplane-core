@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  LocalTxRefusal,
   ManagedTxController,
   type ManagedOperation,
   type ManagedTxDependencies,
@@ -44,11 +45,14 @@ function createFakeRig() {
   const pttCalls: PttOperation[] = [];
   const submitCalls: ManagedOperation[] = [];
   const refusals: unknown[] = [];
+  // MOR-7129: whether the station answers that it has no transmit authority.
+  let authorityUnavailable = false;
 
   const dependencies: ManagedTxDependencies = {
     snapshot: () => state,
     refresh: async () => {},
     invalidate: () => { state = { ...state, fresh: false }; },
+    isAuthorityUnavailable: () => authorityUnavailable,
     sendPtt: async (operation) => {
       pttCalls.push(operation);
       const outcome: Outcome = 'accepted';
@@ -101,6 +105,7 @@ function createFakeRig() {
     refusals,
     isAudioOpen: () => audioOpen,
     setState: (patch: Partial<ManagedTxState>) => { state = { ...state, ...patch }; },
+    setAuthorityUnavailable: (value: boolean) => { authorityUnavailable = value; },
     holdAudioWith: (promise: Promise<string | null>) => { nextStartAudio = promise; },
     holdTransmitOnWith: (promise: Promise<Outcome>) => { nextTransmitOn = promise; },
     holdForceOffWith: (promise: Promise<Outcome>) => { nextForceOff = promise; },
@@ -178,9 +183,9 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     expect(rig.submitCalls).toEqual([]);
   });
 
-  it('f. no own latch, stale snapshot with another transmission: pttOn() sends ptt_on, never force_off', async () => {
+  it('f. no own latch, fresh snapshot with another transmission: pttOn() sends ptt_on, never force_off (MOR-7129: a press needs a fresh snapshot, so the foreign-latch setup is fresh)', async () => {
     const rig = createFakeRig();
-    rig.setState({ fresh: false, intent: 'latched' });
+    rig.setState({ fresh: true, intent: 'latched' });
 
     rig.controller.pttOn();
     await flush();
@@ -631,5 +636,62 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
 
     secondStop.resolve('accepted');
     await flush();
+  });
+});
+
+describe('ManagedTxController pttOn needs a fresh snapshot (MOR-7129)', () => {
+  it('a stale document refuses the press: nothing sent, no microphone, one notice', async () => {
+    const rig = createFakeRig();
+    rig.setState({ fresh: false });
+    expect(rig.controller.pttOn()).toBe(false);
+    await flush();
+
+    expect(rig.pttCalls).toEqual([]);
+    expect(rig.submitCalls).toEqual([]);
+    expect(rig.isAudioOpen()).toBe(false);
+    expect(rig.refusals).toHaveLength(1);
+    expect(rig.refusals[0]).toBeInstanceOf(LocalTxRefusal);
+  });
+
+  it('a fresh document keys as before, and a stale one refuses again after', async () => {
+    const rig = createFakeRig();
+    expect(rig.controller.pttOn()).toBe(true);
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+    expect(rig.isAudioOpen()).toBe(true);
+    expect(rig.refusals).toEqual([]);
+    await rig.controller.pttOff();
+
+    rig.setState({ fresh: false });
+    expect(rig.controller.pttOn()).toBe(false);
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on', 'ptt_off']);
+  });
+
+  it('a station without transmit authority keeps pressing as before: the start is sent', async () => {
+    const rig = createFakeRig();
+    rig.setAuthorityUnavailable(true);
+    rig.setState({ fresh: false });
+    expect(rig.controller.pttOn()).toBe(true);
+    await flush();
+
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+    expect(rig.submitCalls).toEqual([]);
+    expect(rig.refusals).toEqual([]);
+  });
+
+  it('an own latch is still stopped by a press while stale, never refused', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on']);
+
+    rig.setState({ fresh: false });
+    expect(rig.controller.pttOn()).toBe(true);
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.pttCalls).toEqual([]);
+    expect(rig.refusals).toEqual([]);
   });
 });

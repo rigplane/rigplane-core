@@ -280,10 +280,13 @@ describe('MOR-5766 key claim through the real browser dependencies', () => {
     }
   });
 
-  it('5. with no document at all a sent key reads uncertain, never confirmed', async () => {
+  it('5. a sent key with its answers lost reads uncertain, never confirmed', async () => {
     const rig = createRig();
     try {
-      // No document, stale store: the page sent its key and hears nothing.
+      // MOR-7129: the press itself needs a fresh snapshot; the claim below
+      // is about what the page reads once the answers stop coming.
+      rig.applyDoc({});
+      await rig.controller.refresh();
       rig.controller.pttOn();
       await flush();
       rig.goStale();

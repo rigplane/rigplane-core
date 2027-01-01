@@ -932,6 +932,10 @@ describe('MOR-5766.5 an unanswered stop still feeds the failed line, once', () =
     expect(rig.notices()).toBe(1);
     expect(rig.submitCalls).toEqual(['force_off']);
 
+    // MOR-7129: in the app the host re-reads this stale stop, so the test
+    // hands it a fresh document; the stop assertions above stay as they are.
+    rig.showFresh();
+    expect(rig.submitCalls).toEqual(['force_off']);
     rig.controller.pttOn();
     await flush();
     expect(rig.pttCalls).toEqual(['ptt_on']);

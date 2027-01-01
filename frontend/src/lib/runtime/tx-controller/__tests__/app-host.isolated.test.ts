@@ -14,6 +14,7 @@ import type { ControlSessionTransition } from '$lib/transport/ws-client';
 import type { ManagedTxDependencies } from '../managed-controller';
 import type { ManagedTxState } from '../managed-state';
 import { getAudioState, setTxError } from '../../../stores/audio.svelte';
+import { receiveManagedTransmitSnapshot } from '$lib/stores/managed-transmit.svelte';
 
 type SessionHandler = (session: ControlSessionTransition) => void;
 const h = vi.hoisted(() => ({
@@ -435,6 +436,246 @@ describe('managed App TX host', () => {
     expect(getAudioState().txError).toBe(false);
     host.dispose();
     await flush();
+  });
+
+  it('re-reads a failed first read after 1 s and stops once the document is fresh (MOR-7129)', async () => {
+    vi.useFakeTimers();
+    try {
+      h.state = { ...idle(), fresh: false };
+      h.refresh.mockImplementationOnce(async () => { throw new Error('link timeout'); });
+      h.refresh.mockImplementation(async () => { h.state = idle(); });
+      const host = provideManagedAppTxHost(bindings());
+      host.refreshAuthority(3);
+      h.session!({ state: 'connected', epoch: 4 });
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      await flush();
+      expect(getManagedAppTxController().snapshot().fresh).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      host.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('re-reads a stale publish with no host read after 1 s (MOR-7129)', async () => {
+    vi.useFakeTimers();
+    try {
+      h.refresh.mockImplementation(async () => { h.state = idle(); });
+      const host = provideManagedAppTxHost(bindings());
+      host.refreshAuthority(3);
+      h.session!({ state: 'connected', epoch: 4 });
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+
+      // The document goes stale with no host read in flight.
+      h.state = { ...idle(), fresh: false };
+      h.presentationTick!();
+      await flush();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      await flush();
+      expect(getManagedAppTxController().snapshot().fresh).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      host.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels the armed re-read on a fresh publish (MOR-7129)', async () => {
+    vi.useFakeTimers();
+    try {
+      const host = provideManagedAppTxHost(bindings());
+      host.refreshAuthority(3);
+      h.session!({ state: 'connected', epoch: 4 });
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+
+      h.state = { ...idle(), fresh: false };
+      h.presentationTick!();
+      await flush();
+      await vi.advanceTimersByTimeAsync(500);
+      h.state = idle();
+      h.presentationTick!();
+      await flush();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+      host.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('backs failing reads off 1 s, 2 s, 5 s, 5 s with a single timer (MOR-7129)', async () => {
+    vi.useFakeTimers();
+    try {
+      h.state = { ...idle(), fresh: false };
+      h.refresh.mockRejectedValue(new Error('link timeout'));
+      const host = provideManagedAppTxHost(bindings());
+      host.refreshAuthority(3);
+      h.session!({ state: 'connected', epoch: 4 });
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.refresh).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(h.refresh).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.refresh).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(h.refresh).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.refresh).toHaveBeenCalledTimes(5);
+      host.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a lost session cancels the pending re-read (MOR-7129)', async () => {
+    vi.useFakeTimers();
+    try {
+      h.state = { ...idle(), fresh: false };
+      h.refresh.mockRejectedValue(new Error('link timeout'));
+      const host = provideManagedAppTxHost(bindings());
+      host.refreshAuthority(3);
+      h.session!({ state: 'connected', epoch: 4 });
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+
+      // Polling is active in this setup: the first failure is read again.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+
+      h.session!({ state: 'disconnected', epoch: 5 });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      host.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a new context revision cancels the pending re-read and restarts at 1 s (MOR-7129)', async () => {
+    vi.useFakeTimers();
+    try {
+      h.state = { ...idle(), fresh: false };
+      h.refresh.mockRejectedValue(new Error('link timeout'));
+      const host = provideManagedAppTxHost(bindings());
+      host.refreshAuthority(3);
+      h.session!({ state: 'connected', epoch: 4 });
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(500);
+      host.refreshAuthority(5);
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+
+      // The old 1 s timer never fires; the new revision reads again after 1 s.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(h.refresh).toHaveBeenCalledTimes(3);
+      host.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('dispose cancels the pending re-read (MOR-7129)', async () => {
+    vi.useFakeTimers();
+    try {
+      h.state = { ...idle(), fresh: false };
+      h.refresh.mockRejectedValue(new Error('link timeout'));
+      const host = provideManagedAppTxHost(bindings());
+      host.refreshAuthority(3);
+      h.session!({ state: 'connected', epoch: 4 });
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+
+      // Polling is active in this setup: the first failure is read again.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+
+      host.dispose();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not poll a station that answered it has no transmit authority (MOR-7129)', async () => {
+    vi.useFakeTimers();
+    try {
+      h.state = { ...idle(), fresh: false };
+      h.refresh.mockRejectedValue(new Error('link timeout'));
+      const host = provideManagedAppTxHost(bindings());
+      host.refreshAuthority(3);
+      h.session!({ state: 'connected', epoch: 4 });
+      await flush();
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+
+      // The first failure is polled again: polling is active in this setup.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+
+      // The station now answers that it has no transmit authority: the
+      // already scheduled read still runs once, then polling stops.
+      receiveManagedTransmitSnapshot({
+        schemaVersion: 1,
+        sampledAt: '2026-12-24T00:00:00.000Z',
+        managedTransmit: { status: 'unavailable', reason: 'authority_not_composed' },
+        txObservation: { observedPtt: 'unknown' },
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.refresh).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.refresh).toHaveBeenCalledTimes(3);
+      host.dispose();
+      await flush();
+      // Leave no trace: the store module is shared with every later test.
+      receiveManagedTransmitSnapshot({
+        schemaVersion: 1,
+        sampledAt: '2026-12-25T00:00:00.000Z',
+        managedTransmit: {
+          status: 'available', intent: { kind: 'rx' }, releaseRequired: false,
+          lastError: null, lastActuation: null, abortErrors: [],
+          tot: { configuredSeconds: null, active: false, remainingMs: null, expiresAt: null },
+        },
+        txObservation: { observedPtt: 'off' },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each(['lifecycle', 'pre-disconnect', 'session-close', 'dispose'] as const)(
