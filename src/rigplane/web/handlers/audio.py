@@ -1723,36 +1723,25 @@ class AudioBroadcaster:
             if not first:
                 self._refresh_listening_clients()
         elif not first:
-            self._retry_failed_listening_clients()
+            self._refresh_listening_clients(only_failed=True)
         # Re-check DSP-on-Opus after the codec may have just flipped.
         # Issue #762.
         self._maybe_warn_dsp_opus_gate()
 
-    def _refresh_listening_clients(self, *, first: bool = False) -> None:
+    def _refresh_listening_clients(
+        self, *, first: bool = False, only_failed: bool = False
+    ) -> None:
+        """Set up noise reduction again; ``only_failed``: where it did not start."""
         for client_id, listening in self._client_listening.items():
             previous_error = listening.error
+            if only_failed and not (
+                listening.requested and previous_error == "provider_error"
+            ):
+                continue
             self._configure_listening(listening)
             if listening.requested:
                 self._clear_listening_egress(client_id)
             if listening.requested or (not first and previous_error != listening.error):
-                self._send_format_ack(client_id, requested_only=listening.requested)
-
-    def _retry_failed_listening_clients(self) -> None:
-        """Retry noise reduction that failed to start, nothing else.
-
-        A listener that asked for noise reduction and holds a
-        ``provider_error`` never got a pipeline, so rebuilding it cannot
-        disturb running audio. Every other listener keeps its partial
-        input, encoder and pipelines untouched.
-        """
-        for client_id, listening in self._client_listening.items():
-            if not listening.requested or listening.error != "provider_error":
-                continue
-            previous_error = listening.error
-            self._configure_listening(listening)
-            if listening.requested:
-                self._clear_listening_egress(client_id)
-            if listening.requested or previous_error != listening.error:
                 self._send_format_ack(client_id, requested_only=listening.requested)
 
     def _resolve_web_rx_codec(self, radio_codec: AudioCodec) -> int:

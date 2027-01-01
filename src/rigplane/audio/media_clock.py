@@ -73,9 +73,8 @@ class MediaClock:
         The driver delivers whole frames, so the duration counts: the device can
         have fewer channels, or another rate, than the radio labels the audio
         with. A replaced stream restarts the clock, since nobody knows how long
-        the device was closed. A frame shorter than one sample still advances
-        the start by the rounded elapsed time, so consecutive spans stay
-        contiguous without drifting.
+        the device was closed. A duration that is no whole number of samples (5 ms
+        at 44.1 kHz) gives frames of 220 and 221 samples, so nothing drifts.
         """
         if self._stream is not None and stream != self._stream:
             self.restart()
