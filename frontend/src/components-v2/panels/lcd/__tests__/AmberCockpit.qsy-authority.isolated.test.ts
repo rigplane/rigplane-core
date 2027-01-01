@@ -3,6 +3,7 @@ import { createSubscriber } from 'svelte/reactivity';
 import { flushSync, mount, unmount } from 'svelte';
 import { readFileSync } from 'node:fs';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 
 // MOR-2855: AmberCockpit reads the App-owned managed TX controller for its
 // TX look; the harness provides it the way the LcdLayout tests do.
@@ -62,6 +63,7 @@ vi.mock('$lib/runtime/frontend-runtime', () => ({
   presentationResources: { acquire: h.acquire, release: h.release },
   runtime: {
     send: h.rawSend,
+    controlSession: Object.freeze({ state: 'disconnected', epoch: -1 }) satisfies ControlSessionSnapshot,
     scope: {
       registerPresentationDriver: vi.fn(),
       subscribe: h.subscribe,

@@ -12,6 +12,7 @@ import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
 import type { RadioViewModel } from '../../../semantic/radio-view-model';
 import type { LcdSpectrumSource } from '../../../skins/segmentline/lcd-display-contract';
 import type { ScopeStream } from '$lib/runtime/scope-stream';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 import { ScopeController } from '$lib/runtime/scope-controller.svelte';
 import { PresentationResourceHost } from '$lib/runtime/resource-host';
 import type { WsChannel } from '$lib/transport/ws-client';
@@ -52,6 +53,7 @@ vi.mock('$lib/runtime', async () => {
       onTxAudioDied: () => () => {},
       get state() { return radio.current; },
       get caps() { return getCapabilities(); },
+      controlSession: Object.freeze({ state: 'connected', epoch: 1 }) satisfies ControlSessionSnapshot,
       subscribeControlAuthority(handler: (typeof h.authoritySubscribers extends Set<infer T> ? T : never)) {
         h.authoritySubscribers.add(handler);
         handler({

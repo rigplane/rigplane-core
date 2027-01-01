@@ -85,8 +85,9 @@ describe('guardRadioViewModel', () => {
     expect(builders).not.toContain('toRadioViewModel(');
     expect(subscriber).toBeDefined();
     expect(subscriber).not.toContain('toRadioViewModel(');
-    expect(subscriber).toContain('projectRadioView(publication.state, publication.caps, true)');
-    expect(source.match(/view: projectRadioView\(publication\.state, publication\.caps, true\)/g))
+    expect(subscriber).toContain('projectRadioView(');
+    expect(subscriber).toContain('publication.session.epoch');
+    expect(source.match(/view: projectRadioView\(publication\.state, publication\.caps, true, publication\.session\.epoch\)/g))
       .toHaveLength(4);
   });
 });

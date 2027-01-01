@@ -146,8 +146,8 @@
   let scopeBandPlan = $state(true);
 
   // ── VFO props ──
-  let mainVfo = $derived(toVfoProps(radioState, 'main'));
-  let subVfo = $derived(toVfoProps(radioState, 'sub'));
+  let mainVfo = $derived(toVfoProps(radioState, 'main', runtime.controlSession.epoch));
+  let subVfo = $derived(toVfoProps(radioState, 'sub', runtime.controlSession.epoch));
   let vfoOps = $derived(toVfoOpsProps(radioState, caps));
   let meter = $derived(toMeterProps(radioState, caps));
   let mode = $derived(toModeProps(radioState, caps));

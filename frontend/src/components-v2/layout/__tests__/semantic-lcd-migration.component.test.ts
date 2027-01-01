@@ -21,22 +21,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { Capabilities } from '$lib/types/capabilities';
-import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
-import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
+import type {
+  ControlAuthorityPublication, ControlAuthoritySubscriber, ControlSessionSnapshot,
+} from '$lib/runtime/frontend-runtime';
+import type { FieldStatus, ReceiverState, ServerState } from '$lib/types/state';
+import { openMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 
 let txHarness: ManagedAppTxHarness;
 
 const h = vi.hoisted(() => {
   const box = {
-    state: null as unknown,
-    caps: null as unknown,
-    authoritySubscribers: new Set<(next: {
-      state: unknown;
-      caps: unknown;
-      session: ControlSessionSnapshot;
-      rxAudioTarget: RxAudioTargetSnapshot;
-    }) => void>(),
+    state: null as ServerState | null,
+    caps: null as Capabilities | null,
+    session: { state: 'disconnected', epoch: -1 } as ControlSessionSnapshot,
+    authoritySubscribers: new Set<ControlAuthoritySubscriber>(),
     audio: { rxEnabled: false, txEnabled: false, volume: 50, muted: false },
     audioFft: false,
     /** [resource, consumer] pairs, in order, against the fake App session. */
@@ -97,11 +96,11 @@ const h = vi.hoisted(() => {
         return {
           get state() { subscribe(); return h.state; },
           get caps() { subscribe(); return h.caps; },
-          subscribeControlAuthority(handler: (typeof h.authoritySubscribers extends Set<infer T> ? T : never)) {
+          subscribeControlAuthority(handler: ControlAuthoritySubscriber) {
             h.authoritySubscribers.add(handler);
             handler({
               state: h.state, caps: h.caps,
-              session: { state: 'disconnected', epoch: -1 },
+              session: h.session,
               rxAudioTarget: Object.freeze({
                 muted: h.audio.muted,
                 rxEnabled: h.audio.rxEnabled,
@@ -111,7 +110,8 @@ const h = vi.hoisted(() => {
           },
           get scope() { return h.scope; },
           connectionStatus: 'disconnected',
-          controlSession: Object.freeze({ state: 'disconnected', epoch: -1 }) satisfies ControlSessionSnapshot,
+          get controlSession() { return h.session; },
+          pttStyle: 'latch',
           radioPowerOn: null,
           connection: { status: 'disconnected', radioPowerOn: null },
           get audio() { return h.audio; },
@@ -132,9 +132,9 @@ const h = vi.hoisted(() => {
 });
 
 function publishAuthority(): void {
-  const next = {
+  const next: ControlAuthorityPublication = {
     state: h.state, caps: h.caps,
-    session: { state: 'disconnected' as const, epoch: -1 },
+    session: h.session,
     rxAudioTarget: Object.freeze({ muted: h.audio.muted, rxEnabled: h.audio.rxEnabled }),
   };
   for (const subscriber of h.authoritySubscribers) subscriber(next);
@@ -194,7 +194,35 @@ vi.mock('$lib/runtime/tx-controller/managed-app-host', async (importOriginal) =>
   };
 });
 
+vi.mock('$lib/transport/ws-client', () => ({
+  // The transport is a TYPED fake: `dispatchRadioIntent` and the command
+  // lifecycle records under test stay real, so a wrong intent name, a
+  // misshapen record or a drifted transport signature fails here instead
+  // of passing on a stand-in that accepts anything.
+  sendCommand: vi.fn<(typeof import('$lib/transport/ws-client'))['sendCommand']>(() => true),
+  getControlSession: () => ({ ...h.session }),
+  onCommandDelivery: () => () => {},
+  onControlSessionTransition: () => () => {},
+  emitLocalNotification: () => {},
+}));
+vi.mock('$lib/stores/radio.svelte', () => ({
+  getRadioState: () => h.state,
+  getActiveReceiver: () => {
+    const state = h.state;
+    return state?.active === 'SUB' ? (state?.sub ?? null) : (state?.main ?? null);
+  },
+}));
+vi.mock('$lib/audio/audio-manager', () => ({
+  audioManager: {
+    setAudioConfig: vi.fn(),
+    startRx: vi.fn(),
+    stopRx: vi.fn(),
+    setRxVolume: vi.fn(),
+    rxEnabled: false,
+  },
+}));
 vi.mock('$lib/stores/capabilities.svelte', () => ({
+  capabilitiesMatchGeneration: vi.fn(() => true),
   hasTx: vi.fn(() => true),
   hasDualReceiver: vi.fn(() => true),
   hasAudio: vi.fn(() => false),
@@ -206,7 +234,7 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
   hasCapability: vi.fn(() => false),
   vfoLabel: vi.fn((slot: 'A' | 'B') => (slot === 'A' ? 'MAIN' : 'SUB')),
   receiverLabel: vi.fn((id: 'MAIN' | 'SUB') => id),
-  getCapabilities: vi.fn(() => ({ freqRanges: [], modes: [], filters: [] })),
+  getCapabilities: vi.fn(() => h.caps),
   setCapabilities: vi.fn(),
   getAgcModes: vi.fn(() => [0, 1, 2, 3]),
   getAgcLabels: vi.fn(() => ({ 0: 'OFF', 1: 'FAST', 2: 'MID', 3: 'SLOW' })),
@@ -226,31 +254,44 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
   getControlRange: vi.fn(() => ({ min: 0, max: 255 })),
 }));
 
+import { sendCommand } from '$lib/transport/ws-client';
+import { getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 import LcdLayout from '../LcdLayout.svelte';
 import SemanticRadioSurfaces from '../../wiring/SemanticRadioSurfaces.svelte';
 import { hasCapability } from '$lib/stores/capabilities.svelte';
 import { topologyFixtures, type TopologyFixtureId } from '../../../semantic/fixtures/topologies';
 import { loadSkin } from '../../../skins/registry';
+import { getLayout } from '../../../presentation/layouts/contract';
+import { readWorkspace } from '../../../presentation/workspace/contract';
+import { resolveSurfacePlan, SURFACE_PLAN_CONTEXT_KEY } from '../../../presentation/workspace/resolution';
 
 type Variant = 'cockpit' | 'scope';
-type LcdVariant = Variant | 'unified-instrument' | 'panadapter-first';
+type LcdVariant = Variant | 'peer-split' | 'unified-instrument' | 'panadapter-first';
 const VARIANTS: readonly Variant[] = ['cockpit', 'scope'];
 
-const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' };
-const slot = (freqHz: number) => ({ freqHz, mode: 'USB', filterNum: 1, dataMode: 0 });
 // main_sub carries ONE unslotted receiver-level VFO per receiver.
-const receiver = (hz: number) => ({ freqHz: hz, mode: 'USB', filter: 1, dataMode: 0 });
+const receiver = (freqHz: number): ReceiverState => ({
+  freqHz, mode: 'USB', filter: 1, dataMode: 0,
+  att: null, preamp: null, nb: null, nr: null,
+  afLevel: null, rfGain: null, squelch: null, sMeter: null,
+});
 
-function liveState(mainHz = 14250000): unknown {
+function liveState(mainHz = 14250000, providerGeneration?: number): ServerState {
   const paths = ['active', 'split', 'dualWatch', 'txTarget'];
   for (const rx of ['main', 'sub']) {
     paths.push(`${rx}.freqHz`, `${rx}.mode`, `${rx}.filter`);
   }
   return {
+    revision: 1, stateRevision: 1, freshnessRevision: 1, observationSeq: 1, providerGeneration,
+    updatedAt: '2026-01-01T00:00:00Z',
     active: 'MAIN', split: false, dualWatch: false, ptt: false,
+    tunerStatus: null,
+    connection: { rigConnected: true, radioReady: true, controlConnected: true },
     txTarget: { status: 'known', receiver: 'MAIN', slot: null, frequencyHz: mainHz },
     main: receiver(mainHz), sub: receiver(mainHz + 50000),
-    fieldStatus: Object.fromEntries(paths.map((p) => [p, fresh])),
+    fieldStatus: Object.fromEntries<FieldStatus>(paths.map((path) => [path, {
+      storePath: path, observed: true, freshness: 'fresh', availability: 'available',
+    }])),
   };
 }
 
@@ -270,25 +311,28 @@ function capsFor(id: TopologyFixtureId, extra: readonly string[] = []): Capabili
     webrtc: { available: false, enabled: false },
     txBands: [{ start: 14000000, end: 14350000, name: '20m' }],
     scopeSource: null, audioFftAvailable: false,
-  } as unknown as Capabilities;
+  };
 }
 
 let mounted: ReturnType<typeof mount>[] = [];
 let target: HTMLElement;
 
-function render(variant: LcdVariant = 'cockpit'): HTMLElement {
+function render(variant: LcdVariant = 'cockpit', context?: Map<unknown, unknown>): HTMLElement {
   target = document.createElement('div');
   document.body.appendChild(target);
-  mounted.push(mount(LcdLayout, { target, props: { variant } }));
+  mounted.push(mount(LcdLayout, { target, context, props: { variant } }));
   flushSync();
   return target;
 }
 
 beforeEach(() => {
   txHarness = new ManagedAppTxHarness();
+  vi.mocked(sendCommand).mockClear();
+  resetCommandLifecycle();
   mounted = [];
   h.state = liveState();
   h.caps = capsFor('2/main_sub');
+  h.session = { state: 'disconnected', epoch: -1 };
   h.audioFft = false;
   h.acquired = [];
   h.released = [];
@@ -478,6 +522,93 @@ describe('TX authority: the LCD consumes one App-root managed controller', () =>
     (target.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement).click();
     flushSync();
   };
+  const setFreqCalls = () => vi.mocked(sendCommand).mock.calls.filter(([name]) => name === 'set_freq');
+  const setVfoCalls = () => vi.mocked(sendCommand).mock.calls.filter(([name]) => name === 'set_vfo');
+
+  it.each([
+    ['cockpit', 'lcd-cockpit'],
+    ['peer-split', 'peer-split'],
+    ['panadapter-first', 'panadapter-first'],
+  ] as const)('uses the shared right column for tuning, receiver selection and TX in %s', (variant, skin) => {
+    const band = { name: '20m', start: 14_000_000, end: 14_350_000, default: 14_250_000 };
+    const providerGeneration = 1;
+    h.state = liveState(band.default, providerGeneration);
+    h.session = { state: 'connected', epoch: 1 };
+    h.caps = {
+      ...capsFor('2/main_sub'),
+      providerGeneration,
+      freqRanges: [{ start: band.start, end: band.end, label: 'HF', bands: [band] }],
+    };
+    const manifest = getLayout(skin)!;
+    const plan = resolveSurfacePlan(manifest, readWorkspace({ version: 1 }).workspace);
+    const t = render(variant, new Map([[SURFACE_PLAN_CONTEXT_KEY, () => plan]]));
+    const column = t.querySelector('.content-right')!;
+    expect(t.querySelector('[data-panel-id="tx"]')).toBeNull();
+    for (const [id, label] of [
+      ['rx-tx-key', 'Key transmitter'], ['rx-tx-unkey', 'Unkey transmitter'],
+    ] as const) {
+      const buttons = t.querySelectorAll<HTMLButtonElement>(`button[data-testid="${id}"]`);
+      expect(buttons).toHaveLength(1);
+      expect(column.contains(buttons[0])).toBe(true);
+      expect(buttons[0].getAttribute('aria-label')).toBe(label);
+      expect(buttons[0].disabled).toBe(false);
+    }
+
+    const entry = column.querySelector<HTMLInputElement>('[data-testid="band-entry-input"]');
+    expect(entry?.disabled).toBe(false);
+    const selectSub = column.querySelector<HTMLButtonElement>('[data-vfo-receiver="SUB"] [data-vfo-select]');
+    expect(selectSub?.disabled).toBe(false);
+
+    // MUTATION KILLED: a frequency submit that sends nothing — the enabled
+    // input above would still pass. The typed value tunes the ACTIVE
+    // receiver (MAIN here), through the shipped `set_freq` vocabulary,
+    // validated by the REAL `dispatchRadioIntent`.
+    entry!.value = '14.260';
+    entry!.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    const set = column.querySelector<HTMLButtonElement>('[data-testid="band-entry-set"]')!;
+    expect(set.disabled).toBe(false);
+    set.click();
+    flushSync();
+    expect(setFreqCalls()).toEqual([['set_freq', { freq: 14_260_000, receiver: 0 }, expect.any(String)]]);
+
+    // MUTATION KILLED: a SUB select that targets MAIN (or sends nothing) —
+    // the enabled button above would still pass. The shipped intent names
+    // the SUB receiver explicitly.
+    selectSub!.click();
+    flushSync();
+    expect(setVfoCalls()).toEqual([['set_vfo', { vfo: 'SUB' }, expect.any(String)]]);
+
+    // The sends above went through the real intent validation into real
+    // lifecycle records — with the timestamps and deadline the removed
+    // stand-in never carried.
+    const lifecycles = getCommandLifecycles();
+    expect(lifecycles.map(({ name }) => name).sort()).toEqual(['set_freq', 'set_vfo']);
+    for (const lifecycle of lifecycles) {
+      expect(lifecycle.status).toBe('pending');
+      expect(typeof lifecycle.createdAt).toBe('number');
+      expect(typeof lifecycle.updatedAt).toBe('number');
+      expect(typeof lifecycle.timeoutMs).toBe('number');
+    }
+
+    click('rx-tx-key');
+    txHarness.emitServerSnapshot({ intent: 'transmit', observedPtt: 'on' });
+    flushSync();
+    click('rx-tx-unkey');
+    expect(txHarness.trace()).toEqual([
+      { transport: 'http', operation: 'transmit_on' },
+      { transport: 'http', operation: 'force_off' },
+    ]);
+  });
+
+  it.each(['peer-split', 'panadapter-first'] as const)(
+    'opens one Memory window from the shared controls in %s', (variant) => {
+      const t = render(variant);
+      flushSync(openMemoryWindow);
+      expect(t.querySelectorAll('[data-testid="memory-window"]')).toHaveLength(1);
+      expect(t.querySelector('.content-right [data-testid="memory-window"]')).not.toBeNull();
+    },
+  );
 
   it('emits TRANSMIT without inventing state before the server snapshot arrives', () => {
     const t = render();
@@ -512,7 +643,7 @@ describe('TX authority: the LCD consumes one App-root managed controller', () =>
       expect(t.querySelectorAll('[data-testid="managed-tot-status"]')).toHaveLength(1);
       expect(t.querySelectorAll('[data-testid="managed-tot-trigger"]')).toHaveLength(1);
       expect(t.querySelectorAll('[data-testid="managed-tot-control"]')).toHaveLength(0);
-      expect(txHarness.listenerCount()).toBe(2);
+      expect(txHarness.listenerCount()).toBe(3);
 
       t.querySelector<HTMLButtonElement>('[data-testid="managed-tot-trigger"]')!.click();
       flushSync();

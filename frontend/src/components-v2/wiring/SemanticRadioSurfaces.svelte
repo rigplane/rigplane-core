@@ -780,6 +780,7 @@
    *  dialogs on the same change through the `radioKey` prop below. */
   let memoryRadioKey: string | null = $state(null);
   $effect(() => {
+    if (readonlyDisplay) return;
     const caps = runtime.caps;
     // The component-level reactive session mirror (kept by the
     // `subscribeControlSession` handler below), not a one-shot getter.
@@ -895,7 +896,18 @@
     };
   });
   // MOR-5861: the memory tag names a recalled channel from the list it came from.
-  $effect(() => publishMemoryNames(memoryBook.entries));
+  // The (control session, generation) pair — the same pair the book above is
+  // keyed on — scopes the names to the publishing radio, so a reconnected
+  // server whose generation counter restarted at the same number never reads
+  // the previous session's labels.
+  $effect(() => {
+    if (!readonlyDisplay) {
+      publishMemoryNames(
+        memoryBook.entries, runtime.state?.providerGeneration ?? null,
+        controlSession.epoch,
+      );
+    }
+  });
   /** The radio's observed memory channel; the group is unreported, never guessed. */
   let memoryRx = $derived.by(() => {
     const state = runtime.state;
@@ -982,7 +994,9 @@
   function publishStationMeters(): void {
     if (stationSubscriber === null || stationControl === null) return;
     const publication: StationMeterAuthorityPublication = {
-      view: projectRadioView(stationControl.state, stationControl.caps, true),
+      view: projectRadioView(
+        stationControl.state, stationControl.caps, true, stationControl.session.epoch,
+      ),
       session: stationSession(stationControl),
     };
     stationSubscriber(publication);
@@ -1027,7 +1041,7 @@
     // MOR-6204: the window's open state is module-shared, so a destroyed
     // host closes it — otherwise the next mount shows it open and reads
     // the radio at once.
-    closeMemoryWindow();
+    if (!readonlyDisplay) closeMemoryWindow();
   });
 
   let rxAudioSnapshot = $derived({
@@ -1087,10 +1101,10 @@
    */
   function projectRadioView(
     state: ControlAuthorityPublication['state'], caps: ControlAuthorityPublication['caps'],
-    publishCanonical = false,
+    publishCanonical = false, sessionEpoch: number | null = null,
   ): RadioViewModel | null {
     const view = guardRadioViewModel(
-      toRadioViewModel(state, caps, txState, rxAudioSnapshot, scopeDisplaySnapshot),
+      toRadioViewModel(state, caps, txState, rxAudioSnapshot, scopeDisplaySnapshot, sessionEpoch),
     );
     if (view !== lastProjectedView) {
       lastProjectedView = view;
@@ -1113,7 +1127,7 @@
   // MOR-1312 slice 12B: the scope-display snapshot is the FIFTH.
   let canonicalView: RadioViewModel | null = $derived.by(() => {
     radioViewProjectionVersion;
-    return projectRadioView(runtime.state, runtime.caps);
+    return projectRadioView(runtime.state, runtime.caps, false, runtime.controlSession.epoch);
   });
   let rxAudioInstrumentPresentation = $derived({
     state: runtime.state,
@@ -1493,7 +1507,9 @@
       // One authority publication has one immutable state/capability pair.
       // Project it once: every finite instrument below needs only a different
       // group-existence slice of the same canonical view model.
-      const authorityView = projectRadioView(publication.state, publication.caps, true);
+      const authorityView = projectRadioView(
+        publication.state, publication.caps, true, publication.session.epoch,
+      );
       const next = scopeFiniteAuthority(
         publication.state, publication.caps, publication.session, authorityView,
       );
@@ -2226,7 +2242,7 @@
        opener (zone button, sidebar panels, phone chip) reaches this same
        instance through the shared open state. -->
   <FrequencyEntryDialog
-    open={isMemoryWindowOpen()}
+    open={!readonlyDisplay && isMemoryWindowOpen()}
     wide
     title={t('core.memory.open')}
     hideHeader
@@ -2263,7 +2279,7 @@
   {/snippet}
   <ReceiverInstrumentHost
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
-      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
+      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true, publication.session.epoch) }))}
     {pendingFrequencyHz}
     onTuneFrequency={tuneFrequency}
     vfoOperations={receiverVfoOperations}
@@ -2275,7 +2291,7 @@
   <RxAudioInstrumentHost
     presentation={rxAudioInstrumentPresentation}
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
-      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
+      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true, publication.session.epoch) }))}
     onAfLevelChange={rxAudioIntents.onAfLevelChange}
     afLevelFeedback={afLevelFeedback}
     onReceiverAfLevelChange={rxAudioIntents.onReceiverAfLevelChange}
@@ -2293,7 +2309,7 @@
   <RfFrontEndInstrumentHost
     presentation={rfFrontEndInstrumentPresentation}
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
-      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
+      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true, publication.session.epoch) }))}
     onLevelChange={(field, value) => RF_FRONT_END_LEVEL_INTENT[field](value)}
     {pendingPreamp}
     {pendingAtt}
@@ -2344,7 +2360,7 @@
   <AntennaInstrumentHost
     {view} tx={txState} readTx={() => tx.snapshot()}
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
-      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
+      handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true, publication.session.epoch) }))}
     onSelectPort={(port) => ANTENNA_PORT_INTENT[port]?.()}
     onToggleRxAnt={antennaIntents.onToggleRxAnt}
     finiteAppearance={selectedFiniteAppearance}

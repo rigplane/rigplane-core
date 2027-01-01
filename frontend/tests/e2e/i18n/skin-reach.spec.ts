@@ -345,6 +345,32 @@ test.describe('MOR-3280 per-skin reachability matrix', () => {
     });
   }
 
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 1100, height: 800 }]) {
+    test(`segmentline LCD controls leave the same center width as Cockpit at ${viewport.width}x${viewport.height}`, async ({ context, page }) => {
+      await bootSkinReach(page, { layout: 'lcd-cockpit', viewport });
+      const cockpit = page.locator('.lcd-frame[data-lcd-variant="cockpit"]');
+      await expect(cockpit).toBeVisible();
+      const cockpitBox = (await cockpit.boundingBox())!;
+
+      for (const skin of ['peer-split', 'panadapter-first'] as const) {
+        const comparison = await context.newPage();
+        try {
+          await bootSkinReach(comparison, { layout: skin, viewport });
+          const frame = comparison.locator(`.lcd-frame[data-lcd-variant="${skin}"]`);
+          await expect(frame.getByTestId('peer-split-glass')).toBeVisible();
+          await expect(comparison.locator('.content-right').getByTestId('rx-tx-key')).toBeVisible();
+          const box = (await frame.boundingBox())!;
+          expect(box.x).toBeCloseTo(cockpitBox.x, 0);
+          expect(box.width).toBeCloseTo(cockpitBox.width, 0);
+          expect(box.y).toBeGreaterThanOrEqual(0);
+          expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
+        } finally {
+          await comparison.close();
+        }
+      }
+    });
+  }
+
   // The negative row. `DualSdrFaceSkin.svelte` renders `DualSdrFace`
   // through `SemanticRadioSurfaces`' `readonlyDisplay` snippet and passes
   // no `onPreChange` callback; `DualSdrFace.svelte` enables its one

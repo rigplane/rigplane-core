@@ -50,6 +50,7 @@ import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { sMeterStop } from '$lib/radio/s-meter-stop';
 import { shiftFromDirection } from '$lib/radio/repeater-transitions';
 import { getFrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
+import { memoryNamesRevision } from '$lib/runtime/memory-names.svelte';
 import {
   relativeVfoIdentityUnknown, hasFrequencyOnlySlots,
   resolveFilterModeConfig, isActiveRadioAfObserved,
@@ -2142,8 +2143,9 @@ function deriveRxAudio(
  * MOR-4213: the inputs one derivation was computed from, plus its result.
  * Every input is an immutable snapshot replaced as a whole (`radio.current`
  * and the capability store are `$state.raw`; the App-owned TX/audio/scope
- * snapshots are fresh objects per change), so object identity is a complete
- * cache key.
+ * snapshots are fresh objects per change), so object identity — plus the
+ * memory-names publish count (MOR-6666), a number compared by value — is a
+ * complete cache key.
  */
 interface RadioViewDerivation {
   readonly state: ServerState | null;
@@ -2151,6 +2153,8 @@ interface RadioViewDerivation {
   readonly tx: MetersTxAuthority | null;
   readonly rxAudio: RxAudioSnapshot | null;
   readonly scopeDisplay: ScopeDisplaySnapshot | null;
+  readonly sessionEpoch: number | null;
+  readonly namesRevision: number;
   readonly view: RadioViewModel | null;
 }
 
@@ -2246,19 +2250,32 @@ export function toRadioViewModel(
   tx?: MetersTxAuthority | null,
   rxAudioSnapshot?: RxAudioSnapshot | null,
   scopeDisplaySnapshot?: ScopeDisplaySnapshot | null,
+  sessionEpoch?: number | null,
 ): RadioViewModel | null {
   if (!caps) return null;
   const txInput = tx ?? null;
   const rxAudioInput = rxAudioSnapshot ?? null;
   const scopeDisplayInput = scopeDisplaySnapshot ?? null;
+  const sessionEpochInput = sessionEpoch ?? null;
+  // MOR-6666: the derivation reads the published memory names
+  // (`memoryChannelTag` → `knownMemoryName`), so the publish count joins the
+  // key — otherwise a book read landing after the first projection returns
+  // the stale memo and the glass never gains the name. A reactive caller
+  // (the `$derived` canonical view) tracks this read and re-derives.
+  const namesRevisionInput = memoryNamesRevision();
   const lane = argumentLane(txInput, rxAudioInput, scopeDisplayInput);
   const last = lastDerivationByLane.get(lane);
   if (last !== undefined && last.state === state && last.caps === caps && last.tx === txInput
-    && last.rxAudio === rxAudioInput && last.scopeDisplay === scopeDisplayInput) return last.view;
-  const derived = deriveRadioViewModel(state, caps, txInput, rxAudioInput, scopeDisplayInput);
+    && last.rxAudio === rxAudioInput && last.scopeDisplay === scopeDisplayInput
+    && last.sessionEpoch === sessionEpochInput
+    && last.namesRevision === namesRevisionInput) return last.view;
+  const derived = deriveRadioViewModel(
+    state, caps, txInput, rxAudioInput, scopeDisplayInput, sessionEpochInput,
+  );
   const view = last === undefined ? derived : shareUnchangedViewParts(last.view, derived);
   lastDerivationByLane.set(lane, {
-    state, caps, tx: txInput, rxAudio: rxAudioInput, scopeDisplay: scopeDisplayInput, view,
+    state, caps, tx: txInput, rxAudio: rxAudioInput, scopeDisplay: scopeDisplayInput,
+    sessionEpoch: sessionEpochInput, namesRevision: namesRevisionInput, view,
   });
   return view;
 }
@@ -2268,6 +2285,7 @@ function deriveRadioViewModel(
   tx: MetersTxAuthority | null,
   rxAudioSnapshot: RxAudioSnapshot | null,
   scopeDisplaySnapshot: ScopeDisplaySnapshot | null,
+  sessionEpoch: number | null,
 ): RadioViewModel | null {
   const presentation = derivePresentationCapabilities(caps);
   const topology = presentation.topology;
@@ -2519,7 +2537,7 @@ function deriveRadioViewModel(
   }
   disabledReasons.push(...deriveCwKeyerReasons(cwKeyer, modeFilter));
 
-  const memoryTag = memoryChannelTag(state);
+  const memoryTag = memoryChannelTag(state, sessionEpoch);
   return {
     topologyId: `${topology.structuralCount}/${topology.scheme}`,
     vfoScheme: topology.scheme,

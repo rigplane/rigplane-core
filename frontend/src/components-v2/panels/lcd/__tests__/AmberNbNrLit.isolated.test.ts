@@ -15,6 +15,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 import type { ReceiverStatePublic, ServerState } from '$lib/types/state';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 
 // MOR-2855: both faces read the App-owned managed TX controller for their TX
@@ -71,6 +72,7 @@ vi.mock('$lib/runtime/frontend-runtime', async () => {
   return {
     presentationResources: { acquire: vi.fn(() => ({})), release: vi.fn() },
     runtime: {
+      controlSession: Object.freeze({ state: 'disconnected', epoch: -1 }) satisfies ControlSessionSnapshot,
       send: vi.fn(),
       scope: { stream: () => scopeStream,
         registerPresentationDriver: vi.fn(),

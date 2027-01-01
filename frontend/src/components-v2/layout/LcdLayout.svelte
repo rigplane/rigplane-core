@@ -39,6 +39,7 @@
     unifiedInstrumentLayout,
   } from '../../presentation/layouts/segmentline-declarations';
   import { getGroup } from '../../presentation/groups/contract';
+  import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
 
   // Twin-skin variant selector (#887), widened to three by MOR-2153 PR-1.
   // Default preserves today's behavior. `scope` currently falls through to
@@ -65,12 +66,6 @@
     const groupId = segmentlineManifest?.zones.find((zone) => zone.group !== undefined)?.group;
     return groupId ? getGroup(groupId) : undefined;
   });
-  // Gates BOTH the glass mount below and the right-sidebar suppression
-  // (MOR-2153 PR-1's former `variant === 'peer-split'` check) on the same
-  // value, so a resolution failure (unreachable today — see above) falls
-  // back to the cockpit center AND keeps its usual SemanticRadioSurfaces
-  // slot, rather than losing the VFO/TX affordance entirely.
-  //
   // MOR-2259 carries the group's `minScale` down the same path as its
   // canvas: one resolved object, so the floor cannot be plumbed from a
   // different source than the size it floors.
@@ -83,6 +78,33 @@
     variant === 'unified-instrument' ? 'dominant'
       : variant === 'panadapter-first' ? 'panadapter'
         : peerSplitDisplay,
+  );
+
+  // MOR-6666: the shared right column presents the semantic band / filter /
+  // DSP / RX-audio surfaces (and their neighbors below) bare whenever the
+  // radio's view model carries them — the same bare path every plan-less
+  // mount takes. The segmentline glass stays VFO/RX-TX-only: its manifest
+  // declares exactly those two and its dual composition never renders bare
+  // optionals, so the glass needs no twin suppression. The sidebars do:
+  // without it the left BANDS panel repeats the right column's HAM buttons,
+  // and filter / DSP / RX AUDIO render twice where the radio has them.
+  //
+  // Deliberately NOT `declaredSurfaces(getLayout(...))`: the
+  // peer-split/unified-instrument/panadapter-first manifests must keep
+  // declaring exactly `vfo`+`rxTx` — declaring these zones would make
+  // `zoneOwning()` answer non-null for them inside the glass's dual
+  // composition, which renders zone-owned optionals and would grow band /
+  // filter / DSP controls on the read-only glass. The shell knows what its
+  // right column presents, so it retires the legacy twins itself through the
+  // same `declared` channel `RadioLayout` uses.
+  //
+  // Cockpit/scope keep the empty set (today's shape): their sidebar
+  // duplication predates this slice and stays out of scope.
+  const SEGMENTLINE_DECLARED: ReadonlySet<SemanticSurfaceName> = new Set([
+    'rfFrontEnd', 'filter', 'band', 'antenna', 'ritXitScan', 'rxAudio', 'dsp', 'cwKeyer',
+  ]);
+  let sidebarDeclared = $derived(
+    segmentlineStage !== undefined ? SEGMENTLINE_DECLARED : new Set<SemanticSurfaceName>(),
   );
 
   let radioState = $derived(runtime.state);
@@ -140,7 +162,7 @@
 
   <section class="content-row">
     <div class="content-left">
-      <LeftSidebar hideTxPanel />
+      <LeftSidebar hideTxPanel declared={sidebarDeclared} />
     </div>
 
     <main class="content-center">
@@ -174,20 +196,15 @@
       </div>
     </main>
 
-    <!-- MOR-1092: the LCD's VFO facts and TX action are owned by the semantic
-         surfaces (MOR-1063/1064). For `cockpit`/`scope`, wired exactly once
-         here by SemanticRadioSurfaces — no new TX path. MOR-6575: the
-         segmentline glass is read-only (`readonlyDisplay`), so this slot
-         stays suppressed while it mounts (`segmentlineStage`) and both
-         sidebars keep `hideTxPanel`. -->
+    <!-- The shared column owns the interactive VFO and RX/TX surfaces for
+         every LCD variant. The segmentline glass uses `readonlyDisplay`,
+         and both sidebars use `hideTxPanel` to keep a single Key control. -->
     <div class="content-right">
       <VfoControlPanel hideVfoFacts />
-      {#if !segmentlineStage}
-        <div class="semantic-slot">
-          <SemanticRadioSurfaces />
-        </div>
-      {/if}
-      <RightSidebar hideTxPanel />
+      <div class="semantic-slot">
+        <SemanticRadioSurfaces />
+      </div>
+      <RightSidebar hideTxPanel declared={sidebarDeclared} />
     </div>
   </section>
 
