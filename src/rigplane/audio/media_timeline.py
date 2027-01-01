@@ -29,13 +29,14 @@ TARGET_S = 0.300
 _AHEAD_S = 1.500
 _RING_S = 2
 #: The path counts as slower when nine tenths of the audio of the last second came
-#: too late at a steady lead (MOR-7124). What an outage left behind comes faster
-#: than it plays, so its lead grows by more than ``_CATCH_UP_S`` from one half of
-#: that second to the other, and it is not played. Audio that is late without
-#: either picture counts after the long window: no queue on the way holds as much.
+#: too late at a steady lead (MOR-7124): each half of that second brought audio for
+#: at least half of its time, and the best leads of the halves differ by no more
+#: than ``_STEADY_LEAD_S``. What an outage left behind comes in a burst or faster
+#: than it plays, so its lead moves, and it is not played. Late audio without such
+#: a picture counts after the long window: no queue on the way holds as much.
 #: The new delay follows the least late audio of the last second.
 _STEADY_WINDOW_S = 1.0
-_CATCH_UP_S = 0.100
+_STEADY_LEAD_S = 0.040
 _LATE_WINDOW_S = 10.0
 _LATE_SHARE = 0.9
 #: Packets further apart than this are an outage, and what comes after it can be a
@@ -107,7 +108,7 @@ class MediaTimeline:
     def _watch_path_anew(self, now: float) -> None:
         self._anchored_at = now
         self._arrivals: deque[tuple[float, int, bool]] = deque()
-        self._late_leads: deque[tuple[float, float]] = deque()
+        self._late_leads: deque[tuple[float, float, int]] = deque()
         self._watch_spare_anew(now)
         self._window_at: float | None = None
         self._window_lead = 0.0
@@ -172,13 +173,13 @@ class MediaTimeline:
         elif lead < len(pcm):  # some of it is late already
             self._note_arrival(now, len(pcm), late=True)
             self._watch_spare_anew(now)
-            self._late_leads.append((now, lead))
+            self._late_leads.append((now, lead, len(pcm)))
             while now - self._late_leads[0][0] > _STEADY_WINDOW_S:
                 self._late_leads.popleft()
             if not self._path_is_slower(now):
                 self._store(span.start, pcm)
                 return
-            self._newest = round(self._cursor + max(x for _, x in self._late_leads))
+            self._newest = round(self._cursor + max(x for _, x, _ in self._late_leads))
             self._anchor(now)
         else:
             self._note_arrival(now, len(pcm), late=False)
@@ -191,7 +192,8 @@ class MediaTimeline:
 
     def _store(self, start: int, pcm: Any) -> None:
         assert self._cursor is not None
-        first = max(start, math.ceil(self._cursor))
+        # A cursor that went back waits in silence, it repeats nothing.
+        first = max(start, math.ceil(self._cursor), self._rendered_to)
         self.late_samples += min(first - start, len(pcm))
         pcm = pcm[first - start :]
         if not len(pcm):
@@ -202,7 +204,7 @@ class MediaTimeline:
         self._filled[slots] = True
 
     def _anchor(self, now: float) -> None:
-        self._cursor = float(max(self._newest - self._target, self._rendered_to))
+        self._cursor = float(max(self._newest - self._target, 0))
         self._filled[:] = False
         self._read_at = now
         self._read_from = self._cursor
@@ -254,13 +256,17 @@ class MediaTimeline:
         return self._mostly_late(now - _LATE_WINDOW_S)
 
     def _is_steadily_late(self, now: float) -> bool:
-        """Late audio all through the last second that does not catch up."""
-        if now - self._late_leads[0][0] < 0.9 * _STEADY_WINDOW_S:
+        """Late audio all through the last second, neither catching up nor falling back."""
+        half_s = _STEADY_WINDOW_S / 2
+        halves: tuple[list[float], list[float]] = ([], [])
+        heard = [0, 0]
+        for at, lead, samples in self._late_leads:
+            newer = at >= now - half_s
+            halves[newer].append(lead)
+            heard[newer] += samples
+        if min(heard) < half_s / 2 * self._rate:
             return False
-        middle = now - _STEADY_WINDOW_S / 2
-        older = [lead for at, lead in self._late_leads if at < middle]
-        newer = [lead for at, lead in self._late_leads if at >= middle]
-        return max(newer) - max(older) <= _CATCH_UP_S * self._rate
+        return abs(max(halves[1]) - max(halves[0])) <= _STEADY_LEAD_S * self._rate
 
     def _mostly_late(self, since: float) -> bool:
         heard = late = 0

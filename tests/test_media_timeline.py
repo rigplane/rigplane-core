@@ -207,17 +207,51 @@ def test_a_short_slow_spell_costs_a_second_and_leaves_no_delay() -> None:
     assert abs(played.delay_ms(30)[1] - clean.delay_ms(30)[1]) <= 100
 
 
-@pytest.mark.parametrize("speed", [1.3, 1.5, 3.0])
-def test_old_sound_that_catches_up_slowly_is_not_played(speed: float) -> None:
-    """A cut of 2 s whose sound then comes at ``speed`` times its own pace."""
+@pytest.mark.parametrize(
+    ("cut", "speed"), [(0.9, 1.1), (1.1, 1.15), (2.0, 1.3), (2.0, 1.5), (2.0, 3.0)]
+)
+def test_old_sound_that_catches_up_slowly_is_not_played(
+    cut: float, speed: float
+) -> None:
+    """After a cut the sound that waited comes at ``speed`` times its own pace."""
     arrivals = [
-        (max(at, 12 + (at - 10) / speed) if at > 10 else at, index)
+        (max(at, 10 + cut + (at - 10) / speed) if at > 10 else at, index)
         for at, index in _on_time(1500)
     ]
     played = _replay(arrivals, 30)
     low, high = played.delay_ms()
     assert high - low <= 1
     assert played.timeline.anchors == 1
+
+
+def test_two_old_packets_ahead_of_a_burst_are_no_slower_path() -> None:
+    held = {498: 11.11, 499: 12.03}
+    arrivals = [
+        (held.get(index, 12.031 + (index - 500) * 1e-4), index)
+        if 498 <= index < 600
+        else (at, index)
+        for at, index in _on_time(1500)
+    ]
+    played = _replay(arrivals, 30)
+    low, high = played.delay_ms()
+    assert high - low <= 1
+    assert played.timeline.anchors == 1
+
+
+def test_a_few_packets_on_time_do_not_hold_up_a_slower_path() -> None:
+    """One packet a second is early and plays; the cursor must still go back."""
+
+    def later(index: int) -> float:
+        if index % 46 == 3:
+            return 0.27
+        return 0.427 if index % 46 == 0 else 0.43
+
+    arrivals = [(at + later(index) * (at > 20), index) for at, index in _on_time(3000)]
+    played = _replay(arrivals, 60)
+    assert played.timeline.anchors == 2
+    assert played.silence_ms(22.5) == 0
+    marks = played.marks[played.heard]
+    assert (np.diff(marks[marks < 31_000]) >= 0).all()  # nothing plays twice
 
 
 def test_sound_far_ahead_is_taken_once_nothing_is_left_to_play() -> None:
