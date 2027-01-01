@@ -219,7 +219,7 @@ async def test_a_refused_own_read_is_followed_by_the_plain_one(
 
 @virtual_clock
 @_MODELS
-async def test_a_lost_answer_gives_mains_recent_value_never_subs(
+async def test_a_lost_answer_gives_mains_recent_own_value(
     clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     model: str,
@@ -227,24 +227,63 @@ async def test_a_lost_answer_gives_mains_recent_value_never_subs(
     radio_cls: Any,
 ) -> None:
     async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
-        await _poll_main(clock, radio)
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
-        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        await _poll_main(clock, radio)
         fake.select_sub()
-        # A plain answer of SUB refreshes the radio-wide cache, not MAIN.
-        await _run(clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True))
-        await _run(clock, radio.send_civ(0x03, wait_response=True))
-        await _run(clock, radio.send_civ(0x04, wait_response=True))
         fake.lose_next_answer(0x25)
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         fake.lose_next_answer(0x26)
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         # Past the age limit there is no stand-in.
         await clock.elapse(radio._cache_ttl_freq + 1.0)
-        await _run(clock, radio.send_civ(0x03, wait_response=True))
         fake.lose_next_answer(0x25)
         with pytest.raises(TimeoutError):
             await _run(clock, radio.get_freq(0))
+
+
+@virtual_clock
+@_MODELS
+async def test_a_plain_answer_never_stands_in_for_a_lost_one(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        await _poll_main(clock, radio)
+        fake.select_sub()
+        for command in (0x03, 0x04):  # filed as MAIN's: SUB was pressed unseen
+            await _run(clock, radio.send_civ(command, wait_response=True))
+        fake.lose_next_answer(0x25)
+        with pytest.raises(TimeoutError):
+            await _run(clock, radio.get_freq(0))
+        fake.lose_next_answer(0x26)
+        with pytest.raises(TimeoutError):
+            await _run(clock, radio.get_mode(0))
+
+
+@virtual_clock
+@_MODELS
+async def test_with_sub_known_selected_nothing_is_asked(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """As before: no read whose lost answer could hold up a PTT release."""
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        await _poll_main(clock, radio)
+        fake.select_sub()
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2", wait_response=True))
+        start = len(fake.wire_frames)
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        assert _bodies(fake, start) == []
 
 
 def test_which_profiles_address_main() -> None:
