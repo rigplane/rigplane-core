@@ -134,37 +134,49 @@ async def _await_reporting_waits(
     expiry the error names the innermost frame the task was parked at.
     """
     loop = asyncio.get_running_loop()
-    async with VirtualClock.on_running_loop() as clock:
-        task: asyncio.Task[_T] = asyncio.ensure_future(coro)
-        try:
-            start = clock()
-            while not task.done():
-                remaining = timeout - (clock() - start)
-                if remaining <= 0:
-                    raise _expiry(label, timeout, task)
-                if _loop_timers_pending(loop):
-                    try:
-                        await clock.elapse_until(
-                            task.done, limit=remaining, description=label
-                        )
-                    except AssertionError as exc:
-                        if _loop_timers_pending(loop):
+    task: asyncio.Task[_T] | None = None
+    try:
+        async with VirtualClock.on_running_loop() as clock:
+            task = asyncio.ensure_future(coro)
+            try:
+                start = clock()
+                while not task.done():
+                    remaining = timeout - (clock() - start)
+                    if remaining <= 0:
+                        raise _expiry(label, timeout, task)
+                    if _loop_timers_pending(loop):
+                        try:
+                            await clock.elapse_until(
+                                task.done, limit=remaining, description=label
+                            )
+                        except AssertionError as exc:
+                            if _loop_timers_pending(loop):
+                                raise _expiry(label, timeout, task) from exc
+                            # The last timer vanished mid-settle: fall through to
+                            # the real-event wait below.
+                    else:
+                        deadline = start + timeout
+
+                        def _spend_poll() -> bool:
+                            assert task is not None
+                            if task.done() or _loop_timers_pending(loop):
+                                return True
+                            if clock() >= deadline:
+                                return True
+                            clock.advance(0.01)
+                            return False
+
+                        try:
+                            await await_until(_spend_poll, description=label)
+                        except AssertionError as exc:
                             raise _expiry(label, timeout, task) from exc
-                        # The last timer vanished mid-settle: fall through to
-                        # the real-event wait below.
-                else:
-                    try:
-                        await await_until(
-                            lambda: task.done() or _loop_timers_pending(loop),
-                            description=label,
-                        )
-                    except AssertionError as exc:
-                        raise _expiry(label, timeout, task) from exc
-        except TimeoutError:
-            task.cancel()
+            except BaseException:
+                task.cancel()
+                raise
+            return task.result()
+    finally:
+        if task is not None:
             await asyncio.gather(task, return_exceptions=True)
-            raise
-        return task.result()
 
 
 @pytest_asyncio.fixture
