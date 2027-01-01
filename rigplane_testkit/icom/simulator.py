@@ -1058,6 +1058,9 @@ class MockIcomRadio(AudioPortMixin):
         self._unsolicited_task: asyncio.Task[None] | None = None
         # Last CI-V client (set on OpenClose(open)) — target for unsolicited frames.
         self._civ_owner_addr: tuple[str, int] | None = None
+        # The owner's address is kept after its stream ends (sequence tracking),
+        # so this says whether autonomous frames may still be sent to it.
+        self._civ_stream_open: bool = False
         self._civ_owner_id: int = 0
         # Scope output belongs to a currently open CI-V owner epoch. The
         # legacy owner address remains after graceful close for other paths.
@@ -1617,6 +1620,7 @@ class MockIcomRadio(AudioPortMixin):
         if self._keepalive_timer is not None:
             self._keepalive_timer.cancel()
             self._keepalive_timer = None
+        self._civ_stream_open = False
         self._audio_end_session(reason)
         if self._owner is not None:
             logger.debug("Mock: session released (%s) owner=%s", reason, self._owner)
@@ -2426,6 +2430,7 @@ class MockIcomRadio(AudioPortMixin):
                     self._scope_end_session()
                 self._civ_owner_addr = addr
                 self._civ_owner_id = sender_id
+                self._civ_stream_open = True
                 if self._scope_stream:
                     self._scope_owner_open = True
                 event["decision"] = "accepted_open"
@@ -2471,6 +2476,7 @@ class MockIcomRadio(AudioPortMixin):
                     self._civ_owner_id,
                 ):
                     self._scope_end_session()
+                    self._civ_stream_open = False
                     event["decision"] = "accepted_close"
                 else:
                     event["decision"] = "ignored_foreign_close"
@@ -2508,8 +2514,12 @@ class MockIcomRadio(AudioPortMixin):
                     self._civ_gap_drain(key, proto)
             return
 
-        # Disconnect
+        # Disconnect. A client can leave without OpenClose(close); the radio
+        # still stops sending to it (MOR-7078).
         if n == _HEADER_SIZE and ptype == _PT_DISCONNECT:
+            if (addr, sender_id) == (self._civ_owner_addr, self._civ_owner_id):
+                self._scope_end_session()
+                self._civ_stream_open = False
             return
 
         # Idle keepalive (0x10 type-0): tracked for gap purposes, never
@@ -2891,7 +2901,7 @@ class MockIcomRadio(AudioPortMixin):
                 if time.monotonic() < self._down_until:
                     continue  # rebooted: the radio is "powered off"
                 addr = self._civ_owner_addr
-                if addr is None:
+                if addr is None or not self._civ_stream_open:
                     continue
                 # Drift state and broadcast a freq report (transceive style).
                 self._frequency += 10
