@@ -184,10 +184,10 @@ describe('remote page keeps its receive context over a lost controller grant (MO
       })),
     };
     // @ts-expect-error the fake counts constructions; every one is shared
-    globalThis.AudioContext = vi.fn(() => {
+    globalThis.AudioContext = function () {
       audio.constructions += 1;
       return ctx;
-    });
+    };
     // MOR-6872: a LIVE choice through the handlers is remembered per radio;
     // each case starts without one.
     localStorage.clear();

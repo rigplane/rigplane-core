@@ -1618,10 +1618,11 @@ describe('RxPlayer kept context across automatic stops (MOR-7168)', () => {
     Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => WEBKITGTK_UA });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let releaseSuspend!: () => void;
-    ctx.suspend = vi.fn().mockImplementation(() => {
-      ctx.state = 'suspended';
-      return new Promise<void>((resolve) => { releaseSuspend = resolve; });
-    });
+    // The context stays 'running' until the pending suspend settles, after
+    // the restart: only the renewal's own resume can bring it back then.
+    ctx.suspend = vi.fn().mockImplementation(() => new Promise<void>((resolve) => {
+      releaseSuspend = () => { ctx.state = 'suspended'; resolve(); };
+    }));
     ctx.resume = vi.fn().mockImplementation(() => {
       ctx.state = 'running';
       return Promise.resolve();
@@ -1639,6 +1640,7 @@ describe('RxPlayer kept context across automatic stops (MOR-7168)', () => {
       for (let i = 0; i < 10; i++) p.feed(pcm16(480));
       const tail = ctx._lastSrc;
       const droppedBefore = p.stats().droppedFrames;
+      expect(ctx.resume).not.toHaveBeenCalled();
       releaseSuspend();
       await vi.advanceTimersByTimeAsync(0);
       // The restarted queue is intact, and the late suspend did not leave
