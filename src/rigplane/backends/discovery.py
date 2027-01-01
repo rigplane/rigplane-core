@@ -87,9 +87,13 @@ LAN_DISCOVERY_PORT = 50001
 #: one it stops answering questions and connects until the first has expired.
 #: Measured on an IC-705 (2026-12-31, MOR-6463, MOR-7093): a connect after a
 #: scan took 84 s, and 2 s once port and id were the same; the same port or the
-#: same id alone did not help. The port is below the usual ephemeral ranges.
-#: A reply to an earlier question can reach the next one: it comes from a radio
-#: that was alive a moment ago, so it counts.
+#: same id alone did not help. Connects need no such care: a session's own
+#: question is followed by the session, and a start 5 s after quitting took 2 s.
+#: A second sender can still appear, with the old wait: another process holds
+#: the port (:func:`_bind_lan_sender`), the computer's address has changed, or
+#: two of its addresses reach the same radio.
+#: The port is below the usual ephemeral ranges. A reply to an earlier question
+#: can reach the next one: it comes from a radio that was alive a moment ago.
 _LAN_SENDER_PORT = 28613
 
 #: Re-send the LAN "Are You There" probe periodically across the listen
