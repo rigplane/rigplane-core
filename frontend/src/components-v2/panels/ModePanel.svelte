@@ -5,6 +5,10 @@
   import {
     deriveModeProps, getModeHandlers, getModeArmed, getDataModeArmed,
   } from '$lib/runtime/adapters/panel-adapters';
+  import {
+    FREEDV_MODE_LABEL, effectiveMode, hasDigitalVoice, withFreeDvMode,
+  } from '$lib/radio/digital-voice';
+  import { runtime } from '$lib/runtime';
   import { t } from '$lib/i18n';
 
   const handlers = getModeHandlers();
@@ -66,7 +70,16 @@
 
   let orderedModes = $derived(modeOrder.filter((mode) => modes.includes(mode)));
   let extraModes = $derived(modes.filter((mode) => !modeOrder.includes(mode)));
-  let visibleModes = $derived([...orderedModes, ...extraModes]);
+  // MOR-3139: the FreeDV cell comes from the one shared helper every mode
+  // list uses (`$lib/radio/digital-voice`) — never a per-layout copy. It
+  // sits third, after the first two voice modes, without moving any other
+  // row; without the capability the list is exactly today's.
+  let dvHas = $derived(hasDigitalVoice(runtime.caps));
+  // While FreeDV is on the lit cell is FreeDV, not the radio's USB readback.
+  let displayMode = $derived(effectiveMode(currentMode, runtime.state));
+  let visibleModes = $derived(withFreeDvMode([...orderedModes, ...extraModes], dvHas));
+  let topModes = $derived(dvHas ? visibleModes.slice(0, 3) : []);
+  let restModes = $derived(dvHas ? visibleModes.slice(3) : visibleModes);
   let dataOptions = $derived(
     Array.from({ length: Math.max(0, dataModeCount) + 1 }, (_, index) => ({
       value: index,
@@ -81,36 +94,50 @@
   const dataShortcut = getShortcutHint('cycle_data_mode');
 </script>
 
+{#snippet modeCell(mode: string)}
+  {@const isArmed = armed.armed && armed.value === mode}
+  {@const armedId = `${pendingModeIdBase}-${mode}`}
+  <!-- MOR-1519: `data-armed` is the structural marker of the generic
+       armed signal (`panel-adapters.ts`'s ARMED-SIGNAL CONTRACT),
+       rendered by `ControlButton` ON the `<button>` itself (never a
+       wrapper — a wrapper can't be targeted by an attribute selector
+       and inherited `font-style` is beaten by the UA button
+       stylesheet). Never presented as confirmed: `active` below reads
+       ONLY `displayMode` (the confirmed reading, FreeDV while the
+       decoder is on), independent of `armed`. -->
+  <HardwareButton
+    active={displayMode === mode}
+    pressed={modeKnown ? displayMode === mode : undefined}
+    disabled={!modeKnown}
+    indicator="edge-left"
+    color="cyan"
+    title={mode === FREEDV_MODE_LABEL ? t('core.freedv.modeTitle') : modeShortcut(mode)}
+    shortcutHint={mode === FREEDV_MODE_LABEL ? undefined : modeShortcut(mode)}
+    armed={isArmed}
+    describedBy={isArmed ? armedId : undefined}
+    onclick={() => onModeChange(mode)}
+  >
+    {mode}
+  </HardwareButton>
+  {#if isArmed}
+    <span id={armedId} class="sr-only">{t('core.modePanel.pendingAnnouncement')}</span>
+  {/if}
+{/snippet}
+
 <div class="panel-body" data-mode-panel="true" data-highlight={undefined}>
+    {#if dvHas}
+      <!-- MOR-3139: FreeDV is the third cell of the top row, beside USB and
+           LSB — three equal cells in this row only. Every other button stays
+           exactly where it is today. -->
+      <div class="mode-grid mode-grid-top">
+        {#each topModes as mode}
+          {@render modeCell(mode)}
+        {/each}
+      </div>
+    {/if}
     <div class="mode-grid">
-      {#each visibleModes as mode}
-        {@const isArmed = armed.armed && armed.value === mode}
-        {@const armedId = `${pendingModeIdBase}-${mode}`}
-        <!-- MOR-1519: `data-armed` is the structural marker of the generic
-             armed signal (`panel-adapters.ts`'s ARMED-SIGNAL CONTRACT),
-             rendered by `ControlButton` ON the `<button>` itself (never a
-             wrapper — a wrapper can't be targeted by an attribute selector
-             and inherited `font-style` is beaten by the UA button
-             stylesheet). Never presented as confirmed: `active` below reads
-             ONLY `currentMode` (the confirmed reading), independent of
-             `armed`. -->
-        <HardwareButton
-          active={currentMode === mode}
-          pressed={modeKnown ? currentMode === mode : undefined}
-          disabled={!modeKnown}
-          indicator="edge-left"
-          color="cyan"
-          title={modeShortcut(mode)}
-          shortcutHint={modeShortcut(mode)}
-          armed={isArmed}
-          describedBy={isArmed ? armedId : undefined}
-          onclick={() => onModeChange(mode)}
-        >
-          {mode}
-        </HardwareButton>
-        {#if isArmed}
-          <span id={armedId} class="sr-only">{t('core.modePanel.pendingAnnouncement')}</span>
-        {/if}
+      {#each restModes as mode}
+        {@render modeCell(mode)}
       {/each}
     </div>
 
@@ -205,6 +232,12 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 4px;
+  }
+
+  /* MOR-3139: the FreeDV top row — three equal cells (USB, LSB, FreeDV).
+     Every other row keeps the two-column grid above. */
+  .mode-grid-top {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   /* MOR-1519/MOR-1536: the `data-armed` visual channel (opacity + underline)

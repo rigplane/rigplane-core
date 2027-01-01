@@ -16,8 +16,9 @@ import {
   toAudioSpectrumProps, toMemoryPanelProps,
   toAmberTelemetryProps, toVfoControlProps,
 } from '../props/panel-props';
+import { digitalVoiceReceiver, digitalVoiceRecord, isDigitalVoiceOn } from '$lib/radio/digital-voice';
 import {
-  makeAgcHandlers, makeModeHandlers, makeAntennaHandlers,
+  makeAgcHandlers, makeFreedvHandlers, makeModeHandlers, makeAntennaHandlers,
   makeRfFrontEndHandlers, makeRitXitHandlers, makeScanHandlers,
   makeCwPanelHandlers, makeDspHandlers,
   makeTxHandlers, makeFilterHandlers, makeBandHandlers,
@@ -75,6 +76,7 @@ import { isFieldAvailable } from '$lib/state/field-status';
 import {
   activeReceiverOrNull,
   agcArmed, attenuatorArmed, autoNotchArmed, dataModeArmed, filterArmed, filterShapeArmed,
+  latestPendingParam,
   manualNotchArmed, modeArmed, modInputArmed, preampArmed,
   pendingFilterSelection, pendingFrequencyHz, pendingManualNotchWidth, pendingNbOn,
   pendingNarrow, pendingNotchMode, pendingNrOn, pendingPreampLevel,
@@ -144,6 +146,40 @@ export function deriveModeProps() {
 }
 const _modeHandlers = makeModeHandlers();
 export function getModeHandlers() { return _modeHandlers; }
+
+// ── FreeDV ──
+/**
+ * The published FreeDV record (null while the server sends none), plus
+ * whether the decoded receiver is off USB (MOR-7151): while FreeDV is on
+ * and that receiver's observed mode is known and is not USB, the panel
+ * warns instead of showing signal details. A `set_mode` to USB still in
+ * flight for that receiver suppresses the warning — the change the page
+ * itself sent has not confirmed yet, so flashing it would be wrong.
+ */
+export function deriveFreedvProps() {
+  const state = runtime.state;
+  return { record: digitalVoiceRecord(state), radioNotUsb: isDigitalVoiceRadioNotUsb(state) };
+}
+
+function isDigitalVoiceRadioNotUsb(state: ServerState | null): boolean {
+  if (!isDigitalVoiceOn(state)) return false;
+  const receiver = digitalVoiceReceiver(state);
+  const mode = (receiver === 1 ? state?.sub : state?.main)?.mode;
+  if (typeof mode !== 'string' || mode === '' || mode === 'USB') return false;
+  return getPendingModeFor(receiver) !== 'USB';
+}
+
+/** Freshest unconfirmed `set_mode` target for `receiver`, or null. */
+export function getPendingModeFor(receiver: 0 | 1): string | null {
+  const value = latestPendingParam(
+    getCommandLifecycles(), readRuntimeState, Date.now(), lifecycleSuperseded,
+    'set_mode', 'mode', receiver, 'mode',
+  );
+  return typeof value === 'string' ? value : null;
+}
+const _freedvHandlers = makeFreedvHandlers();
+export function getFreedvHandlers() { return _freedvHandlers; }
+export { getRxDigitalVoiceWanted, subscribeRxDigitalVoiceWanted } from '../commands/panel-commands';
 
 // ── Antenna ──
 export function deriveAntennaProps() {

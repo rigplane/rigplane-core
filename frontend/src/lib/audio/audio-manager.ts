@@ -350,6 +350,9 @@ class AudioManager {
   private rxStartAutomatic = false;
   private rxSocketEpoch = 0;
   private rxNoiseRequested = false;
+  // MOR-3139: this browser wants decoded speech (FreeDV). False until the
+  // operator chooses FreeDV; the panel's "Hear radio" toggle flips it back.
+  private rxDigitalVoiceWanted = false;
   private rxNoiseSettings = DEFAULT_RX_NOISE_SUPPRESSION_SETTINGS;
   private rxNoiseStorageFailed = false;
   private rxNoiseAck: RxNoiseSuppressionAck | null = null;
@@ -526,9 +529,32 @@ class AudioManager {
       preferred_rx_codec: preferredRxCodec(),
       client_id: this.clientId,
       ...this.rxNoiseRequest(),
+      // MOR-3139: strictly opt-in — only a `true` asks for decoded speech;
+      // the key stays absent otherwise, so today's subscription bytes are
+      // unchanged while nobody wants speech.
+      ...(this.rxDigitalVoiceWanted ? { rx_digital_voice: true } : {}),
       ...(getCapabilities()?.capabilities.includes(RX_NOISE_SUPPRESSION_TAG)
         ? { focus: this.rxPlayer.focus } : {}),
     }));
+  }
+
+  /**
+   * Whether this browser wants decoded speech (MOR-3139). Set when FreeDV
+   * is chosen and by the panel's "Hear radio" toggle; changing it while
+   * RX is up re-requests RX so the server re-resolves the subscription
+   * at once instead of on the next reconnect.
+   */
+  setRxDigitalVoice(wanted: boolean): void {
+    if (wanted === this.rxDigitalVoiceWanted) return;
+    this.rxDigitalVoiceWanted = wanted;
+    if (this._rxEnabled && this.ws?.state === 'open' && this.canConfigureRx()) {
+      this.sendRxStart(this.ws);
+    }
+    this.notify();
+  }
+
+  getRxDigitalVoice(): boolean {
+    return this.rxDigitalVoiceWanted;
   }
 
   startRx(options?: { automatic?: boolean }): void {

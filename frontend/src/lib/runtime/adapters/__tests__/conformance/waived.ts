@@ -72,10 +72,18 @@ export interface Waiver {
  * ledger. Kept (rather than deleted) as the live burn-down target for any
  * future intent this ledger's completeness test would otherwise fail on.
  */
-export const WAIVED_INTENTS: Readonly<Record<string, Waiver>> = {};
+export const WAIVED_INTENTS: Readonly<Record<string, Waiver>> = {
+  // MOR-7151 (MOR-3139 page step): no conformance fixture profile declares
+  // the `digital_voice` capability, so the FreeDV switch has no fixture to
+  // dispatch against.
+  set_digital_voice: {
+    reason: 'No fixture profile declares the digital_voice capability; no conformance case can dispatch the FreeDV switch.',
+    owner: 'MOR-7151',
+  },
+};
 
 /** Pinned so a removal (or an undocumented addition) shows up in review. */
-export const WAIVED_INTENTS_COUNT = 0;
+export const WAIVED_INTENTS_COUNT = 1;
 
 /**
  * `dispatchKeyboardRadioAction` case labels with no conformance assertion.

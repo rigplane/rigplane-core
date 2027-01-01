@@ -50,6 +50,7 @@
   import { HardwareButton } from '$lib/Button';
   import VfoIndicatorRow from './VfoIndicatorRow.svelte';
   import VfoOperationGroup from './VfoOperationGroup.svelte';
+  import { FREEDV_MODE_LABEL } from '$lib/radio/digital-voice';
   import { formatKnownLevel, levelFormatsBelowMax } from './format-level';
   import { RF_FRONT_END_LEVELS } from './rf-front-end-instruments';
   import {
@@ -227,6 +228,15 @@
    * disabled, withheld or blocked by it. Defaults to `false`.
    */
   frontPanelVfoChangeUnreported?: boolean;
+  /**
+   * MOR-3139 — FreeDV facts decided by the caller (the wiring layer
+   * holds `runtime.state`); this surface stays runtime-blind, the
+   * `hasDualReceiver` precedent above. While the decoder is on for THAT
+   * receiver the mode readout says FreeDV, not the radio's USB readback.
+   * Both default off: every existing caller renders exactly as before.
+   */
+  digitalVoiceOn?: boolean;
+  digitalVoiceReceiver?: 0 | 1;
     continuitySession?: MeterContinuitySession | null;
     frequencyLifetimeKey?: string;
     receiverInstruments?: ReceiverInstrumentHandles;
@@ -284,6 +294,8 @@
     suppressIdentitySelectors = false,
     abSelectionOnReadout = false,
     frontPanelVfoChangeUnreported = false,
+    digitalVoiceOn = false,
+    digitalVoiceReceiver = 0,
     continuitySession,
     frequencyLifetimeKey,
     receiverInstruments,
@@ -565,6 +577,19 @@
     if (observation?.state === 'unsupported') return undefined;
     if (structural !== undefined && !structural.availability.structural) return undefined;
     return observationValue(observation, strict);
+  }
+
+  /**
+   * MOR-3139: the mode readout for one receiver tile — `FreeDV` while the
+   * station decoder is switched on for THAT receiver, the observed value
+   * otherwise. The facts arrive as props from the wiring layer (above),
+   * so every VFO readout (the semantic tile and the VfoPanel chip it
+   * feeds) follows the same verdict without this surface reading state.
+   */
+  function dvModeFor(receiver: ReceiverId, observed: string | null | undefined): string | null | undefined {
+    if (digitalVoiceOn !== true) return observed;
+    return (digitalVoiceReceiver === 1 ? 'SUB' : 'MAIN') === receiver
+      ? FREEDV_MODE_LABEL : observed;
   }
 
   function hasDigitReadout(vfo: VfoViewModel): boolean {
@@ -1037,7 +1062,7 @@
             {formatFrequency(displayHz)}
           {/if}
         </span>
-        <span class="vfo-mode" class:vfo-mode-unlit={displayMode === null}>{displayMode ?? ''}{displayFilter ? ` / ${displayFilter}` : ''}</span>
+        <span class="vfo-mode" class:vfo-mode-unlit={displayMode === null}>{dvModeFor(vfo.receiver, displayMode) ?? ''}{displayFilter ? ` / ${displayFilter}` : ''}</span>
         {#if memoryTag}
           <!-- MOR-5759: the same tag the Standard panel tray draws, through the
                one show rule. On the SDR and semantic tiles only MAIN's
@@ -1271,8 +1296,8 @@
           tuneMinHz={viewModel.band?.tuneMinHz ?? null}
           tuneMaxHz={viewModel.band?.tuneMaxHz ?? null}
           controlsDisabled={fixed !== undefined && !fixed.isActiveSlot}
-          mode={displayModeOrFilter(dominant, dominant?.display?.mode, dominant?.mode ?? null,
-            undefined)}
+          mode={dominant ? dvModeFor(dominant.receiver, displayModeOrFilter(dominant, dominant?.display?.mode, dominant?.mode ?? null,
+            undefined)) : null}
           filter={displayModeOrFilter(dominant, dominant?.display?.filter, dominant?.filter ?? null,
             viewModel.modeFilter?.currentFilter)}
           sValue={indicator?.sMeter.availability.operational && indicator.sMeter.reading.status === 'known'

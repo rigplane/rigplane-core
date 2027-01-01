@@ -67,6 +67,10 @@ const intentSpecs = [
   } },
   { names: ['set_if_shift'], params: { offset: 'integer', receiver: 'receiver' } },
   { names: ['set_mode'], params: { mode: 'string', filter: 'integer?', receiver: 'receiver?' } },
+  // MOR-3139: FreeDV receive switch (server-owned like set_monitor_mute —
+  // the flag lives on the web server, not in the radio). `receiver` is
+  // optional on the wire (the server defaults it to 0).
+  { names: ['set_digital_voice'], params: { enabled: 'boolean', receiver: 'receiver?' } },
   { names: ['set_rit_frequency'], params: { freq: 'integer' } },
   { names: ['set_scope_center_type'], params: { center_type: 'integer' } },
   { names: ['set_scope_dual'], params: { dual: 'boolean' } },

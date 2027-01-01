@@ -16,6 +16,7 @@
   import {
     FILTER_SHAPES, type FilterFiniteChoiceValue, type FilterInstrumentHandles,
   } from './filter-instruments';
+  import { FREEDV_MODE_LABEL, withFreeDvMode } from '$lib/radio/digital-voice';
   import { disabledFieldReasonText } from './disabled-reason';
   import { readingText } from '../primitives/reading-text';
   import type { RadioViewModel } from './radio-view-model';
@@ -37,6 +38,14 @@
     onFilterShapeChange?: (shape: number) => void;
     onDataModeChange?: (mode: number) => void;
     onModInputChange?: (source: number) => void;
+    /**
+     * MOR-3139: FreeDV facts decided by the caller (the wiring layer holds
+     * `runtime.caps`/`runtime.state`); this host stays capability- and
+     * runtime-blind, the way the other mode fields arrive through `view`.
+     * Absent = the radio offers no digital voice.
+     */
+    digitalVoiceAvailable?: boolean;
+    digitalVoiceOn?: boolean;
     children: Snippet<[FilterInstrumentHandles]>;
   }
   type RendererSelection = { finiteAppearance?: undefined; rendererContext?: undefined } | {
@@ -49,6 +58,7 @@
     view, pendingFilter = null, pendingMode = null, pendingFilterShape = null, pendingDataMode = null,
     pendingModInput = null,
     filterShapeFeedback, onModeChange, onFilterChange, onFilterShapeChange, onDataModeChange, onModInputChange,
+    digitalVoiceAvailable = false, digitalVoiceOn = false,
     finiteAppearance, rendererContext, children,
   }: Props = $props();
 
@@ -62,6 +72,19 @@
     usable(field) ? undefined : 'field-not-observed';
   const requested = <T,>(target: T | null) => target === null
     ? undefined : { kind: 'requested-target' as const, target };
+
+  // MOR-3139: the FreeDV cell from the one shared helper every mode list
+  // uses — never a per-layout copy. While it is on it is the lit cell and
+  // the radio's USB readback is not. The facts arrive as props from the
+  // wiring layer (above); this host never reads caps or runtime state.
+  let dvHas = $derived(digitalVoiceAvailable);
+  let dvOn = $derived(digitalVoiceOn);
+  function dvPressed(choice: string, selected: boolean): boolean {
+    return dvOn ? choice === FREEDV_MODE_LABEL : selected;
+  }
+  function dvTitle(choice: string, fallback: string | null | undefined): string | undefined {
+    return choice === FREEDV_MODE_LABEL ? t('core.freedv.modeTitle') : (fallback ?? undefined);
+  }
 
   const STANDARD_MODE_ORDER = [
     'USB', 'LSB',
@@ -88,6 +111,9 @@
   // face suppresses those panels, so the instrument buttons carry the
   // `data-shortcut-hint` the KeyboardHandler CSS keys on.
   function modeShortcut(mode: string): string | null {
+    // FreeDV is a station switch, not a radio mode: no mode_select binding
+    // names it, so it carries no hint of its own.
+    if (mode === FREEDV_MODE_LABEL) return null;
     return getShortcutHint('mode_select', (binding) => binding.params?.mode === mode);
   }
   const dataShortcut = (): string | null => getShortcutHint('cycle_data_mode');
@@ -113,7 +139,9 @@
 
   const modeSeat = createChoiceRendererSeat<FilterFiniteChoiceValue>(() => ({
     context: rendererContext ?? null, title: disabledFieldReasonText(modeFilter?.currentMode), field: modeFilter?.currentMode, label: 'Mode',
-    options: (modeFilter?.modeChoices ?? []).map(value => ({ value, label: value, disabledReason: disabledFieldReasonText(modeFilter?.currentMode) })),
+    // MOR-3139: skins rendering the choice seat list FreeDV from the same
+    // shared helper; the press routes through the same onModeChange.
+    options: withFreeDvMode(modeFilter?.modeChoices ?? [], dvHas).map(value => ({ value, label: value, disabledReason: disabledFieldReasonText(modeFilter?.currentMode) })),
     requested: requested(pendingMode),
     invoke: value => onModeChange?.(value as string),
   }), { selectionRequiresAvailability: true });
@@ -193,10 +221,12 @@
 {#snippet mode()}
   {#if modeFilter?.currentMode.availability.structural}
     {#if finiteAppearance}{@render external(modeSeat)}{:else}
+      {@const dvModes = withFreeDvMode(modeFilter.modeChoices, dvHas)}
       <div class="filter-choice-group" data-testid="filter-mode" data-disabled-reason={reason(modeFilter.currentMode)}>
-        {#each modeFilter.modeChoices as choice (choice)}<button type="button" class="filter-choice"
-          data-testid={`filter-mode-${choice}`} aria-pressed={modeBehavior.available && modeBehavior.isSelected(choice)}
-          data-shortcut-hint={modeShortcut(choice) ?? undefined} title={disabledFieldReasonText(modeFilter.currentMode) ?? modeShortcut(choice) ?? undefined}
+        {#each dvModes as choice (choice)}<button type="button" class="filter-choice"
+          data-testid={`filter-mode-${choice}`} aria-pressed={dvPressed(choice, modeBehavior.available && modeBehavior.isSelected(choice))}
+          data-shortcut-hint={modeShortcut(choice) ?? undefined}
+          title={dvTitle(choice, disabledFieldReasonText(modeFilter.currentMode) ?? modeShortcut(choice))}
           disabled={!modeBehavior.available} onclick={() => modeBehavior.invoke(choice)}>{choice}</button>{/each}
       </div>
     {/if}
@@ -269,35 +299,52 @@
   {/if}
 {/snippet}
 
+{#snippet standardModeCell(choice: string)}
+  <!-- MOR-2907 F7: the mode keys expose the confirmed selection —
+       the same radio vocabulary `agcKeys` (DspInstrumentHost) uses;
+       per-option false is the accepted choice-group form (ADR
+       addendum 2026-09-02 item 3). MOR-2907 F3: the pending target
+       rides the SAME armed seat/vocabulary `standardDataMode`'s
+       keys below use — display-only, never the selection source. -->
+  {@const isPending = pendingMode === choice}
+  {@const modeArmedId = `${pendingId}-mode-${choice}`}
+  {@const selected = dvPressed(choice, modeBehavior.available && modeBehavior.isSelected(choice))}
+  <span data-testid={`standard-mode-${choice}`} data-pending={isPending}>
+    <HardwareButton
+      active={selected}
+      disabled={!modeBehavior.available} indicator="edge-left" color="cyan"
+      role="radio" ariaChecked={dvOn ? choice === FREEDV_MODE_LABEL : modeBehavior.isSelected(choice)}
+      armed={isPending} describedBy={isPending ? modeArmedId : undefined}
+      title={dvTitle(choice, disabledFieldReasonText(modeFilter?.currentMode) ?? modeShortcut(choice))}
+      shortcutHint={modeShortcut(choice)}
+      onclick={() => modeBehavior.invoke(choice)}
+    >{choice}</HardwareButton>
+    {#if isPending}<span id={modeArmedId} class="sr-only">{t('core.modePanel.pendingAnnouncement')}</span>{/if}
+  </span>
+{/snippet}
+
 {#snippet standardMode()}
   {#if modeFilter?.currentMode.availability.structural}
     {#if finiteAppearance}
       {@render external(modeSeat)}
     {:else}
-      <div class="standard-choice-grid" data-testid="standard-mode-choices"
-        role="radiogroup" aria-label="Mode" data-disabled-reason={reason(modeFilter.currentMode)}>
-        {#each standardModeChoices as choice (choice)}
-          <!-- MOR-2907 F7: the mode keys expose the confirmed selection —
-               the same radio vocabulary `agcKeys` (DspInstrumentHost) uses;
-               per-option false is the accepted choice-group form (ADR
-               addendum 2026-09-02 item 3). MOR-2907 F3: the pending target
-               rides the SAME armed seat/vocabulary `standardDataMode`'s
-               keys below use — display-only, never the selection source. -->
-          {@const isPending = pendingMode === choice}
-          {@const modeArmedId = `${pendingId}-mode-${choice}`}
-          <span data-testid={`standard-mode-${choice}`} data-pending={isPending}>
-            <HardwareButton
-              active={modeBehavior.available && modeBehavior.isSelected(choice)}
-              disabled={!modeBehavior.available} indicator="edge-left" color="cyan"
-              role="radio" ariaChecked={modeBehavior.isSelected(choice)}
-              armed={isPending} describedBy={isPending ? modeArmedId : undefined}
-              title={disabledFieldReasonText(modeFilter.currentMode) ?? modeShortcut(choice)}
-              shortcutHint={modeShortcut(choice)}
-              onclick={() => modeBehavior.invoke(choice)}
-            >{choice}</HardwareButton>
-            {#if isPending}<span id={modeArmedId} class="sr-only">{t('core.modePanel.pendingAnnouncement')}</span>{/if}
-          </span>
-        {/each}
+      {@const dvChoices = withFreeDvMode(standardModeChoices, dvHas)}
+      <!-- MOR-3139: one radiogroup for assistive technology, with the
+           FreeDV top row (USB, LSB, FreeDV — three equal cells in this
+           row only) inside it. -->
+      <div role="radiogroup" aria-label="Mode" data-disabled-reason={reason(modeFilter.currentMode)}>
+        {#if dvHas}
+          <div class="standard-choice-grid standard-choice-grid-top" data-testid="standard-mode-top">
+            {#each dvChoices.slice(0, 3) as choice (choice)}
+              {@render standardModeCell(choice)}
+            {/each}
+          </div>
+        {/if}
+        <div class="standard-choice-grid" data-testid="standard-mode-choices">
+          {#each (dvHas ? dvChoices.slice(3) : dvChoices) as choice (choice)}
+            {@render standardModeCell(choice)}
+          {/each}
+        </div>
       </div>
     {/if}
   {/if}
@@ -377,6 +424,9 @@
   .standard-mod-input { display: grid; grid-template-columns: 1fr minmax(0, 1fr); align-items: center; gap: 0.75rem; }
   .standard-mod-input select { min-width: 0; }
   .standard-choice-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+  /* MOR-3139: the FreeDV top row — three equal cells (USB, LSB, FreeDV).
+     Every other row keeps the two-column grid above. */
+  .standard-choice-grid-top { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .standard-choice-grid > span { min-width: 0; }
   .standard-choice-grid > span > :global(button) { width: 100%; min-width: 0; min-height: 36px; }
   .standard-section-label { color: var(--v2-text-dim); font-family: 'Roboto Mono', monospace;

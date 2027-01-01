@@ -35,6 +35,9 @@ import type { ServerState } from '$lib/types/state';
 import type { MemoryEntryDto } from '$lib/types/memory-list';
 import { modInputCommand, modInputStateKey, requiredLanSource } from '$lib/radio/mod-input';
 import {
+  DIGITAL_VOICE_CAPABILITY, FREEDV_MODE_LABEL, digitalVoiceReceiver, digitalVoiceRecord, isDigitalVoiceOn,
+} from '$lib/radio/digital-voice';
+import {
   mapIfShiftToPbt, measuredPbtHzToRaw, measuredPbtRawToHz, pbtRangeFromCaps,
   quantizeFilterWidthToRule,
   resolveControlContract,
@@ -696,12 +699,39 @@ export function makeModeHandlers() {
       // MOR-495: recall the destination mode's remembered filter so the web
       // mirrors the front panel (mode-only 0x06 would force the radio's
       // mode-default filter, e.g. USB → FIL2).  Unseen mode → mode-only.
-      const filter = getModeFilter(mode);
-      if (filter !== undefined) {
-        dispatchRadioIntent({ name: 'set_mode', params: { mode, filter, receiver } });
-      } else {
-        dispatchRadioIntent({ name: 'set_mode', params: { mode, receiver } });
+      const sendMode = (target: string): void => {
+        const filter = getModeFilter(target);
+        if (filter !== undefined) {
+          dispatchRadioIntent({ name: 'set_mode', params: { mode: target, filter, receiver } });
+        } else {
+          dispatchRadioIntent({ name: 'set_mode', params: { mode: target, receiver } });
+        }
+      };
+      // MOR-3139: FreeDV is a station switch, not a radio mode. Choosing it
+      // turns the station decoder on for the active receiver and switches
+      // listening to LIVE (decoded speech exists only in browser playback).
+      // Choosing any other mode while it is on turns it off first.
+      if (mode === FREEDV_MODE_LABEL) {
+        if (!hasCapability(DIGITAL_VOICE_CAPABILITY)) return;
+        audioManager.setRxDigitalVoice(true);
+        // MOR-7151: the server no longer moves the radio to USB itself —
+        // when the receiver is not observed on USB, the page sends the
+        // ordinary USB intent first (the same path as pressing USB, with
+        // its pending state and refusal reporting), then the station
+        // switch. Only an observed USB skips straight to the switch —
+        // anything else, including no reading at all, asks for USB first.
+        const state = getRadioState();
+        const observed = (receiver === 1 ? state?.sub : state?.main)?.mode;
+        if (observed !== 'USB') sendMode('USB');
+        dispatchRadioIntent({ name: 'set_digital_voice', params: { enabled: true, receiver } });
+        selectLiveMonitor();
+        return;
       }
+      if (isDigitalVoiceOn(getRadioState())) {
+        audioManager.setRxDigitalVoice(false);
+        dispatchRadioIntent({ name: 'set_digital_voice', params: { enabled: false, receiver } });
+      }
+      sendMode(mode);
     },
     onDataModeChange: (mode: number) => {
       const receiver = knownActiveReceiver('dataMode');
@@ -713,6 +743,49 @@ export function makeModeHandlers() {
     onSetModInputLan: () => {
       const source = requiredLanSource(getCapabilities());
       if (source !== null) onModInputChange(source);
+    },
+  };
+}
+
+/* ── FreeDV Handlers ─────────────────────────────────────────────── */
+
+/**
+ * Whether THIS browser asked for decoded speech (MOR-3139). The FreeDV
+ * panel's "Hear radio" toggle reads the inverse; the adapter owns the
+ * audioManager seam so the panel stays a presentation component (ADR
+ * 2026-04-12).
+ */
+export function getRxDigitalVoiceWanted(): boolean {
+  return audioManager.getRxDigitalVoice();
+}
+
+/** Re-run `fn` whenever the speech want above changes. */
+export function subscribeRxDigitalVoiceWanted(fn: () => void): () => void {
+  return audioManager.onChange(fn);
+}
+
+export function makeFreedvHandlers() {
+  return {
+    /** Nudge the dial 30 Hz toward the FreeDV signal. */
+    onTuneTowardSignal: () => {
+      const state = getRadioState();
+      const hint = digitalVoiceRecord(state)?.tune_hint ?? 0;
+      if (hint === 0) return;
+      const receiver = digitalVoiceReceiver(state);
+      const rx = receiver === 1 ? state?.sub : state?.main;
+      const freq = rx?.freqHz;
+      if (typeof freq !== 'number' || !Number.isSafeInteger(freq) || freq <= 0) return;
+      const target = freq + (hint > 0 ? 30 : -30);
+      if (target <= 0 || !Number.isSafeInteger(target)) return;
+      dispatchRadioIntent({ name: 'set_freq', params: { freq: target, receiver } });
+    },
+    /**
+     * Flip THIS browser between decoded speech and the radio's own sound.
+     * The station keeps decoding — this only changes what this browser
+     * asks for on its audio_start (`rx_digital_voice`).
+     */
+    onToggleHearRadio: () => {
+      audioManager.setRxDigitalVoice(!audioManager.getRxDigitalVoice());
     },
   };
 }

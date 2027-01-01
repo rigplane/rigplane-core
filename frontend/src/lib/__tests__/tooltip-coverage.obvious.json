@@ -24,10 +24,6 @@
       "count": 1,
       "reason": "Data mode key: the visible label names the data mode"
     },
-    "HardwareButton {m}": {
-      "count": 1,
-      "reason": "Operating mode key: the visible label names the mode"
-    },
     "button {m}": {
       "count": 1,
       "reason": "Operating mode key: the visible label names the mode"

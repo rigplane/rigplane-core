@@ -12,6 +12,7 @@
 
 import type { CommandLifecycle } from '$lib/stores/commands.svelte';
 import type { ServerState } from '$lib/types/state';
+import { FREEDV_MODE_LABEL } from '$lib/radio/digital-voice';
 import { modInputCommand, modInputStateKey, type ModInputStateKey } from '$lib/radio/mod-input';
 
 /** Lazy server-state reader; the wrapper passes `() => runtime.state`. */
@@ -371,7 +372,44 @@ export function modeArmed(
 ): ArmedFact<string> {
   if (!state) return { armed: false, value: null };
   const receiver: 0 | 1 = state.active === 'SUB' ? 1 : 0;
-  return armedFact<string>(commands, state, nowMs, superseded, 'set_mode', 'mode', receiver, 'mode');
+  const mode = armedFact<string>(commands, state, nowMs, superseded, 'set_mode', 'mode', receiver, 'mode');
+  if (mode.armed) return mode;
+  // MOR-3139: a FreeDV switch in flight arms the shared FreeDV cell — a
+  // `set_digital_voice` enable races toward `FreeDV`, not toward a radio
+  // mode, so the grid would otherwise show nothing in flight. The disable
+  // side needs no marker: it always rides with a `set_mode` to the next
+  // radio mode, which arms that cell instead.
+  return pendingDigitalVoiceEnable(commands, nowMs, superseded, receiver)
+    ? { armed: true, value: FREEDV_MODE_LABEL }
+    : { armed: false, value: null };
+}
+
+/**
+ * Whether the newest `set_digital_voice` record for `receiver` is still in
+ * flight toward enabled (MOR-3139). Same record-selection discipline as
+ * `latestPendingParam` (newest non-superseded record wins; a newer
+ * terminal record is a barrier), without its readback comparison — there
+ * is no receiver field for the flag to confirm against.
+ */
+function pendingDigitalVoiceEnable(
+  commands: readonly CommandLifecycle[], nowMs: number,
+  superseded: SupersededPredicate, receiver: 0 | 1,
+): boolean {
+  let latest: { createdAt: number; value: unknown; status: string; updatedAt: number } | null = null;
+  for (const command of commands) {
+    if (command.name !== 'set_digital_voice') continue;
+    if ((command.params.receiver ?? 0) !== receiver) continue;
+    if (command.id !== undefined && command.originalEpoch !== undefined
+      && superseded(command)) continue;
+    const value = command.params.enabled;
+    if (value === undefined) continue;
+    if (!latest || command.createdAt >= latest.createdAt) {
+      latest = { createdAt: command.createdAt, value, status: command.status, updatedAt: command.updatedAt };
+    }
+  }
+  if (!latest || (latest.status !== 'pending' && latest.status !== 'acknowledged')) return false;
+  if (latest.status === 'acknowledged' && nowMs - latest.updatedAt > ACK_CONFIRM_GRACE_MS) return false;
+  return latest.value === true;
 }
 
 /**

@@ -415,12 +415,6 @@
       "reason": "Set-LAN remedy button without tooltip"
     }
   },
-  "../../components-v2/panels/ModePanel.svelte": {
-    "HardwareButton {mode}": {
-      "count": 1,
-      "reason": "Mode key with shortcut-only title"
-    }
-  },
   "../../components-v2/panels/RfFrontEnd.svelte": {
     "AttenuatorControl onchange={onAttChange}": {
       "count": 1,
@@ -898,15 +892,7 @@
       "count": 1,
       "reason": "Filter choice with reason-or-shortcut-only title"
     },
-    "HardwareButton {choice}": {
-      "count": 1,
-      "reason": "Filter choice with reason-or-shortcut-only title"
-    },
     "button data-testid={`filter-data-mode-${choice.value}`}": {
-      "count": 1,
-      "reason": "Filter choice with reason-or-shortcut-only title"
-    },
-    "button data-testid={`filter-mode-${choice}`}": {
       "count": 1,
       "reason": "Filter choice with reason-or-shortcut-only title"
     },

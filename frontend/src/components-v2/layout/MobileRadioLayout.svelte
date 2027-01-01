@@ -49,6 +49,9 @@
   import { pttKeyLabel } from '../controls/ptt-key-label';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
   import { ValueControl } from '../controls/value-control';
+  import {
+    FREEDV_MODE_LABEL, effectiveMode, hasDigitalVoice, withFreeDvMode,
+  } from '$lib/radio/digital-voice';
   import { rfPowerDisplay, validRfPowerScale } from '../../primitives/scalar/value-control-core';
   import { finiteValue, valueText } from '../../primitives/reading-text';
   import {
@@ -389,6 +392,14 @@
   // Quick modes — show first matching from profile (covers both CW and CW-U).
   const QUICK_MODE_CANDIDATES = ['LSB', 'USB', 'CW', 'CW-U', 'AM'];
   const QUICK_MODES = $derived(QUICK_MODE_CANDIDATES.filter((m) => mode.modes.includes(m)).slice(0, 4));
+  // MOR-3139: the full mode sheet (below) lists FreeDV from the one shared
+  // helper every mode list uses; the lit cell and the VFO readouts follow
+  // the effective mode (FreeDV while the decoder is on, not the USB
+  // readback). The quick row stays the four radio-mode essentials.
+  let dvHas = $derived(hasDigitalVoice(caps));
+  let dvModes = $derived(withFreeDvMode(mode.modes, dvHas));
+  let dvDisplayMode = $derived(effectiveMode(mode.currentMode, radioState));
+  let dvActiveVfoMode = $derived(effectiveMode(activeVfo.mode, radioState));
 
   // ── Landscape detection ──
   let isLandscape = $state(false);
@@ -903,13 +914,13 @@
       {#each QUICK_MODES as m}
         <button
           class="m-ls-mode-btn"
-          class:m-ls-mode-active={activeVfo.mode === m}
+          class:m-ls-mode-active={dvActiveVfoMode === m}
           onclick={() => modeHandlers.onModeChange(m)}
         >{m}</button>
       {/each}
     </div>
     {:else}
-    <span class="m-ls-mode">{activeVfo.mode}</span>
+    <span class="m-ls-mode">{dvActiveVfoMode}</span>
     {/if}
     <!-- MOR-2705 part 4a: calibration is a profile fact — an uncalibrated
          radio draws no S-unit number and no dBm readout at all for the
@@ -1087,7 +1098,7 @@
            it is the header block's lowest part, so its lower edge is the
            block's lower edge, published the way the landscape column is. -->
       <div class="m-vfo-meta" use:overlayColumnBottom>
-        <span class="m-vfo-mode">{activeVfo.mode}</span>
+        <span class="m-vfo-mode">{dvActiveVfoMode}</span>
         <span class="m-vfo-filter">{activeVfo.filter}</span>
         {#if memoryTag}
           <span class="m-vfo-memory"><MemoryTag tag={memoryTag} /></span>
@@ -1195,7 +1206,7 @@
         <EssentialsPanel
           tunable={tunable}
           vfoOps={vfoOps}
-          mode={mode}
+          mode={{ ...mode, currentMode: dvDisplayMode }}
           filter={filter}
           rxAudio={rxAudio}
           dsp={dsp}
@@ -1572,11 +1583,12 @@
   <!-- ═══ MODE MODAL ═══ -->
   <BottomSheet bind:open={modeModalOpen} title={t('core.mobile.sheet.allModes')} compact>
           <div class="m-mode-grid">
-            {#each mode.modes as m}
+            {#each dvModes as m}
               <HardwareButton
-                active={mode.currentMode === m}
+                active={dvDisplayMode === m}
                 indicator="edge-left"
                 color="cyan"
+                title={m === FREEDV_MODE_LABEL ? t('core.freedv.modeTitle') : undefined}
                 onclick={() => { modeHandlers.onModeChange(m); modeModalOpen = false; }}
               >
                 {m}
