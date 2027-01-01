@@ -278,8 +278,9 @@ def test_a_few_packets_on_time_do_not_hold_up_a_slower_path() -> None:
     played = _replay(arrivals, 60)
     assert played.timeline.anchors == 2
     assert played.silence_ms(22.5) == 0
-    marks = played.marks[played.heard]
-    assert (np.diff(marks[marks < 31_000]) >= 0).all()  # nothing plays twice
+    # The marks start again every 32 s; a step back means sound that plays twice.
+    steps = np.diff(played.marks[played.heard]) % 32_000
+    assert steps.max() < 16_000
 
 
 def test_sound_far_ahead_is_taken_once_nothing_is_left_to_play() -> None:
