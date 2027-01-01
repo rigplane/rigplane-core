@@ -13,7 +13,7 @@
 import { t } from '$lib/i18n';
 import { BLOCKED_REASON_KEY } from '$lib/i18n/blocked-reasons';
 import type { DisabledReason, DisabledReasonCode, RadioViewModel, TxTargetViewModel } from './radio-view-model';
-import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, NOT_TRANSMITTING_FAULT, RELEASE_UNCONFIRMED_NOTICE, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault } from './rx-tx-codes';
+import { COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE, FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, NOT_TRANSMITTING_FAULT, RELEASE_UNCONFIRMED_NOTICE, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault } from './rx-tx-codes';
 
 /**
  * The subset of the managed server projection this surface reads. `fault` stays `string | null`
@@ -160,7 +160,7 @@ export const targetUnknownMessage = (reason: TxTargetUnknownReason): string =>
  * `rx-tx-codes.ts` (MOR-2718) so the page guard's scan can import them;
  * re-exported here to keep this module's surface unchanged.
  */
-export { FAULT_REASON_CODES, NOT_TRANSMITTING_FAULT, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault, isNotTransmittingNotice, isReleaseUnconfirmedNotice, isUnknownTxStateNotice } from './rx-tx-codes';
+export { COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE, FAULT_REASON_CODES, NOT_TRANSMITTING_FAULT, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault, isNotTransmittingNotice, isReleaseUnconfirmedNotice, isUnknownTxStateNotice } from './rx-tx-codes';
 export type TxIneligibilityReason = (typeof FAULT_REASON_CODES)[number];
 /**
  * Per-leg catalog keys. Same F4 doctrine as `TARGET_REASON_KEY` above: each
@@ -223,6 +223,12 @@ export function faultMessage(tx: TxAuthoritySnapshot): string {
   // release confirmation — gets its own sentence, never the raw code.
   if (tx.notice === RELEASE_UNCONFIRMED_NOTICE) {
     return t('core.toast.txReleaseUnconfirmed');
+  }
+  // MOR-4822: the computer-sound DATA switch failed — the key went out
+  // without its sound path. Same notice-only line as the other notices:
+  // it never reads as a transmit failure and never disables anything.
+  if (tx.notice === COMPUTER_SOUND_NEEDS_DATA_ON_NOTICE) {
+    return t('core.toast.txComputerSoundNeedsDataOn');
   }
   if (isCompletedCutFault(tx.fault)) {
     return t('core.toast.txTotExpired');

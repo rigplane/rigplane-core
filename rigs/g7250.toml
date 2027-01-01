@@ -356,6 +356,11 @@ inputs = [
     { value = 0, name = "MIC" },
     { value = 3, name = "LAN", role = "network" },
 ]
+# LIVE G7250 firmware 2.0.1, 2026-12-31, LSB over USB: DATA off, 474 sound
+# frames went in and the power meter stayed at 0 for 9 s; DATA on, the same
+# voice was recorded on a second receiver. The computer's sound goes on the
+# air on this link only with DATA on (MOR-4822).
+computer_voice_by_transport = { serial = "data_on" }
 
 [filters]
 list = ["FIL1", "FIL2", "FIL3"]

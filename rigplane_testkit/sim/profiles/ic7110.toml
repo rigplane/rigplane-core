@@ -3,12 +3,21 @@
 # recording and no oracle file, so this profile is declarations only. The
 # hand-written wire vectors that pin the fake live in
 # tests/test_ic7110_simulator.py (the profile's evidence). Anything the
-# capability profile does not declare is left out, not guessed: no scope,
-# no audio, no Wi-Fi.
+# capability profile does not declare is left out, not guessed: no
+# Wi-Fi. The scope is synthetic (see below), not recorded. The USB sound
+# device is not modelled here: tests use `rigplane_testkit/usb_audio.py:
+# SimulatedRadioUsbAudioBackend`, whose tone stands in for the radio's sound.
 #
 # The 19 00 identity answer is the shared unverified placeholder
 # (rigplane_testkit/sim/identity.py: neither the CI-V address 0xBA nor any
 # model's token); Core classifies it UNVERIFIED, never VERIFIED.
+#
+# The scope source is synthetic (rigplane_testkit/sim/scope_synth.py):
+# whole 11-part USB sweeps built live from the panel state, because no
+# recording of this radio exists. The panel actions the tests drive are
+# fake methods (shown receiver, span, mode, edge, out-of-range,
+# signals); the operator's dial moves the sweep centre. A recorded source
+# would win over this one if one ever existed.
 
 schema = "rigplane-sim-profile/1"
 
@@ -26,9 +35,13 @@ gaps = [
     "USB CI-V echo off, assumed from the newer USB CI-V generation (the recorded IC-7300 USB port does not echo); unverified on this model",
     "baud 115200 is the capability profile's default, unverified as a fixed rate; a link that reports no baud is never gated",
     "zero reply latency: no timing was ever measured, answers go out at once",
+    "synthetic scope: whole 11-part USB sweeps (475 points) built live from the panel state (receiver, mode, centre, span, signals over a flat floor); the guide states no sweep rate, so 2 sweeps/s is assumed, and no baud that refuses the output, so every baud carries it",
+    "synthetic scope defaults: MAIN shown, centre mode, 2500 Hz half-width span, edge 1, in range, no signals, floor 20/160",
+    "scope hold is not modelled",
     "SUB starts as a copy of MAIN, dualwatch off, squelch open on both receivers",
     "receive side only: Core refuses every write before the wire (receive_only) except the stop commands such as PTT off (1C 00 00); a key-down frame that did arrive would be recorded, ACKed and would set ptt, as on a real radio, so that a test sees it; other writes get a NAK or the shared fake's answer",
-    "no scope frames, no receive audio, no Wi-Fi",
+    "USB sound codec ids, its sample rate and what the two channels carry while Dualwatch is on are unknown",
+    "no Wi-Fi",
 ]
 
 [transport.serial]
@@ -41,3 +54,9 @@ identity = "unverified"
 frequency_hz = 14_074_000
 mode = "USB"
 filter = 1
+
+[scope]
+bins = 475
+rate_hz = 2.0
+frame = "27 00"
+synthetic = true

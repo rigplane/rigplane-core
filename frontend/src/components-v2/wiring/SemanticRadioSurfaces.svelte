@@ -2538,7 +2538,7 @@
   -->
   {#snippet rxTxSurface(standard = false)}
     {#if view}
-      <RxTxSurface {view} tx={txState} {standard}
+      <RxTxSurface {view} tx={txState} {standard} hasTx={runtime.caps?.tx ?? null}
         momentary={runtime.pttStyle === 'momentary'} onPttDown={tx.pttOn} onPttUp={tx.pttOff}
         onRequestKey={requestKey} onRequestUnkey={requestUnkey} />
     {/if}

@@ -368,6 +368,10 @@ export interface Capabilities {
   dataModeCount?: number;
   dataModeLabels?: Record<string, string>;
   dataModeInputs?: DataModeInput[];
+  /** MOR-4822: this link carries the computer's voice only with DATA on. The
+   *  station switches it itself; the page keys once its TX sound has started.
+   *  Absent on every other radio and on older servers. */
+  computerVoiceNeedsData?: boolean;
   keyboard?: KeyboardConfig | null;
   antennas?: number;      // Number of antenna ports
   hasRxAntenna?: boolean;
@@ -948,6 +952,10 @@ export function validateCapabilities(value: unknown): Capabilities {
       requireString(option.label, `${path}.label`);
       if (!(option.label as string).trim()) invalid(`${path}.label`, 'a non-empty string');
     });
+  }
+
+  if ('computerVoiceNeedsData' in raw) {
+    requireBoolean(raw.computerVoiceNeedsData, '$.computerVoiceNeedsData');
   }
 
   const audioConfig = requireRecord(raw.audioConfig, '$.audioConfig');

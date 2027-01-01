@@ -965,6 +965,30 @@ def _parse_raw_hex(args: tuple[str, ...]) -> bytes:
     return bytes(int(h, 16) for h in args)
 
 
+def runs_late(cmd: RigctldCommand) -> bool:
+    """Whether a CAT command may run however old it is (MOR-6982).
+
+    Reads, and what ends or stops a transmission.
+    """
+    if cmd.long_cmd == "send_raw":
+        try:
+            return tx_interlock.is_exact_raw_stop_frame(_parse_raw_hex(cmd.args))
+        except (ValueError, IndexError):
+            return False
+    return (
+        not cmd.is_set
+        or is_ptt_off(cmd)
+        or (cmd.long_cmd == "set_func" and _is_tuner_off_args(cmd.args))
+    )
+
+
+def _is_tuner_off_args(args: tuple[str, ...]) -> bool:
+    try:
+        return args[0].upper() == "TUNER" and int(args[1]) == 0
+    except (IndexError, ValueError):
+        return False
+
+
 def _is_raw_transmission_end_args(args: tuple[str, ...]) -> bool:
     """True when ``w`` command args parse to exactly one transmission-end frame.
 

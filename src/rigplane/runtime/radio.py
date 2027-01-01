@@ -71,7 +71,7 @@ from rigplane.runtime._civ_rx import (
 )
 from rigplane.runtime._dual_rx_runtime import DualRxRuntimeMixin
 from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
-from rigplane.runtime.callable_support import supports_callable
+from rigplane.runtime.callable_support import main_has_own_read, supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
@@ -2628,7 +2628,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         radio is busy streaming scope data.
 
         A read never switches the selection (MOR-3591). SUB is read through
-        selector 01 where profile data make that the physical SUB. Otherwise
+        selector 01 where profile data make that the physical SUB, and MAIN
+        through selector 00 where that is its own read
+        (``main_has_own_read``; no cached value stands in there). Otherwise
         the plain command is used only while ``receiver`` is the selected
         receiver; for a receiver that is not selected the value last
         observed while it was selected is returned, and with none
@@ -2641,7 +2643,14 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_freq")
         if self._sub_direct_route(receiver, "get_unselected_freq"):
             return await self._get_unselected_freq()
-        if await self._establish_receiver_selection() == receiver:
+        # MAIN's own read does not need the selection, but the meters' answers
+        # are filed by it and nothing else asks for it on a plain connection.
+        selected = await self._establish_receiver_selection()
+        if receiver == RECEIVER_MAIN and main_has_own_read(
+            self._profile, control_transport_of(self)
+        ):
+            return await self._get_selected_freq()
+        if selected == receiver:
             # The plain read answers for the selected receiver: admitted for
             # it and re-checked at wire dispatch like a guarded write.
             self._require_cmd29_route(
@@ -2776,7 +2785,12 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._require_receiver(receiver, operation="get_mode_info")
         if self._sub_direct_route(receiver, "get_unselected_mode"):
             return await self._get_unselected_mode()
-        if await self._establish_receiver_selection() == receiver:
+        selected = await self._establish_receiver_selection()
+        if receiver == RECEIVER_MAIN and main_has_own_read(
+            self._profile, control_transport_of(self)
+        ):
+            return await self._get_selected_mode()
+        if selected == receiver:
             # As in get_freq: admitted for the selected receiver and
             # re-checked at wire dispatch.
             self._require_cmd29_route(

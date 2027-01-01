@@ -97,6 +97,19 @@ async def test_the_inputs_are_offered_only_on_a_link_that_answers_them() -> None
 
 
 @pytest.mark.asyncio
+async def test_the_page_learns_which_link_needs_data_for_its_sound() -> None:
+    """MOR-4822: said for the G7250 over USB only, absent everywhere else."""
+    served = _CapabilitiesEndpoint._served_capabilities  # noqa: SLF001
+    usb = await served(XieguSerialRadio(device="/dev/null", model="G7250"))
+    assert usb["computerVoiceNeedsData"] is True
+    for radio in (
+        _lan("G7250"),
+        Ic7300SerialRadio(device="/dev/null", model="IC-7300MK2"),
+    ):
+        assert "computerVoiceNeedsData" not in await served(radio)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model,twin", [("G7250", 3), ("IC-7610", None)])
 async def test_one_setting_answers_for_both_data_states(
     monkeypatch: pytest.MonkeyPatch, model: str, twin: int | None

@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -356,6 +357,7 @@ async def test_managed_tx_invalidation_survives_a_full_queue() -> None:
 
 async def test_control_handler_forwards_managed_transmit_changed() -> None:
     handler = ControlHandler.__new__(ControlHandler)
+    handler._ws = SimpleNamespace()  # type: ignore[assignment]
     handler._event_queue = BoundedQueue(maxsize=10)
     handler._subscribed_streams = set()
     sent: list[dict] = []
@@ -457,6 +459,31 @@ async def test_broadcast_announces_off_to_unknown_with_public_ptt_unchanged() ->
         "observedPtt": "unknown",
     }
     assert events[0]["data"]["managedTransmit"]["txReadback"] == "unsupported"
+
+
+@pytest.mark.realtime(reason="the store stamps readings with the real clock; no wait")
+async def test_a_reading_sent_with_an_authority_change_is_corrected() -> None:
+    """MOR-7035: a short key whose ON no broadcast ever carried."""
+    server, queue = _announcing_server()
+
+    def sent() -> list[str]:
+        return [
+            event["data"]["txObservation"]["observedPtt"]
+            for event in _managed_tx_events(queue)
+        ]
+
+    _observe_ptt(server, ObservedPtt.OFF)
+    _broadcast(server)
+
+    _observe_ptt(server, ObservedPtt.ON)
+    server._on_managed_tx_changed()  # noqa: SLF001
+    await _await_document_pushes(server)
+    assert sent() == ["on"]
+    _observe_ptt(server, ObservedPtt.OFF)
+    _broadcast(server)
+    await _await_document_pushes(server)
+
+    assert sent() == ["off"]
 
 
 async def test_broadcast_announces_off_to_on() -> None:

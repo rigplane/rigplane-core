@@ -180,8 +180,12 @@ serial CI-V fake built from its simulation profile
 (`rigplane_testkit/sim/profiles/ic7110.toml`, tier C: no recording, every
 reply from the capability profile's declarations plus the assumptions in
 the profile's `gaps`). The `19 00` identity answer is the explicit
-unverified placeholder (`00`), never verified. `GET /state` keeps the
-serial shape; the profile's `gaps` list what is not modelled.
+unverified placeholder (`00`), never verified. The scope is synthetic
+(MOR-7005): while wave output is on, whole 11-part USB sweeps built live
+from the panel state stream at the assumed 2 sweeps/s, so
+`python -m rigplane_testkit.sim serve --radio ic7110` shows the picture
+once a client enables the panorama. `GET /state` keeps the serial shape;
+the profile's `gaps` list what is not modelled.
 
 ### Events (all take effect immediately)
 

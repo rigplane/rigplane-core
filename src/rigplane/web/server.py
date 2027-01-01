@@ -45,7 +45,6 @@ from collections.abc import (
     Callable,
     Collection,
     Coroutine,
-    Iterator,
     Mapping,
 )
 from dataclasses import asdict, dataclass, field
@@ -116,7 +115,7 @@ from ..runtime.controller_authority import (
     ControllerTicket,
     without_controller_ticket,
 )
-from ..runtime.local_tx_work import received_work_is_current
+from ..runtime.local_tx_work import ReceivedWork, running_received_work
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_composition import ManagedTxPublicationObservable
 from ..runtime.managed_tx_state import (
@@ -995,6 +994,18 @@ def _serialize_agc_s_meter_stop(profile: "RadioProfile") -> dict[str, int]:
     return {} if mode is None else {"agcSMeterStopsMode": mode}
 
 
+def _serialize_computer_voice(
+    profile: "RadioProfile", transport: RadioTransport
+) -> dict[str, bool]:
+    """Said only for a link that carries the computer's voice with DATA on.
+
+    The page then keys after its TX sound has started, so the key is known to
+    carry it and DATA is switched on before the key (MOR-4822).
+    """
+    needed = profile.computer_voice_needs_data_on(transport)
+    return {"computerVoiceNeedsData": True} if needed else {}
+
+
 def _serialize_scan_domains(profile: "RadioProfile") -> dict[str, object]:
     payload: dict[str, object] = {
         "scanTypeValues": list(profile.scan_type_values or ()),
@@ -1563,6 +1574,10 @@ def _log_late_managed_tx_rebind(task: "asyncio.Task[Any]") -> None:
     """
     if not task.cancelled() and (error := task.exception()) is not None:
         logger.warning("reconnect: managed TX rebind failed late", exc_info=error)
+
+
+def _is_state_update(event: dict[str, Any]) -> bool:
+    return event.get("type") == "state_update"
 
 
 def _is_managed_tx_invalidation(event: dict[str, Any]) -> bool:
@@ -2732,9 +2747,33 @@ class WebServer:
             # A newer change notification already built a fresher document;
             # never queue an older record behind it.
             return
+        # The page now shows this reading: the next broadcast compares with it.
+        self._last_announced_observed_ptt = ObservedPtt(
+            document["txObservation"]["observedPtt"]
+        )
         event = {"type": "event", "name": "managed_transmit_changed", "data": document}
         for q in list(self._control_event_queues):
-            q.replace_matching_with_front(event, _is_managed_tx_invalidation)
+            if (
+                not q.full()
+                or q.has(_is_managed_tx_invalidation)
+                or not q.has(_is_state_update)
+            ):
+                q.replace_matching_with_front(event, _is_managed_tx_invalidation)
+                continue
+            # The notice would push out the oldest entry, a state delta nobody
+            # would miss. One full state goes in place of the queued updates
+            # (MOR-6805).
+            baseline: list[dict[str, Any]] = []
+            with contextlib.suppress(RuntimeError):
+                full = self._publish_control_state_baseline(
+                    q, peers=self._control_event_queues - {q}
+                )
+                baseline = [{"type": "state_update", "data": full}]
+            q.replace_matching_with_front(
+                event,
+                _is_state_update if baseline else _is_managed_tx_invalidation,
+                then=baseline,
+            )
 
     def _broadcast_ws_client_state_update(
         self,
@@ -2906,7 +2945,8 @@ class WebServer:
         if queue_baseline:
             q.replace_matching_with_front(
                 {"type": "state_update", "data": baseline},
-                lambda queued: queued.get("type") == "state_update",
+                _is_state_update,
+                keep=_is_managed_tx_invalidation,
             )
         return baseline
 
@@ -2939,7 +2979,8 @@ class WebServer:
                         "type": "state_update",
                         "data": self._derive_full_state_update(encoded, body),
                     },
-                    lambda queued: queued.get("type") == "state_update",
+                    _is_state_update,
+                    keep=_is_managed_tx_invalidation,
                 )
 
     @staticmethod
@@ -6153,6 +6194,9 @@ class WebServer:
                     "dataModeInputs": _serialize_mod_inputs(
                         profile, control_transport_of(self._radio)
                     ),
+                    **_serialize_computer_voice(
+                        profile, control_transport_of(self._radio)
+                    ),
                     "keyboard": _serialize_keyboard_config(profile),
                     "antennas": profile.antenna_tx_count,
                     "hasRxAntenna": profile.antenna_has_rx_ant,
@@ -7195,19 +7239,21 @@ class WebServer:
             managed_tx_authority=self._managed_tx_authority(),
         )
 
-    @contextlib.contextmanager
-    def received_http_work(self) -> Iterator[None]:
-        """A forced release from here on stops CW or a tune this request asks for."""
+    def note_received_work(self, key: object) -> ReceivedWork:
+        """Judge a request that arrives now from the controller session ``key``."""
         authority = self._managed_tx_authority()
-        received = received_work_is_current.set(
+        controller = getattr(self, "_controller", None)
+        in_doubt = False
+        if key is not None and isinstance(controller, ControllerAuthority):
+            # A key that names no session is refused by the controller gate.
+            with contextlib.suppress(ControllerError):
+                in_doubt = controller.link_in_doubt(controller.credential(key))
+        return ReceivedWork(
             authority.receive_work()
             if isinstance(authority, ManagedTxAuthority)
-            else None
+            else None,
+            in_doubt,
         )
-        try:
-            yield
-        finally:
-            received_work_is_current.reset(received)
 
     async def _handle_http_commands(
         self,
@@ -8727,9 +8773,13 @@ class WebServer:
         from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
 
         try:
-            # The session outlives this request: negotiate without its
-            # ticket, so no session task ever starts with it.
-            with without_controller_ticket():
+            # The session outlives this request: negotiate without its ticket
+            # and what was judged on its arrival, so no session task ever
+            # starts with them.
+            with (
+                without_controller_ticket(),
+                running_received_work(ReceivedWork(None, False)),
+            ):
                 result = await self._webrtc_session_manager().negotiate(
                     offer.sdp,
                     offer.type,

@@ -134,10 +134,10 @@ async def test_a_vanished_client_is_ended_at_its_deadline(
 async def test_each_vanished_session_is_ended_at_its_own_deadline(
     virtual_clock: VirtualClock,
 ) -> None:
-    released: list[float] = []
+    released: list[tuple[str, float]] = []
 
-    async def release(*_: object) -> None:
-        released.append(virtual_clock.now)
+    async def release(*args: object) -> None:
+        released.append((str(args[0]) if args else "", virtual_clock.now))
 
     authority = ControllerAuthority(
         ready=lambda: True,
@@ -155,7 +155,10 @@ async def test_each_vanished_session_is_ended_at_its_own_deadline(
     await virtual_clock.elapse(0.8)
     authority.heartbeat(tickets[1])
     await virtual_clock.elapse(8)
-    assert [round(at - start, 3) for at in released] == [6.1, 6.9]
+    assert [(owner, round(at - start, 3)) for owner, at in released] == [
+        (tickets[0].tx_owner, 6.1),
+        (tickets[1].tx_owner, 6.9),
+    ]
 
 
 @pytest.mark.timeout(5)
