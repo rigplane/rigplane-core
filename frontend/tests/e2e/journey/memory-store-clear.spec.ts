@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { availableParallelism, loadavg } from 'node:os';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { journeyPort, startJourneyServer, type JourneyServerHandle } from './server-process';
@@ -60,17 +61,39 @@ function lap(label: string): void {
   trail.push(`${label}@${Date.now() - trailStart}ms`);
 }
 
+// EXPERIMENT (MOR-6803): this file needs no WebGL. Without the config's
+// SwiftShader flags the browser draws in plain software.
+test.use({ launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] } });
+
 let stallProbe: ReturnType<typeof setTimeout> | undefined;
 
-/** What the host is busy with: load and the five busiest programs (names only). */
+/** CPU ticks (user + system) and the Chrome process type of a Linux process. */
+function processFacts(pid: string): { ticks: number; type: string } {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    // Only the --type= switch is read from the command line, nothing else.
+    const type = /--type=([a-z-]+)/.exec(readFileSync(`/proc/${pid}/cmdline`, 'utf8'))?.[1] ?? '';
+    return { ticks: Number(fields[11]) + Number(fields[12]), type };
+  } catch {
+    return { ticks: 0, type: '' };
+  }
+}
+
+/** What the host is busy with: load and the busiest programs over the next second. */
 function hostSnapshot(): string {
-  const busiest = execFileSync('ps', ['-A', '-o', 'pcpu=,rss=,comm='], { encoding: 'utf8' })
+  const listed = execFileSync('ps', ['-A', '-o', 'pid=,pcpu=,comm='], { encoding: 'utf8' })
     .split('\n')
     .map((line) => line.trim().split(/\s+/))
     .filter((fields) => fields.length >= 3)
-    .sort((a, b) => Number(b[0]) - Number(a[0]))
-    .slice(0, 5)
-    .map(([cpu, rss, ...name]) => `${name.join(' ').split('/').pop()} ${cpu}% ${Math.round(Number(rss) / 1024)}MB`);
+    .sort((a, b) => Number(b[1]) - Number(a[1]))
+    .slice(0, 8)
+    .map(([pid, average, ...name]) => ({ pid, average, name: name.join(' ').split('/').pop(), before: processFacts(pid) }));
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
+  const busiest = listed.map((entry) => {
+    const now = processFacts(entry.pid).ticks - entry.before.ticks; // 100 ticks a second
+    return `${entry.name}${entry.before.type ? `(${entry.before.type})` : ''} now ${now}% average ${entry.average}%`;
+  });
   return `load ${loadavg().map((n) => n.toFixed(1)).join('/')} on ${availableParallelism()} cpus; ${busiest.join(' | ')}`;
 }
 
