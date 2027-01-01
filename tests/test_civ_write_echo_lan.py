@@ -387,6 +387,11 @@ async def test_managed_release_waits_for_the_radios_own_answer(
             assert sim.ptt_on
             lease_id = runtime.tx_snapshot.lease_id
             assert lease_id is not None
+            # The radio also repeats the key itself. Let that settle, so that
+            # only the off is counted below.
+            ledger = radio._civ_runtime._ptt_reply_ledger  # noqa: SLF001
+            await await_until(ledger.eligible, timeout=5.0)
+            orphans_before_off = ledger.orphan_count
             if stays_keyed:
                 sim.ignored_civ_commands.add((0x1C, 0x00))
             await runtime.request_off(owner, lease_id)
@@ -410,8 +415,7 @@ async def test_managed_release_waits_for_the_radios_own_answer(
                 assert (
                     snapshot.field(OBSERVED_PTT_PATH).source.source == "poll_response"
                 )
-                ledger = radio._civ_runtime._ptt_reply_ledger  # noqa: SLF001
-                assert ledger.orphan_count == 0
+                assert ledger.orphan_count == orphans_before_off
         finally:
             sim.ignored_civ_commands.clear()
             sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
