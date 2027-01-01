@@ -53,8 +53,8 @@ async def simulated_stack(tmp_path: Path) -> AsyncIterator[_Stack]:
         tot_seconds=_LINK_FAULT_TOT_S,
         unsolicited=False,
         sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
+        watchdog_timeout=30.0,
     )
-    stack.radio._watchdog_timeout = 30.0
     try:
         yield stack
     finally:
