@@ -94,6 +94,32 @@ def test_clock_restarts_only_when_the_capture_stream_changes() -> None:
     assert spans[1].generation < spans[2].generation
 
 
+def test_fractional_frame_starts_follow_the_elapsed_time() -> None:
+    """5 ms at 44100 Hz is 220.5 samples: starts are N*rate*ms/1000 rounded."""
+    clock = MediaClock()
+    stream = CaptureStream(7, 5)
+    spans = [clock.take_frame(stream, 44_100) for _ in range(8)]
+    assert [(span.start, span.samples) for span in spans] == [
+        (0, 220),
+        (220, 221),
+        (441, 221),
+        (662, 220),
+        (882, 220),
+        (1102, 221),
+        (1323, 221),
+        (1544, 220),
+    ]
+    for before, after in zip(spans, spans[1:]):
+        assert after.start == before.start + before.samples
+    assert spans[0].start == round(0 * 44_100 * 5 / 1000)
+    assert spans[-1].start + spans[-1].samples == round(8 * 44_100 * 5 / 1000)
+    assert len({span.generation for span in spans}) == 1
+
+    clock.take_frame(CaptureStream(8, 5), 44_100)
+    restarted = clock.take_frame(CaptureStream(8, 5), 44_100)
+    assert (restarted.start, restarted.samples) == (220, 221)
+
+
 async def _play(clock: VirtualClock, seconds: int, **feed: Any) -> LanAudioFake:
     fake = LanAudioFake(clock)
     await fake.stream.start_rx(fake.record)
@@ -197,6 +223,66 @@ async def test_lan_opus_positions_come_from_the_toc(clock: VirtualClock) -> None
         (0, 960),  # nobody knows how long the lost packet was
     ]
     assert spans[2].generation < spans[3].generation
+
+
+@virtual_clock
+async def test_lan_late_opus_packet_of_another_length_keeps_the_positions(
+    clock: VirtualClock,
+) -> None:
+    """A late Opus packet longer than its neighbours moves nothing after it.
+
+    Reordered (still buffered) or dropped as stale (past its concealed slot),
+    it never overlaps the followers: they keep the distance the media really
+    has, in the same generation.
+    """
+    twenty = b"\xf8\xff\xfe"
+    forty = b"\xf9\xff\xfe\xff\xfe"
+
+    reordered = LanAudioFake(clock)
+    reordered.stream = AudioStream(reordered.transport, rx_codec=AudioCodec.OPUS_1CH)
+    await reordered.stream.start_rx(reordered.record)
+    try:
+        reordered.send_payload(0, twenty)
+        reordered.send_payload(2, twenty)
+        reordered.send_payload(1, forty)  # reordered, twice as long
+        await clock.elapse(0.5)
+    finally:
+        await reordered.stream.stop_rx()
+    spans = [_span(p) for _, p in reordered.output]
+    assert [(span.start, span.samples) for span in spans] == [
+        (0, 960),
+        (960, 1920),
+        (2880, 960),
+    ]
+    assert [p.concealed for _, p in reordered.output] == [False] * 3
+    assert len({span.generation for span in spans}) == 1
+
+    concealed = LanAudioFake(clock)
+    concealed.stream = AudioStream(concealed.transport, rx_codec=AudioCodec.OPUS_1CH)
+    await concealed.stream.start_rx(concealed.record)
+    try:
+        concealed.send_payload(0, twenty)
+        await clock.elapse(0.02)
+        concealed.send_payload(1, twenty)
+        await clock.elapse(0.12)  # both played; the length is now known
+        await clock.elapse(0.02)  # seq 2 concealed in its slot
+        concealed.send_payload(2, forty)  # too late: dropped as stale
+        concealed.send_payload(3, twenty)
+        await clock.elapse(0.3)
+    finally:
+        await concealed.stream.stop_rx()
+    spans = [_span(p) for _, p in concealed.output]
+    assert [(span.start, span.samples) for span in spans] == [
+        (0, 960),
+        (960, 960),
+        (1920, 960),
+        (2880, 960),
+    ]
+    assert [p.concealed for _, p in concealed.output] == [False, False, True, False]
+    assert len({span.generation for span in spans}) == 1
+    for (_, before), (_, after) in zip(concealed.output, concealed.output[1:]):
+        old, new = _span(before), _span(after)
+        assert new.start >= old.start + old.samples
 
 
 @pytest.mark.parametrize(

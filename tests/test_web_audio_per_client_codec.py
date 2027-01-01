@@ -850,6 +850,51 @@ class TestListeningContract:
         assert not broadcaster._client_listening[id(handler._frame_queue)].requested
         await handler._stop_rx()
 
+    async def test_codec_refresh_without_format_change_retries_provider_error(
+        self,
+    ) -> None:
+        """A listener whose noise reduction failed to START is retried on a
+        format-less codec refresh; every other listener is untouched."""
+        radio, _ = _make_radio(codec=AudioCodec.PCM_2CH_16BIT)
+        healthy = [_ListeningPipeline(), _ListeningPipeline()]
+        broadcaster = AudioBroadcaster(
+            radio,
+            state_store=_voice_store(),
+            listening_pipeline_factory=MagicMock(
+                side_effect=[*healthy, RuntimeError("provider down")]
+            ),
+        )
+        ws_ok, ws_bad = _make_ws(), _make_ws()
+        ok_handler = AudioHandler(ws_ok, radio, broadcaster)
+        bad_handler = AudioHandler(ws_bad, radio, broadcaster)
+        await ok_handler._start_rx(rx_noise_suppression=True)
+        await bad_handler._start_rx(rx_noise_suppression=True)
+        try:
+            assert _suppression_ack(ws_ok)["applied"] is True
+            assert _suppression_ack(ws_bad) == {
+                "supported": True,
+                "applied": False,
+                "error": "provider_error",
+            }
+            ws_ok.send_text.reset_mock()
+            factory_calls = broadcaster._listening_pipeline_factory.call_count
+            retried = [_ListeningPipeline(), _ListeningPipeline()]
+            broadcaster._listening_pipeline_factory = MagicMock(side_effect=retried)
+            broadcaster._refresh_codec_state()
+            await asyncio.gather(*tuple(broadcaster._ack_tasks))
+            assert _suppression_ack(ws_bad)["applied"] is True
+            assert _suppression_ack(ws_bad)["error"] is None
+            ok_state = broadcaster._client_listening[id(ok_handler._frame_queue)]
+            assert [ok_state.pipelines[channel] for channel in (0, 1)] == healthy
+            assert [pipeline.closes for pipeline in healthy] == [0, 0]
+            assert [pipeline.resets for pipeline in healthy] == [1, 1]
+            assert broadcaster._listening_pipeline_factory.call_count == 2
+            assert factory_calls == 3
+            ws_ok.send_text.assert_not_awaited()
+        finally:
+            await ok_handler._stop_rx()
+            await bad_handler._stop_rx()
+
     async def test_format_change_replaces_channels_and_reports_provider_failure(
         self,
     ) -> None:

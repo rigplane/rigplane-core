@@ -374,9 +374,10 @@ class TxStream(Protocol):
     async def discard_queued(self) -> int:
         """Drop every playback frame queued but not yet handed to the device.
 
-        Returns how many queued writes were dropped. The stream keeps
-        running; later writes queue normally. Audio already handed to the
-        device/OS is not recalled.
+        Returns how many queued writes were dropped; a timeline stream
+        (``open_tx(playout="timeline")``) instead counts units of 20 ms.
+        The stream keeps running; later writes queue normally. Audio already
+        handed to the device/OS is not recalled.
         """
         ...
 
@@ -425,9 +426,10 @@ class DuplexStream(Protocol):
     async def discard_queued(self) -> int:
         """Drop every playback frame queued but not yet handed to the device.
 
-        Returns how many queued writes were dropped. The stream keeps
-        running; later writes queue normally. Audio already handed to the
-        device/OS is not recalled.
+        Returns how many queued writes were dropped; a timeline stream
+        (``open_tx(playout="timeline")``) instead counts units of 20 ms.
+        The stream keeps running; later writes queue normally. Audio already
+        handed to the device/OS is not recalled.
         """
         ...
 
@@ -1816,41 +1818,13 @@ class _PortAudioTxStream:
                 total_dropped,
             )
 
-    async def write_media(self, frame: bytes, span: MediaSpan) -> None:
-        """Queue PCM s16le audio for playback at its position.
-
-        ``span`` counts samples per channel at this stream's rate. A frame may
-        hold more than its span covers (a concealed unit that reaches into the
-        next one); the rest is not played.
-        """
-        timeline = self._timeline
-        if timeline is None:
-            raise RuntimeError("Only a timeline stream plays by position")
-        if not self.running:
-            raise RuntimeError("TX stream is not running.")
-        pcm = self._np.frombuffer(frame, self._np.int16).reshape(-1, self._channels)
-        pcm = pcm[: span.samples]
-        with self._lock:
-            anchors = timeline.anchors
-            timeline.write(time.monotonic(), span, pcm)
-            self._frames_queued += 1
-            self._queued_audio_ms += 1000.0 * len(pcm) / self._sample_rate
-            moved = timeline.anchors != anchors
-            buffered = timeline.buffered
-        if moved:
-            logger.info(
-                "portaudio-tx: timeline set again anchors=%d buffered_ms=%.1f",
-                anchors + 1,
-                1000.0 * buffered / self._sample_rate,
-            )
-
     async def discard_queued(self) -> int:
         """Drop every playback frame queued but not yet handed to the device.
 
-        Returns how many queued writes were dropped. The stream keeps
-        running; later writes queue normally. Audio already handed to the
-        device/OS is not recalled. A stream that is not running returns 0
-        and changes nothing.
+        Returns how many queued writes were dropped; a timeline stream
+        instead counts units of 20 ms. The stream keeps running; later
+        writes queue normally. Audio already handed to the device/OS is not
+        recalled. A stream that is not running returns 0 and changes nothing.
         """
         if not self.running:
             return 0
@@ -2280,6 +2254,42 @@ class _PortAudioTxStream:
         stream.close()
 
 
+class _PortAudioTimelineTxStream(_PortAudioTxStream):
+    """A :class:`_PortAudioTxStream` opened with ``playout="timeline"``.
+
+    Only this subclass plays by position, so ``isinstance(stream,
+    TimelineTxStream)`` tells a plain playback stream apart from one that
+    takes :meth:`write_media`.
+    """
+
+    async def write_media(self, frame: bytes, span: MediaSpan) -> None:
+        """Queue PCM s16le audio for playback at its position.
+
+        ``span`` counts samples per channel at this stream's rate. A frame may
+        hold more than its span covers (a concealed unit that reaches into the
+        next one); the rest is not played.
+        """
+        timeline = self._timeline
+        assert timeline is not None
+        if not self.running:
+            raise RuntimeError("TX stream is not running.")
+        pcm = self._np.frombuffer(frame, self._np.int16).reshape(-1, self._channels)
+        pcm = pcm[: span.samples]
+        with self._lock:
+            anchors = timeline.anchors
+            timeline.write(time.monotonic(), span, pcm)
+            self._frames_queued += 1
+            self._queued_audio_ms += 1000.0 * len(pcm) / self._sample_rate
+            moved = timeline.anchors != anchors
+            buffered = timeline.buffered
+        if moved:
+            logger.info(
+                "portaudio-tx: timeline set again anchors=%d buffered_ms=%.1f",
+                anchors + 1,
+                1000.0 * buffered / self._sample_rate,
+            )
+
+
 class _PortAudioDuplexStream:
     """Full-duplex stream backed by ONE callback-driven sounddevice ``Stream``.
 
@@ -2631,7 +2641,12 @@ class PortAudioBackend:
     ) -> TxStream:
         sd, np = self._ensure_deps()
         blocksize = (sample_rate * frame_ms) // 1000
-        return _PortAudioTxStream(
+        cls = (
+            _PortAudioTimelineTxStream
+            if playout == "timeline"
+            else _PortAudioTxStream
+        )
+        return cls(
             sd,
             np,
             device_index=int(device),
@@ -2906,12 +2921,6 @@ class FakeTxStream:
         # are cumulative records and stay untouched.
         self.pending_frames.clear()
 
-    async def write_media(self, frame: bytes, span: MediaSpan) -> None:
-        if self.playout != "timeline":
-            raise RuntimeError("Only a timeline stream plays by position")
-        await self.write(frame)
-        self.spans.append(span)
-
     async def write(self, frame: bytes) -> None:
         if not self._running:
             raise RuntimeError("FakeTxStream is not running.")
@@ -2949,6 +2958,19 @@ class FakeTxStream:
             self.pending_frames.clear()
             self.discard_events += 1
         return dropped
+
+
+class FakeTimelineTxStream(FakeTxStream):
+    """A :class:`FakeTxStream` opened with ``playout="timeline"``.
+
+    Only this subclass plays by position, so ``isinstance(stream,
+    TimelineTxStream)`` tells a plain playback stream apart from one that
+    takes :meth:`write_media`.
+    """
+
+    async def write_media(self, frame: bytes, span: MediaSpan) -> None:
+        await self.write(frame)
+        self.spans.append(span)
 
 
 class FakeDuplexStream:
@@ -3205,7 +3227,8 @@ class FakeAudioBackend:
     ) -> FakeTxStream:
         if not any(d.id == device for d in self._devices):
             raise ValueError(f"Unknown device id {device}")
-        stream = FakeTxStream(
+        cls = FakeTimelineTxStream if playout == "timeline" else FakeTxStream
+        stream = cls(
             block_open=self.block_tx_open,
             playout=playout,
             **self._strict_stream_kwargs(device),

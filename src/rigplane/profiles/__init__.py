@@ -82,6 +82,7 @@ __all__ = [
     "MeterCalibrationPoint",
     "is_data_mode_name",
     "is_digital_mode_name",
+    "RTTY_MODE_NAMES",
     "ModeEntry",
     "PowerScaleByTransport",
     "PowerWriteQuantum",
@@ -109,24 +110,26 @@ class ModeEntry:
     data_partner: str | None = None
 
 
+#: RTTY mode names, as the profiles spell them.
+RTTY_MODE_NAMES = frozenset({"RTTY", "RTTY-R", "RTTY-L", "RTTY-U"})
+
 #: Mode names whose RX audio is a digital stream but carry no DATA marker.
 #: Kept here, next to the profile mode vocabulary, so every consumer
 #: shares one list instead of its own copy.
-_DIGITAL_RX_MODE_NAMES = frozenset(
-    {
-        "DIGU",
-        "DIGL",
-        "PKTUSB",
-        "PKTLSB",
-        "RTTY",
-        "RTTY-R",
-        "RTTY-L",
-        "RTTY-U",
-        "PSK",
-        "PSK-R",
-        "FT8",
-        "FT4",
-    }
+_DIGITAL_RX_MODE_NAMES = (
+    frozenset(
+        {
+            "DIGU",
+            "DIGL",
+            "PKTUSB",
+            "PKTLSB",
+            "PSK",
+            "PSK-R",
+            "FT8",
+            "FT4",
+        }
+    )
+    | RTTY_MODE_NAMES
 )
 
 

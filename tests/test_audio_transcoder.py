@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from rigplane.audio.route import AudioConfigSource, AudioStreamContract
-from rigplane.audio._transcoder import PcmAudioFormat, PcmOpusTranscoder
+from rigplane.audio._transcoder import (
+    PcmAudioFormat,
+    PcmOpusTranscoder,
+    _OpuslibBackend,
+)
 from rigplane.audio import AudioPacket
 from rigplane.exceptions import (
     AudioCodecBackendError,
@@ -123,6 +130,44 @@ class TestPcmOpusTranscoder:
         transcoder = PcmOpusTranscoder(backend=_FakeBackend(decode_size_mismatch=True))
         with pytest.raises(AudioTranscodeError, match="size mismatch"):
             transcoder.opus_to_pcm(b"\xaa")
+
+
+class TestOpuslibBackendBitrateHandle:
+    def test_set_bitrate_opens_the_library_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The native handle is opened once per backend and reused."""
+        opened: list[str] = []
+        ctl_calls: list[int] = []
+
+        class _Ctl:
+            def __call__(self, state: Any, code: int, arg: Any) -> int:
+                _ = state
+                ctl_calls.append(code)
+                if code == 4003:  # OPUS_GET_BITRATE
+                    # ``arg`` is ``ctypes.byref(actual)``: its ``_obj`` is the
+                    # caller's int the GET call fills in.
+                    arg._obj.value = 64000
+                return 0
+
+        class _Lib:
+            def __init__(self) -> None:
+                self.opus_encoder_ctl = _Ctl()
+
+        def _open(name: str) -> _Lib:
+            opened.append(name)
+            return _Lib()
+
+        monkeypatch.setattr(ctypes, "CDLL", _open)
+        opuslib = SimpleNamespace(
+            api=SimpleNamespace(libopus=SimpleNamespace(_name="libopus-test"))
+        )
+        backend = _OpuslibBackend(opuslib)
+        encoder = SimpleNamespace(encoder_state=object())
+        backend.set_bitrate(encoder, 64000)
+        backend.set_bitrate(encoder, 64000)
+        assert opened == ["libopus-test"]
+        assert ctl_calls == [4002, 4003, 4002, 4003]
 
 
 class TestRadioPcmHooks:

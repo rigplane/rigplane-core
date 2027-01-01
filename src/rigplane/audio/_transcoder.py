@@ -50,6 +50,7 @@ class _OpuslibBackend:
 
     def __init__(self, opuslib_module: Any) -> None:
         self._opuslib = opuslib_module
+        self._lib: Any | None = None
 
     def create_encoder(self, sample_rate: int, channels: int) -> Any:
         application = getattr(self._opuslib, "APPLICATION_AUDIO", 2049)
@@ -61,8 +62,9 @@ class _OpuslibBackend:
     def set_bitrate(self, encoder: Any, bps: int) -> None:
         # opus_encoder_ctl is variadic. Apple arm64 requires the exact fixed
         # prefix. Keep this prototype private, separate from opuslib's binding.
-        library = ctypes.CDLL(self._opuslib.api.libopus._name)
-        ctl = library.opus_encoder_ctl
+        if self._lib is None:
+            self._lib = ctypes.CDLL(self._opuslib.api.libopus._name)
+        ctl = self._lib.opus_encoder_ctl
         ctl.argtypes = [ctypes.c_void_p, ctypes.c_int]
         ctl.restype = ctypes.c_int
         state = encoder.encoder_state

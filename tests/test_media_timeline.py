@@ -15,7 +15,13 @@ from typing import Any
 import numpy as np
 import pytest
 
-from rigplane.audio.backend import AudioDeviceId, PortAudioBackend
+from rigplane.audio.backend import (
+    AudioDeviceId,
+    AudioDeviceInfo,
+    FakeAudioBackend,
+    PortAudioBackend,
+    TimelineTxStream,
+)
 from rigplane.audio.media_clock import MediaSpan
 from rigplane.audio.media_timeline import MediaTimeline
 
@@ -380,13 +386,21 @@ def test_the_output_stream_plays_stereo_by_position(
     asyncio.run(run())
 
 
-def test_other_streams_refuse_positions() -> None:
-    stream = PortAudioBackend(dependency_loader=lambda: (_Device(), np)).open_tx(
-        AudioDeviceId(0), sample_rate=RATE, channels=1
+def test_only_timeline_streams_take_positions() -> None:
+    backend = PortAudioBackend(dependency_loader=lambda: (_Device(), np))
+    plain = backend.open_tx(AudioDeviceId(0), sample_rate=RATE, channels=1)
+    timeline = backend.open_tx(
+        AudioDeviceId(0), sample_rate=RATE, channels=1, playout="timeline"
     )
+    assert not isinstance(plain, TimelineTxStream)
+    assert isinstance(timeline, TimelineTxStream)
+    assert not hasattr(plain, "write_media")
 
-    async def run() -> None:
-        with pytest.raises(RuntimeError, match="timeline"):
-            await stream.write_media(b"\x00\x00", MediaSpan(1, 0, 1))
-
-    asyncio.run(run())
+    fake = FakeAudioBackend(
+        devices=[AudioDeviceInfo(id=AudioDeviceId(0), name="fake")]
+    )
+    fake_plain = fake.open_tx(AudioDeviceId(0))
+    fake_timeline = fake.open_tx(AudioDeviceId(0), playout="timeline")
+    assert not isinstance(fake_plain, TimelineTxStream)
+    assert isinstance(fake_timeline, TimelineTxStream)
+    assert not hasattr(fake_plain, "write_media")

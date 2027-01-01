@@ -165,3 +165,44 @@ async def test_a_transport_without_a_budget_sends_every_frame() -> None:
     )
     await _send_all(handler, _frames(0, 100))
     assert sent == _frames(0, 100)
+
+
+async def test_rearm_takes_audio_from_the_new_queue_at_once() -> None:
+    """A re-arm while the sender waits in get() switches queues at once.
+
+    The sender must not wait out the 0.5 s get() timeout on the replaced
+    queue, and must never send a frame left in the old queue.
+    """
+    sent: list[bytes] = []
+
+    async def send_binary(data: bytes) -> None:
+        sent.append(data)
+
+    async def send_text(data: str) -> None:
+        _ = data
+
+    handler = AudioHandler(
+        SimpleNamespace(send_binary=send_binary, send_text=send_text),
+        None,
+        AudioBroadcaster(None),
+    )
+    await handler._start_rx()
+    old_queue = handler._frame_queue
+    sender = asyncio.create_task(handler._sender_loop())
+    try:
+        for _ in range(10):
+            await asyncio.sleep(0)
+        old_queue.put_nowait(b"\x06" * 64)
+        await handler._start_rx()
+        new_frame = b"\x07" * 64
+        handler._frame_queue.put_nowait(new_frame)
+
+        async def _wait_for_new() -> None:
+            while new_frame not in sent:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(_wait_for_new(), 0.2)
+        assert sent == [new_frame]
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)

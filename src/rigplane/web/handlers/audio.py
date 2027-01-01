@@ -8,6 +8,7 @@ from ...runtime.controller_authority import (
 )
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import math
@@ -1709,7 +1710,9 @@ class AudioBroadcaster:
         # Anything else — e.g. one subscriber's listening or focus change
         # that only invalidated the cache — keeps every subscriber's
         # partial input, encoder and noise reduction; the changed
-        # subscriber alone is reset through its own listening path.
+        # subscriber alone is reset through its own listening path. The one
+        # exception is noise reduction that failed to START: it never ran,
+        # so retrying it touches nothing that hears audio.
         if old_format != (
             self._listening_source_codec,
             self._radio_codec,
@@ -1719,6 +1722,8 @@ class AudioBroadcaster:
             self._client_opus_pcm_buffers.clear()
             if not first:
                 self._refresh_listening_clients()
+        elif not first:
+            self._retry_failed_listening_clients()
         # Re-check DSP-on-Opus after the codec may have just flipped.
         # Issue #762.
         self._maybe_warn_dsp_opus_gate()
@@ -1730,6 +1735,24 @@ class AudioBroadcaster:
             if listening.requested:
                 self._clear_listening_egress(client_id)
             if listening.requested or (not first and previous_error != listening.error):
+                self._send_format_ack(client_id, requested_only=listening.requested)
+
+    def _retry_failed_listening_clients(self) -> None:
+        """Retry noise reduction that failed to start, nothing else.
+
+        A listener that asked for noise reduction and holds a
+        ``provider_error`` never got a pipeline, so rebuilding it cannot
+        disturb running audio. Every other listener keeps its partial
+        input, encoder and pipelines untouched.
+        """
+        for client_id, listening in self._client_listening.items():
+            if not listening.requested or listening.error != "provider_error":
+                continue
+            previous_error = listening.error
+            self._configure_listening(listening)
+            if listening.requested:
+                self._clear_listening_egress(client_id)
+            if listening.requested or previous_error != listening.error:
                 self._send_format_ack(client_id, requested_only=listening.requested)
 
     def _resolve_web_rx_codec(self, radio_codec: AudioCodec) -> int:
@@ -3794,7 +3817,8 @@ class AudioHandler:
         """
         if not self._broadcaster:
             return
-        old_queue = self._frame_queue if self._rx_active else None
+        previous_queue = self._frame_queue
+        was_active = self._rx_active
         self._rx_active = True
         self._frame_queue = await self._broadcaster.subscribe(
             ws=self._ws,
@@ -3807,8 +3831,14 @@ class AudioHandler:
             listening_settings=listening_settings,
             listening_focus=listening_focus,
         )
-        if old_queue is not None:
-            await self._broadcaster.unsubscribe(old_queue)
+        if self._frame_queue is not previous_queue:
+            # Wake a sender parked in get() on the replaced queue: it drops
+            # whatever that queue holds and takes from the new one at once.
+            # A full queue needs no wakeup — its get() returns at once.
+            with contextlib.suppress(asyncio.QueueFull):
+                previous_queue.put_nowait(b"")
+        if was_active:
+            await self._broadcaster.unsubscribe(previous_queue)
         # Per-connection negotiation ack (MOR-584): tell the client which
         # wire codec/format it will receive.  Advisory and fire-and-forget
         # — legacy clients ignore text frames on the audio WS and keep
@@ -3838,6 +3868,10 @@ class AudioHandler:
             self._tx_output_underruns.observe(self._tx_output_readings())
         self._rx_active = False
         queue, self._frame_queue = self._frame_queue, asyncio.Queue()
+        # Wake a sender parked in get() on the stopped queue, as in _start_rx.
+        # A full queue needs no wakeup — its get() returns at once.
+        with contextlib.suppress(asyncio.QueueFull):
+            queue.put_nowait(b"")
         # Suppress pending listening acks before the shielded unsubscribe runs.
         self._broadcaster.configure_client_listening(queue, requested=False)
         await asyncio.shield(self._broadcaster.unsubscribe(queue))
@@ -4284,6 +4318,11 @@ class AudioHandler:
                     async with asyncio.timeout(0.5):
                         queue = self._frame_queue
                         frame = await queue.get()
+                    if queue is not self._frame_queue:
+                        # Re-armed (or stopped) while parked in get(): the
+                        # replaced queue's leftovers belong to the old
+                        # attachment and are never sent.
+                        continue
                     # A data channel takes every frame at once, so the bounded
                     # client queue never fills and a slow link would queue audio
                     # without limit in the SCTP association it shares with the

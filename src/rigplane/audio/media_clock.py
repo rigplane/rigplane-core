@@ -48,6 +48,7 @@ class MediaClock:
     def __init__(self) -> None:
         self._generation = next(_generations)
         self._next = 0
+        self._frames = 0
         self._stream: CaptureStream | None = None
 
     def take(self, samples: int) -> MediaSpan:
@@ -64,6 +65,7 @@ class MediaClock:
         """A gap of unknown length: start a new generation."""
         self._generation = next(_generations)
         self._next = 0
+        self._frames = 0
 
     def take_frame(self, stream: CaptureStream | None, sample_rate: int) -> MediaSpan:
         """Position of one frame of a USB capture.
@@ -71,10 +73,17 @@ class MediaClock:
         The driver delivers whole frames, so the duration counts: the device can
         have fewer channels, or another rate, than the radio labels the audio
         with. A replaced stream restarts the clock, since nobody knows how long
-        the device was closed.
+        the device was closed. A frame shorter than one sample still advances
+        the start by the rounded elapsed time, so consecutive spans stay
+        contiguous without drifting.
         """
         if self._stream is not None and stream != self._stream:
             self.restart()
         self._stream = stream
         frame_ms = 20 if stream is None else stream.frame_ms
-        return self.take(sample_rate * frame_ms // 1000)
+        index = self._frames
+        samples = round((index + 1) * sample_rate * frame_ms / 1000) - round(
+            index * sample_rate * frame_ms / 1000
+        )
+        self._frames += 1
+        return self.take(samples)
