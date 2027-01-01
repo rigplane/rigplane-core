@@ -1488,7 +1488,11 @@ def command_intent_from_request(
     power_write_quantum: PowerWriteQuantum | None = None,
     publish_vfo_slot: bool = True,
 ) -> CommandIntent:
-    """Normalize a production command request into a backend-neutral intent."""
+    """Normalize a production command request into a backend-neutral intent.
+
+    For a link with unlabeled VFO registers, a slot selection is a command
+    without an optimistic active-slot value.
+    """
 
     if command_descriptor(name) is not None:
         return bind_command_intent(

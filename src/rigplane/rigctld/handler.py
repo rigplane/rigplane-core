@@ -2260,7 +2260,7 @@ class RigctldHandler:
         freq = await self._radio.get_freq()
         # Relative CI-V readback already updates the canonical numeric path.
         # A second "main" sample could outlive the next selection.
-        if self._relative_vfo_readback():
+        if self._vfo_letter_unclaimed():
             return RigctldResponse(values=[str(freq)])
         self._record_state_sample(
             path,
@@ -2980,7 +2980,7 @@ class RigctldHandler:
             if state is None:
                 return "VFOA"
             return "VFOB" if state.active == "SUB" else "VFOA"
-        if self._relative_vfo_readback():
+        if self._vfo_letter_unclaimed():
             return "currVFO"
         projection = self._project_fields((self._active_slot_path(),))
         active_slot = projection.value(self._active_slot_path())
@@ -3102,16 +3102,22 @@ class RigctldHandler:
             return
         raise ValueError(f"Unknown VFO arg: {vfo_arg!r}")
 
-    def _relative_vfo_readback(self) -> bool:
+    def _vfo_letter_unclaimed(self) -> bool:
+        """Whether this link never publishes an A/B letter (MOR-6630, MOR-4565).
+
+        True on a relative link (``selected_unselected``: the readings are
+        the selected and the unselected VFO, never A/B) and on an unlabeled
+        one (``unlabeled``: the G7250 over LAN publishes no A/B letter or
+        frequency at all). Both ride the same profile readback value, so one
+        predicate covers them; there is no second helper.
+        """
         profile = getattr(self._radio, "profile", None)
-        return (
-            isinstance(profile, RadioProfile)
-            and profile.vfo_readback_for_transport(control_transport_of(self._radio))
-            == "selected_unselected"
+        return isinstance(profile, RadioProfile) and profile.vfo_letter_unclaimed(
+            control_transport_of(self._radio)
         )
 
     async def _cmd_get_vfo(self, cmd: RigctldCommand) -> RigctldResponse:
-        if self._relative_vfo_readback():
+        if self._vfo_letter_unclaimed():
             self._radio_state()
             return RigctldResponse(values=["currVFO"])
         active_vfo = self._project_active_vfo_name()
@@ -3149,7 +3155,7 @@ class RigctldHandler:
             params,
             source="rigctld",
             command_id=f"rigctld-set-vfo-{time.monotonic_ns()}",
-            publish_vfo_slot=not self._relative_vfo_readback(),
+            publish_vfo_slot=not self._vfo_letter_unclaimed(),
             session_id=self._session_id(),
         )
         if self._managed_tx_authority is None:

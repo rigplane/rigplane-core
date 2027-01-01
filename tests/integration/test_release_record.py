@@ -48,13 +48,21 @@ async def test_the_record_follows_the_radio_not_the_accepted_command(
     sim, authority = stack.sim, stack.composition.authority
     dispatch = sim._dispatch_civ  # noqa: SLF001
 
-    def accept_and_ignore(cmd: int, payload: bytes, sender: int) -> bytes | None:
-        if cmd == 0x1C and payload == _PTT_OFF:
+    def radio_under_test(cmd: int, payload: bytes, sender: int) -> bytes | None:
+        if stays_keyed and cmd == 0x1C and payload == _PTT_OFF:
             return sim._civ_ack(sender, sim._radio_addr)  # noqa: SLF001
-        return dispatch(cmd, payload, sender)
+        reply = dispatch(cmd, payload, sender)
+        # A real radio answers the reads its profile declares. The simulator
+        # refuses those it does not model; a refusal arriving while two reads are
+        # open leaves the next release "uncertain" for 2 s, and a run of them
+        # outlasts the release check (MOR-7011).
+        if reply is not None and reply[4] == 0xFA:
+            return sim._civ_frame(  # noqa: SLF001
+                sender, sim._radio_addr, cmd, data=payload + b"\x00\x00"
+            )
+        return reply
 
-    if stays_keyed:
-        monkeypatch.setattr(sim, "_dispatch_civ", accept_and_ignore)
+    monkeypatch.setattr(sim, "_dispatch_civ", radio_under_test)
     try:
         await _unkey(client)
         await await_until(

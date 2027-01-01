@@ -24,6 +24,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import type { SemanticSurfaceName } from '../../../presentation/layouts/contract';
 
 vi.mock('$lib/stores/capabilities.svelte', () => ({
+  getCapabilities: () => null,
   hasCapability: vi.fn(() => true),
   hasAudioFft: vi.fn(() => true),
 }));

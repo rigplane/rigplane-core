@@ -254,30 +254,14 @@ async def test_rit_offset_leaves_enable_unchanged() -> None:
 
 
 async def test_managed_idle_reports_trx_false_with_unknown_ptt() -> None:
-    """Gate handler:353 (P2) / bot handler:353 — RX intent kind reads false."""
-    from rigplane.core.state_store import StateStore
+    """Gate handler:353 (P2) / bot handler:353 — an idle real authority reads false.
 
-    # StubAuthority with owner None: snapshot intent is None (falsy) today, but
-    # the real authority always carries an RX intent object (truthy). Pin the
-    # real shape: an RX-kind intent must read false.
-    from types import SimpleNamespace as _NS
-
-    from rigplane.runtime.managed_tx_state import ManagedTxIntent, ManagedTxIntentKind
-
-    class _RxAuthority(StubAuthority):
-        def snapshot_nowait(self):  # type: ignore[no-untyped-def]
-            return _NS(state=_NS(intent=ManagedTxIntent(ManagedTxIntentKind.RX)))
-
-    radio = StubIcomRadio()
-    handler = make_handler(
-        radio=radio,
-        store=StateStore(),
-        authority=_RxAuthority(),
-        queue=StubCommandQueue(),
-        service=StubCommandService(),
-    )
+    Its intent is a truthy RX object, so this takes the real one.
+    """
+    handler, authority, _lane, _queue = _seam()
     outcome = await handler.on_command("trx", ("0",))
     assert outcome.to_sender == ("trx:0,false;",)
+    await authority.close()
 
 
 async def test_rtty_raw_refused_at_key() -> None:

@@ -619,7 +619,7 @@ def _observed_receiver_mode(server: Any, receiver: int) -> str | None:
 
     Snapshots key the primary receiver under "0" (legacy Icom poller) or
     "main" (Yaesu CAT, rigctld) — see
-    ``web/runtime_helpers._SNAPSHOT_RECEIVER_IDS`` — so both spellings are
+    ``runtime/computer_sound_data._SNAPSHOT_RECEIVER_IDS`` — so both spellings are
     probed, "0" first to preserve the historical Icom-first lookup order
     documented on ``primary_receiver_snapshot_ids``. A stale mode is omitted
     rather than used to admit against the wrong table. Pinned by
@@ -2600,10 +2600,7 @@ class ControlHandler:
                 power_write_quantum=power_write_quantum,
                 publish_vfo_slot=not (
                     isinstance(profile, RadioProfile)
-                    and profile.vfo_readback_for_transport(
-                        control_transport_of(self._radio)
-                    )
-                    == "selected_unselected"
+                    and profile.vfo_letter_unclaimed(control_transport_of(self._radio))
                 ),
             )
         executor = None

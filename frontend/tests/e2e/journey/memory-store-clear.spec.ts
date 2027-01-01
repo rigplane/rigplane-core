@@ -47,6 +47,13 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  *   even with stored channels listed.
  */
 
+// MOR-6803: nothing here needs WebGL, so run without the config's SwiftShader
+// flags. With them the IC-705 rows took 16-38 s on CI: Chrome burned 2.5-4 cores
+// and creating the next browser context waited 14-35 s. Without them, 2-5 s.
+test.use({
+  launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] },
+});
+
 interface WsCommandRecord {
   id: string;
   name: string;

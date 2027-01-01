@@ -2548,6 +2548,15 @@ class CivRuntime:
             ),
             record_response=record_response,
         )
+        if (
+            write_echo
+            and frame.command == 0x1C
+            and frame.sub == 0x00
+            and frame.data == b"\x00"
+        ):
+            # MOR-7035: nor does the echo of a PTT-off clear the mirrors below:
+            # they never age, so receive would stand for good.
+            return
 
         host = self._host
         _rs = getattr(host, "_radio_state", None)
@@ -2772,6 +2781,17 @@ class CivRuntime:
             and frame.sub == 0x00
             and frame.data not in (b"\x00", b"\x01")
         )
+        if (
+            write_echo
+            and frame.command == 0x1C
+            and frame.sub == 0x00
+            and frame.data == b"\x00"
+        ):
+            # MOR-7035: the echo of a PTT-off says that the OFF arrived, not
+            # that the radio obeyed. TX stands until the radio's own answer,
+            # as on a radio that confirms with FB. The echo of an ON stays:
+            # it may set TX at once.
+            observations = ()
         qualifies_liveness = (
             not malformed_ptt
             and decoded
@@ -3263,6 +3283,11 @@ class CivRuntime:
             is True
         ):
             # The poller publishes the transaction's post-ACK readback.
+            return ()
+
+        # Replies to unlabeled register queries belong to the write-routing
+        # transaction. The selected readout comes from 0x03/0x04.
+        if frame.command in (0x25, 0x26) and self._vfo_readback() == "unlabeled":
             return ()
 
         if (
@@ -4606,7 +4631,7 @@ class CivRuntime:
         if len(frame.data) >= 6 and frame.data[0] in (0, 1):
             from rigplane.types import bcd_decode
 
-            if self._absolute_vfo_readback():
+            if self._absolute_vfo_readback() or self._vfo_readback() == "unlabeled":
                 return
             self._update_selector(
                 rs, frame.data[0], freq_hz=bcd_decode(frame.data[1:6])
@@ -4645,6 +4670,8 @@ class CivRuntime:
         # cmd 0x26: dual-RX mode by receiver ID + optional data_mode + filter
         # (selector 00/01 only).
         if len(frame.data) >= 2 and frame.data[0] in (0, 1):
+            if self._vfo_readback() == "unlabeled":
+                return
             fields: dict[str, Any] = {"mode": self._observed_mode(frame.data[1])}
             if len(frame.data) >= 3:
                 fields["data_mode"] = frame.data[2]
