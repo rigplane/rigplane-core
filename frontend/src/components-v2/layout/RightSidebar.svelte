@@ -80,7 +80,8 @@
     </CollapsiblePanel>
   {/if}
 
-  {#if drag.order.includes('memory') && !declared.has('memory')}
+  <!-- MOR-7061: a stored channel exists to be tuned to, which a receive-only radio refuses. -->
+  {#if drag.order.includes('memory') && !declared.has('memory') && runtime.caps?.receiveOnly !== true}
     <CollapsiblePanel title="MEMORY" panelId="memory" draggable onDragStart={drag.handleDragStart} style={drag.dragStyle('memory')}>
       <!-- MOR-6204: the panel no longer lists channels — it opens the one
            Memory window through the shared opener. -->

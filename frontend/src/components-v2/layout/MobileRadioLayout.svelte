@@ -288,14 +288,16 @@
   // per #842, TX-capable rigs get TX). Labels resolve through the i18n
   // catalog (RP-ML-005); glossary-stable tokens (BAND/DSP/RF/RIT/XIT/TX)
   // are kept verbatim inside the catalog VALUE — enforced by RP-ML-013A.
+  const tunable = $derived(caps?.receiveOnly !== true);
   const mobileChips = $derived([
     { id: 'essentials', label: t('core.mobile.chip.essentials') },
-    { id: 'band', label: t('core.mobile.chip.band') },
+    // MOR-7061: BAND, SCAN and MEMORY only tune, which a receive-only radio refuses.
+    ...(tunable ? [{ id: 'band', label: t('core.mobile.chip.band') }] : []),
     // MOR-2851: the SCOPE tab carries the panorama's view keys and the
     // semantic scope controls. It exists exactly when the radio has a
     // spectrum — the same `hasSpectrum()` gate as the panorama itself.
     ...(hasSpectrum() ? [{ id: 'scope', label: t('core.mobile.chip.scope') }] : []),
-    { id: 'scan', label: t('core.mobile.chip.scan') },
+    ...(tunable ? [{ id: 'scan', label: t('core.mobile.chip.scan') }] : []),
     // MOR-6204: the MEMORY chip is a dialog chip — selecting it opens the
     // one Memory window directly instead of switching to a dead page. It
     // never becomes the selected tab, so closing the window leaves the
@@ -303,7 +305,7 @@
     // own radio place keeps the `memory_read` gate (`memoryReadable` in
     // SemanticRadioSurfaces), so a radio without it (e.g. IC-7300) still
     // gets the number grid and the local channels.
-    { id: 'memory', label: t('core.mobile.chip.memory'), dialog: true },
+    ...(tunable ? [{ id: 'memory', label: t('core.mobile.chip.memory'), dialog: true }] : []),
     { id: 'rf', label: t('core.mobile.chip.rf') },
     // DSP chip carries the level/threshold controls that ESSENTIALS exposes
     // only as on/off toggles (codex P2 on PR #925 — removing the SETUP
