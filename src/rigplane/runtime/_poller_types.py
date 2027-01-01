@@ -179,12 +179,12 @@ class SetFreq:
 
 @dataclass(frozen=True, slots=True)
 class SetVfoFreq:
-    """Fixed slot write, guarded by the identity captured when editing began."""
+    """Write by role or by a fixed slot with an observed active letter."""
 
     freq: int
     receiver: int
-    slot: str
-    expected_active_slot: str
+    slot: Literal["A", "B", "selected", "unselected"]
+    expected_active_slot: Literal["A", "B", "selected"]
     provider_generation: int
 
     def __post_init__(self) -> None:
@@ -193,6 +193,10 @@ class SetVfoFreq:
                 raise ValueError(f"{name} must be an integer")
         if not 0 <= self.freq <= 9_999_999_999 or self.provider_generation < 0:
             raise ValueError("frequency or provider generation out of range")
+        if self.receiver == 0 and self.expected_active_slot == "selected":
+            if self.slot not in ("selected", "unselected"):
+                raise ValueError("direct frequency requires a selected/unselected role")
+            return
         if self.receiver != 0 or self.slot not in ("A", "B"):
             raise ValueError("direct frequency requires receiver 0 and slot A/B")
         if self.expected_active_slot not in ("A", "B"):

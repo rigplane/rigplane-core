@@ -2323,6 +2323,15 @@ async def test_subscribe_unsubscribe_and_subscribed_streams_property() -> None:
     await handler._handle_subscribe({"streams": "not-a-list"})
     await handler._handle_unsubscribe({"streams": "not-a-list"})
 
+    # MOR-6805: the client has the full state since it connected; an events-only
+    # subscription does not send it again.
+    sent = ws.send_text.await_count
+    await handler._handle_subscribe({"streams": ["events"]})
+    assert "events" in handler.subscribed_streams
+    assert ws.send_text.await_count == sent
+    await handler._handle_subscribe({"streams": ["state", "events"]})
+    assert ws.send_text.await_count == sent + 1
+
 
 async def test_send_state_snapshot_uses_canonical_envelope() -> None:
     # With a server attached (production), the initial WS full state is the

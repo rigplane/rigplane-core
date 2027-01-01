@@ -24,7 +24,7 @@ import AlternateFrequencyReadoutHarness, {
 import { projectFrequencyReadout } from '../../primitives/frequency/frequency-readout';
 import type { SubscribeReceiverAuthority } from '../ReceiverInstrumentHost.svelte';
 import { buildPowerLowerScale } from '../ReceiverInstrumentHost.svelte';
-import type { MetersViewModel } from '../radio-view-model';
+import type { MetersViewModel, RadioViewModel } from '../radio-view-model';
 type Publication = Parameters<Parameters<SubscribeReceiverAuthority>[0]>[0];
 function capabilities(receivers = 2, generation = 1, scheme?: VfoScheme): Capabilities {
   return {
@@ -661,6 +661,47 @@ describe('ReceiverInstrumentHost', () => {
       meters, { status: 'unknown', reason: 'not-observed' }, 'transmitting', 'MAIN',
     )).toBeUndefined();
     expect(buildPowerLowerScale(undefined, knownMain, 'transmitting', 'MAIN')).toBeUndefined();
+    // MOR-6630: an unknown TX target still draws the scale on a ONE-receiver
+    // model (transmit is always on that receiver) and nowhere on two.
+    expect(buildPowerLowerScale(
+      meters, { status: 'unknown', reason: 'not-observed' }, 'transmitting', 'MAIN', 1,
+    )).toBeDefined();
+    expect(buildPowerLowerScale(
+      meters, { status: 'unknown', reason: 'not-observed' }, 'transmitting', 'MAIN', 2,
+    )).toBeUndefined();
+    expect(buildPowerLowerScale(
+      meters, knownMain, 'transmitting', 'SUB', 1,
+    )).toBeUndefined();
+  });
+
+  it('wires the one-receiver Po scale through the host with an unknown TX target (MOR-6630)', () => {
+    const power = {
+      presence: 'present',
+      reading: { status: 'known', value: 100 },
+      display: { state: 'current', value: 100 },
+      availability: { structural: true, operational: true },
+      relevant: true,
+      domain: { kind: 'engineering', unit: 'w' },
+      source: null,
+    } as unknown as MetersViewModel['power'];
+    const view = (receivers: readonly ('MAIN' | 'SUB')[]) => ({
+      topologyId: 't', txTarget: { status: 'unknown', reason: 'not-observed' },
+      meters: { power, rfState: 'transmitting' },
+      activeReceiver: { status: 'unknown' },
+      vfos: receivers.map((receiver) => ({
+        receiver, slot: { kind: 'unknown' }, label: receiver,
+        frequencyHz: null, mode: null, filter: null,
+        isActive: false, isActiveSlot: false, isTxTarget: false,
+      })),
+    } as unknown as RadioViewModel);
+    const poPublication = (receivers: readonly ('MAIN' | 'SUB')[]): Publication => ({
+      ...publication({ receivers: receivers.length }),
+      view: view(receivers),
+    });
+    const sole = mountFixture(new Publisher(poPublication(['MAIN'])));
+    expect(sole.querySelector('[data-po-lower-scale]')?.getAttribute('data-po-lower-scale')).toBe('Po');
+    const dual = mountFixture(new Publisher(poPublication(['MAIN', 'SUB'])));
+    expect(dual.querySelector('[data-po-lower-scale]')?.getAttribute('data-po-lower-scale')).toBe('');
   });
 });
 

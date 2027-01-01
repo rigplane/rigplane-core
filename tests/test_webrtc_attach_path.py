@@ -79,6 +79,7 @@ from rigplane.web.channel_attach import (
     ClientChannelParams,
     RigctlAttachErrorV1,
     data_channels_for,
+    decode_deflated_text,
     decode_rigctl_attach_result,
 )
 from rigplane.web.handlers import rigctl
@@ -518,6 +519,7 @@ class _DcControlClient:
         *,
         state_delta: int = 2,
         role: str = "primary",
+        **fields: Any,
     ) -> dict[str, Any]:
         """Send the attach frame; return the hello that follows it."""
         assert self._channel is not None
@@ -528,6 +530,7 @@ class _DcControlClient:
                     "controller_key": key,
                     "state_delta": state_delta,
                     "role": role,
+                    **fields,
                 }
             )
         )
@@ -1068,6 +1071,50 @@ async def test_data_channel_leaf_deltas_match_websocket_size(
     for frame in dc_deltas:
         size = len(json.dumps(frame))
         assert size <= full_size // 2, (frame.get("revision"), size, full_size)
+
+
+@_webrtc
+@pytest.mark.parametrize("fields", [{}, {"text_deflate": True}], ids=["old", "asks"])
+async def test_only_a_control_client_that_asks_gets_compressed_texts(
+    tmp_path: Path, fields: dict[str, Any]
+) -> None:
+    """MOR-6805: the full state is ~56 kB; on a slow link everything waits behind it."""
+    stack = await _stand_up_stack(tmp_path)
+    dc = _DcControlClient()
+    messages: list[Any] = []
+    try:
+        await dc.connect(stack.web)
+        dc._channel.on("message", messages.append)
+        await dc.attach(await _acquire_session(stack.web.port), **fields)
+
+        def full_state() -> Any:
+            for message in messages:
+                text = (
+                    decode_deflated_text(message)
+                    if isinstance(message, bytes)
+                    else message
+                )
+                frame = json.loads(text)
+                if (
+                    frame["type"] == "state_update"
+                    and frame["data"].get("type") == "full"
+                ):
+                    return message, text
+            return None
+
+        message, text = await await_until(
+            full_state, timeout=20.0, description="the full state"
+        )
+        if fields:
+            assert isinstance(message, bytes)
+            assert len(message) < len(text) // 4
+            # Short messages stay readable text.
+            assert any(isinstance(m, str) and '"hello"' in m for m in messages)
+        else:
+            assert all(isinstance(m, str) for m in messages)
+    finally:
+        await dc.close()
+        await _tear_down_stack(stack)
 
 
 @_webrtc
@@ -2669,7 +2716,10 @@ async def test_webrtc_rx_rearm_with_tx_active_preserves_relay(
         )
         # The relay never dropped: same task, same RX demand, one client.
         assert len(broadcaster._clients) == 1  # noqa: SLF001
-        assert broadcaster._relay_task is relay_before  # noqa: SLF001
+        relay_after = broadcaster._relay_task  # noqa: SLF001
+        assert relay_after is relay_before, (
+            f"the relay was replaced: old {relay_before!r}, new {relay_after!r}"
+        )
         assert broadcaster._subscription is subscription_before  # noqa: SLF001
         # TX sailed through the re-arm: still keyed, still flowing.
         assert stack.sim.ptt_on is True
@@ -3444,7 +3494,7 @@ async def test_rigctl_capability_and_attach_refusals(tmp_path: Path) -> None:
             "127.0.0.1", stack.web.port, "/api/v1/capabilities"
         )
         assert status == 200
-        assert json.loads(body)["webrtc"]["rigctl_versions"] == [1]
+        assert json.loads(body)["webrtc"]["rigctl_versions"] == [1, 2]
         await peer.connect_via_http(stack.web.port, host_only=True, web=stack.web)
         await other.connect_via_http(stack.web.port, host_only=True, web=stack.web)
         key = await _acquire_session(stack.web.port)

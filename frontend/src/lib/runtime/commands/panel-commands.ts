@@ -67,8 +67,8 @@ type Receiver = 0 | 1;
 export interface DirectVfoFrequencyRequest {
   readonly frequencyHz: number;
   readonly receiver: 'MAIN' | 'SUB';
-  readonly slot: 'A' | 'B';
-  readonly expectedActiveSlot: 'A' | 'B';
+  readonly slot: 'A' | 'B' | 'selected' | 'unselected';
+  readonly expectedActiveSlot: 'A' | 'B' | 'selected';
   readonly providerGeneration: number;
   readonly sessionEpoch: number;
 }
@@ -1983,10 +1983,13 @@ export function makeVfoHandlers() {
         || !Number.isSafeInteger(request.providerGeneration) || request.providerGeneration < 0
         || generation !== request.providerGeneration
         || context.caps.providerGeneration !== request.providerGeneration
-        || !observedAvailableField(context.state, 'main.activeSlot')
-        || (activeSlot !== 'A' && activeSlot !== 'B')
-        || activeSlot !== request.expectedActiveSlot
-        || (request.slot !== 'A' && request.slot !== 'B')
+        || (request.expectedActiveSlot === 'selected'
+          ? context.caps.vfoReadback !== 'selected_unselected'
+            || (request.slot !== 'selected' && request.slot !== 'unselected')
+          : !observedAvailableField(context.state, 'main.activeSlot')
+            || (activeSlot !== 'A' && activeSlot !== 'B')
+            || activeSlot !== request.expectedActiveSlot
+            || (request.slot !== 'A' && request.slot !== 'B'))
         || !Number.isSafeInteger(request.frequencyHz) || request.frequencyHz <= 0
         || !context.caps.freqRanges.some(
           (range) => request.frequencyHz >= range.start && request.frequencyHz <= range.end,
