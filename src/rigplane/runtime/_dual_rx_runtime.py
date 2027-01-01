@@ -383,10 +383,12 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         """Ask 0x07 0xD2 once, waiting outside the queue; whether it answered."""
         civ = self._commands.get_main_sub_band(to_addr=self._radio_addr)
         try:
-            resp = await asyncio.wait_for(
-                self._civ_runtime.read_civ_after_dispatch(civ, refusable=False),
-                timeout=_SELECTION_READ_TIMEOUT_S,
-            )
+            # Not ``wait_for``: on Python 3.11 it sends from a task of its own,
+            # behind a question asked after this one.
+            async with asyncio.timeout(_SELECTION_READ_TIMEOUT_S):
+                resp = await self._civ_runtime.read_civ_after_dispatch(
+                    civ, refusable=False
+                )
         except Exception:
             logger.debug("receiver selection read failed", exc_info=True)
             return False
@@ -435,6 +437,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     async def _read_main(
         self,
         command_name: str,
+        plain_command: int,
+        operation: str,
         own: Callable[[], Awaitable[_T]],
         plain: Callable[[], Awaitable[_T]],
         last: Callable[[float | None], _T],
@@ -467,15 +471,25 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 raise StaleBeforeWireError(
                     "CI-V transport unavailable before dispatch"
                 ) from exc
-        known = self._selected_receiver()
-        if known is None:
-            await self._learn_selection_and_own_reads()
-        confirmed = known is None and self._selected_receiver() is not None
+        fallback = self._selected_read_fallback
+        confirmed = False
+        if self._selected_receiver() is None:
+            # Asked first: the radio answers in order, so once it told the
+            # selection it is known whether it answers the own reads. Older
+            # IC-9700 firmware does not; the answer retires their sinks.
+            for name in ("get_selected_freq", "get_selected_mode"):
+                if fallback.read_query(name) is not None and not fallback.answers(name):
+                    civ = getattr(self._commands, name)(to_addr=self._radio_addr)
+                    with suppress(Exception):  # the read below reports it
+                        await self._send_civ_raw(civ, wait_response=False)
+            await self._establish_receiver_selection()
+            confirmed = self._selected_receiver() is not None
         if self._selected_receiver() is None and self._never_answered_since_connect():
             raise radio_not_ready(command_name, self._profile.model)
-        if self._selected_read_fallback.answers(command_name):
-            value, asked = await self._ask_in_order(
-                own(), self._read_receiver_selection()
+        value: Any
+        if fallback.answers(command_name):
+            value, asked = await asyncio.gather(
+                own(), self._read_receiver_selection(), return_exceptions=True
             )
             if asked is not True and not isinstance(value, TimeoutError):
                 # Only that answer was lost: ask once more.
@@ -483,9 +497,8 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             if asked is not True:
                 self._last_vfo = None  # what was known may be over
             if isinstance(value, TimeoutError):
-                selected = self._selected_receiver() if asked is True else known
                 with suppress(ReceiverNotSelectedError, KeyError):
-                    return last(ttl if selected == RECEIVER_MAIN else None)
+                    return last(self._main_value_age_limit(ttl))
                 if asked is not True:
                     raise value
             elif not isinstance(value, CommandRejectedError):
@@ -496,19 +509,30 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             # command, so an older question may have taken it: no answer then.
             confirmed = asked is True
         if self._selected_receiver() != RECEIVER_MAIN:
-            return last(None)
+            return last(self._main_value_age_limit(ttl))
+
+        async def plain_while_selected() -> _T:
+            self._require_cmd29_route(
+                plain_command, None, receiver=RECEIVER_MAIN, operation=operation
+            )
+            return await plain()
+
         if confirmed:
-            value, asked = await self._settled(plain()), True
+            asked = True
+            (value,) = await asyncio.gather(
+                plain_while_selected(), return_exceptions=True
+            )
         else:
             # Asked first: a plain answer is filed under the receiver it names.
-            asked, value = await self._ask_in_order(
-                self._read_receiver_selection(), plain()
+            asked, value = await asyncio.gather(
+                self._read_receiver_selection(),
+                plain_while_selected(),
+                return_exceptions=True,
             )
         if isinstance(value, TimeoutError):
-            selected = self._selected_receiver()
             self._last_vfo = None  # no answer confirms it; a write asks first
             with suppress(ReceiverNotSelectedError, KeyError):
-                return last(ttl if selected == RECEIVER_MAIN else None)
+                return last(self._main_value_age_limit(ttl))
             raise value
         if (
             asked is not True
@@ -522,121 +546,32 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             raise value
         return cast(_T, value)
 
-    @staticmethod
-    async def _settled(call: Awaitable[Any]) -> Any:
-        """The result of *call*, or the exception it ended with."""
-        return (await asyncio.gather(call, return_exceptions=True))[0]
+    def _main_value_age_limit(self, ttl: float) -> float | None:
+        """How old MAIN's last value may be: any age while SUB is selected.
 
-    async def _ask_in_order(
-        self, first: Awaitable[Any], second: Awaitable[Any]
-    ) -> tuple[Any, Any]:
-        """Send two questions back to back; their results or exceptions.
-
-        The radio answers in order: once the second is answered, a first one
-        without an answer has lost it. It ends there, so that its open
-        question does not take the refusal of a later command.
+        It cannot be read plainly then. The radio's last word on the
+        selection decides, also after the selection was dropped.
         """
-        tasks = [asyncio.ensure_future(first), asyncio.ensure_future(second)]
         try:
-            await asyncio.wait(tasks[1:])
-            if tasks[1].exception() is None and tasks[1].result() is False:
-                await asyncio.wait(tasks[:1])  # the second one was lost
-            lost = not tasks[0].done()
-        finally:
-            for task in tasks:
-                task.cancel()
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-        if lost:
-            return TimeoutError("CI-V response timed out"), results[1]
-        return results[0], results[1]
-
-    async def _learn_selection_and_own_reads(self) -> None:
-        """Ask 07 D2, and in front of it the own reads not answered so far.
-
-        The radio answers in order: what it has not answered by the time it
-        tells the selection it never will (IC-9700 firmware before 1.10), so
-        nothing waits longer than for 07 D2, and no question is left open.
-        """
-        fallback = self._selected_read_fallback
-        tasks: list[asyncio.Future[Any]] = [
-            asyncio.ensure_future(
-                self._civ_runtime.read_civ_after_dispatch(
-                    getattr(self._commands, name)(to_addr=self._radio_addr)
-                )
+            active = self._state_store.snapshot().field(
+                FieldPath.global_("slow_state", "active")
             )
-            for name in ("get_selected_freq", "get_selected_mode")
-            if fallback.read_query(name) is not None and not fallback.answers(name)
-        ]
-        # A task as well, so that it is sent after them.
-        selection = asyncio.ensure_future(self._establish_receiver_selection())
-        tasks.append(selection)
-        try:
-            await selection
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-    async def _read_main_plain(self, civ: bytes, operation: str) -> CivFrame:
-        """A plain read, refused unless MAIN is selected until it is answered."""
-        refusal = receiver_not_selected(
-            operation,
-            RECEIVER_MAIN,
-            self._profile.model,
-            "the selection changed before the answer; ",
-        )
-        try:
-            frame = await self._civ_runtime.read_civ_after_dispatch(
-                civ, is_current=lambda: self._selected_receiver() == RECEIVER_MAIN
-            )
-        except StaleBeforeWireError as exc:
-            if self._selected_receiver() == RECEIVER_MAIN:
-                raise
-            raise refusal from exc
-        if self._selected_receiver() != RECEIVER_MAIN:
-            raise refusal
-        return frame
-
-    async def _get_main_freq_plain(self) -> int:
-        civ = self._commands.get_freq(to_addr=self._radio_addr)
-        resp = await self._read_main_plain(civ, "get_freq")
-        freq = parse_frequency_response(resp)
-        if self._civ_runtime._operating_frequency_path(resp) is not None:
-            self._state_cache.update_freq(freq)
-        return freq
-
-    async def _get_main_mode_plain(self) -> tuple[Mode, int | None]:
-        civ = self._commands.get_mode(to_addr=self._radio_addr)
-        mode, filt = parse_mode_response(
-            await self._read_main_plain(civ, "get_mode_info")
-        )
-        if filt is not None:
-            self._filter_width = filt
-        self._state_cache.update_mode(mode.name, filt)
-        return mode, filt
-
-    async def _get_main_freq_own(self) -> int:
-        """MAIN's frequency by 25 00, waited for outside the command queue."""
-        civ = self._commands.get_selected_freq(to_addr=self._radio_addr)
-        resp = await self._civ_runtime.read_civ_after_dispatch(civ)
-        _rcvr, freq = _parse_selected_freq_response(resp)
-        self._state_cache.update_freq(freq)
-        return freq
-
-    async def _get_main_mode_own(self) -> tuple[Mode, int | None]:
-        """MAIN's mode and filter by 26 00, waited for outside the queue."""
-        civ = self._commands.get_selected_mode(to_addr=self._radio_addr)
-        resp = await self._civ_runtime.read_civ_after_dispatch(civ)
-        _rcvr, mode, _data_mode, filt = _parse_selected_mode_response(resp)
-        if filt is not None:
-            self._filter_width = filt
-        self._state_cache.update_mode(mode.name, filt)
-        return mode, filt
+        except KeyError:
+            return ttl
+        return None if active.value == "SUB" else ttl
 
     async def _get_frequency_main(
-        self, *, bypass_cache: bool = False, update_cache: bool = True
+        self,
+        *,
+        bypass_cache: bool = False,
+        update_cache: bool = True,
+        read_after_dispatch: bool = False,
     ) -> int:
-        """Read MAIN receiver frequency with optional cache updates."""
+        """Read MAIN receiver frequency with optional cache updates.
+
+        ``read_after_dispatch`` (``_read_main``) waits outside the command
+        queue, and no cached value stands in: it may be the other receiver's.
+        """
         civ = self._commands.get_freq(to_addr=self._radio_addr)
         try:
             resp = await self._send_civ_expect(
@@ -644,6 +579,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 key="get_frequency",
                 dedupe=not bypass_cache,
                 label="get_frequency",
+                read_after_dispatch=read_after_dispatch,
             )
             freq = parse_frequency_response(resp)
             if (
@@ -653,8 +589,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 self._state_cache.update_freq(freq)
             return freq
         except TimeoutError:
-            if update_cache and self._state_cache.is_fresh(
-                "freq", self._cache_ttl_freq
+            if (
+                update_cache
+                and not read_after_dispatch
+                and self._state_cache.is_fresh("freq", self._cache_ttl_freq)
             ):
                 logger.debug(
                     "get_frequency: timeout, returning cached %d Hz",
@@ -978,12 +916,19 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             raise
 
     async def _get_mode_info_main(
-        self, *, update_cache: bool = True
+        self, *, update_cache: bool = True, read_after_dispatch: bool = False
     ) -> tuple[Mode, int | None]:
-        """Read MAIN receiver mode/filter with optional cache updates."""
+        """Read MAIN receiver mode/filter with optional cache updates.
+
+        ``read_after_dispatch`` as in :meth:`_get_frequency_main`.
+        """
         civ = self._commands.get_mode(to_addr=self._radio_addr)
         try:
-            resp = await self._send_civ_expect(civ, label="get_mode_info_main")
+            resp = await self._send_civ_expect(
+                civ,
+                label="get_mode_info_main",
+                read_after_dispatch=read_after_dispatch,
+            )
             mode, filt = parse_mode_response(resp)
             if update_cache:
                 if filt is not None:
@@ -991,8 +936,10 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 self._state_cache.update_mode(mode.name, filt)
             return mode, filt
         except TimeoutError:
-            if update_cache and self._state_cache.is_fresh(
-                "mode", self._cache_ttl_mode
+            if (
+                update_cache
+                and not read_after_dispatch
+                and self._state_cache.is_fresh("mode", self._cache_ttl_mode)
             ):
                 logger.debug(
                     "get_mode_info: timeout, returning cached %s",
@@ -1063,10 +1010,13 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     # ------------------------------------------------------------------
 
     async def _get_selected_freq(self) -> int:
-        """Read the selected (active) receiver frequency via CI-V 0x25 0x00."""
+        """Read the selector-00 frequency via CI-V 0x25 0x00 (``_read_main``)."""
         civ = self._commands.get_selected_freq(to_addr=self._radio_addr)
-        resp = await self._send_civ_expect(civ, label="get_selected_freq")
+        resp = await self._send_civ_expect(
+            civ, label="get_selected_freq", read_after_dispatch=True
+        )
         _rcvr, freq = _parse_selected_freq_response(resp)
+        self._state_cache.update_freq(freq)
         return freq
 
     async def _get_unselected_freq(self) -> int:
@@ -1083,10 +1033,15 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         return freq
 
     async def _get_selected_mode(self) -> tuple[Mode, int | None]:
-        """Read the selected (active) receiver mode via CI-V 0x26 0x00."""
+        """Read the selector-00 mode via CI-V 0x26 0x00 (``_read_main``)."""
         civ = self._commands.get_selected_mode(to_addr=self._radio_addr)
-        resp = await self._send_civ_expect(civ, label="get_selected_mode")
+        resp = await self._send_civ_expect(
+            civ, label="get_selected_mode", read_after_dispatch=True
+        )
         _rcvr, mode, _data_mode, filt = _parse_selected_mode_response(resp)
+        if filt is not None:
+            self._filter_width = filt
+        self._state_cache.update_mode(mode.name, filt)
         return mode, filt
 
     async def _get_unselected_mode(self) -> tuple[Mode, int | None]:

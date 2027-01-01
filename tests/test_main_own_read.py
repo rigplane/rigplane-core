@@ -21,6 +21,7 @@ from rigplane.backends.ic9700.serial import Ic9700SerialRadio
 from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.icom7610.serial import Icom7610SerialRadio
+from rigplane.commands import parse_civ_frame
 from rigplane.core import civ as civ_module
 from rigplane.core.exceptions import (
     CommandRejectedError,
@@ -337,8 +338,9 @@ async def test_ic9700_is_tried_again_after_satellite_mode(
         fake.refuse_next(0x25)
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         fake.select_sub()  # unseen
-        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
-        assert _main_field(radio, "freq_hz") == _MAIN_HZ
+        fake.frequency_hz = 14_100_000
+        assert await _run(clock, radio.get_freq(0)) == 14_100_000
+        assert _main_field(radio, "freq_hz") == 14_100_000
 
 
 @virtual_clock
@@ -375,7 +377,6 @@ async def test_lost_plain_answer_after_a_refusal_is_not_replaced_by_subs(
             await clock.elapse_until(
                 lambda: not fake.ptt, limit=0.3, description="key up on the wire"
             )
-            assert not pending.done()
             await clock.elapse_until(
                 lambda: pending.done() and release.done(), limit=5.0, description="both"
             )
@@ -572,6 +573,72 @@ async def test_an_older_selection_answer_does_not_replace_a_newer_one(
 
 
 @virtual_clock
+@_MODELS
+async def test_silence_drops_the_selection_and_keeps_the_age_limit(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """A second silent read must not bring MAIN's value at any age."""
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        await clock.elapse(11.0)
+        for command in (0x25, 0x07):
+            fake.lose_next_answer(command)
+        with pytest.raises(TimeoutError):
+            await _run(clock, radio.get_freq(0))
+        # What the next silent read goes by (a third timeout ends the link).
+        assert radio._selected_receiver() is None
+        assert radio._main_value_age_limit(10.0) == 10.0
+
+
+@virtual_clock
+@_MODELS
+async def test_an_answer_ends_the_older_lost_read_at_once(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """07 D2 and another command's FA arrive in one batch: the lost own read is
+    gone before the FA is looked at, so the refused command gets it."""
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, _fake):
+        tracker = radio._civ_request_tracker
+        key = civ_module.CivRequestKey
+        lost = tracker.register_response(
+            key(0x25, None, None, b"\x00"), ends_when_passed=True
+        )
+        lost_nak = tracker.register_ack(
+            consume_backlog=False, nak_only=True, paired_with=lost
+        )
+        tracker.mark_sent(clock.now, futures=(lost, lost_nak))
+        asked = tracker.register_response(key(0x07, None, None, b"\xd2"))
+        tracker.mark_sent(clock.now, futures=(asked,))
+        other = tracker.register_response(key(0x14, 0x0A, None, b""))
+        other_nak = tracker.register_ack(
+            consume_backlog=False, nak_only=True, paired_with=other
+        )
+        tracker.mark_sent(clock.now, futures=(other, other_nak))
+        header = bytes([0xFE, 0xFE, 0xE0, addr])
+        for body in (b"\x07\xd2\x00", b"\xfa"):  # no turn of the loop between
+            frame = parse_civ_frame(header + body + b"\xfd")
+            kind = (
+                civ_module.CivEventType.NAK
+                if body == b"\xfa"
+                else civ_module.CivEventType.RESPONSE
+            )
+            tracker.resolve(
+                civ_module.CivEvent(type=kind, frame=frame), ordered_ingress=True
+            )
+        assert asked.done() and other_nak.done()
+        assert isinstance(lost.exception(), asyncio.TimeoutError)
+        assert not lost_nak.done()
+
+
+@virtual_clock
 async def test_old_ic9700_leaves_no_question_open(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -598,6 +665,7 @@ async def test_lost_plain_answer_leaves_no_trust_in_the_selection(
     ) as (radio, fake):
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         fake.select_sub()
+        fake.lose_next_answer(0x07)
         fake.lose_next_answer(0x04)
         with pytest.raises(ReceiverNotSelectedError):
             await _run(clock, radio.set_filter(2, receiver=0))

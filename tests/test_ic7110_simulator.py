@@ -39,7 +39,6 @@ from rigplane.core.acquisition_scheduler import (
     civ_route_for_query,
 )
 from rigplane.core.exceptions import (
-    CommandRejectedError,
     TimeoutError,
 )
 from rigplane.core.radio_protocol import RadioIdentityStatus
@@ -442,18 +441,21 @@ async def test_end_to_end_with_echo_on_and_off(
 async def test_lost_answer_then_frequency_returns(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One lost 03 answer times the read out; the retry reads MAIN again."""
+    """One lost 25 00 answer does not fail the read, as on every MAIN/SUB
+    Icom; the next read gives the new value."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
         radio = _radio_for(fake)
         try:
             await _connect(clock, radio)
-            fake.lose_next_answer(0x25)
-            task = asyncio.create_task(radio.get_freq(bypass_cache=True))
-            await clock.elapse_until(task.done, limit=2.0, description="lost read")
-            with pytest.raises(TimeoutError):
-                await task
             assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
+            fake.lose_next_answer(0x25)
+            assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
+            fake.frequency_hz = _FREQ_MAIN + 1_000
+            assert (
+                await _read(clock, radio.get_freq(bypass_cache=True))
+                == _FREQ_MAIN + 1_000
+            )
 
             _assert_only_reads(fake)
             await _assert_ptt_refused(radio, fake)
@@ -548,15 +550,14 @@ async def test_noise_between_question_and_answer(
 async def test_nak_then_frequency_returns(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One NAK refuses the read; the retry reads MAIN again."""
+    """One NAK refuses 25 00: MAIN is selected, so 03 answers for it."""
     with _virtual_backend_time(monkeypatch, clock):
         fake = _profile_fake()
         radio = _radio_for(fake)
         try:
             await _connect(clock, radio)
             fake.refuse_next(0x25)
-            with pytest.raises(CommandRejectedError):
-                await _read(clock, radio.get_freq(bypass_cache=True))
+            assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
             assert await _read(clock, radio.get_freq(bypass_cache=True)) == _FREQ_MAIN
 
             _assert_only_reads(fake)

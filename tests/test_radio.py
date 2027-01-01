@@ -410,6 +410,9 @@ def radio(mock_transport: MockTransport):
     r._civ_transport = mock_transport
     r._ctrl_transport = mock_transport
     r._connected = True
+    # No commander here, so nothing but the order of the calls orders the sends:
+    # a pacing gap would let a later question overtake MAIN's read (MOR-7005).
+    r._civ_min_interval = 0.0
     observe_selected_receiver(r, 0)
     yield r
     r._connected = False  # reset _conn_state so __del__ stays quiet

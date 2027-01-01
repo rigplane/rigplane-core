@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from .managed_tx_composition import release_managed_tx_before_retirement
-from .managed_tx_effect_lane import WriteCheck, holds_after_write, note_written
+from .managed_tx_effect_lane import holds_after_write, note_written
 from typing import TYPE_CHECKING, Any, cast
 from typing import Literal
 
@@ -5362,8 +5362,8 @@ class CivRuntime:
     ) -> CivFrame:
         """Queue a read's send, then collect its tracked answer off the worker.
 
-        ``is_current`` is asked right before the frame is written; False
-        refuses it with :class:`StaleBeforeWireError`. ``refusable=False`` is
+        ``is_current`` is asked before the write, where False refuses the
+        frame with :class:`StaleBeforeWireError`, and again for the answer. ``refusable=False`` is
         for a read the radio never refuses: a refusal names no command, and
         while the answer is open this read would take another command's.
         """
@@ -5386,16 +5386,13 @@ class CivRuntime:
                 and self._host._civ_epoch == epoch
             )
 
-        # The caller's condition bounds the write, not the wait for the answer.
-        check = WriteCheck(
-            ready=lambda: current() and (is_current is None or is_current()),
-            holds=current,
-        )
+        def wanted() -> bool:
+            return current() and (is_current is None or is_current())
 
         async def dispatch() -> CivFrame | None:
             return await self._execute_civ_raw(
                 civ_frame,
-                is_current=check,
+                is_current=wanted,
                 deferred_read=receipt,
                 refusable=refusable,
             )
@@ -5412,10 +5409,13 @@ class CivRuntime:
                 timeout=self._host._civ_get_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if not current():
-                raise ConnectionError("CI-V read belongs to a retired session")
+            if not wanted():
+                raise ConnectionError("CI-V read is no longer current")
             if pending in done:
-                return pending.result()
+                try:
+                    return pending.result()
+                except asyncio.TimeoutError as exc:  # passed by a later answer
+                    raise TimeoutError("CI-V response timed out") from exc
             if nak is not None and nak in done:
                 nak.result()
                 raise CommandRejectedError("CI-V read refused (NAK)")
@@ -5589,7 +5589,9 @@ class CivRuntime:
         sent = False
         try:
             if expects_response:
-                pending = tracker.register_response(request_key)
+                pending = tracker.register_response(
+                    request_key, ends_when_passed=deferred_read is not None
+                )
                 # A refusal is a bare 0xFA that names no command, and
                 # ``CivRequestTracker.resolve`` hands ACK/NAK frames to ACK
                 # waiters only, so without a waiter here the refusal parked

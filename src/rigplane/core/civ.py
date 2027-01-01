@@ -209,6 +209,8 @@ class _PendingRequest:
     sent_order: int = 0
     # The NAK-only waiter of the same read, when it has one.
     pair: asyncio.Future[CivFrame] | None = None
+    # Retired like a sink when an ordered answer passes it.
+    ends_when_passed: bool = False
 
 
 _Entry = _AckWaiter | _PendingRequest
@@ -534,8 +536,14 @@ class CivRequestTracker:
             if key not in self._refused_reads:
                 self._refused_reads.append(key)
 
-    def register_response(self, key: CivRequestKey) -> asyncio.Future[CivFrame]:
-        """Register a pending request that expects a specific data response."""
+    def register_response(
+        self, key: CivRequestKey, *, ends_when_passed: bool = False
+    ) -> asyncio.Future[CivFrame]:
+        """Register a pending request that expects a specific data response.
+
+        ``ends_when_passed``: an ordered answer to a later request ends this
+        one with a ``TimeoutError``, as it retires a sink (``resolve``).
+        """
         created = time.monotonic()
         future: asyncio.Future[CivFrame] = asyncio.get_running_loop().create_future()
         self._response_waiters.append(
@@ -544,6 +552,7 @@ class CivRequestTracker:
                 future=future,
                 created_monotonic=created,
                 generation=self._generation,
+                ends_when_passed=ends_when_passed,
             )
         )
         return future
@@ -716,7 +725,7 @@ class CivRequestTracker:
         frames arrive in the order the radio sent them; only then does a
         directed data/FB answer prove every older SINK's answer lost
         (MOR-4209); blocking waiters leave only at their own window or when
-        claimed. An FA passes nobody; a broadcast proves nothing.
+        claimed, unless registered with ``ends_when_passed``. An FA passes nobody; a broadcast proves nothing.
         """
         if generation is not None and generation != self._generation:
             return False
@@ -842,7 +851,8 @@ class CivRequestTracker:
 
         A blocking waiter is never retired here: it leaves at its own
         window or when an answer claims it (a raw transaction can reach the
-        radio after a later send). A write sink notes that its FB/FA can no
+        radio after a later send). The exception is a read registered with
+        ``ends_when_passed``. A write sink notes that its FB/FA can no
         longer be told from a later one.
         """
         kept: list[_AckWaiter] = []
@@ -858,6 +868,18 @@ class CivRequestTracker:
             if waiter.response_key is None:
                 self.note_ack_unclaimed()
         self._ack_waiters = kept
+        for read in list(self._response_waiters):
+            if (
+                read.ends_when_passed
+                and read.sent_monotonic is not None
+                and read.sent_order < order
+            ):
+                self._remove(read)
+                if not read.future.done():
+                    read.future.set_exception(
+                        asyncio.TimeoutError("CI-V answer lost: a later one came")
+                    )
+                    self._timeout_count += 1
 
     def resolve_write_echo(
         self,

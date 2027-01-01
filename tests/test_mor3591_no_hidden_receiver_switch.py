@@ -801,6 +801,10 @@ class TestSelectionCheckedAtWireDispatch:
                 new_selection=new_selection,
                 clock=virtual_clock,
             )
+            # MAIN's read also lets the unanswered 07 D2 beside it run out.
+            await virtual_clock.elapse_until(
+                read.done, limit=1.5, description="the refused read"
+            )
             with pytest.raises(ReceiverNotSelectedError):
                 await read
         finally:
