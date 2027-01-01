@@ -20,8 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remote access over WebRTC: when a link cannot carry both, received audio goes before spectrum. (MOR-6805)
 - Remote access over WebRTC: a client can ask for long control messages in compressed form (`text_deflate`). The full state of a radio then takes about an eighth of the bytes, so on a slow or lossy link received audio and control wait less behind it. (MOR-6805)
 - Remote access: subscribing to `events` alone no longer sends the full state a second time right after the connection opened. On a slow link the received audio of a new session waited behind it. (MOR-6805)
-- When a CAT program sends PTT off (`T 0`) while another program holds the transmission, it now gets a refusal (`RPRT -9`), and a following `t` answers what the radio last reported; before, both told it that the radio was in receive. The transmission goes on, as before. (MOR-6926)
-- A remote client that vanishes without closing its connection loses control, and the transmission it holds, 6 seconds after its last heartbeat; before, it could take almost 8. (MOR-6997)
+- When a CAT program sends PTT off (`T 0`) while another program holds the transmission, it now gets a refusal (`RPRT -9`), and the refused off no longer replaces the shown state with an assumed receive; before, both told it that the radio was in receive. The transmission goes on, as before. (MOR-6926)
+- A remote client that vanishes without closing its connection loses control 6 seconds after its last heartbeat; before, it could take almost 8. The release of the transmission it holds starts then; if the link to the radio is stalled as well, the transmission can last longer. (MOR-6997)
 
 ## [3.6.14] - 2026-12-31
 
