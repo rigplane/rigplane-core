@@ -648,6 +648,8 @@ class VfoReadbackByTransport:
 VALID_FRONT_PANEL_VFO_CHANGE: frozenset[str] = frozenset({"unreported"})
 
 FrontPanelVfoChange: TypeAlias = Literal["unreported"]
+#: Which side ``vfo_equalize`` overwrites, as served to clients (MOR-6159).
+VfoEqualizeDirection: TypeAlias = Literal["selected_to_other", "a_to_b", "main_to_sub"]
 
 
 @dataclass(frozen=True)
@@ -1226,6 +1228,22 @@ class RadioProfile:
         a later change — not implemented by this method.
         """
         return command_name in self.command_names
+
+    def vfo_equalize_direction(self) -> VfoEqualizeDirection | None:
+        """Which side ``vfo_equalize`` copies from and to, or ``None``.
+
+        ``None`` exactly when the profile does not back ``vfo_equalize``.
+        The receiver-level schemes copy MAIN onto SUB; the Yaesu CAT
+        single-receiver copy is fixed A to B (``AB;``); the CI-V
+        ``equal_ab`` opcode copies the selected VFO onto the other one.
+        """
+        if not self.supports_vfo_command("vfo_equalize"):
+            return None
+        if self.vfo_scheme in {"main_sub", "ab_shared"}:
+            return "main_to_sub"
+        if self.protocol_type == "yaesu_cat":
+            return "a_to_b"
+        return "selected_to_other"
 
     def supports_vfo_command(self, command_name: str) -> bool:
         """Whether the VFO-primitive command ``command_name`` is executable.

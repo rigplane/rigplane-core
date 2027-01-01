@@ -907,6 +907,12 @@ def _serialize_vfo_readback(profile: "RadioProfile", radio: object) -> str:
     return effective
 
 
+def _serialize_vfo_equalize_direction(profile: RadioProfile) -> dict[str, str]:
+    """``vfoEqualizeDirection``, present only when the profile backs the copy."""
+    direction = profile.vfo_equalize_direction()
+    return {} if direction is None else {"vfoEqualizeDirection": direction}
+
+
 def _serialize_front_panel_vfo_change(
     profile: "RadioProfile", radio: object
 ) -> FrontPanelVfoChangeCapability:
@@ -5360,6 +5366,7 @@ class WebServer:
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": _serialize_vfo_readback(profile, self._radio),
                     **_serialize_front_panel_vfo_change(profile, self._radio),
+                    **_serialize_vfo_equalize_direction(profile),
                     "hasLan": profile.has_lan,
                     "attValues": (
                         list(profile.att_values) if profile.att_values else None
@@ -5418,6 +5425,7 @@ class WebServer:
                 capabilities["maxReceivers"] = topology["receivers"]
                 capabilities["vfoScheme"] = topology["vfoScheme"]
                 capabilities.pop("vfoReadback", None)
+                capabilities.pop("vfoEqualizeDirection", None)
         else:
             # MOR-6175: no profile resolved, so the provider's own mode
             # list is the catalog -- the same lookup ``/api/v1/capabilities``
@@ -6320,6 +6328,7 @@ class WebServer:
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": _serialize_vfo_readback(profile, self._radio),
                     **_serialize_front_panel_vfo_change(profile, self._radio),
+                    **_serialize_vfo_equalize_direction(profile),
                     "freqRanges": freq_ranges,
                     **(
                         {"ctcssTones": list(profile.ctcss_tones_centihz)}
@@ -6399,6 +6408,7 @@ class WebServer:
             # of the state is not a catalog. Its topology wins.
             payload.update(topology)
             payload.pop("vfoReadback", None)
+            payload.pop("vfoEqualizeDirection", None)
         available = webrtc_available()
         payload["webrtc"] = WebRtcTransportStatus(
             available=available,

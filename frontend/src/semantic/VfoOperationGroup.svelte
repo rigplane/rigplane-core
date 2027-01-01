@@ -13,6 +13,7 @@
   interface Props {
     appearance: 'semantic' | 'sdr' | 'standard';
     scheme: RadioViewModel['vfoScheme'];
+    equalizeDirection?: string;
     projection: VfoOperationProjection;
     digest?: { rx: string; tx: string; splitState: 'true' | 'false' | 'mixed' };
     onIntent: (intent: VfoOperationIntent) => void;
@@ -23,7 +24,7 @@
 </script>
 
 <script lang="ts">
-  import { controlTooltip } from '$lib/i18n/control-tooltip';
+  import { controlTooltip, vfoEqualizeTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import '../components-v2/controls/control-button.css';
   import { HardwareButton } from '$lib/Button';
@@ -35,6 +36,7 @@
   let {
     appearance,
     scheme,
+    equalizeDirection,
     projection,
     digest,
     onIntent,
@@ -212,7 +214,7 @@
                 color="cyan"
                 ariaLabel={vfoEqualLabel(scheme)}
                 describedBy={id}
-                title={controlTooltip('vfoEqualize', projection.equalize.availability.reason)}
+                title={vfoEqualizeTooltip(equalizeDirection, projection.equalize.availability.reason)}
                 disabled={!projection.equalize.availability.operational}
                 data={{ 'vfo-equalize': true, 'dual-action': 'equalize', op: 'copy', color: 'muted', [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
                 onclick={() => emit({ kind: 'equalize' })}
@@ -412,7 +414,7 @@
           data-op="copy" data-color="muted" data-active="false"
           data-vfo-equalize data-dual-action="equalize" aria-label={vfoEqualLabel(scheme)}
           {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
-          aria-describedby={id} title={controlTooltip('vfoEqualize', projection.equalize.availability.reason)} disabled={!projection.equalize.availability.operational}
+          aria-describedby={id} title={vfoEqualizeTooltip(equalizeDirection, projection.equalize.availability.reason)} disabled={!projection.equalize.availability.operational}
           onclick={() => emit({ kind: 'equalize' })}>{vfoEqualLabel(scheme)}</button>
         {#if id}<span {id} class="sr-only">{projection.equalize.availability.reason}</span>{/if}
       {/if}
