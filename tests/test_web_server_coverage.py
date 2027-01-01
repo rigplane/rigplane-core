@@ -292,8 +292,19 @@ class _StateNotifyRadio(MagicMock):
         # uses inspect.getattr_static() (gh-102433) and is immune. Deleting
         # the factory attrs makes both interpreters take the RadioPoller
         # branch, which is what this fake's StateNotifyCapable methods test.
+        # MOR-6991: the same hasattr() check makes every subclass satisfy
+        # ProviderAcquisitionProfileCapable, so _bootstrap_state_acquisition
+        # calls radio.provider_acquisition_profile(). A child of a MagicMock
+        # subclass is another fake radio (the subclass __init__ re-runs on
+        # children, so _ManagedTxStateNotifyRadio's {"scope"} capabilities
+        # land on the "profile"), and the first freshness-task tick then
+        # fails in _poll_cadence_groups with "'str' object has no attribute
+        # 'can_poll'". Deleting the factory attr makes the check fail on
+        # both interpreters, so the bootstrap resolves the real profile from
+        # radio.profile instead.
         del self.create_observation_poller
         del self.create_state_poller
+        del self.provider_acquisition_profile
 
     def set_state_change_callback(self, callback: object) -> None:
         self._state_change_callback = callback

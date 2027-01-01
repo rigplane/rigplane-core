@@ -35,7 +35,7 @@ import tempfile
 import time
 import weakref
 from collections import Counter, deque
-from collections.abc import Iterable
+from collections.abc import Awaitable, Iterable
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -1216,6 +1216,64 @@ class ProcessMetricsSampler:
 # ---------------------------------------------------------------------------
 
 
+#: A stack-teardown step slower than this logs which step it is plus the
+#: stacks of the pending asyncio tasks, once (MOR-5546). Log-only: the step
+#: is still awaited to completion, never cancelled or bounded. (The module's
+#: existing watches -- the transient-work drain, the settle window -- all
+#: cancel or bound the watched work, so none of them fits here.)
+_TEARDOWN_STEP_WARN_S = 30.0
+
+
+def _pending_task_stacks(per_task_limit: int = 12) -> str:
+    """One headed stack per pending task, for slow-teardown diagnostics."""
+    lines: list[str] = []
+    for task in sorted(asyncio.all_tasks(), key=lambda item: item.get_name()):
+        if task.done():
+            continue
+        lines.append(f"--- pending task {task.get_name()!r}:")
+        try:
+            frames = task.get_stack(limit=per_task_limit)
+        except Exception:
+            lines.append("    <stack unavailable>")
+            continue
+        if not frames:
+            lines.append("    <no Python stack (parked outside the interpreter)>")
+            continue
+        for frame in frames:
+            code = frame.f_code
+            lines.append(
+                f"    {code.co_filename.split('/')[-1]}:"
+                f"{frame.f_lineno} in {code.co_name}"
+            )
+    return "\n".join(lines) if lines else "<no pending tasks>"
+
+
+def _log_slow_teardown_step(name: str) -> None:
+    """Log a slow teardown step plus the pending task stacks (MOR-5546)."""
+    logger.warning(
+        "soak: teardown step %r still running after %.0fs; pending tasks:\n%s",
+        name,
+        _TEARDOWN_STEP_WARN_S,
+        _pending_task_stacks(),
+    )
+
+
+async def _aclose_step(name: str, step: Awaitable[None]) -> None:
+    """Await one stack-teardown step, logging when it runs long (MOR-5546).
+
+    The warning is a bare ``call_later`` callback, so no extra task wraps
+    the step: an outer cancellation still reaches it directly, and the step
+    is awaited to completion either way.
+    """
+    handle = asyncio.get_running_loop().call_later(
+        _TEARDOWN_STEP_WARN_S, _log_slow_teardown_step, name
+    )
+    try:
+        await step
+    finally:
+        handle.cancel()
+
+
 @dataclass
 class _SimulatorStack:
     sim: MockIcomRadio
@@ -1241,14 +1299,17 @@ class _SimulatorStack:
         return len(self.web._controller._sessions)  # noqa: SLF001
 
     async def aclose(self) -> None:
-        await self.rigctld.stop()
-        await self.web.stop()
+        await _aclose_step("rigctld.stop", self.rigctld.stop())
+        await _aclose_step("web.stop", self.web.stop())
         with contextlib.suppress(Exception):
-            await self.radio.disconnect()
+            await _aclose_step("radio.disconnect", self.radio.disconnect())
         if self.composition is not None:
             with contextlib.suppress(Exception):
-                await self.composition.shutdown(termination=asyncio.Event())
-        await self.sim.stop()
+                await _aclose_step(
+                    "composition.shutdown",
+                    self.composition.shutdown(termination=asyncio.Event()),
+                )
+        await _aclose_step("sim.stop", self.sim.stop())
         if self.config_dir is not None:
             self.config_dir.cleanup()
 
