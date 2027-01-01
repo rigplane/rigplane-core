@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.web.handlers.audio import AudioBroadcaster, AudioHandler
 from rigplane.web.transport import MediaBudget
 from rigplane.web.transport.webrtc import (
@@ -165,3 +166,111 @@ async def test_a_transport_without_a_budget_sends_every_frame() -> None:
     )
     await _send_all(handler, _frames(0, 100))
     assert sent == _frames(0, 100)
+
+
+@virtual_clock
+async def test_rearm_takes_audio_from_the_new_queue_at_once(
+    clock: VirtualClock,
+) -> None:
+    """A re-arm while the sender waits for audio moves it to the new queue.
+
+    No time passes on the clock, so the sender does not wait for its own timer.
+    Nothing is put into the old queue here, so only the re-arm's own wake-up
+    can move the sender to the new one.
+    """
+    sent: list[bytes] = []
+
+    async def send_binary(data: bytes) -> None:
+        sent.append(data)
+
+    async def send_text(data: str) -> None:
+        pass
+
+    handler = AudioHandler(
+        cast(Any, SimpleNamespace(send_binary=send_binary, send_text=send_text)),
+        None,
+        AudioBroadcaster(None),
+    )
+    await handler._start_rx()
+    old_queue = handler._frame_queue
+    sender = asyncio.create_task(handler._sender_loop())
+    try:
+        await clock.elapse(0)  # the sender waits for audio now
+        await handler._start_rx()
+        assert handler._frame_queue is not old_queue
+        handler._frame_queue.put_nowait(b"new")
+        await clock.elapse(0)
+        assert sent == [b"new"]
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
+
+
+@virtual_clock
+async def test_frame_left_in_the_old_queue_is_never_sent(
+    clock: VirtualClock,
+) -> None:
+    """A frame left in the old queue before a re-arm is never sent."""
+    sent: list[bytes] = []
+
+    async def send_binary(data: bytes) -> None:
+        sent.append(data)
+
+    async def send_text(data: str) -> None:
+        pass
+
+    handler = AudioHandler(
+        cast(Any, SimpleNamespace(send_binary=send_binary, send_text=send_text)),
+        None,
+        AudioBroadcaster(None),
+    )
+    await handler._start_rx()
+    old_queue = handler._frame_queue
+    old_queue.put_nowait(b"old")
+    await handler._start_rx()
+    assert handler._frame_queue is not old_queue
+    sender = asyncio.create_task(handler._sender_loop())
+    try:
+        handler._frame_queue.put_nowait(b"new")
+        await clock.elapse(0)
+        assert sent == [b"new"]
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
+
+
+@virtual_clock
+async def test_stop_with_noise_reduction_wakes_the_sender_for_restart(
+    clock: VirtualClock,
+) -> None:
+    """Stopping RX with noise reduction on still wakes a waiting sender.
+
+    The stop drains the queue (noise reduction clears the egress), so the
+    wake-up marker goes in after that drain: a restart then delivers the
+    first new frame without time passing.
+    """
+    sent: list[bytes] = []
+
+    async def send_binary(data: bytes) -> None:
+        sent.append(data)
+
+    async def send_text(data: str) -> None:
+        pass
+
+    handler = AudioHandler(
+        cast(Any, SimpleNamespace(send_binary=send_binary, send_text=send_text)),
+        None,
+        AudioBroadcaster(None),
+    )
+    await handler._start_rx(rx_noise_suppression=True)
+    sender = asyncio.create_task(handler._sender_loop())
+    try:
+        await clock.elapse(0)  # the sender waits for audio now
+        await handler._stop_rx()
+        await handler._start_rx()
+        handler._frame_queue.put_nowait(b"new")
+        await clock.elapse(0)
+        assert sent == [b"new"]
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
