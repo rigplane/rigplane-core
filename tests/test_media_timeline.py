@@ -396,9 +396,7 @@ def test_only_timeline_streams_take_positions() -> None:
     assert isinstance(timeline, TimelineTxStream)
     assert not hasattr(plain, "write_media")
 
-    fake = FakeAudioBackend(
-        devices=[AudioDeviceInfo(id=AudioDeviceId(0), name="fake")]
-    )
+    fake = FakeAudioBackend(devices=[AudioDeviceInfo(id=AudioDeviceId(0), name="fake")])
     fake_plain = fake.open_tx(AudioDeviceId(0))
     fake_timeline = fake.open_tx(AudioDeviceId(0), playout="timeline")
     assert not isinstance(fake_plain, TimelineTxStream)

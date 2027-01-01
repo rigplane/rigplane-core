@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.web.handlers.audio import AudioBroadcaster, AudioHandler
 from rigplane.web.transport import MediaBudget
 from rigplane.web.transport.webrtc import (
@@ -167,11 +168,14 @@ async def test_a_transport_without_a_budget_sends_every_frame() -> None:
     assert sent == _frames(0, 100)
 
 
-async def test_rearm_takes_audio_from_the_new_queue_at_once() -> None:
-    """A re-arm while the sender waits in get() switches queues at once.
+@virtual_clock
+async def test_rearm_takes_audio_from_the_new_queue_at_once(
+    clock: VirtualClock,
+) -> None:
+    """A re-arm while the sender waits for audio moves it to the new queue.
 
-    The sender must not wait out the 0.5 s get() timeout on the replaced
-    queue, and must never send a frame left in the old queue.
+    No time passes on the clock, so the sender does not wait for its own timer,
+    and a frame left in the old queue is never sent.
     """
     sent: list[bytes] = []
 
@@ -179,10 +183,10 @@ async def test_rearm_takes_audio_from_the_new_queue_at_once() -> None:
         sent.append(data)
 
     async def send_text(data: str) -> None:
-        _ = data
+        pass
 
     handler = AudioHandler(
-        SimpleNamespace(send_binary=send_binary, send_text=send_text),
+        cast(Any, SimpleNamespace(send_binary=send_binary, send_text=send_text)),
         None,
         AudioBroadcaster(None),
     )
@@ -190,19 +194,13 @@ async def test_rearm_takes_audio_from_the_new_queue_at_once() -> None:
     old_queue = handler._frame_queue
     sender = asyncio.create_task(handler._sender_loop())
     try:
-        for _ in range(10):
-            await asyncio.sleep(0)
-        old_queue.put_nowait(b"\x06" * 64)
+        await clock.elapse(0)  # the sender waits for audio now
         await handler._start_rx()
-        new_frame = b"\x07" * 64
-        handler._frame_queue.put_nowait(new_frame)
-
-        async def _wait_for_new() -> None:
-            while new_frame not in sent:
-                await asyncio.sleep(0)
-
-        await asyncio.wait_for(_wait_for_new(), 0.2)
-        assert sent == [new_frame]
+        assert handler._frame_queue is not old_queue
+        old_queue.put_nowait(b"old")
+        handler._frame_queue.put_nowait(b"new")
+        await clock.elapse(0)
+        assert sent == [b"new"]
     finally:
         sender.cancel()
         await asyncio.gather(sender, return_exceptions=True)

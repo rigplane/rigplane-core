@@ -2642,9 +2642,7 @@ class PortAudioBackend:
         sd, np = self._ensure_deps()
         blocksize = (sample_rate * frame_ms) // 1000
         cls = (
-            _PortAudioTimelineTxStream
-            if playout == "timeline"
-            else _PortAudioTxStream
+            _PortAudioTimelineTxStream if playout == "timeline" else _PortAudioTxStream
         )
         return cls(
             sd,
