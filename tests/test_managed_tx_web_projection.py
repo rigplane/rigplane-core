@@ -463,20 +463,25 @@ async def test_broadcast_announces_off_to_unknown_with_public_ptt_unchanged() ->
 async def test_a_reading_sent_with_an_authority_change_is_corrected() -> None:
     """MOR-7035: a short key whose ON no broadcast ever carried."""
     server, queue = _announcing_server()
+
+    def sent() -> list[str]:
+        return [
+            event["data"]["txObservation"]["observedPtt"]
+            for event in _managed_tx_events(queue)
+        ]
+
     _observe_ptt(server, ObservedPtt.OFF)
     _broadcast(server)
 
     _observe_ptt(server, ObservedPtt.ON)
     server._on_managed_tx_changed()  # noqa: SLF001
     await _await_document_pushes(server)
+    assert sent() == ["on"]
     _observe_ptt(server, ObservedPtt.OFF)
     _broadcast(server)
     await _await_document_pushes(server)
 
-    assert [
-        event["data"]["txObservation"]["observedPtt"]
-        for event in _managed_tx_events(queue)
-    ] == ["on", "off"]
+    assert sent() == ["off"]
 
 
 async def test_broadcast_announces_off_to_on() -> None:
