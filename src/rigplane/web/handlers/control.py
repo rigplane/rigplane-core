@@ -2963,10 +2963,6 @@ class ControlHandler:
             recall_queued=recall_queued,
         )
 
-        # Server-owned commands never reach the radio queue.
-        if name == "set_digital_voice":
-            return await self._enqueue_digital_voice(params, q)
-
         # Dispatch to group handlers
         for handler in (
             self._enqueue_rc_frequency,
@@ -3008,17 +3004,18 @@ class ControlHandler:
             return None
         return await handler(self, params, radio)
 
-    async def _enqueue_digital_voice(
-        self, params: dict[str, Any], q: Any
+    async def _apply_digital_voice(
+        self,
+        params: dict[str, Any],
+        radio: "Radio | None",  # noqa: ARG002
     ) -> dict[str, Any]:
         """Admit ``set_digital_voice`` (MOR-3139).
 
         Server-owned like monitor mute: the flag lives on the web server,
-        not in the radio. Enabling on a non-USB receiver first replays the
-        existing ``set_mode`` path (a queued ``SetMode`` to USB), exactly
-        as the mode knob would. Read-only sessions keep the same permission
-        as a mode change: this never keys, so it stays out of
-        ``_TX_COMMANDS``.
+        not in the radio, so it bypasses the radio queue — the web page
+        sends the ordinary ``set_mode`` command itself. Read-only sessions
+        keep the same permission as a mode change: this never keys, so it
+        stays out of ``_TX_COMMANDS``.
         """
         enabled = params.get("enabled")
         if type(enabled) is not bool:
@@ -3031,7 +3028,7 @@ class ControlHandler:
         set_voice = getattr(server, "set_digital_voice", None)
         if not callable(set_voice):
             raise RuntimeError("digital voice is not available")
-        result: dict[str, Any] = set_voice(enabled=enabled, receiver=rx, queue=q)
+        result: dict[str, Any] = set_voice(enabled=enabled, receiver=rx)
         return result
 
     async def _apply_monitor_mute(
@@ -3398,6 +3395,7 @@ class ControlHandler:
         "get_civ_output_ant": _ro_get_civ_output_ant,
         "get_af_mute": _ro_get_af_mute,
         "set_monitor_mute": _apply_monitor_mute,
+        "set_digital_voice": _apply_digital_voice,
         "get_tuning_step": _ro_get_tuning_step,
         "get_utc_offset": _ro_get_utc_offset,
         "get_band_edge_freq": _ro_get_band_edge_freq,

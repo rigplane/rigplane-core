@@ -2179,9 +2179,15 @@ class AudioBroadcaster:
             self._notify_digital_voice_change()
 
     def _clear_digital_voice_egress(self) -> None:
-        """Drop half-filled per-client Opus/PCM accumulators only."""
-        for client_id in list(self._clients):
-            self._client_opus_pcm_buffers.pop(client_id, None)
+        """Drop half-filled Opus/PCM accumulators of opted-in listeners only.
+
+        A listener that never asked for digital voice keeps its own
+        accumulator: the toggle must not disturb the radio sound it
+        hears.
+        """
+        for client_id, opted_in in self._client_digital_voice.items():
+            if opted_in:
+                self._client_opus_pcm_buffers.pop(client_id, None)
 
     def _digital_voice_stream_channel(self) -> int | None:
         """Which stream channel carries the decoded receiver, if any.
@@ -2191,7 +2197,9 @@ class AudioBroadcaster:
         other stream carries one receiver — MAIN on a single-receiver
         profile, otherwise the observed selected receiver — on channel 0;
         stereo without dual routing is never assumed MAIN/SUB. ``None``
-        when the requested receiver is not in the stream.
+        when the requested receiver is not in the stream, and also when
+        dual watch mixes both receivers into one mono stream (the
+        selection is not isolated there).
         """
         channels = max(1, self._channels)
         if (
@@ -2206,6 +2214,11 @@ class AudioBroadcaster:
         if isinstance(profile, RadioProfile) and profile.receiver_count == 1:
             carried: int | None = 0
         elif isinstance(profile, RadioProfile):
+            if self._dual_watch_mixes_mono_stream():
+                # Dual watch mixes both receivers into the one mono
+                # stream: the selected receiver is not isolated, so keep
+                # ordinary audio with the same notice.
+                return None
             active = (
                 derive_active_receiver_value(self._state_store)
                 if self._state_store is not None
@@ -2217,6 +2230,17 @@ class AudioBroadcaster:
         if carried is None or self._digital_voice_receiver != carried:
             return None
         return 0
+
+    def _dual_watch_mixes_mono_stream(self) -> bool:
+        """Whether dual watch is freshly on under a mono stream (MOR-7150).
+
+        Only a fresh ``True`` counts: off, stale or unobserved leaves
+        today's routing — an unobserved flag must not silence decoding
+        where the stream is really isolated.
+        """
+        if self._state_store is None or max(1, self._channels) != 1:
+            return False
+        return self._fresh_monitor_value(_DUAL_WATCH_PATH) is True
 
     def digital_voice_status(self) -> VoiceDemodStatus:
         """The current demodulator status, or the off-state record."""
@@ -2361,6 +2385,15 @@ class AudioBroadcaster:
                     demodulator.reset()
                     self._voice_status_last = self._voice_status_off()
                     self._notify_digital_voice_change()
+                    if (
+                        self._voice_demodulator is not demodulator
+                        or not self._digital_voice_enabled
+                    ):
+                        # The synchronous state publish above re-read the
+                        # demodulator: a status failure there already
+                        # closed this instance, so there is nothing left
+                        # to process.
+                        return None
                 self._voice_decode_key = decode_key
             channels = max(1, self._channels)
             source: np.ndarray[Any, np.dtype[np.int16]] = np.frombuffer(

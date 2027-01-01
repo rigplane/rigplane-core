@@ -2172,16 +2172,16 @@ types live in `rigplane.web.api_contract` (`ManagedTransmitDocument`,
   receiver; `sync`, `snr_db`, `tune_hint` and `overloaded` are its live
   status (the off-state record — no sync, no SNR, no hint, not overloaded —
   while switched off). The `set_digital_voice` command (`enabled: bool`,
-  `receiver?: int=0`) switches it; enabling queues `set_mode` to USB
-  whenever a fresh USB is not known for the receiver, and the switch is
-  confirmed only by a newer USB readback in the current provider
-  generation — a timeout, a superseding mode change, or a decoder failure
-  switches it back off with a `digitalVoiceSwitchedOff` notification.
-  The `digital_voice` capability tag in
+  `receiver?: int=0`) switches it; it never touches the radio — set the
+  receiver to USB with the ordinary `set_mode` command first. A failing
+  decoder switches it back off with a `digitalVoiceSwitchedOff`
+  notification. The `digital_voice` capability tag in
   `GET /api/v1/capabilities` says the station offers it (decoder configured
   and PCM RX audio). Refused without a decoder or on Opus-native radios.
   Without a decoder the state and info documents omit the leaf entirely;
-  a missing `digitalVoice` reads as off.
+  a missing `digitalVoice` reads as off. The panel shows
+  "radio is not in USB" from the observed mode instead of the server
+  guarding it.
   A listener asks for the decoded speech with `rx_digital_voice: true` on
   its RX `audio_start`:
 

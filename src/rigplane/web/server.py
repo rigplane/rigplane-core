@@ -99,7 +99,7 @@ from ..core.state_pipeline_contracts import (
 from ..core.radio_transport import RadioTransport, control_transport_of
 from ..core.state_acquisition_policy import UnavailableReason
 from ..diagnostics.redaction import redact_credentials, redact_tokens
-from ..core.state_store import FreshnessState, StateSnapshot, StateStore
+from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
     OBSERVED_PTT_PATH,
@@ -107,7 +107,7 @@ from ..core.tx_observation import (
     TxMeterLog,
     project_observed_ptt,
 )
-from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED, SetMode
+from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
 from ..runtime._state_queries import acquisition_profile_for_transport
 from ..runtime.controller_authority import (
     ControllerAuthority,
@@ -397,10 +397,6 @@ COMMAND_FOLLOWUP_WINDOW_S = 3.0
 # is that same clock), and MOR-4244's liveness tests pin these windows on
 # this module's own ``time`` name.
 STATE_BROADCAST_MIN_INTERVAL_S = 0.05
-# Digital voice (FreeDV receive, MOR-3139): how long the station waits for
-# the USB mode readback confirming the queued mode change before switching
-# FreeDV back off and telling the operator why.
-DIGITAL_VOICE_USB_CONFIRM_TIMEOUT_S = 5.0
 
 
 # SDR scope tick cadence (MOR-3157): within the issue's 50-100 ms
@@ -1786,21 +1782,12 @@ class WebServer:
             on_digital_voice_notice=self._on_digital_voice_notice,
         )
         # FreeDV receive state (MOR-3139): whether the station decoder is
-        # switched on, for which receiver, and whether that receiver's USB
-        # mode has been observed since the switch (a stale pre-change mode
-        # reading must not switch it back off). Confirmation comes only
-        # from a StateStore USB observation newer than the queued mode
-        # change and in the current provider generation — the queued
-        # command itself, and the poller's mode_changed event for it, only
-        # say the write was sent.
+        # switched on and for which receiver. The server never touches the
+        # radio mode: the page sends ``set_mode`` itself, and the panel
+        # shows "radio is not in USB" from the observed mode instead of
+        # the server guarding it.
         self._digital_voice_enabled = False
         self._digital_voice_receiver = 0
-        self._digital_voice_confirmed = False
-        # The USB request a confirmation is still waited for: when it was
-        # queued (``time.monotonic``) and in which provider generation.
-        # ``None`` while nothing is outstanding (confirmed at once, or off).
-        self._digital_voice_request_at: float | None = None
-        self._digital_voice_generation: int | None = None
         self._hardware_scope_available = _supports_scope(radio)
         # Gated WebRTC transport session manager (A2.3 / MOR-307). Lazily
         # constructed on first use so the import stays out of the no-extra path.
@@ -2857,23 +2844,21 @@ class WebServer:
         self._last_state_broadcast = 0.0
         self._broadcast_state_update()
 
-    def set_digital_voice(
-        self, *, enabled: bool, receiver: int, queue: Any
-    ) -> dict[str, Any]:
+    def set_digital_voice(self, *, enabled: bool, receiver: int) -> dict[str, Any]:
         """Run the ``set_digital_voice`` command (MOR-3139).
 
-        Server-owned: the flag and the demodulator live on the web server,
-        not in the radio. Enabling first creates the station demodulator
-        (a missing or broken provider fails the command before the radio
-        is touched) and then queues the existing ``set_mode`` path
-        whenever a fresh USB is not known for the receiver — a missing or
-        stale mode reading also queues, it never counts as USB. The
-        switch is confirmed only by a StateStore USB observation newer
-        than the queued change in the current provider generation; the
-        confirmation wait is bounded (a timeout switches FreeDV back off
-        and tells the operator why). Enabling without a factory or on an
-        Opus-native radio is refused with a clear command error.
+        Server-owned: the flag and the demodulator live on the web
+        server, not in the radio, so the radio is never touched — the
+        command only stores the switch and creates the demodulator as
+        today. A missing or broken provider fails the command; a missing
+        factory or an Opus-native radio is refused with a clear command
+        error. Set the radio to USB with ``set_mode`` first: the server
+        does not guard the mode, the panel shows "radio is not in USB"
+        instead. A new enable while the server is stopping is refused —
+        the final switch-off already ran.
         """
+        if enabled and self._stopping:
+            raise ValueError("set_digital_voice is not available: server is stopping")
         if enabled:
             if self._config.voice_demodulator_factory is None:
                 raise ValueError(
@@ -2888,171 +2873,13 @@ class WebServer:
             self._audio_broadcaster.set_digital_voice(True, receiver)
             self._digital_voice_enabled = True
             self._digital_voice_receiver = receiver
-            self._ensure_digital_voice_usb(receiver, queue)
         else:
             self._audio_broadcaster.set_digital_voice(False, receiver)
             self._digital_voice_enabled = False
-            self._digital_voice_confirmed = False
-            self._digital_voice_request_at = None
-            self._digital_voice_generation = None
         if not self._stopping and self._control_event_queues:
             self._last_state_broadcast = 0.0
             self._broadcast_state_update()
         return {"enabled": enabled, "receiver": receiver}
-
-    def _ensure_digital_voice_usb(self, receiver: int, queue: Any) -> None:
-        """Queue the USB mode change unless fresh USB is known (MOR-3139).
-
-        A fresh USB observation for the receiver in the current provider
-        generation confirms at once with no queue; anything else — a
-        non-USB mode, a missing reading, a stale one — queues a
-        ``SetMode`` to USB and arms the bounded confirmation wait.
-        """
-        observed = self._digital_voice_observed_mode(receiver)
-        current_generation = self.command_state_store.provider_generation
-        if (
-            observed is not None
-            and observed[0] == "USB"
-            and observed[2] == current_generation
-        ):
-            self._digital_voice_confirmed = True
-            self._digital_voice_request_at = None
-            self._digital_voice_generation = None
-            return
-        queue.put(SetMode("USB", receiver=receiver))
-        self._digital_voice_confirmed = False
-        self._digital_voice_request_at = time.monotonic()
-        self._digital_voice_generation = current_generation
-
-    def _digital_voice_observed_mode(
-        self, receiver: int
-    ) -> tuple[str, float, int] | None:
-        """The fresh observed mode for *receiver*: value, when, generation."""
-        snapshot = self.command_state_store.snapshot()
-        receiver_ids = (
-            primary_receiver_snapshot_ids() if receiver == 0 else ("1", "sub")
-        )
-        for receiver_id in receiver_ids:
-            try:
-                field = snapshot.field(
-                    FieldPath.active(receiver_id, "freq_mode", "mode")
-                )
-            except KeyError:
-                continue
-            if (
-                field.freshness is FreshnessState.FRESH
-                and isinstance(field.value, str)
-                and field.value
-            ):
-                return (
-                    field.value,
-                    field.last_observed_monotonic,
-                    field.provider_generation,
-                )
-        return None
-
-    def _confirm_digital_voice_from_store(self, receiver: int) -> None:
-        """Confirm a pending switch from the store's USB observation."""
-        observed = self._digital_voice_observed_mode(receiver)
-        if observed is None or observed[0] != "USB":
-            return
-        if observed[2] != self.command_state_store.provider_generation:
-            return
-        request_at = self._digital_voice_request_at
-        if request_at is None or observed[1] <= request_at:
-            # Not newer than the queued change: the write has not landed
-            # yet (or the reading predates the request).
-            return
-        self._digital_voice_confirmed = True
-        self._digital_voice_request_at = None
-        self._digital_voice_generation = None
-
-    def _reconcile_digital_voice(self, receiver: int, mode: str | None) -> None:
-        """Reconcile FreeDV with an executed mode write (MOR-3139).
-
-        Fed by the poller's ``mode_changed`` event, which fires when a
-        mode write executes — it says the command was sent, never what
-        the radio now reads. A USB execution therefore never confirms:
-        confirmation waits for the store observation. A non-USB
-        execution while the switch is still unconfirmed means a newer
-        mode change replaced our queued USB one (the queue coalesces by
-        type), so FreeDV switches off and the operator is told why.
-        After confirmation a non-USB execution only switches it off —
-        the radio left USB — with no toast: the state carries the news.
-        """
-        if not self._digital_voice_enabled or receiver != self._digital_voice_receiver:
-            return
-        if mode == "USB":
-            if not self._digital_voice_confirmed:
-                self._confirm_digital_voice_from_store(receiver)
-            return
-        if mode is None:
-            return
-        if not self._digital_voice_confirmed:
-            self._switch_digital_voice_off_with_notice(
-                "superseded",
-                "FreeDV switched off: a newer mode change replaced "
-                "the queued switch to USB",
-            )
-            return
-        self._switch_digital_voice_off()
-
-    def _reconcile_digital_voice_from_snapshot(self) -> None:
-        """Snapshot path (MOR-3139): re-read the receiver mode from the store.
-
-        Front-panel turns arrive here, as does the USB readback that
-        confirms a pending switch — and the bounded wait for it. A
-        provider generation change re-arms the USB request instead of
-        confirming from a previous epoch's readings.
-        """
-        if not self._digital_voice_enabled:
-            return
-        receiver = self._digital_voice_receiver
-        current_generation = self.command_state_store.provider_generation
-        if (
-            self._digital_voice_request_at is not None
-            and self._digital_voice_generation != current_generation
-        ):
-            self._digital_voice_confirmed = False
-            self._ensure_digital_voice_usb(receiver, self._command_queue)
-            return
-        observed = self._digital_voice_observed_mode(receiver)
-        if self._digital_voice_confirmed:
-            if observed is not None and observed[0] != "USB":
-                self._switch_digital_voice_off()
-            return
-        if observed is not None and observed[0] == "USB":
-            self._confirm_digital_voice_from_store(receiver)
-            return
-        request_at = self._digital_voice_request_at
-        if (
-            request_at is not None
-            and time.monotonic() - request_at > DIGITAL_VOICE_USB_CONFIRM_TIMEOUT_S
-        ):
-            self._switch_digital_voice_off_with_notice(
-                "timeout",
-                "FreeDV switched off: the radio did not confirm USB "
-                "in time, so the decoder never started",
-            )
-
-    def _switch_digital_voice_off(self) -> None:
-        """Drop FreeDV routing without publishing (callers publish)."""
-        self._digital_voice_enabled = False
-        self._digital_voice_confirmed = False
-        self._digital_voice_request_at = None
-        self._digital_voice_generation = None
-        self._audio_broadcaster.set_digital_voice(False, self._digital_voice_receiver)
-
-    def _switch_digital_voice_off_with_notice(self, reason: str, message: str) -> None:
-        """Switch FreeDV off and tell the operator why (MOR-3139)."""
-        self._switch_digital_voice_off()
-        self.broadcast_notification(
-            "warning",
-            message,
-            "system",
-            code="digitalVoiceSwitchedOff",
-            params={"reason": reason},
-        )
 
     def _on_digital_voice_change(self) -> None:
         """Deliver a public-state update when ``digitalVoice`` changed.
@@ -3064,9 +2891,6 @@ class WebServer:
         """
         if not self._audio_broadcaster.digital_voice_enabled:
             self._digital_voice_enabled = False
-            self._digital_voice_confirmed = False
-            self._digital_voice_request_at = None
-            self._digital_voice_generation = None
         if self._stopping:
             return
         if not self._control_event_queues:
@@ -3151,11 +2975,6 @@ class WebServer:
         # shutdown has cancelled and joined the background tasks.
         if self._stopping:
             return
-        # Front-panel path (MOR-3139): a mode turned at the radio arrives
-        # as a polled store observation, so reconcile before building —
-        # the delivery key below then carries a switch-off at once, even
-        # with no control client subscribed.
-        self._reconcile_digital_voice_from_snapshot()
         self._update_iq_radio_state()
         now = time.monotonic()
         pending = self._pending_state_broadcast_task
@@ -4916,11 +4735,6 @@ class WebServer:
 
     def _on_poller_state_event(self, name: str, data: dict[str, Any]) -> None:
         """Callback from RadioPoller — forward event and push fresh state."""
-        if name == "mode_changed":
-            receiver = data.get("receiver", 0)
-            mode = data.get("mode")
-            if isinstance(receiver, int) and isinstance(mode, str):
-                self._reconcile_digital_voice(receiver, mode)
         self.broadcast_event(name, data)
         self._broadcast_state_update()
 
