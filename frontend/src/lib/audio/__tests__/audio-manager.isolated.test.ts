@@ -697,6 +697,45 @@ describe('remote TX audio admission before managed PTT', () => {
     }
   });
 
+  it('a refused reopen ends the microphone, the next open brings receive alone', async () => {
+    // MOR-6805: the socket was lost before the suspension, so no close names
+    // it; the reopen is refused while the grant is suspended.
+    const r = await rig();
+    r.controller.pttOn();
+    await vi.advanceTimersByTimeAsync(0);
+    serverText(r.socket, ack);
+    await vi.advanceTimersByTimeAsync(0);
+    r.socket.serverClose(1006, '');
+    await vi.advanceTimersByTimeAsync(1000);
+    const refused = FakeWebSocket.instances.at(-1)!;
+    expect(refused).not.toBe(r.socket);
+    expect(r.audioManager.txEnabled).toBe(true);
+
+    refused.serverClose(1006, '');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.audioManager.txEnabled).toBe(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    const next = FakeWebSocket.instances.at(-1)!;
+    expect(next).not.toBe(refused);
+    next.open();
+    expect(next.sent).not.toContain(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+    expect(r.audioManager.rxEnabled).toBe(true);
+  });
+
+  it('control back does not hurry the audio socket while the microphone is on', async () => {
+    const r = await rig();
+    r.controller.pttOn();
+    await vi.advanceTimersByTimeAsync(0);
+    serverText(r.socket, ack);
+    await vi.advanceTimersByTimeAsync(0);
+    r.socket.serverClose(1006, '');
+    const before = FakeWebSocket.instances.length;
+    r.audioManager.notifyControlConnected();
+    expect(FakeWebSocket.instances).toHaveLength(before);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeWebSocket.instances).toHaveLength(before + 1);
+  });
+
   it('does not release a pending positive after authority loss and a late acknowledgement', async () => {
     const r = await rig();
     r.controller.pttOn();

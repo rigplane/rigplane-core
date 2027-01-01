@@ -880,12 +880,12 @@ class AudioManager {
    *  step now instead of at its backoff tick. The same step: a pending
    *  recovery probe stays a probe and never becomes an upgrade. Nothing
    *  pending means nothing to do; the timer stays the fallback and the
-   *  backoff is untouched. Transmit demand alone starts nothing here.
+   *  backoff is untouched. With transmit demand nothing starts early.
    */
   notifyControlConnected(): void {
     if (this.reconnectTimer === null) return;
-    // Receive demand only: transmit audio is never started by this trigger.
-    if (!this._rxEnabled) return;
+    // Receive demand only: an open would also restart the microphone.
+    if (!this._rxEnabled || this._txEnabled) return;
     if (this.controller?.remote() && !this.controller.ready()) return;
     if (this.ws?.state === 'open' || this.ws?.state === 'connecting') return;
     const probeEpoch = this.reconnectPendingProbeEpoch;
@@ -1063,10 +1063,13 @@ class AudioManager {
       // radio, so there is nothing to resume, and holding it pending would
       // hang the caller's PTT press through an unbounded reconnect backoff.
       // MOR-6805: a suspension of the remote grant ended the operator's key,
-      // so the microphone waits for a new press; any other loss resumes.
+      // so the microphone waits for a new press. A refused reopen may mean
+      // the same when the socket was lost before the suspension. Any other
+      // loss resumes.
       if (this._txEnabled
         && (this.txAdmission !== null
           || info.reason === TX_SUSPENDED_CLOSE_REASON
+          || (keyedRefusal && this.controller?.remote())
           || (protocols.length > 0 && this.controller?.current(epoch) !== true))) {
         this._failTxAudio('Удалённое TX-аудио потеряно.');
       }
