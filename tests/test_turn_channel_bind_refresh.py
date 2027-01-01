@@ -31,6 +31,8 @@ from rigplane.web.transport.ice_gathering import (  # noqa: E402
 _REALM = "test-realm"
 _PEER: tuple[str, int] = ("192.0.2.1", 9999)  # TEST-NET-1: bound, never contacted
 _OP_TIMEOUT_S = 10.0
+# aioice repeats one unanswered request 6 times: 0.5 + 1 + ... + 32 s.
+_TRANSACTION_S = 64.0
 _ERROR_REASONS = {401: "Unauthorized", 437: "Allocation Mismatch", 438: "Stale Nonce"}
 _ICE_LOGGER = "rigplane.web.transport.ice_gathering"
 
@@ -1018,8 +1020,10 @@ async def test_bind_refusal_closes_relay_only_for_its_nominated_peer(
         await connection.send(b"nominated peer")
         if silent:
             await await_until(lambda: double.bound_peers == [_PEER, other_peer, _PEER])
+            # The old binding is still valid: silence is no loss yet (MOR-7092).
+            await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S + 1)
             assert failures == []
-            await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+            await virtual_clock.elapse(_TRANSACTION_S)
         await await_until(client.transport.is_closing)
         # The deletion datagram can still be on its way when the socket closes.
         await await_until(lambda: double.deletions == 1)
@@ -1059,7 +1063,7 @@ async def test_silent_refresh_reports_the_selected_relay_lost_once(
     virtual_clock: VirtualClock,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """core#5372: an unanswered Refresh ends the link within the recovery limit."""
+    """core#5372: an unanswered Refresh ends the link before the grant ends."""
     install_ice_gathering_policy()
     double = await _double_with([])
     connection = _relay_only_connection(double)
@@ -1077,8 +1081,9 @@ async def test_silent_refresh_reports_the_selected_relay_lost_once(
         await await_until(
             lambda: any(name == "REFRESH" for name, *_ in double.requests)
         )
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S + 1)
         assert failures == []
-        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+        await virtual_clock.elapse(_TRANSACTION_S)
         await await_until(lambda: double.deletions == 1)
         assert failures == [TURN_ALLOCATION_LOST]
         assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
@@ -1088,3 +1093,124 @@ async def test_silent_refresh_reports_the_selected_relay_lost_once(
         await connection.close()
         if double.transport is not None:
             double.transport.close()
+
+
+@contextlib.asynccontextmanager
+async def _selected_relay(
+    double: _TurnDouble, failures: list[TurnFailureReason]
+) -> AsyncIterator[tuple[Any, Any]]:
+    """A connection whose selected pair runs over ``double``, and its TURN client."""
+    install_ice_gathering_policy()
+    connection = _relay_only_connection(double)
+    try:
+        with apply_ice_gathering_policy(on_turn_failure=failures.append):
+            await connection.gather_candidates()
+        (local,) = connection.local_candidates
+        remote = _remote_candidate()
+        await connection.add_remote_candidate(remote)
+        connection.set_selected_pair(1, local.foundation, remote.foundation)
+        pair = connection._nominated[1]  # noqa: SLF001
+        yield connection, pair.protocol.transport._TurnTransport__inner_protocol  # noqa: SLF001
+    finally:
+        await connection.close()
+        if double.transport is not None:
+            double.transport.close()
+
+
+@pytest.mark.timeout(15)
+async def test_late_channel_renewal_keeps_the_session_and_its_data_flowing(
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-7092: an answer after 3 s ended a session whose binding was valid."""
+    double = await _double_with([])
+    failures: list[TurnFailureReason] = []
+    async with _selected_relay(double, failures) as (connection, client):
+        await connection.send(b"first")
+        await await_until(lambda: double.channel_data == [b"first"])
+
+        held = asyncio.get_running_loop().create_future()
+        double.held_bind_response = held
+        client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
+        # No send waits for the renewal, and only one of them starts it.
+        async with asyncio.timeout(0.1):
+            await connection.send(b"second")
+            await connection.send(b"third")
+        await await_until(
+            lambda: double.channel_data == [b"first", b"second", b"third"]
+        )
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S + 1)
+        await await_until(held.done)
+        assert len(client.transactions) == 1
+        assert double.transport is not None
+        double.transport.sendto(*held.result())
+        await await_until(lambda: not client.transactions)
+
+        binds = len(double.binds())
+        await virtual_clock.elapse(_TRANSACTION_S)
+        await connection.send(b"fourth")
+        await await_until(lambda: double.channel_data[-1] == b"fourth")
+        assert len(double.binds()) == binds
+        assert failures == []
+        assert double.deletions == 0
+
+
+@pytest.mark.timeout(15)
+async def test_late_allocation_renewal_keeps_the_session(
+    virtual_clock: VirtualClock,
+) -> None:
+    double = await _double_with([])
+    failures: list[TurnFailureReason] = []
+    async with _selected_relay(double, failures):
+        double.drop_refreshes = True
+        await virtual_clock.elapse(500)
+        await await_until(
+            lambda: any(name == "REFRESH" for name, *_ in double.requests)
+        )
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S + 1)
+        double.drop_refreshes = False
+        await virtual_clock.elapse(1)
+        await await_until(lambda: double.refreshes == 1)
+        await virtual_clock.elapse(_TRANSACTION_S)
+        assert failures == []
+        assert double.deletions == 0
+
+
+@pytest.mark.timeout(15)
+async def test_closing_during_a_channel_renewal_releases_the_allocation(
+    virtual_clock: VirtualClock,
+) -> None:
+    double = await _double_with([])
+    failures: list[TurnFailureReason] = []
+    tasks_before = asyncio.all_tasks()
+    async with _selected_relay(double, failures) as (connection, client):
+        await connection.send(b"first")
+        double.drop_binds = True
+        client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
+        await connection.send(b"second")
+        await await_until(lambda: len(double.binds()) == 2)
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S + 1)
+    assert double.deletions == 1
+    assert failures == []
+    assert not client.transactions
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.timeout(15)
+async def test_an_expired_channel_is_bound_again_before_anything_is_sent(
+    virtual_clock: VirtualClock,
+) -> None:
+    """Without a valid binding the relay would drop the data."""
+    double = await _double_with([])
+    failures: list[TurnFailureReason] = []
+    async with _selected_relay(double, failures) as (connection, client):
+        await connection.send(b"first")
+        await await_until(lambda: double.channel_data == [b"first"])
+        await virtual_clock.elapse(ice_gathering.TURN_CHANNEL_LIFETIME_S)
+        double.drop_binds = True
+        client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
+        sending = asyncio.create_task(connection.send(b"second"))
+        await await_until(lambda: len(double.binds()) == 2)
+        assert double.channel_data == [b"first"]
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+        await await_until(lambda: failures == [TURN_ALLOCATION_LOST])
+        await asyncio.gather(sending, return_exceptions=True)
