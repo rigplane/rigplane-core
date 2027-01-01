@@ -47,6 +47,37 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  *   even with stored channels listed.
  */
 
+// MOR-6803: on CI runners the IC-705 rows take 20-37 s of the 60 s limit (2-3 s
+// on a Mac); the cause is not known. A slow test prints where its time went.
+const SLOW_TEST_MS = 15_000;
+let trail: string[] = [];
+let trailStart = 0;
+
+function lap(label: string): void {
+  trail.push(`${label}@${Date.now() - trailStart}ms`);
+}
+
+test.beforeEach(({ page }) => {
+  trail = [];
+  trailStart = Date.now();
+  page.on('requestfinished', (request) => {
+    const took = Math.round(request.timing().responseEnd);
+    if (took > 1_000) lap(`slow ${new URL(request.url()).pathname} (${took}ms)`);
+  });
+  page.on('websocket', (socket) => {
+    const name = new URL(socket.url()).pathname;
+    lap(`ws ${name}`);
+    socket.on('close', () => lap(`ws closed ${name}`));
+  });
+});
+
+test.afterEach(() => {
+  lap('end');
+  if (Date.now() - trailStart > SLOW_TEST_MS) {
+    console.log(`[memory-journey] slow test: ${trail.join(', ')}`);
+  }
+});
+
 interface WsCommandRecord {
   id: string;
   name: string;
@@ -156,12 +187,17 @@ async function closeMemory(page: Page): Promise<void> {
 
 async function openMemorySurface(page: Page) {
   await installWebSocketInterceptor(page);
+  lap('goto');
   await page.goto('/?ui=v2', { waitUntil: 'domcontentloaded' });
+  lap('loaded');
   await expect(page.locator('[role="status"][title="Control WebSocket: connected"]')).toBeVisible();
+  lap('connected');
   // The window is not inline: only the Memory button is on the page.
   await expect(page.getByTestId('memory-open')).toBeVisible();
   await expect(page.getByTestId('memory-window')).toHaveCount(0);
-  return openMemory(page);
+  const memoryWindow = await openMemory(page);
+  lap('memory open');
+  return memoryWindow;
 }
 
 /**
