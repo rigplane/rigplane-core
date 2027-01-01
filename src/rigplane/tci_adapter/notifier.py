@@ -10,7 +10,6 @@ so a burst never fails before the first acquisition lands.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,7 +18,6 @@ from ..core.radio_protocol import ReceiveOnlyCapable
 from ..core.state_pipeline_contracts import FieldPath
 from ..core.state_store import SnapshotDelta, StateStore
 from ..core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt, project_observed_ptt
-from ..runtime.managed_tx_authority import RADIO_TX_REFUSAL, ManagedTxAuthority
 from .commands import (
     CANONICAL_TCI_MODE_ORDER,
     TCI_CHANNELS_COUNT,
@@ -42,7 +40,6 @@ __all__ = [
     "modulation_line",
     "profile_cw_mode_target",
     "project_state",
-    "radio_kept_transmitting",
     "radio_is_receive_only",
     "store_power_to_percent",
     "supports_data_mode",
@@ -631,18 +628,6 @@ def radio_is_receive_only(radio: Any) -> bool:
     return False
 
 
-def radio_kept_transmitting(authority: ManagedTxAuthority | None) -> bool:
-    """Whether the radio's own answer, given after our release, says transmit.
-
-    The authority's one rule for a transmission it neither holds nor owes
-    (MOR-3537): only a reading newer than the end of our own TX counts.
-    """
-    return (
-        authority is not None
-        and authority.radio_tx_refusal_nowait() == RADIO_TX_REFUSAL
-    )
-
-
 def _cache_key(line: str) -> str:
     """Stable notification key: command plus selectors, never the value.
 
@@ -655,8 +640,6 @@ def _cache_key(line: str) -> str:
         return head.rsplit(",", 1)[0]
     return head
 
-
-_TRX_KEY = "trx:0"
 
 #: State lines that always travel together (spec 5.5: all three re-sent).
 _DDS_IF_KEYS = ("dds:0", "if:0,0", "if:0,1")
@@ -695,16 +678,6 @@ class TciNotifier:
         """Retain the last announced modulation through the shared path."""
         if modulation:
             self._modulation = modulation
-
-    def note_sent(self, lines: Sequence[str]) -> None:
-        """Record the ``trx`` line the clients were really sent last (MOR-7035).
-
-        The leaf calls this where it sends: a handler's reply tells every
-        client too, and :meth:`refresh` must correct what they were told.
-        """
-        self._last_sent.update(
-            (_TRX_KEY, line) for line in lines if _cache_key(line) == _TRX_KEY
-        )
 
     def identity_lines(self) -> list[str]:
         """Init-burst identity block, without side effects (spec 5.4)."""
@@ -779,13 +752,6 @@ class TciNotifier:
 
         Lines already sent are suppressed: only changed state reaches the
         broadcast. A store that dropped its history re-emits the full state.
-
-        A key or release is answered before the radio is read. Until the
-        radio's own answer changes, a reading that contradicts that answer is
-        old and is not sent. If the radio kept transmitting, nothing changes
-        in the store, so ``trx:0,true;`` is sent (spec 7.3, MOR-7035), but not
-        before the authority has checked the release, about a second after it:
-        a radio may need a moment to drop.
         """
         try:
             delta: SnapshotDelta = self._store.delta_since(self._baseline)
@@ -793,14 +759,8 @@ class TciNotifier:
             delta = self._store.delta_since(StateStore.empty())
         self._baseline = self._store.snapshot()
         watched = set(READ_PATHS)
-        kept = (
-            radio_kept_transmitting(self._authority)
-            and self._authority.snapshot_nowait().last_release is not None
-        )
-        if (
-            not (kept and self._last_sent.get(_TRX_KEY) != "trx:0,true;")
-            and not delta.requires_full_snapshot
-            and not any(change.path in watched for change in delta.changes)
+        if not delta.requires_full_snapshot and not any(
+            change.path in watched for change in delta.changes
         ):
             return []
         state = await self._current_state()
@@ -811,16 +771,9 @@ class TciNotifier:
         if changed & set(_DDS_IF_KEYS):
             # The DDS/IF triple always travels together (spec 5.5).
             changed |= set(_DDS_IF_KEYS)
-        if not (
-            kept
-            or state.ptt == authority_keyed(self._authority)
-            or delta.requires_full_snapshot
-            or any(change.path == OBSERVED_PTT_PATH for change in delta.changes)
-        ):
-            changed.discard(_TRX_KEY)
-        emitted = {key: line for key, line in fresh.items() if key in changed}
-        self._last_sent.update(emitted)
-        return list(emitted.values())
+        emitted = [fresh[key] for key in fresh if key in changed]
+        self._last_sent.update(fresh)
+        return emitted
 
     def data_mode_count(self) -> int:
         """Profile DATA sub-mode count for the mode/DATA glue (spec 5.7)."""

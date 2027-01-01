@@ -126,7 +126,6 @@ class TciAdapterServer:
             port=port,
             allow=allow if allow is not None else tci_allow_predicate(),
             clock=clock,
-            on_sent=self._notifier.note_sent,
             **leaf_kwargs,
         )
         self._poll_task: asyncio.Task[None] | None = None
