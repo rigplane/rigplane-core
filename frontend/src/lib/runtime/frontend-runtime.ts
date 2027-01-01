@@ -644,9 +644,12 @@ class FrontendRuntime {
     const model = getCapabilities()?.model;
     if (!model) return;
     if (this._monitorChoiceRestoredKeys.has(model)) return;
+    // The host's declaration was written for the radio this page was opened on:
+    // it says nothing about one the companion switches to under an open page.
+    const openedFor = this._monitorChoiceRestoredKeys.size === 0;
     this._monitorChoiceRestoredKeys.add(model);
     const choice = readRememberedMonitorChoice(model)
-      ?? (readHostDeclaration().remoteStation && getCapabilities()?.capabilities.includes('audio')
+      ?? (openedFor && readHostDeclaration().remoteStation && getCapabilities()?.capabilities.includes('audio')
         ? 'live' : 'radio');
     if (choice !== 'live' || this._rxAudioLease !== null) return;
     // Somebody muted the server monitor since — another browser, or a page

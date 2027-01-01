@@ -1621,28 +1621,26 @@ function unmuteServerMonitor(): void {
 export type RememberedMonitorChoice = 'live' | 'radio' | 'mute';
 
 /** MOR-7056: the same model on this computer and behind a remote station are
- *  two places to listen, so a remote station has its own entry. */
-function monitorKey(model: string, remoteStation: boolean): string {
-  return LS_MONITOR + (remoteStation ? 'remote:' : '') + model;
+ *  two places to listen, each with its own entry. */
+function monitorKey(model: string): string {
+  return LS_MONITOR + (readHostDeclaration().remoteStation ? 'remote:' : 'local:') + model;
 }
 
 const parseMonitorChoice = (raw: string): RememberedMonitorChoice | null =>
   raw === 'live' || raw === 'radio' || raw === 'mute' ? raw : null;
 
 /** The choice remembered for `model`, or null for a radio never listened to on
- *  this computer. A remote station without an entry of its own follows the one
+ *  this computer. Without an entry of its own either place follows the one
  *  written before the two were told apart. */
 export function readRememberedMonitorChoice(model: string | null | undefined): RememberedMonitorChoice | null {
   if (!model) return null;
-  const own = readHostDeclaration().remoteStation ? _ls(monitorKey(model, true), parseMonitorChoice) : null;
-  return own ?? _ls(monitorKey(model, false), parseMonitorChoice);
+  return _ls(monitorKey(model), parseMonitorChoice) ?? _ls(LS_MONITOR + model, parseMonitorChoice);
 }
 
 function rememberMonitorChoice(mode: string): void {
   const model = getCapabilities()?.model;
   if (!model) return;
-  _lsSet(monitorKey(model, readHostDeclaration().remoteStation === true),
-    mode === 'live' || mode === 'mute' ? mode : 'radio');
+  _lsSet(monitorKey(model), mode === 'live' || mode === 'mute' ? mode : 'radio');
 }
 
 /** The LIVE listening choice: the page unmuted, the server's monitor mute off

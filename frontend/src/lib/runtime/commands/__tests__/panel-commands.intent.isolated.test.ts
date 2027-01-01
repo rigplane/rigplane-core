@@ -559,16 +559,16 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
 
     h.caps = { ...h.caps, model: 'IC-705' };
     rxAudio.onMonitorModeChange('live');
-    expect(localStorage.getItem('icom.audio.monitor:IC-705')).toBe('live');
+    expect(localStorage.getItem('icom.audio.monitor:local:IC-705')).toBe('live');
     expect(readRememberedMonitorChoice('IC-705')).toBe('live');
 
     // Another radio keeps its own choice; RADIO is remembered as itself, and
     // the earlier 'local' spelling of the same choice is no third value.
     h.caps = { ...h.caps, model: 'FTX-1' };
     rxAudio.onMonitorModeChange('local');
-    expect(localStorage.getItem('icom.audio.monitor:FTX-1')).toBe('radio');
+    expect(localStorage.getItem('icom.audio.monitor:local:FTX-1')).toBe('radio');
     rxAudio.onMonitorModeChange('radio');
-    expect(localStorage.getItem('icom.audio.monitor:FTX-1')).toBe('radio');
+    expect(localStorage.getItem('icom.audio.monitor:local:FTX-1')).toBe('radio');
     expect(readRememberedMonitorChoice('IC-705')).toBe('live');
     expect(readRememberedMonitorChoice('FTX-1')).toBe('radio');
     // A radio never listened to on this computer has no choice.
@@ -576,7 +576,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
 
     // MUTE replaces the earlier choice; nothing restores it.
     rxAudio.onMonitorModeChange('mute');
-    expect(localStorage.getItem('icom.audio.monitor:FTX-1')).toBe('mute');
+    expect(localStorage.getItem('icom.audio.monitor:local:FTX-1')).toBe('mute');
     h.sendCommand.mockClear();
     resetCommandLifecycle();
 
@@ -586,7 +586,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     rxAudio.onMonitorModeChange('live');
     expect(readRememberedMonitorChoice('IC-705')).toBe('live');
     expect(readRememberedMonitorChoice('FTX-1')).toBe('mute');
-    localStorage.setItem('icom.audio.monitor:IC-7610', 'later');
+    localStorage.setItem('icom.audio.monitor:local:IC-7610', 'later');
     expect(readRememberedMonitorChoice('IC-7610')).toBeNull();
     expect(readRememberedMonitorChoice(null)).toBeNull();
 
@@ -600,14 +600,17 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     const rxAudio = makeRxAudioHandlers();
     h.caps = { ...h.caps, model: 'IC-7300' };
     rxAudio.onMonitorModeChange('radio');
+    localStorage.setItem('icom.audio.monitor:FTX-1', 'radio');
 
     const meta = document.createElement('meta');
     meta.name = 'rigplane-local-supervisor';
     meta.content = JSON.stringify({ version: 1, report: true, language: true, remoteStation: true });
     document.head.append(meta);
     try {
+      // RADIO chosen for the one on this computer says nothing about the station.
+      expect(readRememberedMonitorChoice('IC-7300')).toBeNull();
       // Written before the two were told apart: an old RADIO is not overruled.
-      expect(readRememberedMonitorChoice('IC-7300')).toBe('radio');
+      expect(readRememberedMonitorChoice('FTX-1')).toBe('radio');
       rxAudio.onMonitorModeChange('live');
       expect(readRememberedMonitorChoice('IC-7300')).toBe('live');
     } finally {

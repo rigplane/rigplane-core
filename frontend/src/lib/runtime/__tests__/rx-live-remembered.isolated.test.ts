@@ -241,7 +241,7 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     expect(page.runtime.rxEnabled).toBe(false);
   }
 
-  const choiceOf = (model: string) => localStorage.getItem(`icom.audio.monitor:${model}`);
+  const choiceOf = (model: string, place = 'local') => localStorage.getItem(`icom.audio.monitor:${place}:${model}`);
 
   it('restores the remembered LIVE choice on a restart, once, and sends nothing a LIVE choice would not', async () => {
     // Left listening on LIVE.
@@ -502,7 +502,7 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
     expect([...visibleToasts]).toEqual([]);
     // Nobody chose it, so nothing is remembered.
     expect(choiceOf('TEST')).toBeNull();
-    expect(choiceOf('remote:TEST')).toBeNull();
+    expect(choiceOf('TEST', 'remote')).toBeNull();
 
     // RADIO ends it, and a later state message does not start it again.
     page.choose('local');
@@ -570,6 +570,22 @@ describe('MOR-6872 the listening choice is remembered per radio and restored onc
       expect(page.runtime.rxEnabled).toBe(false);
       expect(rxStarts()).toBe(asked);
     }
+    await quit(page);
+  });
+
+  it('does not start LIVE on another radio the companion switches to under an open page', async () => {
+    servedFor(true);
+    const page = await openPage();
+    page.choose('local');
+    await settle();
+    const before = rxStarts();
+
+    const { setCapabilities, getCapabilities } = await import('$lib/stores/capabilities.svelte');
+    setCapabilities({ ...getCapabilities()!, model: 'OTHER' });
+    await radioReturns(2);
+
+    expect(page.runtime.rxEnabled).toBe(false);
+    expect(rxStarts()).toBe(before);
     await quit(page);
   });
 
