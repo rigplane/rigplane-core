@@ -1462,6 +1462,9 @@ def install_ice_gathering_policy() -> None:
         if retrying and error_code == 401:
             failure = TURN_CREDENTIALS_EXPIRED
 
+        if allocation.close_task is not None:
+            # Two renewals can fail together; the first one reported the loss.
+            raise asyncio.CancelledError
         logger.warning(
             "webrtc.turn.allocation_lost method=%s error_code=%s",
             method,

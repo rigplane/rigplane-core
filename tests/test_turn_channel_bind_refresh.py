@@ -1258,3 +1258,37 @@ async def test_an_unanswered_renewal_for_an_unused_peer_is_asked_again(
         await client.send_data(b"again", unused_peer)
         await await_until(lambda: len(double.binds()) == binds + 1)
         assert failures == []
+
+
+@pytest.mark.timeout(15)
+async def test_two_renewals_refused_together_report_one_loss(
+    virtual_clock: VirtualClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    double = await _double_with([])
+    failures: list[TurnFailureReason] = []
+    async with _selected_relay(double, failures) as (connection, client):
+        await connection.send(b"first")
+        await await_until(lambda: double.channel_data == [b"first"])
+        refuse = asyncio.Event()
+
+        async def refused(request: Any) -> Any:
+            await refuse.wait()
+            raise aioice_stun.TransactionFailed(
+                _error(request.message_method, b"0" * 12, 437, "Mismatch", None)
+            )
+
+        request = client.request
+        client.request = refused
+        try:
+            await virtual_clock.elapse(500)
+            client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
+            await connection.send(b"second")
+            await await_until(lambda: double.channel_data[-1] == b"second")
+            refuse.set()
+            await await_until(lambda: failures)
+        finally:
+            client.request = request
+        await await_until(client.transport.is_closing)
+    assert failures == [TURN_ALLOCATION_LOST]
+    assert len(_diagnostic_lines(caplog, "webrtc.turn.allocation_lost")) == 1
