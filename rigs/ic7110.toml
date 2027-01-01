@@ -6,7 +6,10 @@
 # Only an explicit model name selects this profile
 # (`rigplane --model IC-7110`, `rigplane probe IC-7110`); nothing selects it
 # by CI-V address, discovery, or default. Anything the cited pages do not
-# state is left out, not guessed: no audio, no scope, no TX of any kind.
+# state is left out, not guessed: no audio, no TX of any kind. The panorama
+# (receive only) is declared: the shared scope path reads it, the
+# `[receive_only]` list admits those reads plus the two flag writes, and
+# every viewport write (mode, span, edge, source, dual) is refused.
 
 [radio]
 id = "icom_ic7110"
@@ -35,6 +38,18 @@ address = 0xBA
 # (G p.7), so the status stays UNVERIFIED until hardware answers.
 expected_ids = []
 
+[scope]
+# The 27 15 span numbers are ±half-widths (G p.33): the same 2.5, 5, 10,
+# 25, 50, 100, 250, 500 kHz ladder the IC-9700 profile declares, and the
+# centre-mode waveform carries that same value (G p.33, "Scope waveform
+# data").
+span_presets_hz = [2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000]
+span_preset_semantics = "half_width"
+# No fixed-edge ranges, no reference range: the guide names no fixed-edge
+# table and no adjustable reference the profile could bound, so the web
+# offers centre mode only and refuses a reference write for a missing
+# range instead of guessing one.
+
 [capabilities]
 features = [
     # Two receivers with a panel-selected band (G p.5).
@@ -43,6 +58,10 @@ features = [
     "dual_watch",
     # The 15 02 S-meter read (G p.6).
     "meters",
+    # The 27 10 / 27 11 panorama flags and the 27 12 / 27 14-16 reads
+    # below (G pp.20, 33); every viewport write is refused by
+    # `[receive_only]`, so the panorama is looked at only.
+    "scope",
 ]
 
 [modes]
@@ -210,6 +229,27 @@ get_s_meter_sql_status = [0x15, 0x01]
 get_transceiver_status = [0x1C, 0x00]
 # 1C 00 00 PTT off: release must always work (G p.19).
 ptt_off = [0x1C, 0x00, 0x00]
+# Scope reads the shared panorama path sends (G pp.20, 33). The two flag
+# reads (27 10 panel, 27 11 waveform output) come from `get_scope_session_state`
+# and the health flag reads; the receiver views (27 14 mode, 27 15 span,
+# 27 16 edge, each with the 00 MAIN / 01 SUB selector) come from the
+# restore capture and the follow-view mode check. 27 12 names which
+# receiver's scope the radio shows (00 MAIN, 01 SUB); 27 13 is always 00,
+# single scope. The setters the shared path builds from these same keys
+# (mode, span, edge, source, dual) are NOT admitted: their writes are
+# refused before a byte leaves. No hold (27 17), reference (27 19),
+# speed (27 1A), TX scope (27 1B), centre type (27 1C) or VBW (27 1D) row
+# is declared: the shared path never sends them, so there is nothing to
+# allow and no control may offer them.
+scope_on = [0x27, 0x10]
+scope_off = [0x27, 0x10]
+scope_data_output = [0x27, 0x11]
+get_scope_main_sub = [0x27, 0x12]
+set_scope_main_sub = [0x27, 0x12]
+get_scope_single_dual = [0x27, 0x13]
+get_scope_mode = [0x27, 0x14]
+get_scope_span = [0x27, 0x15]
+get_scope_edge = [0x27, 0x16]
 
 [tx_policy]
 # No receiving byte verified on IC-7110 hardware; TX state reads through
@@ -218,7 +258,8 @@ refused_during_tx = []
 tx_state_map = { }
 
 [receive_only]
-# Every read [commands] declares, listed by hand; writes have no place here.
+# Every read [commands] declares, listed by hand, plus the four flag
+# writes the shared panorama path sends; every other write is refused.
 allowed = [
     [0x19, 0x00],
     [0x03],
@@ -232,6 +273,31 @@ allowed = [
     [0x15, 0x01],
     [0x15, 0x02],
     [0x1C, 0x00],
+    # Scope flag reads: 27 10 panel, 27 11 waveform output (G p.20).
+    [0x27, 0x10],
+    [0x27, 0x11],
+    # Scope receiver read: 27 12, 00 MAIN, 01 SUB (G p.20).
+    [0x27, 0x12],
+    # Single/dual read: 27 13, always 00, single scope (G p.20).
+    [0x27, 0x13],
+    # Receiver views: 27 14 mode, 27 15 span, 27 16 edge, each with the
+    # 00 MAIN / 01 SUB selector (G p.33). The bare forms stay listed
+    # because the loader admits only declared reads it can see: Core
+    # always sends the selector, so the bare bodies never leave.
+    [0x27, 0x14],
+    [0x27, 0x15],
+    [0x27, 0x16],
+    [0x27, 0x14, 0x00],
+    [0x27, 0x14, 0x01],
+    [0x27, 0x15, 0x00],
+    [0x27, 0x15, 0x01],
+    [0x27, 0x16, 0x00],
+    [0x27, 0x16, 0x01],
+    # Scope flag writes: 27 10 00/01 panel, 27 11 00/01 output (G p.20).
+    [0x27, 0x10, 0x00],
+    [0x27, 0x10, 0x01],
+    [0x27, 0x11, 0x00],
+    [0x27, 0x11, 0x01],
 ]
 
 [state_acquisition]
@@ -248,6 +314,13 @@ polling_only = [
     "global.slow_state.active",
     # 15 01 files its answer under MAIN while the panel has MAIN selected.
     "receiver.main.operator_toggles.dcd",
+    # What the panorama shows (27 12-16, G p.20), polled as on the IC-9700:
+    # Core files the mode of a wave frame only for the receiver 27 12 names.
+    "scope_controls.global.display.receiver",
+    "scope_controls.global.display.dual",
+    "scope_controls.global.display.mode",
+    "scope_controls.global.display.span",
+    "scope_controls.global.display.edge",
 ]
 stream_like_meters = [
     # 15 02 files its answer under MAIN while the panel has MAIN selected.

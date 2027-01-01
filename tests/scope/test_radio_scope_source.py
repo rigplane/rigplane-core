@@ -753,6 +753,39 @@ async def test_external_span_change_is_adopted_without_writes(model):
         await sub.close()
 
 
+@pytest.mark.parametrize("half_width", [2_500, 250_000], ids=["narrow", "wide"])
+@pytest.mark.parametrize("receiver", [0, 1])
+async def test_receive_only_follow_view_writes_no_viewport(receiver, half_width):
+    """A receive-only radio is watched as it is: a follow view of either
+    receiver takes the radio's whole window, narrower or wider than the asked
+    100 kHz, and only the two flags are written."""
+    profile = load_rig(Path("rigs/ic7110.toml")).to_profile()
+    sim = _SimRadio(profile, start_span_hz=half_width)
+    session = _sim_session(sim, profile)
+    source = RadioScopeSource(profile, session)
+    hub, encoded, Subscription = _sim_hub(source)
+    request = Subscription("radio", receiver, FollowView("vfo", 100_000), 475, 20)
+    sub = await hub.subscribe(request)
+    window = (14_100_000 - half_width, 14_100_000 + half_width)
+    second = None
+    try:
+        source.feed_frame(ScopeFrame(receiver, 0, *window, bytes(475), False))
+        await sub.receive()
+        frame = encoded[-1]
+        assert (frame.view_start_hz, frame.view_end_hz) == window
+        assert (frame.coverage_start_hz, frame.coverage_end_hz) == window
+
+        second = await hub.subscribe(request)
+        assert (second.granted.view.start_hz, second.granted.view.end_hz) == window
+    finally:
+        await sub.close()
+        if second is not None:
+            await second.close()
+    await session.flush_pending_restore()
+    assert not session.restoring
+    assert {name for name, _, _ in sim.writes} <= {"scope_on", "output_on"}
+
+
 @pytest.mark.parametrize("model", ["ic705", "ic7300"])
 async def test_external_centre_change_is_adopted_without_writes(model):
     """MOR-4385 B2: the radio retunes behind our back while Core's VFO
