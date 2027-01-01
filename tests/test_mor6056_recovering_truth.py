@@ -644,33 +644,10 @@ async def test_recover_edge_closes_the_dead_duplex_first_and_opens_one_stream() 
     await sub.release()
 
 
-async def test_recover_edge_opens_a_new_stream_for_a_lone_transmit_lease() -> None:
-    """No listener, a held lease, the shared device gone and back (MOR-7119).
-
-    The dead duplex stream still reads as running and still takes frames, so
-    the recovery that trusted it would leave the transmission silent.
-    """
-    radio = _DeadDuplexRadio()
-    session = AudioSession(radio)
-    lease = await session.acquire_tx("web-tx")
-    await lease.push(b"\x01" * 8)
-    assert radio.opens == ["duplex"]
-    radio.opens.clear()
-
-    await session.reestablish()
-
-    assert radio.closed == 1 and radio.opens == ["duplex"]
-    assert session.state is AudioSessionState.TX_ONLY
-    await lease.release()
-    assert not radio.tx_running and session.state is AudioSessionState.IDLE
-
-
-async def test_last_listener_leaving_a_dead_stream_closes_it_for_the_next_push() -> (
-    None
-):
-    """RECOVERING, a held lease, the last listener leaves (MOR-7119): the dead
-    duplex is closed, the page is told once that nothing is being restored,
-    and the next frame opens a new stream."""
+async def test_last_listener_leaving_a_recovering_session_keeps_the_press() -> None:
+    """Receive went silent during a press and the last listener leaves
+    (MOR-7119): the transmit stream stays as it is, and the page is told once
+    that nothing is being restored any more."""
     now = [100.0]
     radio = _DeadDuplexRadio()
     session = AudioSession(radio, monotonic=lambda: now[0])
@@ -684,13 +661,12 @@ async def test_last_listener_leaving_a_dead_stream_closes_it_for_the_next_push()
     radio.opens.clear()
 
     await sub.release()
-
-    assert radio.closed == 1 and radio.opens == []
-    assert events[-1] == ("rx_idle", AudioSessionState.IDLE)
     await lease.push(b"\x01" * 8)
-    assert radio.opens == ["duplex"]
-    assert session.state is AudioSessionState.TX_ONLY
+
+    assert radio.opens == [] and radio.closed == 0 and radio.tx_running
+    assert events[-1] == ("rx_idle", AudioSessionState.TX_ONLY)
     await lease.release()
+    assert not radio.tx_running and session.state is AudioSessionState.IDLE
 
 
 async def test_recover_edge_closes_nothing_while_frames_are_fresh() -> None:

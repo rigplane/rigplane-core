@@ -778,7 +778,8 @@ class AudioSession:
         """Desired session state — a PURE function of declared demand.
 
         Reads ONLY the demand counters and the OBSERVED TX leg; NEVER
-        ``self._state`` (so it cannot lie after a transport rebuild). A held ``TxLease`` IS TX demand.
+        ``self._state`` (so it cannot lie after a transport rebuild). A held
+        ``TxLease`` IS TX demand.
 
         | rx | tx | TX intent* | desired  |
         |----|----|------------|----------|
@@ -790,8 +791,9 @@ class AudioSession:
 
         \\*TX-only is a lease with no RX (the web page with receive sound off,
         FT8/WSJT-X over the companion), the same for every transport. Its arm
-        is intent-gated by ``tx_active`` — the observed TX leg liveness, OR forced True on the push / reestablish
-        edges (a held lease that has pushed / survived an outage IS active
+        is intent-gated by ``tx_active`` — the observed TX leg liveness, OR
+        forced True on the push / reestablish edges (a held lease that has
+        pushed / survived an outage IS active
         intent). This preserves the bridge/poller "TX-lease-first, then RX"
         order (MOR-556): a bare ``acquire_tx`` with no RX yet does not arm a
         lone TX leg (``tx_active`` False), so RX arriving next converges
@@ -900,17 +902,6 @@ class AudioSession:
         # emits one event with the state it leaves behind, so no later
         # snapshot replays a stale "recovering" line.
         was_reported_recovering = self.reported_state is AudioSessionState.RECOVERING
-        if (
-            order != "rx_first"
-            and self._tx_leases
-            and not self._rx_subs
-            and (recover or was_reported_recovering)
-        ):
-            # MOR-7119: with no listener left nothing watches the shared
-            # stream, and a dead one still reads as a live TX leg that takes
-            # frames. Closed here on the frames' verdict, it is opened anew
-            # by the recovery or by the next push.
-            await self._bus.close_dead_rx()
         desired = self._desired(tx_active=tx_active or recover)
         # Teardown disarm hint: the TX leg is down only when OBSERVED down AND
         # the session never recorded a TX-bearing state. ``self._state`` is a
