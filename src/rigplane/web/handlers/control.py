@@ -2600,10 +2600,7 @@ class ControlHandler:
                 power_write_quantum=power_write_quantum,
                 publish_vfo_slot=not (
                     isinstance(profile, RadioProfile)
-                    and profile.vfo_readback_for_transport(
-                        control_transport_of(self._radio)
-                    )
-                    == "selected_unselected"
+                    and profile.vfo_letter_unclaimed(control_transport_of(self._radio))
                 ),
             )
         executor = None

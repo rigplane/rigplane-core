@@ -688,6 +688,9 @@ each present base must sit above `[filters].radio_default_code`.
 | Field             | Type   | Required    | Description                                                  |
 |-------------------|--------|-------------|--------------------------------------------------------------|
 | `scheme`          | string | yes         | VFO scheme (see below)                                       |
+| `readback` | string | no | How the radio's readbacks identify VFO state: `absolute` (CI-V 0x25/0x26 selectors address VFO A/B), `selected_unselected` (the selected and the unselected VFO), `unlabeled` (CI-V 0x25 selectors have no stable VFO identity. Read the selection via 0x03/0x04 and identify the write register by matching 0x03), or `none` (no VFO identity readback). Default `none`. |
+| `readback_by_transport` | table | no | Per-transport override of `readback`, keyed by control transport (`serial`, `lan`) with the same values. A transport left out, and the whole table when absent, keeps `readback`. A `lan` entry needs `[radio].has_lan = true`. Only the G7250 declares it (MOR-5463, MOR-4565). |
+| `front_panel_vfo_change_by_transport` | table | no | Links that do not report a VFO change made on the radio's own front panel, keyed by control transport (`serial`, `lan`); the only value is `"unreported"`. A transport left out, and the whole table when absent, claims nothing. A `lan` entry needs `[radio].has_lan = true`. Served as `frontPanelVfoChangeUnreported` for the live link, so the frequency readout and the VFO name can say so (MOR-4565). Only the G7250 declares it, for `lan`. |
 | `main_select`     | int[]  | if main_sub | Wire bytes to select Main VFO (e.g. `[0xD0]`)                |
 | `sub_select`      | int[]  | if main_sub | Wire bytes to select Sub VFO (e.g. `[0xD1]`)                 |
 | `swap_ab`         | int[]  | no          | A↔B swap within the selected receiver (e.g. `[0x07, 0xB0]`)  |

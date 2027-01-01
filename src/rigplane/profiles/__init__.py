@@ -61,6 +61,9 @@ __all__ = [
     "VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS",
     "VfoReadback",
     "VfoReadbackByTransport",
+    "VALID_FRONT_PANEL_VFO_CHANGE",
+    "FrontPanelVfoChange",
+    "FrontPanelVfoChangeByTransport",
     "ComputerVoiceByTransport",
     "PreampBandGroup",
     "selector_one_is_sub",
@@ -631,7 +634,7 @@ class FilterWidthEncodingByTransport:
 
 
 #: Values ``[vfo].readback`` and ``[vfo].readback_by_transport`` may name.
-VfoReadback: TypeAlias = Literal["absolute", "selected_unselected", "none"]
+VfoReadback: TypeAlias = Literal["absolute", "unlabeled", "selected_unselected", "none"]
 
 
 @dataclass(frozen=True)
@@ -653,6 +656,39 @@ class VfoReadbackByTransport:
 
     def for_transport(self, transport: RadioTransport) -> VfoReadback | None:
         """The override for *transport* (``None`` = profile-level readback)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return None
+
+
+#: Values ``[vfo].front_panel_vfo_change_by_transport`` may name (MOR-4565).
+VALID_FRONT_PANEL_VFO_CHANGE: frozenset[str] = frozenset({"unreported"})
+
+FrontPanelVfoChange: TypeAlias = Literal["unreported"]
+
+
+@dataclass(frozen=True)
+class FrontPanelVfoChangeByTransport:
+    """``[vfo].front_panel_vfo_change_by_transport`` per transport (MOR-4565).
+
+    Whether a link reports a VFO change made on the radio's own front
+    panel. ``"unreported"`` says it does not: the Xiegu G7250 over LAN
+    (firmware 2.0.1) answers the VFO that was selected when the session
+    connected, and a later A/B press on the panel reaches no LAN read
+    (bench 2026-12-25). A field left ``None``, and ``remote``/``unknown``
+    transports, mean the profile makes no claim for that link.
+
+    The typed contract the loader validates into, next to
+    :class:`VfoReadbackByTransport`.
+    """
+
+    serial: FrontPanelVfoChange | None = None
+    lan: FrontPanelVfoChange | None = None
+
+    def for_transport(self, transport: RadioTransport) -> FrontPanelVfoChange | None:
+        """The declaration for *transport* (``None`` = no claim)."""
         if transport is RadioTransport.SERIAL:
             return self.serial
         if transport is RadioTransport.LAN:
@@ -858,6 +894,12 @@ class RadioProfile:
     # the base readback on every transport.
     vfo_readback_by_transport: VfoReadbackByTransport = field(
         default_factory=VfoReadbackByTransport, kw_only=True
+    )
+    # MOR-4565: ``[vfo].front_panel_vfo_change_by_transport`` — the links
+    # that do not report a VFO change made on the radio; all-``None``
+    # (every profile without the table) claims nothing on any transport.
+    front_panel_vfo_change_by_transport: FrontPanelVfoChangeByTransport = field(
+        default_factory=FrontPanelVfoChangeByTransport, kw_only=True
     )
     # MOR-4822: ``[data_mode].computer_voice_by_transport`` — per-transport
     # claims that the computer's TX sound goes on the air only with DATA on;
@@ -1400,6 +1442,35 @@ class RadioProfile:
         so every profile without the table behaves exactly as before.
         """
         return self.power_scale_by_transport.for_transport(transport)
+
+    def vfo_registers_unlabeled(self, transport: RadioTransport) -> bool:
+        """Whether CI-V selector registers have no stable VFO identity on this link."""
+        return self.vfo_readback_for_transport(transport) == "unlabeled"
+
+    def vfo_letter_unclaimed(self, transport: RadioTransport) -> bool:
+        """Whether this link never publishes an A/B letter (MOR-6630, MOR-4565).
+
+        True on a relative link (``selected_unselected``) and on an
+        unlabeled one (``unlabeled``: the G7250 over LAN publishes no A/B
+        letter at all). Both ride the same profile readback value, so one
+        predicate covers them; there is no second helper.
+        """
+        return self.vfo_readback_for_transport(transport) in (
+            "selected_unselected",
+            "unlabeled",
+        )
+
+    def front_panel_vfo_change_unreported(self, transport: RadioTransport) -> bool:
+        """Whether *transport* does not report a VFO change made on the radio.
+
+        MOR-4565. True only where ``[vfo].front_panel_vfo_change_by_transport``
+        says ``"unreported"`` for that transport; a link with no entry, and
+        every ``remote``/``unknown`` transport, answer ``False``.
+        """
+        return (
+            self.front_panel_vfo_change_by_transport.for_transport(transport)
+            == "unreported"
+        )
 
     def encode_filter_width(
         self, width_hz: int, mode: str | None, *, data_mode: int = 0

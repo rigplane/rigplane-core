@@ -459,10 +459,11 @@ def test_loader_refuses_a_lan_scale_without_lan(tmp_path: Path) -> None:
             "",
         ),
         (
-            'readback_by_transport = { lan = "absolute", '
+            'readback_by_transport = { lan = "unlabeled", '
             'serial = "selected_unselected" }',
             'readback_by_transport = { serial = "selected_unselected" }',
         ),
+        ('front_panel_vfo_change_by_transport = { lan = "unreported" }\n', ""),
         ("has_lan = true", "has_lan = false"),
     )
     with pytest.raises(

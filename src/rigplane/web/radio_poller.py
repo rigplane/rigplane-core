@@ -591,16 +591,17 @@ class RadioPoller:
         self._fast_interval: float = (
             _FAST_INTERVAL_SERIAL if self._is_serial else _FAST_INTERVAL
         )
-        if self._vfo_readback() == "selected_unselected":
+        if self._vfo_letter_unclaimed():
             if self._radio_state is not None:
                 self._radio_state.main.active_slot = None
             self._state_store.discard(self._vfo_identity_paths(0))
-            retention_age, coherence_window = self._relative_vfo_retention_policy()
-            self._state_store.configure_relative_vfo_retention(
-                generation=self._provider_generation(),
-                max_age=retention_age,
-                coherence_window=coherence_window,
-            )
+            if self._vfo_readback() == "selected_unselected":
+                retention_age, coherence_window = self._relative_vfo_retention_policy()
+                self._state_store.configure_relative_vfo_retention(
+                    generation=self._provider_generation(),
+                    max_age=retention_age,
+                    coherence_window=coherence_window,
+                )
         if self._acquisition_executor is None:
             raw_executor = getattr(radio, "__dict__", {}).get("_acquisition_executor")
             execute = getattr(raw_executor, "execute", None)
@@ -669,6 +670,14 @@ class RadioPoller:
             control_transport_of(self._radio)
         )
         return readback
+
+    def _vfo_letter_unclaimed(self) -> bool:
+        """Whether this link never publishes an A/B letter (MOR-6630, MOR-4565)."""
+        # Annotated local: see `_vfo_readback` above.
+        unclaimed: bool = self._profile.vfo_letter_unclaimed(
+            control_transport_of(self._radio)
+        )
+        return unclaimed
 
     def _provider_generation(self) -> int:
         # Annotated local, not cast(): whole-tree `mypy src/` sees
@@ -2808,12 +2817,21 @@ class RadioPoller:
                                 )
                                 return None
                             await legacy_set_vfo(slot)
-                        if self._radio_state is not None:
-                            self._radio_state.receiver(active_name).active_slot = slot
-                        if self._on_state_event:
-                            self._on_state_event(
-                                "vfo_changed", {"vfo": slot, "receiver": receiver}
-                            )
+                        if self._vfo_letter_unclaimed():
+                            if self._on_state_event:
+                                self._on_state_event(
+                                    "vfo_changed", {"receiver": receiver}
+                                )
+                        else:
+                            if self._radio_state is not None:
+                                self._radio_state.receiver(
+                                    active_name
+                                ).active_slot = slot
+                            if self._on_state_event:
+                                self._on_state_event(
+                                    "vfo_changed",
+                                    {"vfo": slot, "receiver": receiver},
+                                )
                     return None
 
                 if vfo_upper in ("SUB", "1") or (
@@ -3900,7 +3918,7 @@ class RadioPoller:
             )
         self._vfo_command_generation += 1
         relative_changed = False
-        if self._vfo_readback() == "selected_unselected":
+        if self._vfo_letter_unclaimed():
             relative_changed = bool(
                 self._state_store.reset_relative_vfo_retention(
                     generation=self._provider_generation()
