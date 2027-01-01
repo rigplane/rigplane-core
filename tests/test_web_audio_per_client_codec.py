@@ -28,6 +28,8 @@ from test_web_server import (
 
 from rigplane.audio import AudioPacket
 from rigplane.audio._transcoder import create_pcm_opus_transcoder
+from rigplane.audio.media_clock import MediaSpan
+from rigplane.audio.media_wire import MSG_TYPE_AUDIO_RX_TIMED, TimedRxReader
 from rigplane.audio_bus import AudioBus
 from rigplane.profiles import resolve_radio_profile
 from rigplane.core.exceptions import AudioCodecBackendError
@@ -1524,10 +1526,34 @@ class TestDigitalRxReviewFindings:
         finally:
             await handler._stop_rx()
 
+    @pytest.mark.parametrize("timed_first", [True, False])
+    async def test_opus_native_header_is_not_shared_between_kinds_of_clients(
+        self, timed_first: bool
+    ) -> None:
+        """A packet without a position goes out as 0x10 to both clients; only
+        the one that asked for positions gets the packet's own duration."""
+        radio, bus = _make_radio(codec=AudioCodec.OPUS_1CH)
+        source = AudioBroadcaster(radio)
+        plain = AudioHandler(_make_ws(), radio, source)
+        timed = AudioHandler(_make_ws(), radio, source)
+        for handler in (timed, plain) if timed_first else (plain, timed):
+            await handler._start_rx(rx_timeline=handler is timed)
+        try:
+            payload = b"\xf8" + bytes(59)  # one 20 ms Opus frame
+            bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=0, data=payload))
+            (plain_frame,) = await _drain(plain._frame_queue, 1)
+            (timed_frame,) = await _drain(timed._frame_queue, 1)
+            assert plain_frame[AUDIO_HEADER_SIZE:] == payload
+            assert timed_frame[AUDIO_HEADER_SIZE:] == payload
+            assert (plain_frame[7], timed_frame[7]) == (1, 20)
+        finally:
+            await timed._stop_rx()
+            await plain._stop_rx()
+
     async def test_opus_native_passthrough_legacy_client_keeps_frame_ms(
         self,
     ) -> None:
-        """A client without a profile gets the bytes it got
+        """A client with neither profile nor timeline gets the bytes it got
         before the duration branch: the header duration stays frame_ms."""
         radio, bus = _make_radio(codec=AudioCodec.OPUS_1CH)
         source = AudioBroadcaster(radio)
@@ -1554,3 +1580,462 @@ class TestDigitalRxReviewFindings:
         finally:
             await positioned._stop_rx()
             await plain._stop_rx()
+
+
+async def _inject_packets(
+    bus: AudioBus, queue: asyncio.Queue[bytes], packets: list[AudioPacket]
+) -> None:
+    """Deliver real packets and wait for the relay fan-out to land them."""
+    for packet in packets:
+        bus._on_opus_packet(packet)
+
+
+async def _drain(queue: asyncio.Queue[bytes], count: int) -> list[bytes]:
+    assert await await_until(lambda: queue.qsize() >= count)
+    return [queue.get_nowait() for _ in range(count)]
+
+
+def _timed_payload(data: bytes, samples: int, start: int) -> AudioPacket:
+    return AudioPacket(
+        ident=0x80, send_seq=0, data=data, span=MediaSpan(7, start, samples)
+    )
+
+
+class TestRxTimeline:
+    """The station sends received audio with its position (MOR-6858).
+
+    A subscriber with ``"rx_timeline": 1`` in ``audio_start`` gets 0x12
+    frames carrying the packet's span; everyone else keeps today's 0x10
+    bytes. Every test reads back with ``TimedRxReader`` and fails on the
+    pre-MOR-6858 code (a 0x10 frame reads as ``None`` there).
+    """
+
+    async def test_timed_and_plain_clients_share_packets(self) -> None:
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        timed = AudioHandler(_make_ws(), radio, broadcaster)
+        plain = AudioHandler(_make_ws(), radio, broadcaster)
+        await timed._handle_control(
+            {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
+        )
+        await plain._handle_control({"type": "audio_start", "direction": "rx"})
+        data = [b"\x01\x02" * 480, b"\x03\x04" * 480]
+        packets = [
+            AudioPacket(
+                ident=0x80,
+                send_seq=index,
+                data=payload,
+                span=MediaSpan(7, index * 480, 480),
+                concealed=index == 1,
+            )
+            for index, payload in enumerate(data)
+        ]
+        try:
+            await _inject_packets(bus, timed._frame_queue, packets)
+            timed_frames = await _drain(timed._frame_queue, 2)
+            plain_frames = await _drain(plain._frame_queue, 2)
+            for seq, payload in enumerate(data):
+                assert plain_frames[seq] == encode_audio_frame(
+                    MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16, seq, 480, 1, 10, payload
+                )
+            reader = TimedRxReader()
+            parsed = [reader.read(frame) for frame in timed_frames]
+            assert all(frame[0] == MSG_TYPE_AUDIO_RX_TIMED for frame in timed_frames)
+            assert parsed[0] is not None and parsed[1] is not None
+            assert parsed[0].generation == parsed[1].generation
+            assert (parsed[0].start, parsed[1].start) == (0, 480)
+            assert [frame.codec for frame in parsed] == [
+                AUDIO_CODEC_PCM16,
+                AUDIO_CODEC_PCM16,
+            ]
+            assert [frame.sample_rate for frame in parsed] == [48000, 48000]
+            assert [frame.channels for frame in parsed] == [1, 1]
+            assert [frame.payload for frame in parsed] == data
+            plain_seq = [
+                struct.unpack_from("<H", frame, 2)[0] for frame in plain_frames
+            ]
+            timed_seq = [
+                struct.unpack_from("<H", frame, 2)[0] for frame in timed_frames
+            ]
+            assert timed_seq == plain_seq == [0, 1]
+        finally:
+            await timed._stop_rx()
+            await plain._stop_rx()
+        assert not broadcaster._rx_timeline
+
+    async def test_plain_client_keeps_todays_bytes_with_timed_listener(self) -> None:
+        """The plain client's bytes match a run where nobody asked for time."""
+        data = b"\x05\x06" * 480
+        packets = [
+            AudioPacket(
+                ident=0x80,
+                send_seq=0,
+                data=data,
+                span=MediaSpan(7, 0, 480),
+            )
+        ]
+        alone_radio, alone_bus = _make_radio()
+        alone_source = AudioBroadcaster(alone_radio)
+        alone = AudioHandler(_make_ws(), alone_radio, alone_source)
+        await alone._handle_control({"type": "audio_start", "direction": "rx"})
+        try:
+            await _inject_packets(alone_bus, alone._frame_queue, packets)
+            (alone_frame,) = await _drain(alone._frame_queue, 1)
+        finally:
+            await alone._stop_rx()
+
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        timed = AudioHandler(_make_ws(), radio, broadcaster)
+        plain = AudioHandler(_make_ws(), radio, broadcaster)
+        await timed._handle_control(
+            {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
+        )
+        await plain._handle_control({"type": "audio_start", "direction": "rx"})
+        try:
+            await _inject_packets(bus, plain._frame_queue, packets)
+            (mixed_frame,) = await _drain(plain._frame_queue, 1)
+            assert mixed_frame == alone_frame
+        finally:
+            await timed._stop_rx()
+            await plain._stop_rx()
+
+    @pytest.mark.parametrize("value", [True, "1", 2, None])
+    async def test_other_values_do_not_turn_it_on(self, value: object) -> None:
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        try:
+            await handler._handle_control(
+                {"type": "audio_start", "direction": "rx", "rx_timeline": value}
+            )
+            await _inject_packets(
+                bus, handler._frame_queue, [_timed_payload(b"\x01\x02" * 480, 480, 0)]
+            )
+            (frame,) = await _drain(handler._frame_queue, 1)
+            assert frame[0] == MSG_TYPE_AUDIO_RX
+            assert TimedRxReader().read(frame) is None
+            assert not broadcaster._rx_timeline
+            # Control: the exact integer 1 on the same setup gives 0x12.
+            await handler._handle_control(
+                {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
+            )
+            await _inject_packets(
+                bus, handler._frame_queue, [_timed_payload(b"\x01\x02" * 480, 480, 480)]
+            )
+            (timed_frame,) = await _drain(handler._frame_queue, 1)
+            parsed = TimedRxReader().read(timed_frame)
+            assert timed_frame[0] == MSG_TYPE_AUDIO_RX_TIMED
+            assert parsed is not None and parsed.start == 480
+        finally:
+            await handler._stop_rx()
+
+    @pytest.mark.parametrize(
+        ("codec", "rate", "size"),
+        [
+            (AudioCodec.PCM_1CH_8BIT, 48_000, 960),
+            (AudioCodec.PCM_2CH_8BIT, 48_000, 1920),  # LAN
+            (AudioCodec.PCM_2CH_8BIT, 48_000, 3840),  # USB captures 16 bit
+            (AudioCodec.PCM_1CH_16BIT, 22_050, 1920),
+            # Processing returned one sample less, or one more.
+            (AudioCodec.PCM_1CH_16BIT, 48_000, 1918),
+            (AudioCodec.PCM_1CH_16BIT, 48_000, 1922),
+            # Two bytes for each one that the radio's codec would have.
+            (AudioCodec.ULAW_1CH, 48_000, 1920),
+        ],
+    )
+    async def test_sound_that_does_not_match_its_span_has_no_position(
+        self, codec: AudioCodec, rate: int, size: int
+    ) -> None:
+        """Such a listener gets the frame that one without positions gets."""
+        radio, bus = _make_radio(codec=codec, sample_rate=rate)
+        broadcaster = AudioBroadcaster(radio)
+        timed = AudioHandler(_make_ws(), radio, broadcaster)
+        plain = AudioHandler(_make_ws(), radio, broadcaster)
+        await timed._handle_control(
+            {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
+        )
+        await plain._handle_control({"type": "audio_start", "direction": "rx"})
+        try:
+            await _inject_packets(
+                bus, timed._frame_queue, [_timed_payload(b"\x81" * size, 960, 0)]
+            )
+            (timed_frame,) = await _drain(timed._frame_queue, 1)
+            (plain_frame,) = await _drain(plain._frame_queue, 1)
+            assert timed_frame == plain_frame
+            assert timed_frame[0] == MSG_TYPE_AUDIO_RX
+        finally:
+            await timed._stop_rx()
+            await plain._stop_rx()
+
+    async def test_packet_longer_than_its_span_is_cut(self) -> None:
+        """A concealed unit reaching into the next one is cut, never padded."""
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
+        )
+        payload = b"\x01\x02" * 600 + b"\x03\x04" * 360
+        packet = AudioPacket(
+            ident=0x80,
+            send_seq=0,
+            data=payload,
+            span=MediaSpan(7, 100, 600),
+            concealed=True,
+        )
+        try:
+            await _inject_packets(bus, handler._frame_queue, [packet])
+            (frame,) = await _drain(handler._frame_queue, 1)
+            parsed = TimedRxReader().read(frame)
+            assert parsed is not None
+            assert parsed.start == 100
+            assert parsed.payload == b"\x01\x02" * 600
+        finally:
+            await handler._stop_rx()
+
+    async def test_pcm_to_opus_follows_packet_positions(self) -> None:
+        """Consecutive 20 ms frames carry the position of their first sample."""
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "direction": "rx",
+                "preferred_rx_codec": "opus",
+                "rx_timeline": 1,
+            }
+        )
+        packets = [
+            AudioPacket(
+                ident=0x80,
+                send_seq=index,
+                data=bytes([index]) * 1364,
+                span=MediaSpan(7, index * 682, 682),
+            )
+            for index in range(5)
+        ]
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                return_value=_FakeTranscoder(),
+            ):
+                await _inject_packets(bus, handler._frame_queue, packets)
+                frames = await _drain(handler._frame_queue, 3)
+            reader = TimedRxReader()
+            parsed = [reader.read(frame) for frame in frames]
+            assert all(frame[0] == MSG_TYPE_AUDIO_RX_TIMED for frame in frames)
+            assert all(frame is not None for frame in parsed)
+            assert {frame.generation for frame in parsed} == {
+                parsed[0].generation  # type: ignore[union-attr]
+            }
+            assert [frame.start for frame in parsed] == [0, 960, 1920]  # type: ignore[union-attr]
+        finally:
+            await handler._stop_rx()
+
+    async def test_pcm_to_opus_restarts_after_a_gap(self) -> None:
+        """The first frame after a gap starts at the packet after the gap."""
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "direction": "rx",
+                "preferred_rx_codec": "opus",
+                "rx_timeline": 1,
+            }
+        )
+        packets = [
+            AudioPacket(
+                ident=0x80,
+                send_seq=index,
+                data=bytes([index]) * 1364,
+                span=MediaSpan(7, start, 682),
+            )
+            for index, start in enumerate([0, 682, 2046, 2728])
+        ]
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                return_value=_FakeTranscoder(),
+            ):
+                await _inject_packets(bus, handler._frame_queue, packets)
+                frames = await _drain(handler._frame_queue, 2)
+            reader = TimedRxReader()
+            parsed = [reader.read(frame) for frame in frames]
+            assert all(frame is not None for frame in parsed)
+            assert [frame.start for frame in parsed] == [0, 2046]  # type: ignore[union-attr]
+        finally:
+            await handler._stop_rx()
+
+    async def test_encoder_failure_keeps_the_positions(self) -> None:
+        """The kept partial input and the packet go out as PCM16 in place."""
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "direction": "rx",
+                "preferred_rx_codec": "pcm16",
+                "rx_opus_profile": "digital",
+                "rx_timeline": 1,
+            }
+        )
+        failing = MagicMock()
+        failing.pcm_to_opus.side_effect = RuntimeError("no codec")
+        packets = [
+            _timed_payload(bytes([index + 1]) * 1364, 682, 5000 + index * 682)
+            for index in range(2)
+        ]
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                return_value=failing,
+            ):
+                await _inject_packets(bus, handler._frame_queue, packets)
+                frames = await _drain(handler._frame_queue, 2)
+            reader = TimedRxReader()
+            parsed = [reader.read(frame) for frame in frames]
+            assert [(f.codec, f.start) for f in parsed if f is not None] == [
+                (AUDIO_CODEC_PCM16, 5000),
+                (AUDIO_CODEC_PCM16, 5682),
+            ]
+        finally:
+            await handler._stop_rx()
+
+    async def test_spanless_capture_is_heard_as_plain_frames(self) -> None:
+        """A USB capture that fell back to another rate carries no position.
+
+        Its packets arrive with span None, so even a timed subscriber hears
+        today's 0x10 frames for them: the audio stays audible.
+        """
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "direction": "rx",
+                "preferred_rx_codec": "opus",
+                "rx_timeline": 1,
+            }
+        )
+        packets = [
+            AudioPacket(ident=0x80, send_seq=index, data=b"\x02\x02" * 960)
+            for index in range(2)
+        ]
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                return_value=_FakeTranscoder(),
+            ):
+                await _inject_packets(bus, handler._frame_queue, packets)
+                frames = await _drain(handler._frame_queue, 2)
+            assert [frame[0] for frame in frames] == [MSG_TYPE_AUDIO_RX] * 2
+            assert all(TimedRxReader().read(frame) is None for frame in frames)
+            assert [frame[AUDIO_HEADER_SIZE:] for frame in frames] == [
+                b"opus-frame",
+                b"opus-frame",
+            ]
+        finally:
+            await handler._stop_rx()
+
+    async def test_sound_without_a_position_never_joins_a_timed_frame(self) -> None:
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "direction": "rx",
+                "preferred_rx_codec": "opus",
+                "rx_timeline": 1,
+            }
+        )
+        encoders = [_FakeTranscoder(), _FakeTranscoder(), _FakeTranscoder()]
+        packets = [
+            _timed_payload(b"\x01\x01" * 480, 480, 0),
+            AudioPacket(ident=0x80, send_seq=1, data=b"\x02\x02" * 120),
+            _timed_payload(b"\x03\x03" * 960, 960, 480),
+        ]
+        try:
+            with patch(
+                "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+                side_effect=encoders,
+            ):
+                await _inject_packets(bus, handler._frame_queue, packets)
+                (frame,) = await _drain(handler._frame_queue, 1)
+            parsed = TimedRxReader().read(frame)
+            assert parsed is not None and parsed.start == 480
+            encoded = [frame for one in encoders for frame in one.frames]
+            assert encoded == [b"\x03\x03" * 960]
+        finally:
+            await handler._stop_rx()
+
+    async def test_a_lost_native_opus_packet_is_a_gap_in_the_positions(self) -> None:
+        """The packet put in for it decodes to 20 ms, but only 10 ms are missing:
+        sent with a position, it would push away the audio after the gap."""
+        radio, bus = _make_radio(codec=AudioCodec.OPUS_1CH)
+        broadcaster = AudioBroadcaster(radio)
+        timed = AudioHandler(_make_ws(), radio, broadcaster)
+        plain = AudioHandler(_make_ws(), radio, broadcaster)
+        await timed._handle_control(
+            {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
+        )
+        await plain._handle_control({"type": "audio_start", "direction": "rx"})
+        payloads = [b"\xf8" + bytes([index]) + bytes(58) for index in range(3)]
+        spans = [MediaSpan(9, 0, 960), MediaSpan(9, 960, 480), MediaSpan(9, 1440, 960)]
+        packets = [
+            AudioPacket(
+                ident=0x80,
+                send_seq=index,
+                data=payload,
+                span=span,
+                concealed=index == 1,
+            )
+            for index, (payload, span) in enumerate(zip(payloads, spans))
+        ]
+        try:
+            await _inject_packets(bus, plain._frame_queue, packets)
+            plain_frames = await _drain(plain._frame_queue, 3)
+            timed_frames = await _drain(timed._frame_queue, 2)
+            assert timed._frame_queue.empty()
+            assert [frame[AUDIO_HEADER_SIZE:] for frame in plain_frames] == payloads
+            reader = TimedRxReader()
+            parsed = [reader.read(frame) for frame in timed_frames]
+            assert [
+                (frame.codec, frame.start, frame.payload)  # type: ignore[union-attr]
+                for frame in parsed
+            ] == [
+                (AUDIO_CODEC_OPUS, 0, payloads[0]),
+                (AUDIO_CODEC_OPUS, 1440, payloads[2]),
+            ]
+        finally:
+            await timed._stop_rx()
+            await plain._stop_rx()
+
+    async def test_packet_without_span_arrives_as_plain_frame(self) -> None:
+        """A spanless packet on a timed subscription keeps today's 0x10."""
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(radio)
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._handle_control(
+            {"type": "audio_start", "direction": "rx", "rx_timeline": 1}
+        )
+        payload = b"\x07\x08" * 480
+        packets = [
+            _timed_payload(payload, 480, 0),
+            AudioPacket(ident=0x80, send_seq=1, data=payload),
+        ]
+        try:
+            await _inject_packets(bus, handler._frame_queue, packets)
+            timed_frame, plain_frame = await _drain(handler._frame_queue, 2)
+            assert timed_frame[0] == MSG_TYPE_AUDIO_RX_TIMED
+            assert plain_frame[0] == MSG_TYPE_AUDIO_RX
+            assert plain_frame[AUDIO_HEADER_SIZE:] == payload
+            assert TimedRxReader().read(plain_frame) is None
+        finally:
+            await handler._stop_rx()
