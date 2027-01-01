@@ -309,8 +309,9 @@ class TestFullControlSeats:
 
     async def test_mode_write_passes(self) -> None:
         radio, transport = _connected_radio()
+        observe_selected_receiver(radio, 0)
         _queue_ack(transport)
-        await radio.send_civ(0x06, data=b"\x01\x02")
+        await radio.set_mode("USB", filter_width=2)
         assert transport.sent_packets[-1].endswith(MODE_WRITE_FRAME)
 
     async def test_set_freq_passes(self) -> None:

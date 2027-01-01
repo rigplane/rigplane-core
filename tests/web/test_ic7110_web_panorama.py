@@ -83,11 +83,9 @@ async def test_browser_width_sets_the_radios_span_and_back(
     finally:
         await radio.disconnect()
 
-    writes = [
-        raw[4:-1]
-        for raw in fake.wire_frames
-        if raw[4:6] in (b"\x27\x13", b"\x27\x15") and len(raw) > 8
-    ]
+    bodies = [raw[4:-1] for raw in fake.wire_frames]
+    assert not [body for body in bodies if body[:2] == b"\x27\x13"]
+    writes = [body for body in bodies if body[:2] == b"\x27\x15" and len(body) > 3]
     # 27 15, the receiver, the half-width in BCD: 50 kHz, then 2.5 kHz back.
     address = bytes([0x27, 0x15, receiver])
     assert writes == [

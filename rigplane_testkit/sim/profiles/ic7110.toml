@@ -34,7 +34,7 @@ gaps = [
     "03, 04, 15 01 and 15 02 read the panel-selected receiver (assumption; the maker's guide does not name the receiver for these reads)",
     "05 and 06 write the panel-selected receiver; 03 and 04 read it back",
     "25 00 and 26 00 always read MAIN's selected VFO whatever the panel has selected; 25 01 and 26 01 read MAIN's other VFO, never SUB",
-    "25 00 and 26 00 with data write MAIN's selected VFO, 25 01 and 26 01 MAIN's other VFO, never SUB; reads then return what was written",
+    "25 00 with data writes MAIN's selected VFO, 25 01 and 26 01 MAIN's other VFO, never SUB; reads then return what was written; 26 00 with data is not modelled, because the capability profile does not send it (NAK)",
     "07 D0 and 07 D1 select MAIN and SUB over the wire (guide p.5), 07 B0 exchanges their frequency/mode/DATA/filter banks, 07 D2 reads the selection",
     "16 59 with data 00/01 switches dualwatch off/on (guide: the 16 59 sub-band row); the bare read returns it",
     "1A 06 reads and writes the panel-selected receiver's DATA flag and filter; 1A 03 is not modelled (NAK)",
@@ -48,7 +48,7 @@ gaps = [
     "synthetic scope defaults: MAIN shown, centre mode, 2500 Hz half-width span, edge 1, in range, no signals, floor 20/160",
     "scope hold is not modelled",
     "SUB starts as a copy of MAIN, dualwatch off, squelch open on both receivers",
-    "full control from the capability profile's declarations: every write the profile declares is served (tune, mode, VFO select and swap, dualwatch, DATA, scope views, key/unkey); anything else gets a NAK or the shared fake's answer",
+    "full control from the capability profile's declarations: tune, mode, VFO select and swap, dualwatch, DATA, scope views and key/unkey are modelled; any other write gets a NAK or the shared fake's answer",
     "USB sound codec ids, its sample rate and what the two channels carry while Dualwatch is on are unknown",
     "USB only: the network side is not in this profile",
 ]

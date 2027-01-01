@@ -335,22 +335,11 @@ class CivSerialFake(UsbPresenceListeners):
             and command_map.has("get_dual_watch")
             and command_map.get("get_dual_watch") == (_CMD_DUAL_WATCH, _SUB_DUAL_WATCH)
         )
-        # MOR-7138: the dual-band writes the IC-7110 profile declares. 05/06
-        # write the panel-selected receiver; 25 00/25 01 and 26 00/26 01 with
-        # data write MAIN's selected/other VFO, never SUB; 07 D0/D1 select
-        # MAIN/SUB, 07 B0 swaps their banks, 16 59 with data switches
-        # dualwatch; 27 12/14/15/16 with data move the synthetic scope's
-        # shown receiver, mode, span and edge. Each flag pairs the dual-band
-        # panel with the profile's declaration, so a fake without either
-        # answers exactly as before.
-        self._writes_main_vfo_freq = self._dual_band and all(
-            command_map.has(name) and profile.supports_command(name)
-            for name in ("set_selected_freq", "set_unselected_freq")
-        )
-        self._writes_main_vfo_mode = self._dual_band and all(
-            command_map.has(name) and profile.supports_command(name)
-            for name in ("set_selected_mode", "set_unselected_mode")
-        )
+        # MOR-7138: the dual-band writes a profile declares. 05/06 write the
+        # panel-selected receiver; 07 D0/D1 select MAIN/SUB, 07 B0 swaps
+        # their banks, 16 59 with data switches dualwatch; 27 12/14/15/16
+        # with data move the synthetic scope's shown receiver, mode, span
+        # and edge.
         self._selects_main_sub = (
             self._dual_band
             and profile.vfo_main_code is not None
@@ -361,7 +350,7 @@ class CivSerialFake(UsbPresenceListeners):
         self._swaps_main_sub = self._dual_band and profile.vfo_swap_code is not None
         self._swap_code = profile.vfo_swap_code
         self._writes_dual_watch = self._serves_dual_watch and all(
-            command_map.has(name) and profile.supports_command(name)
+            profile.supports_command(name)
             for name in ("set_dual_watch_on", "set_dual_watch_off")
         )
         self._writes_scope_view = (
@@ -369,7 +358,6 @@ class CivSerialFake(UsbPresenceListeners):
                 name
                 for name in (
                     "set_scope_main_sub",
-                    "set_scope_single_dual",
                     "set_scope_mode",
                     "set_scope_span",
                     "set_scope_edge",
@@ -391,11 +379,13 @@ class CivSerialFake(UsbPresenceListeners):
             command_map.has(name) and profile.supports_command(name)
             for name in ("get_unselected_freq", "get_unselected_mode")
         )
-        self._writes_relative_vfo_freq = self._answers_unselected_vfo and all(
+        # On a dual-band panel the same writes address MAIN's VFO pair.
+        relative_vfo = self._answers_unselected_vfo or self._dual_band_unselected
+        self._writes_relative_vfo_freq = relative_vfo and all(
             command_map.has(name) and profile.supports_command(name)
             for name in ("set_selected_freq", "set_unselected_freq")
         )
-        self._writes_unselected_mode = self._answers_unselected_vfo and (
+        self._writes_unselected_mode = relative_vfo and (
             command_map.has("set_unselected_mode")
             and profile.supports_command("set_unselected_mode")
         )
@@ -1376,11 +1366,9 @@ class CivSerialFake(UsbPresenceListeners):
         ``07 00/01``.
 
         The reads also serve dual-band panels (scheme "main_sub"): 25 01 /
-        26 01 address MAIN's other VFO there, never the SUB receiver. The
-        25/26 writes do the same where the profile declares them (MOR-7138):
-        25 00 / 26 00 with data write MAIN's selected VFO, 25 01 / 26 01
-        MAIN's other VFO, never SUB. The A/B write and select branches stay
-        A/B-only through their own flags.
+        26 01 address MAIN's other VFO there, never the SUB receiver, and so
+        do the writes the profile declares (MOR-7138). The ``07 00/01``
+        select stays A/B-only.
 
         ``None``: not one of these requests (the caller NAKs it).
         """
@@ -1410,35 +1398,6 @@ class CivSerialFake(UsbPresenceListeners):
                     ]
                 ),
             )
-        if (
-            cmd == _CMD_SEL_FREQ_GET
-            and self._writes_main_vfo_freq
-            and len(data) == 6
-            and data[0] in (0x00, 0x01)
-        ):
-            if data[0] == 0x00:
-                self._frequency_hz = bcd_decode(data[1:])
-            else:
-                self._unselected_frequency_hz = bcd_decode(data[1:])
-            return self._ack()
-        if (
-            cmd == _CMD_SEL_MODE
-            and self._writes_main_vfo_mode
-            and len(data) == 4
-            and data[0] in (0x00, 0x01)
-        ):
-            _, mode, data_mode, filt = data
-            if data_mode <= self._data_mode_count and filt in (1, 2, 3):
-                if data[0] == 0x00:
-                    self._mode = mode
-                    self._data_mode = data_mode
-                    self._filter_width = filt
-                else:
-                    self._unselected_mode = mode
-                    self._unselected_data_mode = data_mode
-                    self._unselected_filter_width = filt
-                return self._ack()
-            return None
         if (
             cmd == _CMD_SEL_FREQ_GET
             and self._writes_relative_vfo_freq
@@ -1577,13 +1536,6 @@ class CivSerialFake(UsbPresenceListeners):
                 _CMD_SCOPE,
                 sub=sub,
                 data=b"\x00",
-            )
-        if sub == _SUB_SCOPE_SINGLE_DUAL and data == b"\x00":
-            # Single is the only setting the guide lists (p.20).
-            return (
-                self._ack()
-                if "set_scope_single_dual" in self._writes_scope_view
-                else self._nak()
             )
         if (
             sub in (_SUB_SCOPE_MODE, _SUB_SCOPE_SPAN, _SUB_SCOPE_EDGE)

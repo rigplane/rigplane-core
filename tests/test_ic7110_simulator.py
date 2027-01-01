@@ -296,8 +296,8 @@ async def test_wire_select_swap_and_dualwatch(clock: VirtualClock) -> None:
 
 @virtual_clock
 async def test_relative_vfo_writes_hit_main_only(clock: VirtualClock) -> None:
-    """25 00 / 26 00 with data write MAIN's selected VFO, 25 01 / 26 01
-    MAIN's other VFO, never SUB; the reads then return what was written."""
+    """25 00 with data writes MAIN's selected VFO, 25 01 / 26 01 MAIN's other
+    VFO, never SUB; the reads then return what was written."""
     fake = _profile_fake()
     fake.sub_frequency_hz, fake.sub_mode = _FREQ_SUB, 0x03
     fake.sub_filter_width = 2
@@ -311,10 +311,10 @@ async def test_relative_vfo_writes_hit_main_only(clock: VirtualClock) -> None:
     assert fake._unselected_frequency_hz == 7_050_000
     assert await _ask(fake, "FEFEBAE02501FD") == _literal("FEFEE0BA25010000050700FD")
     assert fake.sub_frequency_hz == _FREQ_SUB
-    # 26 00 + CW/DATA1/FIL2, then 26 01 + FM/DATA0/FIL3 for the other VFO.
-    assert await _ask(fake, "FEFEBAE02600030102FD") == _literal("FEFEE0BAFBFD")
-    assert (fake.mode, fake._data_mode, fake.filter_width) == (0x03, 1, 2)
-    assert await _ask(fake, "FEFEBAE02600FD") == _literal("FEFEE0BA2600030102FD")
+    # 26 01 + FM/DATA0/FIL3 for the other VFO. The profile does not send the
+    # 26 00 write, so the fake refuses it.
+    assert await _ask(fake, "FEFEBAE02600030102FD") == _literal("FEFEE0BAFAFD")
+    assert (fake.mode, fake._data_mode, fake.filter_width) == (0x01, 0, 1)
     assert await _ask(fake, "FEFEBAE02601050003FD") == _literal("FEFEE0BAFBFD")
     assert (fake._unselected_mode, fake._unselected_data_mode) == (0x05, 0)
     assert fake._unselected_filter_width == 3
@@ -713,7 +713,7 @@ async def test_tune_main_and_span_over_usb(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Full control over USB: set_freq tunes MAIN (05), set_mode with a
-    filter modes it (26 00), and set_scope_span narrows the panorama
+    filter modes it (06), and set_scope_span narrows the panorama
     (27 15); the exact bytes go out, the fake's state moves, and the
     read-backs return what was written."""
     with _virtual_backend_time(monkeypatch, clock):
@@ -728,7 +728,7 @@ async def test_tune_main_and_span_over_usb(
             assert await _read(clock, radio.get_freq()) == 14_100_000
             await _read(clock, radio.set_mode("FM", filter_width=2))
             bodies = [raw[4:-1] for raw in fake.wire_frames]
-            assert bytes.fromhex("2600050002") in bodies
+            assert bytes.fromhex("060502") in bodies
             assert (fake.mode, fake.filter_width) == (0x05, 2)
             assert await _read(clock, radio.get_mode()) == ("FM", 2)
             seen = await _enable_scope_collecting(clock, radio)
@@ -749,11 +749,36 @@ async def test_tune_main_and_span_over_usb(
                 fake,
                 extra={
                     bytes.fromhex("050000101400"),
-                    bytes.fromhex("2600050002"),
+                    bytes.fromhex("060502"),
                     bytes.fromhex("2715000050020000"),
                 },
             )
             await _assert_ptt_key_release(clock, radio, fake)
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(60)
+async def test_sub_mode_and_filter_writes_leave_main_alone(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With SUB selected, a mode and a filter change for SUB reach SUB (06),
+    never MAIN: 26 00 would write MAIN whichever receiver is selected."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = _profile_fake()
+        fake.sub_mode = 0x03
+        radio = _radio_for(fake)
+        try:
+            await _connect(clock, radio)
+            await _read(clock, radio.select_receiver(1))
+            await _read(clock, radio.set_mode("FM", filter_width=2, receiver=1))
+            assert await _read(clock, radio.get_mode(receiver=1)) == ("FM", 2)
+            assert (fake.sub_mode, fake.sub_filter_width) == (0x05, 2)
+            await _read(clock, radio.set_filter(3, receiver=1))
+            assert await _read(clock, radio.get_mode(receiver=1)) == ("FM", 3)
+            assert (fake.sub_mode, fake.sub_filter_width) == (0x05, 3)
+            assert (fake.mode, fake.filter_width) == (0x01, 1)
         finally:
             await radio.disconnect()
 
