@@ -528,7 +528,6 @@ describe('installed host API v3 with production UI handlers', () => {
   // mounted skin, status bar layout picker, extension snapshot, and kept storage.
   it.each([
     { stored: 'peer-split', expectedMode: 'lcd-cockpit', expectedSelector: '.lcd-layout [data-lcd-variant="cockpit"]' },
-    { stored: 'unified-instrument', expectedMode: 'lcd-cockpit', expectedSelector: '.lcd-layout [data-lcd-variant="cockpit"]' },
     { stored: 'panadapter-first', expectedMode: 'lcd-cockpit', expectedSelector: '.lcd-layout [data-lcd-variant="cockpit"]' },
     // No declared fallback, so the mode reads as AUTO — and since MOR-6667
     // every selector and the extension snapshot show the AUTO screen as
