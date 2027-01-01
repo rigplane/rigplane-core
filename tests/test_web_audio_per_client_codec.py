@@ -1737,9 +1737,14 @@ class TestRxTimeline:
             (AudioCodec.PCM_2CH_8BIT, 48_000, 1920),  # LAN
             (AudioCodec.PCM_2CH_8BIT, 48_000, 3840),  # USB captures 16 bit
             (AudioCodec.PCM_1CH_16BIT, 22_050, 1920),
+            # Processing returned one sample less, or one more.
+            (AudioCodec.PCM_1CH_16BIT, 48_000, 1918),
+            (AudioCodec.PCM_1CH_16BIT, 48_000, 1922),
+            # Two bytes for each one that the radio's codec would have.
+            (AudioCodec.ULAW_1CH, 48_000, 1920),
         ],
     )
-    async def test_sound_the_header_cannot_describe_has_no_position(
+    async def test_sound_that_does_not_match_its_span_has_no_position(
         self, codec: AudioCodec, rate: int, size: int
     ) -> None:
         """Such a listener gets the frame that one without positions gets."""

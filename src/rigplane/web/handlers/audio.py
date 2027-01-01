@@ -2431,16 +2431,23 @@ class AudioBroadcaster:
                     ]
             return [(AUDIO_CODEC_PCM16, frame_ms, pcm_data)]
 
-    def _positions_fit_the_wire(self) -> bool:
-        """Whether a position means the same to the listener as to the source.
+    def _position_of(self, packet: _AudioPacketLike, sound: bytes) -> MediaSpan | None:
+        """Where ``sound`` belongs, or ``None`` when that is not certain.
 
-        Everything here counts 8 bit samples as 16 bit ones, and the header
-        holds the sample rate in hundreds of Hz.
+        It must still be the samples that the source stamped. Processing can
+        return another number of them, and 8 bit codecs are counted wrongly
+        here. The header holds the sample rate in hundreds of Hz.
         """
-        return (
-            self._radio_codec not in (AudioCodec.PCM_1CH_8BIT, AudioCodec.PCM_2CH_8BIT)
-            and self._sample_rate % 100 == 0
-        )
+        span = packet.span
+        if span is None or self._sample_rate % 100:
+            return None
+        if self._radio_codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
+            return span
+        if self._radio_codec in (AudioCodec.PCM_1CH_8BIT, AudioCodec.PCM_2CH_8BIT):
+            return None
+        spare = len(sound) - span.samples * 2 * self._channels
+        # Only silence comes in units that can be longer than their place.
+        return span if spare == 0 or (packet.concealed and spare > 0) else None
 
     def _encode_timed_rx_frames(
         self,
@@ -2828,7 +2835,7 @@ class AudioBroadcaster:
                     processed = self._process_client_listening(client_id, audio_data)
                     span = None
                     if client_id in self._rx_timeline:
-                        span = pkt.span if self._positions_fit_the_wire() else None
+                        span = self._position_of(pkt, processed)
                         if span is None:  # nothing with a position continues this
                             self._rx_timeline[client_id] = (0, 0)
                         elif pkt.concealed and self._radio_codec in (
