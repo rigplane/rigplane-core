@@ -152,6 +152,7 @@ def _radio(model: str) -> tuple[IcomRadio, Wire]:
     radio._ctrl_transport = transport
     wire = Wire(radio)
     radio._send_civ_raw = wire.send  # type: ignore[method-assign]
+    radio._civ_runtime.read_civ_after_dispatch = wire.send  # type: ignore[method-assign]
     radio._radio_state.main.mode = "USB"
     radio._radio_state.sub.mode = "USB"
     # The Wire answers, so the radio model is "talking". Deliver one benign
@@ -793,7 +794,7 @@ class TestSelectionCheckedAtWireDispatch:
         _observe_selection(radio, receiver)  # the read is for the selected one
         # Old IC-9700 firmware: MAIN's own reads were tried and not answered.
         for name in ("get_selected_freq", "get_selected_mode"):
-            assert radio._selected_read_fallback.first_try(name)
+            assert radio._selected_read_fallback.try_due(name)
         radio._civ_runtime.start_worker()
         try:
             read = await _queued_behind_a_selection_change(

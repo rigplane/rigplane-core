@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Coroutine
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,7 +24,13 @@ from rigplane.backends.icom7610.serial import Icom7610SerialRadio
 from rigplane.core import civ as civ_module
 from rigplane.core.exceptions import ReceiverNotSelectedError, TimeoutError
 from rigplane.core.state_pipeline_contracts import FieldPath
-from rigplane.runtime import _civ_rx, _dual_rx_runtime
+from rigplane.core import _state_cache
+from rigplane.runtime import (
+    _civ_rx,
+    _dual_rx_runtime,
+    radio as radio_module,
+    selected_read_fallback,
+)
 from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane_testkit.serial import CivSerialFake, civ_serial
 
@@ -54,12 +61,19 @@ async def _connected(
             _icom_serial_base,
             serial_civ_link,
             _civ_rx,
-            _dual_rx_runtime,
             civ_module,
             civ_serial,
         ):
             clock.scope_to(scoped, module)
             scoped.setattr(module, "asyncio", asyncio)
+        # Ages are compared on the same clock; these modules only read it.
+        for module in (
+            _state_cache,
+            _dual_rx_runtime,
+            radio_module,
+            selected_read_fallback,
+        ):
+            scoped.setattr(module, "time", SimpleNamespace(monotonic=clock))
         fake = CivSerialFake(
             model=model, model_id=bytes((addr,)), echo=False, synthesize_main_sub=True
         )
@@ -125,17 +139,22 @@ async def test_sub_pressed_unseen_does_not_become_main(
 
 @virtual_clock
 @_MODELS
+@pytest.mark.parametrize("lost", [0, 1, 2])
 async def test_mains_value_is_not_written_back_to_sub(
     clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     model: str,
     addr: int,
     radio_cls: Any,
+    lost: int,
 ) -> None:
-    """A read-modify-write learns from its own read that SUB is selected."""
+    """A read-modify-write learns from its own read that SUB is selected,
+    also when ``lost`` answers to 07 D2 never arrive."""
     async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         fake.select_sub()
+        for _ in range(lost):
+            fake.lose_next_answer(0x07)
         with pytest.raises(ReceiverNotSelectedError):
             await _run(clock, radio.set_filter(2, receiver=0))
         assert not any(frame.command in (0x05, 0x06) for frame in fake.commands)
@@ -178,12 +197,16 @@ async def test_fixed_filter_width_is_published_by_mains_own_read(
     """FM has no width readback: 26 00 publishes the declared one, as 04 does."""
     async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
         fake.mode = 0x05
-        fake.filter_width = 2
+        fake.filter_width = 1
         await _run(clock, radio.get_mode(0))
+        fake.filter_width = 2  # seen by the next read only, and that is 26 00
         start = len(fake.wire_frames)
         assert await _run(clock, radio.get_mode(0)) == ("FM", 2)
         assert "04" not in _bodies(fake, start)
-        assert _main_field(radio, "filter_width") == 10_000
+        width = radio._state_store.snapshot().field(
+            FieldPath.active("0", "freq_mode", "filter_width")
+        )
+        assert (width.value, width.quality) == (10_000, ("declared",))
 
 
 @virtual_clock
@@ -200,12 +223,13 @@ async def test_old_ic9700_firmware_is_read_plainly_without_a_wait(
             assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
             assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         assert clock.now - began < 0.5
-        # Each own read is tried once, never waited for.
+        # Each own read is tried, never waited for, and not every time.
         assert _bodies(fake, start) == ["2500", "03", "2600", "04", "03", "04"]
         # SUB selected for long: MAIN's last value, nothing sent.
         fake.select_sub()
         await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
         await clock.elapse(60.0)
+        assert not radio._state_cache.is_fresh("freq", 10.0)
         start = len(fake.wire_frames)
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
@@ -222,7 +246,9 @@ async def test_old_ic9700_read_does_not_hold_a_ptt_release(
         await _run(clock, radio.set_ptt(True))
         assert fake.ptt is True
         read = asyncio.create_task(radio.get_freq(0))
-        await clock.elapse(0.001)
+        await clock.elapse_until(
+            lambda: "2500" in _bodies(fake, 0), limit=2.0, description="the own read"
+        )
         release = asyncio.create_task(radio.set_ptt(False))
         await clock.elapse_until(
             lambda: not fake.ptt, limit=0.3, description="key up on the wire"
@@ -232,6 +258,73 @@ async def test_old_ic9700_read_does_not_hold_a_ptt_release(
         )
         assert await read == _MAIN_HZ
         await release
+
+
+@virtual_clock
+@_MODELS
+async def test_lost_answer_does_not_hold_a_ptt_release(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        await _run(clock, radio.set_ptt(True))
+        assert fake.ptt is True
+        fake.lose_next_answer(0x25)
+        start = len(fake.wire_frames)
+        read = asyncio.create_task(radio.get_freq(0))
+        await clock.elapse_until(
+            lambda: "2500" in _bodies(fake, start), limit=2.0, description="own read"
+        )
+        release = asyncio.create_task(radio.set_ptt(False))
+        await clock.elapse_until(
+            lambda: not fake.ptt, limit=0.3, description="key up on the wire"
+        )
+        await clock.elapse_until(
+            lambda: read.done() and release.done(), limit=5.0, description="both"
+        )
+        assert await read == _MAIN_HZ
+        await release
+
+
+@virtual_clock
+async def test_lost_answer_is_never_replaced_by_subs_plain_answer(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SUB is read plainly on the IC-9700; the panel then returns to MAIN."""
+    async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (
+        radio,
+        fake,
+    ):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        fake.select_sub()
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
+        assert await _run(clock, radio.get_freq(1)) == _SUB_HZ
+        assert await _run(clock, radio.get_mode(1)) == ("CW", 2)
+        fake.select_main()
+        fake.lose_next_answer(0x25)
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        fake.lose_next_answer(0x26)
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+
+
+@virtual_clock
+async def test_ic9700_is_tried_again_after_satellite_mode(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (
+        radio,
+        fake,
+    ):
+        fake.refuse_next(0x25)
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        await clock.elapse(11.0)
+        fake.select_sub()
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
 
 
 @virtual_clock

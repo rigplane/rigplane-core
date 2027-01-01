@@ -201,8 +201,11 @@ def _assert_parity(relations, sources=None) -> None:
         ScopeRuntimeMixin, "capture_scope_frames", sources
     )
     assert {b.__name__ for b in by_name["get_mode_info"].builders} == {"get_mode"}
-    assert {"_get_mode_info_main", "_get_unselected_mode"} <= _self_calls(
+    assert {"_get_mode_info_plain", "_get_unselected_mode"} <= _self_calls(
         CoreRadio, "get_mode_info", sources
+    )
+    assert "_get_mode_info_main" in _self_calls(
+        CoreRadio, "_get_mode_info_plain", sources
     )
     assert _command_calls(CoreRadio, "_get_mode_info_main", sources) == {"get_mode"}
     assert _command_calls(CoreRadio, "_get_unselected_mode", sources) == {
@@ -460,11 +463,11 @@ class TestRelationMutations:
             ),
             (
                 (CoreRadio, "get_mode_info"),
-                'async def f(self):\n """_get_mode_info_main"""\n return await self._get_unselected_mode()',
+                'async def f(self):\n """_get_mode_info_plain"""\n return await self._get_unselected_mode()',
             ),
             (
                 (CoreRadio, "get_mode_info"),
-                'async def f(self):\n """_get_unselected_mode"""\n return await self._get_mode_info_main()',
+                'async def f(self):\n """_get_unselected_mode"""\n return await self._get_mode_info_plain()',
             ),
             (
                 (CoreRadio, "set_dual_watch"),

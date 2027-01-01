@@ -67,6 +67,8 @@ _PLAIN_REPLY_COMMANDS = frozenset((0x03, 0x04))
 #: The selected-VFO frequency (25) and mode (26) reads; selector 00.
 _SELECTED_REPLY_COMMANDS = frozenset((0x25, 0x26))
 _MAIN = 0
+#: A radio that refused or lost a direct read's try is tried again after this.
+_TRY_AGAIN_S = 10.0
 
 
 class SelectedReadFallbackHost(Protocol):
@@ -115,8 +117,8 @@ class SelectedReadFallback:
         #: Selected-VFO commands (25, 26) the radio answered with selector 00
         #: in this generation: their paths never fall back again.
         self._selected_answered: set[int] = set()
-        #: Commands a direct read already tried once in this generation.
-        self._tried: set[int] = set()
+        #: When a direct read last tried a command that was never answered.
+        self._tried_at: dict[int, float] = {}
 
     def reset(self) -> None:
         """A new CI-V generation: forget every attempt and label."""
@@ -125,7 +127,7 @@ class SelectedReadFallback:
         self._used.clear()
         self._answered_by.clear()
         self._selected_answered.clear()
-        self._tried.clear()
+        self._tried_at.clear()
 
     # -- profile data ---------------------------------------------------------
 
@@ -212,16 +214,21 @@ class SelectedReadFallback:
             self.fallback_for(query) is None or query.command in self._selected_answered
         )
 
-    def first_try(self, command_name: str) -> bool:
-        """True once per generation: try *command_name* without waiting for it."""
+    def try_due(self, command_name: str) -> bool:
+        """Whether to send *command_name* now without waiting for its answer.
+
+        Old firmware never answers; a radio in satellite mode only for now.
+        """
 
         cmd_map = self._host._profile.command_map
         if cmd_map is None or not cmd_map.has(command_name):
             return False
         command = acquisition_query_from_wire_tuple(cmd_map.get(command_name)).command
-        if command in self._tried:
+        now = time.monotonic()
+        tried_at = self._tried_at.get(command)
+        if tried_at is not None and now - tried_at < _TRY_AGAIN_S:
             return False
-        self._tried.add(command)
+        self._tried_at[command] = now
         return True
 
     def _observed_since(self, path: FieldPath, since: float) -> bool:

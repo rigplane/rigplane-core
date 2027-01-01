@@ -655,12 +655,12 @@ async def test_unasked_selected_frames_do_not_reach_main(
             assert radio.radio_state.main.freq == _FREQ_MAIN
             assert radio.radio_state.main.mode == "USB"
             # Nor do they reach the values that stand in for a MAIN answer: a
-            # 26 00 answer without a filter leaves MAIN's last one, not SUB's.
+            # 26 00 answer without a filter gives no filter, not SUB's.
             assert radio.state_cache.freq != _FREQ_SUB
             assert radio.state_cache.mode != "CW"
             fake.hold(b"\x26\x00", b"\x01\x00")
             assert await _read(clock, radio.get_mode(0)) == ("USB", None)
-            assert await _read(clock, radio.get_filter(0)) == 1
+            assert await _read(clock, radio.get_filter(0)) is None
             # Such a frame is still a sign of life.
             heard = radio.last_valid_frame_monotonic
             await clock.elapse(1.0)

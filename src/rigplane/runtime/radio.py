@@ -71,7 +71,11 @@ from rigplane.runtime._civ_rx import (
 )
 from rigplane.runtime._dual_rx_runtime import DualRxRuntimeMixin
 from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
-from rigplane.runtime.callable_support import supports_callable
+from rigplane.runtime.callable_support import (
+    main_has_own_read,
+    selector_zero_is_main,
+    supports_callable,
+)
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.commanded_memory import CommandedMemoryWatch
@@ -612,6 +616,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._preamp_level: int | None = None
         self._last_split: bool | None = None
         self._last_vfo: str | None = None
+        self._selection_reports = 0
         # MOR-3591: receiver selects in flight (their outcome is unknown, so
         # the selection is too), and when the selection first became known
         # in this CI-V generation (receiver-owned observations start there).
@@ -2649,12 +2654,28 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         async def plain() -> int:
             return await self._get_freq_plain(receiver, bypass_cache=bypass_cache)
 
-        if receiver != RECEIVER_MAIN:
+        transport = control_transport_of(self)
+        if receiver != RECEIVER_MAIN or not selector_zero_is_main(
+            self._profile, transport
+        ):
             return await plain()
+        if main_has_own_read(self._profile, transport):
+            return await self._get_selected_freq()
         return await self._read_main(
             "get_selected_freq",
-            own=lambda: self._get_frequency_main(bypass_cache=bypass_cache, own=True),
+            own=self._get_main_freq_own,
             plain=plain,
+            last=lambda fresh: int(
+                cast(
+                    int,
+                    self._observed_freq_mode(
+                        receiver,
+                        "freq_hz",
+                        "get_freq",
+                        self._cache_ttl_freq if fresh else None,
+                    ),
+                )
+            ),
         )
 
     async def _get_freq_plain(self, receiver: int, *, bypass_cache: bool) -> int:
@@ -2672,7 +2693,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             return parse_frequency_response(resp)
         return int(cast(int, self._observed_freq_mode(receiver, "freq_hz", "get_freq")))
 
-    def _observed_freq_mode(self, receiver: int, name: str, operation: str) -> object:
+    def _observed_freq_mode(
+        self,
+        receiver: int,
+        name: str,
+        operation: str,
+        max_age: float | None = None,
+    ) -> object:
         """Last observed ``freq_mode`` value of a receiver that is not selected.
 
         Plain frequency/mode answers are filed under the receiver selected
@@ -2705,6 +2732,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             or field.value is None
             or known_since is None
             or field.last_observed_monotonic < known_since
+            or (
+                max_age is not None
+                and time.monotonic() - field.last_observed_monotonic > max_age
+            )
         ):
             raise ReceiverNotSelectedError(
                 f"{operation} receiver={receiver}: profile {self._profile.model} "
@@ -2799,12 +2830,20 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         async def plain() -> tuple[Mode, int | None]:
             return await self._get_mode_info_plain(receiver)
 
-        if receiver != RECEIVER_MAIN:
+        transport = control_transport_of(self)
+        if receiver != RECEIVER_MAIN or not selector_zero_is_main(
+            self._profile, transport
+        ):
             return await plain()
+        if main_has_own_read(self._profile, transport):
+            return await self._get_selected_mode()
         return await self._read_main(
             "get_selected_mode",
-            own=lambda: self._get_mode_info_main(own=True),
+            own=self._get_main_mode_own,
             plain=plain,
+            last=lambda fresh: self._observed_mode_info(
+                receiver, self._cache_ttl_mode if fresh else None
+            ),
         )
 
     async def _get_mode_info_plain(self, receiver: int) -> tuple[Mode, int | None]:
@@ -2820,7 +2859,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             civ = self._commands.get_mode(to_addr=self._radio_addr)
             resp = await self._send_civ_expect(civ, label="get_mode_info_selected")
             return parse_mode_response(resp)
-        mode_name = str(self._observed_freq_mode(receiver, "mode", "get_mode_info"))
+        return self._observed_mode_info(receiver)
+
+    def _observed_mode_info(
+        self, receiver: int, max_age: float | None = None
+    ) -> tuple[Mode, int | None]:
+        """Last observed mode and filter of a receiver (``_observed_freq_mode``)."""
+        mode_name = str(
+            self._observed_freq_mode(receiver, "mode", "get_mode_info", max_age)
+        )
         try:
             filt = self._observed_freq_mode(receiver, "filter_num", "get_mode_info")
         except ReceiverNotSelectedError:
