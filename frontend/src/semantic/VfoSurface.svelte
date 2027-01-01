@@ -973,10 +973,9 @@
           class="vfo-freq" class:display-unknown={displayHz === null && pendingHz === null}
           class:vfo-freq-unlit={!hasDigitReadout(vfo) && displayHz === null}
           {...(appearance === 'semantic' ? freq?.attributes ?? {} : {})}
-          title={linkReason}
+          title={linkReason ?? (hasDigitReadout(vfo) && !readoutDisabled(vfo) ? controlTooltip('frequencyDigit') : undefined)}
           data-vfo-freq
           data-freq-tunable={!readoutDisabled(vfo)}
-          title={hasDigitReadout(vfo) && !readoutDisabled(vfo) ? controlTooltip('frequencyDigit') : undefined}
           data-display-state={vfo.display?.frequencyHz.state}
           aria-disabled={hasDigitReadout(vfo) && readoutDisabled(vfo) ? 'true' : undefined}
         >
