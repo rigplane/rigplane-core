@@ -185,8 +185,8 @@ async def test_data_is_put_back_on_the_vfo_that_was_keyed(tmp_path: Path) -> Non
     """The operator goes to the other VFO right after the release.
 
     Over USB the radio reports two frequencies and no letter (MOR-6630), and
-    a DATA write reaches the selected VFO only: B's own DATA stays on, and A
-    gets its DATA back when it is selected again.
+    a DATA write reaches the selected VFO only: B's own DATA stays on. After
+    a key on B as well, each VFO gets its DATA back when it is selected.
     """
     stack, fake, _opens = await _stand_up_g7250_serial_stack(tmp_path)
     fake._unselected_frequency_hz = fake.frequency_hz + 50_000
@@ -196,6 +196,15 @@ async def test_data_is_put_back_on_the_vfo_that_was_keyed(tmp_path: Path) -> Non
     try:
         await page.connect()
         await _wait_clean_mode(stack)
+        other = FieldPath.unselected("0", "freq_mode", "freq_hz")
+        await await_until(
+            lambda: (
+                stack.web.command_state_store.snapshot().field(other).value
+                == fake._unselected_frequency_hz
+            ),
+            timeout=30.0,
+            description="the other VFO's frequency read from the radio",
+        )
         mark = len(fake.commands)
         assert await page.key("data-vfo")
         await _unkey_lane("data-vfo", page)
@@ -208,13 +217,26 @@ async def test_data_is_put_back_on_the_vfo_that_was_keyed(tmp_path: Path) -> Non
                 description="DATA written on the other VFO",
             )
         assert (fake._data_mode, fake._unselected_data_mode) == (1, 1)
+        # Now a key on B too, with its DATA off: both are owed.
+        await stack.radio.set_data_mode(0)
+        await _wait_clean_mode(stack)
+        mark = len(fake.commands)
+        assert await page.key("data-vfo-b")
+        await _unkey_lane("data-vfo-b", page)
+        await await_until(
+            lambda: "data_off" in _wire_order(fake, mark),
+            timeout=30.0,
+            description="DATA put back on the second VFO",
+        )
+        assert (fake._data_mode, fake._unselected_data_mode) == (0, 1)
+        mark = len(fake.commands)
         await stack.radio.set_vfo_slot("A")
         await await_until(
             lambda: "data_off" in _wire_order(fake, mark),
             timeout=30.0,
             description="DATA put back on the keyed VFO",
         )
-        assert (fake._data_mode, fake._unselected_data_mode) == (0, 1)
+        assert (fake._data_mode, fake._unselected_data_mode) == (0, 0)
     finally:
         with contextlib.suppress(Exception):
             await lease.release()

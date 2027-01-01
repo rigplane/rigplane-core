@@ -186,8 +186,7 @@ class ComputerSoundDataMode:
     web StateStore, or ``None`` before it is bound. The debt (DATA was 0
     and this layer turned it on) is recorded before the write, so a key
     refused after the switch still restores. It belongs to the VFO that was
-    selected then, because a DATA write reaches the selected VFO only; it is
-    kept under that VFO's frequency.
+    selected then, because a DATA write reaches the selected VFO only.
     """
 
     def __init__(
@@ -197,27 +196,26 @@ class ComputerSoundDataMode:
     ) -> None:
         self._radio = radio
         self._store_provider = store_provider
-        # Keyed frequency -> whether an OFF went out that no read confirmed;
-        # then the store may still say on.
-        self._owed: dict[int | None, bool] = {}
+        # DATA owed on the VFO selected now and on the other one: ``None`` =
+        # nothing, otherwise whether an OFF went out that no read confirmed
+        # (then the store may still say on).
+        self._here: bool | None = None
+        self._there: bool | None = None
+        self._vfos: tuple[int | None, int | None] = (None, None)
 
     @property
     def restore_owed(self) -> bool:
         """Whether DATA was switched on and still has to be put back."""
-        return bool(self._owed)
+        return self._here is not None or self._there is not None
 
     @property
     def restore_ready(self) -> bool:
         """Whether the VFO selected now is one whose DATA is owed."""
-        return bool(self._selected_debts())
+        return self._follow() and self._here is not None
 
     def drop_debt(self) -> None:
         """Forget the selected VFO's debt; the radio keeps whatever it has."""
-        self._forget_selected()
-
-    def _forget_selected(self) -> bool:
-        """Drop the selected VFO's debts; whether one had an unconfirmed OFF."""
-        return any([self._owed.pop(keyed) for keyed in self._selected_debts()])
+        self._here = None
 
     def _frequency(self, path: Callable[..., FieldPath]) -> int | None:
         store = self._store_provider()
@@ -230,23 +228,38 @@ class ComputerSoundDataMode:
                 return value
         return None
 
-    def _selected_debts(self) -> list[int | None]:
-        """The debts of the VFO selected now.
+    def _follow(self) -> bool:
+        """Keep the debts with their VFOs; False while that cannot be told.
 
         The radio need not say which letter is selected (MOR-6630), so its
-        two frequencies tell: the keyed one now on the unselected VFO means
-        another VFO was selected, on neither means the same VFO was tuned.
-        Until both are known again after a selection, nothing is claimed.
+        two frequencies tell: both changed and one took the other's place
+        means another VFO was selected; one changed means it was tuned. After
+        a selection the unselected one is unknown for some seconds, and the
+        two are read one after the other, so a pair that has just become
+        equal may be half of a selection.
         """
         selected = self._frequency(FieldPath.active)
         unselected = self._frequency(FieldPath.unselected)
-        return [
-            keyed
-            for keyed in self._owed
-            if keyed is None
-            or keyed == selected
-            or (None not in (selected, unselected) and keyed != unselected)
-        ]
+        was_selected, was_unselected = self._vfos
+        if self.restore_owed and was_selected is not None:
+            if selected is None:
+                return False
+            if unselected is None:
+                if selected == was_selected:
+                    return True
+                if selected != was_unselected:
+                    return False
+                unselected = was_selected
+            elif selected == unselected and was_selected != was_unselected:
+                return False
+            if (
+                selected != was_selected
+                and unselected != was_unselected
+                and (selected == was_unselected or unselected == was_selected)
+            ):
+                self._here, self._there = self._there, self._here
+        self._vfos = (selected, unselected)
+        return True
 
     def needs_switch(self) -> bool:
         """Whether this key must turn DATA on. Sync, no I/O."""
@@ -269,8 +282,7 @@ class ComputerSoundDataMode:
         if facts is None:
             return False
         return facts.mode in VOICE_MODES and (
-            facts.data_mode == 0
-            or any(self._owed[keyed] for keyed in self._selected_debts())
+            facts.data_mode == 0 or (self._follow() and self._here is True)
         )
 
     async def prepare(self) -> bool:
@@ -283,13 +295,16 @@ class ComputerSoundDataMode:
         """
         if not self.needs_switch():
             return True
-        unconfirmed = self._forget_selected()
-        keyed = self._frequency(FieldPath.active)
-        self._owed[keyed] = unconfirmed
+        if not self._follow():
+            # Only a selection leaves it untold this long: an older debt
+            # stays with the VFO that was left.
+            self._here, self._there = self._there, self._here
+            self._vfos = (self._frequency(FieldPath.active), None)
+        self._here = self._here is True
         try:
             async with asyncio.timeout(COMPUTER_SOUND_PREPARE_BOUND_S):
                 await self._write_data_on()
-            self._owed[keyed] = False
+            self._here = False
         except Exception as exc:
             logger.warning(
                 "computer-sound: DATA on failed (%s: %s); the key goes out without it",
@@ -302,17 +317,15 @@ class ComputerSoundDataMode:
 
     async def restore(self) -> bool:
         """Put the selected VFO's DATA back. True when nothing is owed on it."""
-        debts = self._selected_debts()
-        if not debts:
+        if not self.restore_ready:
             return True
         try:
             async with asyncio.timeout(COMPUTER_SOUND_RESTORE_BOUND_S):
                 if await self._radio.get_data_mode() != 1:
                     # Somebody else changed DATA meanwhile: theirs stands.
-                    for keyed in debts:
-                        del self._owed[keyed]
+                    self._here = None
                     return True
-                self._owed.update(dict.fromkeys(debts, True))
+                self._here = True
                 await self._radio.set_data_mode(0)
                 # The ACK does not refresh the state; the read does. Without it
                 # the next key could still see DATA on and go out silent.
@@ -325,8 +338,7 @@ class ComputerSoundDataMode:
                 exc,
             )
             return False
-        for keyed in debts:
-            del self._owed[keyed]
+        self._here = None
         logger.info("computer-sound: DATA back off after the key")
         return True
 

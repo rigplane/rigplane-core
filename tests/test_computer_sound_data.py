@@ -353,6 +353,85 @@ async def test_key_after_an_unconfirmed_restore_switches_again() -> None:
     assert radio.data_mode == 1
 
 
+async def _keyed_on_a() -> tuple[_FakeRadio, StateStore, ComputerSoundDataMode]:
+    radio = _FakeRadio(with_filter=False)
+    store = _seeded_store(active_slot=None)
+    _vfos(store, 7_184_000, 7_050_000)
+    sound = _sound(radio, store)
+    assert await sound.prepare() is True
+    return radio, store, sound
+
+
+async def test_restore_waits_while_the_unselected_keyed_vfo_is_retuned() -> None:
+    """A CAT program sets the split frequency of A while B is selected."""
+    radio, store, sound = await _keyed_on_a()
+    _vfos(store, 7_050_000, 7_184_000)
+    assert sound.restore_ready is False
+    _vfos(store, 7_050_000, 7_190_000)
+    assert sound.restore_ready is False
+    _vfos(store, 7_190_000, 7_050_000)
+    assert sound.restore_ready is True
+
+
+async def test_tuned_and_then_changed_vfo_is_not_restored_on_the_other() -> None:
+    _radio, store, sound = await _keyed_on_a()
+    _vfos(store, 7_050_000, 7_190_000)
+    assert sound.restore_ready is False
+
+
+async def test_selection_is_told_before_the_other_frequency_is_read() -> None:
+    """After a selection the unselected VFO is unknown for some seconds."""
+    _radio, store, sound = await _keyed_on_a()
+    store.discard_unselected_vfo("0")
+    _observe(store, FieldPath.active("0", "freq_mode", "freq_hz"), 7_050_000)
+    assert sound.restore_ready is False
+    assert await sound.prepare() is True  # a key on B
+    assert sound.restore_ready is True
+    assert await sound.restore() is True
+    assert sound.restore_owed is True
+    _vfos(store, 7_184_000, 7_050_000)
+    assert sound.restore_ready is True
+
+
+async def test_key_on_a_tuned_vfo_right_after_a_selection() -> None:
+    _radio, store, sound = await _keyed_on_a()
+    store.discard_unselected_vfo("0")
+    _observe(store, FieldPath.active("0", "freq_mode", "freq_hz"), 7_055_000)
+    assert sound.restore_ready is False
+    assert await sound.prepare() is True
+    assert await sound.restore() is True
+    assert sound.restore_owed is True
+    _vfos(store, 7_055_000, 7_184_000)
+    assert sound.restore_ready is False
+    _vfos(store, 7_184_000, 7_055_000)
+    assert sound.restore_ready is True
+
+
+async def test_half_read_selection_is_not_judged() -> None:
+    """The two frequencies are read one after the other."""
+    _radio, store, sound = await _keyed_on_a()
+    _vfos(store, 7_050_000, 7_050_000)
+    assert sound.restore_ready is False
+    _vfos(store, 7_050_000, 7_184_000)
+    assert sound.restore_ready is False
+    _vfos(store, 7_184_000, 7_050_000)
+    assert sound.restore_ready is True
+
+
+async def test_both_vfos_keyed_are_both_put_back() -> None:
+    radio, store, sound = await _keyed_on_a()
+    _vfos(store, 7_050_000, 7_184_000)
+    assert await sound.prepare() is True
+    assert await sound.restore() is True
+    assert sound.restore_owed is True
+    _vfos(store, 7_184_000, 7_050_000)
+    radio.data_mode = 1  # A, as the key left it
+    assert sound.restore_ready is True
+    assert await sound.restore() is True
+    assert radio.data_mode == 0
+    assert sound.restore_owed is False
+
+
 async def test_restore_follows_a_tuned_vfo() -> None:
     radio = _FakeRadio(with_filter=False)
     store = _seeded_store(active_slot=None)

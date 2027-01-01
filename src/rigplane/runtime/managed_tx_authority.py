@@ -1163,11 +1163,12 @@ class ManagedTxAuthority:
                             "managed TX DATA restore failed 3 times; "
                             "the debt is dropped"
                         )
-                    else:
-                        self._computer_sound_restore_due = (
-                            self._clock() + RELEASE_CHECK_DELAY_S
-                        )
-                        self._wakeup.wake()
+                if sound.restore_owed:
+                    # Another try, or the other VFO's turn.
+                    self._computer_sound_restore_due = (
+                        self._clock() + RELEASE_CHECK_DELAY_S
+                    )
+                    self._wakeup.wake()
 
     async def _cancel_computer_sound_restore(self) -> None:
         """Disarm, cancel and join the background DATA restore."""
