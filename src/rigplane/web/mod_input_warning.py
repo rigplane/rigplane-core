@@ -1,4 +1,10 @@
-"""Advise the keying session when USB voice cannot reach the radio MOD input."""
+"""Advise the keying session when the computer's USB voice cannot go out.
+
+Two independent profile facts can silence it: the radio's DATA OFF MOD
+input pointing at another source (``modInputNotUsb``/``modInputUnreadable``),
+or — on a link whose computer sound goes on the air only with DATA on —
+DATA itself being off (``voiceNeedsDataOn``, MOR-4822).
+"""
 
 from __future__ import annotations
 
@@ -25,6 +31,7 @@ __all__ = [
     "MOD_INPUT_NOT_USB_CODE",
     "MOD_INPUT_UNREADABLE_CODE",
     "VOICE_MODES",
+    "VOICE_NEEDS_DATA_ON_CODE",
     "warn_when_mod_input_blocks_voice",
 ]
 
@@ -33,9 +40,11 @@ logger = logging.getLogger(__name__)
 #: Stable reason codes the frontend resolves via ``core.toast.<code>``.
 MOD_INPUT_NOT_USB_CODE = "modInputNotUsb"
 MOD_INPUT_UNREADABLE_CODE = "modInputUnreadable"
+VOICE_NEEDS_DATA_ON_CODE = "voiceNeedsDataOn"
 
 _NOT_USB_MESSAGE = "MOD input is not USB: your voice will not go out"
 _UNREADABLE_MESSAGE = "MOD input could not be read: your voice may not go out"
+_VOICE_NEEDS_DATA_ON_MESSAGE = "DATA is off: the computer's voice will not go out"
 
 VOICE_MODES: frozenset[str] = frozenset({"USB", "LSB", "AM", "FM"})
 
@@ -122,7 +131,11 @@ def tx_voice_facts(
 async def warn_when_mod_input_blocks_voice(
     server: ModInputWarningHost, radio: Radio, session_id: str
 ) -> None:
-    """Read the DATA-OFF MOD input once and warn when voice cannot pass."""
+    """Warn once when the computer's USB voice cannot go out (MOR-4822).
+
+    DATA off on a link whose computer sound needs DATA on, or a DATA OFF
+    MOD input pointing at another source — both stay silent otherwise.
+    """
     try:
         await _check(server, radio, session_id)
     except Exception:
@@ -134,22 +147,39 @@ async def warn_when_mod_input_blocks_voice(
 
 
 async def _check(server: ModInputWarningHost, radio: Radio, session_id: str) -> None:
-    if not isinstance(radio, ModInputReadable):
+    profile = getattr(radio, "profile", None)
+    if not isinstance(profile, RadioProfile):
         return
-    profile = radio.profile
-    usb_value = mod_input_source_named(profile, "USB")
-    if (
-        usb_value is None
-        or resolve_audio_route(radio).tx_audio_source is not TxAudioSource.USB
-    ):
+    if resolve_audio_route(radio).tx_audio_source is not TxAudioSource.USB:
         return
-    names = dict(profile.data_mode_inputs or ())
-    facts = tx_voice_facts(
-        server.command_state_store, profile, control_transport_of(radio)
-    )
+    transport = control_transport_of(radio)
+    facts = tx_voice_facts(server.command_state_store, profile, transport)
     if facts is None or facts.mode not in VOICE_MODES or facts.data_mode != 0:
         return
     model = profile.model
+    if profile.computer_voice_needs_data_on(transport):
+        logger.warning(
+            "mod-input: %s voice TX over USB with DATA off, but the "
+            "computer's sound goes out on this link only with DATA on — "
+            "the voice will not go out; turn DATA on (session=%s)",
+            model,
+            session_id,
+        )
+        server.send_notification_to_session(
+            session_id,
+            "warning",
+            _VOICE_NEEDS_DATA_ON_MESSAGE,
+            "audio",
+            code=VOICE_NEEDS_DATA_ON_CODE,
+            params={},
+        )
+        return
+    if not isinstance(radio, ModInputReadable):
+        return
+    usb_value = mod_input_source_named(profile, "USB")
+    if usb_value is None:
+        return
+    names = dict(profile.data_mode_inputs or ())
     try:
         source = await radio.get_data_off_mod_input()
     except Exception as exc:

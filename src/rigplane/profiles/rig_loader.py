@@ -78,8 +78,10 @@ from rigplane.commands.command_spec import (
 )
 from rigplane.profiles import (
     SELECTED_VFO_READ_FALLBACK_PAIRS,
+    VALID_COMPUTER_VOICE_VALUES,
     VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
     BandInfo,
+    ComputerVoiceByTransport,
     ControlDomainSpec,
     ControlLookupPoint,
     ControlSpec,
@@ -970,6 +972,11 @@ class RigConfig:
     vfo_readback_by_transport: VfoReadbackByTransport = field(
         default_factory=VfoReadbackByTransport
     )
+    # MOR-4822: ``[data_mode].computer_voice_by_transport``; see
+    # ``ComputerVoiceByTransport``.
+    computer_voice_by_transport: ComputerVoiceByTransport = field(
+        default_factory=ComputerVoiceByTransport
+    )
     filter_width_first_code: int = 0
     # ``[filters].radio_default_code``: the writeable code for the radio's
     # own mode-dependent width default (MOR-2535). ``None`` when the TOML
@@ -1320,6 +1327,7 @@ class RigConfig:
             data_mode_inputs=self.data_mode_inputs,
             network_mod_input_source=self.network_mod_input_source,
             data_mode_modes=self.data_mode_modes,
+            computer_voice_by_transport=self.computer_voice_by_transport,
             # isinstance, not membership: a declared-absent entry
             # (AbsentCommandSpec, MOR-2005 step 4a) is a dict key too, but
             # it means the opposite of "the radio has this command" — see
@@ -3251,6 +3259,60 @@ def _parse_vfo_readback_by_transport(
     return VfoReadbackByTransport(serial=values["serial"], lan=values["lan"])
 
 
+_COMPUTER_VOICE_TRANSPORTS = ("serial", "lan")
+
+
+def _parse_computer_voice_by_transport(
+    filename: str,
+    data_mode_section: Any,
+    *,
+    has_lan: bool,
+    has_data_mode_feature: bool,
+) -> ComputerVoiceByTransport:
+    """Parse ``[data_mode].computer_voice_by_transport`` (MOR-4822).
+
+    An inline table keyed by control transport (``serial``, ``lan``); a
+    transport left out — and the whole table when absent — carries no
+    claim, so every profile without it behaves exactly as before. A closed
+    key and value set (``VALID_COMPUTER_VOICE_VALUES``): an unknown key or
+    value is a load error, exactly as for the sibling transport tables. A
+    ``lan`` entry needs ``[radio].has_lan = true``, and any entry needs
+    the ``data_mode`` feature.
+    """
+    where = f"{filename}: [data_mode].computer_voice_by_transport"
+    raw: Any = {}
+    if isinstance(data_mode_section, dict):
+        raw = data_mode_section.get("computer_voice_by_transport", {})
+    if not isinstance(raw, dict):
+        raise RigLoadError(
+            f"{where} must be a table keyed by transport (serial, lan)"
+        )
+    if raw and not has_data_mode_feature:
+        raise RigLoadError(f"{where} requires the data_mode feature")
+    _reject_unknown_keys(
+        filename,
+        "[data_mode].computer_voice_by_transport",
+        raw,
+        frozenset(_COMPUTER_VOICE_TRANSPORTS),
+    )
+    values: dict[str, str | None] = {}
+    for transport in _COMPUTER_VOICE_TRANSPORTS:
+        value = raw.get(transport)
+        key = f"{where}.{transport}"
+        if value is None:
+            values[transport] = None
+            continue
+        if not isinstance(value, str) or value not in VALID_COMPUTER_VOICE_VALUES:
+            raise RigLoadError(
+                f"{key} must be one of "
+                f"{sorted(VALID_COMPUTER_VOICE_VALUES)}, got {value!r}"
+            )
+        if transport == "lan" and not has_lan:
+            raise RigLoadError(f"{key} = {value!r} requires [radio].has_lan = true")
+        values[transport] = value
+    return ComputerVoiceByTransport(serial=values["serial"], lan=values["lan"])
+
+
 _POWER_SCALE_TRANSPORTS = ("serial", "lan")
 
 
@@ -4956,6 +5018,15 @@ def load_rig(path: Path) -> RigConfig:
         network_mod_input_source = None
         data_mode_modes = None
 
+    # MOR-4822: the per-transport computer-voice claim lives in the same
+    # [data_mode] table; absent (every shipped profile but one) is no claim.
+    computer_voice_by_transport = _parse_computer_voice_by_transport(
+        filename,
+        data_mode_section if isinstance(data_mode_section, dict) else {},
+        has_lan=bool(radio["has_lan"]),
+        has_data_mode_feature=has_data_mode_feature,
+    )
+
     # Parse [controls] (optional)
     controls_raw = data.get("controls")
     controls: dict[str, ControlSpec] | None = None
@@ -5412,6 +5483,7 @@ def load_rig(path: Path) -> RigConfig:
         data_mode_inputs=data_mode_inputs,
         network_mod_input_source=network_mod_input_source,
         data_mode_modes=data_mode_modes,
+        computer_voice_by_transport=computer_voice_by_transport,
         protocol_type=protocol_type,
         protocol_address=protocol_address,
         protocol_baud=protocol_baud,

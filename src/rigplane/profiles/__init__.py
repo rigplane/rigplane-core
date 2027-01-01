@@ -61,6 +61,7 @@ __all__ = [
     "VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS",
     "VfoReadback",
     "VfoReadbackByTransport",
+    "ComputerVoiceByTransport",
     "PreampBandGroup",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
@@ -622,6 +623,38 @@ class VfoReadbackByTransport:
         return None
 
 
+#: Values a ``[data_mode].computer_voice_by_transport`` entry may name
+#: (MOR-4822): the computer's TX sound goes on the air on that link only
+#: with DATA on. A single value today; absent means no claim.
+VALID_COMPUTER_VOICE_VALUES: frozenset[str] = frozenset({"data_on"})
+
+
+@dataclass(frozen=True)
+class ComputerVoiceByTransport:
+    """``[data_mode].computer_voice_by_transport`` per control transport.
+
+    MOR-4822: some firmware puts the computer's TX sound on the air only
+    with DATA on — the Xiegu G7250 V1.0.1 over USB serial (LIVE 2026-12-31:
+    DATA off, 474 frames in, power meter 0 for 9 s; DATA on, the voice
+    recorded on a second receiver). A field left ``None`` carries no claim
+    for that transport; ``remote``/``unknown`` always carry none, so
+    profiles without the table behave exactly as before.
+
+    The typed contract the loader validates into — not raw dict keys.
+    """
+
+    serial: str | None = None
+    lan: str | None = None
+
+    def for_transport(self, transport: RadioTransport) -> str | None:
+        """The claim for *transport* (``None`` = no claim on this link)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return None
+
+
 #: MOR-5004: the only reads ``[vfo.selected_vfo_read_fallback]`` may name,
 #: each with the one plain read it may fall back to: the selected-VFO
 #: frequency read (CI-V 25 00) to the plain frequency read (03), the
@@ -788,6 +821,13 @@ class RadioProfile:
     # the base readback on every transport.
     vfo_readback_by_transport: VfoReadbackByTransport = field(
         default_factory=VfoReadbackByTransport, kw_only=True
+    )
+    # MOR-4822: ``[data_mode].computer_voice_by_transport`` — per-transport
+    # claims that the computer's TX sound goes on the air only with DATA on;
+    # all-``None`` (every profile without the table) carries no claim.
+    # Keyword-only and appended so no positional argument shifts.
+    computer_voice_by_transport: ComputerVoiceByTransport = field(
+        default_factory=ComputerVoiceByTransport, kw_only=True
     )
     # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; ``None`` = no fallback.
     selected_vfo_read_fallback: SelectedVfoReadFallback | None = field(
@@ -1302,6 +1342,15 @@ class RadioProfile:
         """
         override = self.vfo_readback_by_transport.for_transport(transport)
         return override if override is not None else self.vfo_readback
+
+    def computer_voice_needs_data_on(self, transport: RadioTransport) -> bool:
+        """Whether the computer's voice needs DATA on to go out (MOR-4822).
+
+        True only when the profile claims this link carries the computer's
+        TX sound solely with DATA on; every other link — and every profile
+        without the table — keeps today's behaviour.
+        """
+        return self.computer_voice_by_transport.for_transport(transport) == "data_on"
 
     def power_scale_for_transport(
         self, transport: RadioTransport

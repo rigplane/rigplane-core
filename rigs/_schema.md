@@ -599,6 +599,22 @@ runtime requirement on the profile data, not a loader check.
 "DATA-U" = { hamlib = "PKTUSB", data_partner = "USB" }
 ```
 
+## `[data_mode]` — DATA Mode Overlay
+
+Optional section for radios with a separate DATA flag (the `data_mode`
+capability). `count`/`labels` describe the overlay levels, `modes` the
+`[modes].list` entries that can carry the flag (MOR-4036), `inputs` the
+modulation-input sources per DATA value (`role = "network"` marks the
+input fed by network sound).
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `count` | int | no | Number of DATA levels |
+| `labels` | table string→string | no | Level value to display label (e.g. `{ "0" = "OFF", "1" = "DATA" }`) |
+| `modes` | string[] | no | `[modes].list` entries that can carry the DATA flag |
+| `inputs` | array | no | `{ value, name }` modulation-input sources per DATA value; one entry may carry `role = "network"` |
+| `computer_voice_by_transport` | table | no | Per-transport claim that the computer's TX sound goes on the air on that link only with DATA on, keyed by control transport (`serial`, `lan`); the one allowed value is `"data_on"`. Absent = no claim. A `lan` entry needs `[radio].has_lan = true`; any entry needs the `data_mode` feature. MOR-4822: the Xiegu G7250 declares `{ serial = "data_on" }` (LIVE firmware 2.0.1, 2026-12-31, LSB over USB: DATA off, 474 frames in, power meter 0 for 9 s; DATA on, voice recorded on a second receiver). On a claimed link the keying session warns once (`core.toast.voiceNeedsDataOn`) instead of reading the MOD input. |
+
 ## `[filters]` — IF Filters
 
 | Field  | Type     | Required | Description                                      |
