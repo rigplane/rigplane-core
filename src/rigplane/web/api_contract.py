@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Final, Literal, NotRequired, TypeAlias, TypedDict
+from typing import Any, Final, Literal, NotRequired, TypeAlias, TypedDict
 
 from rigplane.core.types import MemoryAddressing
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
@@ -80,6 +80,20 @@ class AudioRetryResult(TypedDict):
 
     accepted: bool
     reason: NotRequired[AudioRetryRefusalReason]
+
+
+AudioTxSource = Literal["microphone"]
+"""Marker of ``audio_start direction=tx``: the page's microphone stream.
+
+Absent or any other value keeps the legacy stream, which serves whatever
+transmission is keyed while armed."""
+
+
+def parse_audio_tx_source(msg: dict[str, Any]) -> AudioTxSource | None:
+    """Read the ``source`` marker, or ``None`` for the legacy stream."""
+    if msg.get("source") == "microphone":
+        return "microphone"
+    return None
 
 
 class ScopePeakPayload(TypedDict):

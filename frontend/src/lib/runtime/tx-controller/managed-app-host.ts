@@ -2,6 +2,7 @@ import { getContext, setContext } from 'svelte';
 import { createManagedBrowserDependencies } from './browser-dependencies';
 import { ManagedTxController } from './managed-controller';
 import { controllerClient } from '$lib/transport/controller-client';
+import { managedTransmitAppliedRevision, managedTransmitSnapshot } from '$lib/stores/managed-transmit.svelte';
 import type { ManagedTxState } from './managed-state';
 
 type Listener = (state: Readonly<ManagedTxState>) => void;
@@ -50,9 +51,53 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   );
   let providerGeneration: number | null = null;
   let contextRevision = 0;
+  // Store revision at the last context change: an older answer is retained.
+  let contextAppliedRevision = managedTransmitAppliedRevision();
   let refreshInFlight: { revision: number; promise: Promise<void>; queued: boolean } | null = null;
   let sessionBoundaryRevision = 0;
+  // MOR-7129: one re-read timer heals a stale document on its own.
+  // Pauses run 1 s, 2 s, 5 s; a fresh state or new context restarts at 1 s.
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryStep = 0;
+  let retryRevision = -1;
+  const RETRY_DELAYS_MS = [1000, 2000, 5000];
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
+  };
+  // An answered no-authority document ends polling, not with a new read —
+  // but only when answered in this context (MOR-7129).
+  const authorityAnsweredUnavailable = () =>
+    managedTransmitSnapshot()?.managedTransmit.status === 'unavailable'
+    && managedTransmitAppliedRevision() > contextAppliedRevision;
+  const maybeArmStaleTimer = () => {
+    if (disposed) return;
+    if (controlSessionEpoch === null || providerGeneration === null) return;
+    if (refreshInFlight !== null || retryTimer !== null) return;
+    if (controller.snapshot().fresh || authorityAnsweredUnavailable()) {
+      retryStep = 0;
+      retryRevision = contextRevision;
+      return;
+    }
+    if (retryRevision !== contextRevision) { retryStep = 0; retryRevision = contextRevision; }
+    const delay = RETRY_DELAYS_MS[Math.min(retryStep, RETRY_DELAYS_MS.length - 1)];
+    retryStep += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      startRefresh();
+    }, delay);
+  };
+  const onControllerState = (state: ManagedTxState) => {
+    if (disposed) return;
+    if (state.fresh) {
+      retryStep = 0;
+      retryRevision = contextRevision;
+      clearRetryTimer();
+      return;
+    }
+    maybeArmStaleTimer();
+  };
   const startRefresh = () => {
+    clearRetryTimer();
     if (disposed) return;
     if (controlSessionEpoch === null || providerGeneration === null) return;
     if (refreshInFlight?.revision === contextRevision) {
@@ -65,6 +110,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
       const rerun = refreshInFlight.queued && contextRevision === revision;
       refreshInFlight = null;
       if (rerun) startRefresh();
+      else maybeArmStaleTimer();
     });
     refreshInFlight = { revision, promise, queued: false };
   };
@@ -81,6 +127,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
       const wasFresh = controller.snapshot().fresh;
       providerGeneration = next;
       contextRevision++;
+      contextAppliedRevision = managedTransmitAppliedRevision();
       // MOR-6111: a start still waiting for the microphone belongs to the
       // old provider — drop it before it can be sent on the new one.
       controller.dropUnsentStart();
@@ -104,10 +151,12 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   let offSession = noop;
   let offBarrier = noop;
   let offLifecycle = noop;
+  let offController = noop;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    for (const cleanup of [offBarrier, offSession, offLifecycle]) cleanup();
+    clearRetryTimer();
+    for (const cleanup of [offBarrier, offSession, offLifecycle, offController]) cleanup();
     void controller.releaseSession().finally(() => {
       offLateSession();
       controller.dispose();
@@ -115,19 +164,23 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
     });
   };
   try {
+    offController = controller.subscribe(onControllerState);
     offSession = browser.subscribeSession((session) => {
       const boundary = ++sessionBoundaryRevision;
       if (session.state === 'connected') {
         if (controlSessionEpoch !== session.epoch) {
           controlSessionEpoch = session.epoch;
           contextRevision++;
+          contextAppliedRevision = managedTransmitAppliedRevision();
           controller.invalidate();
         }
         startRefresh();
       } else {
         controlSessionEpoch = null;
         contextRevision++;
+        contextAppliedRevision = managedTransmitAppliedRevision();
         controller.invalidate();
+        clearRetryTimer();
         void controller.releaseSession().finally(() => {
           if (sessionBoundaryRevision === boundary && controlSessionEpoch === null) {
             controller.abandonSession();

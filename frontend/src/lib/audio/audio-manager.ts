@@ -764,11 +764,10 @@ class AudioManager {
     return admission;
   }
 
-  /** ``audio_start direction=tx`` followed at once by the facts of the open
-   *  capture (MOR-5829). The two travel together because the server forgets
-   *  the previous transmission's facts at every start. */
+  /** `audio_start direction=tx` with the microphone mark (MOR-7091) plus the
+   *  open capture's facts (MOR-5829), which the server forgets at each start. */
   private _sendTxStart(ws: MessageTransport): void {
-    ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+    ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx', source: 'microphone' }));
     const facts = this.txMic.inputFacts;
     if (facts) {
       const uplink: AudioTxInputUplink = { type: 'audio_tx_input', ...facts };
