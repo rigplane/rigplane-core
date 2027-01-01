@@ -127,7 +127,6 @@ from ..runtime.managed_tx_state import (
 )
 from ..runtime.tx_gate import tx_gate_open
 from ..runtime.tx_interlock import (
-    RECEIVE_ONLY_REASON_CODE,
     RfState,
     TxInterlockRefusal,
     classify_raw_civ_frame_tx_family,
@@ -274,7 +273,6 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
-    ReceiveOnlyCapable,
     attenuator_steps,
     provider_meter_calibrations,
     provider_mode_catalog,
@@ -617,14 +615,6 @@ class _HttpCommandCollector:
 
 
 def _command_error_code(exc: BaseException) -> str:
-    if (
-        isinstance(exc, TxInterlockRefusal)
-        and exc.reason_code == RECEIVE_ONLY_REASON_CODE
-    ):
-        # A receive-only refusal already names its stable reason; the batch
-        # execute path reports it, not the generic failure code. Every other
-        # interlock refusal keeps the answer it had before (command_failed).
-        return str(exc.reason_code)
     if isinstance(
         exc,
         (
@@ -734,27 +724,17 @@ class _HttpCommandExecutor:
                 data=bytes(params["data"]),
             )
             tx_family_verdict = classify_raw_civ_frame_tx_family(frame)
-            authority = self.server._managed_tx_authority()
-            if authority is not None:
+            if self.server._managed_tx_authority() is not None:
                 # Managed mode refuses a TX-family raw transaction by
-                # payload alone — regardless of the observed RF state.
-                # An exact raw de-key is refused with it: in managed mode
-                # PTT moves only through the authority. On a receive-only
-                # radio the answer carries the admission refusal instead,
-                # decided from the same authority code — never a second
-                # profile check.
+                # payload alone — regardless of the observed RF state,
+                # and without consulting the authority.  An exact raw
+                # de-key is refused with it: in managed mode PTT moves
+                # only through the authority.
                 if tx_family_verdict is not False:
-                    reason_code = "managed_tx_refused"
-                    if (
-                        isinstance(authority, ManagedTxAuthority)
-                        and authority.radio_tx_refusal_nowait()
-                        == RECEIVE_ONLY_REASON_CODE
-                    ):
-                        reason_code = RECEIVE_ONLY_REASON_CODE
                     raise TxInterlockRefusal(
                         "raw CI-V TX-family transactions are refused while the "
                         "radio is under managed TX authority",
-                        reason_code=reason_code,
+                        reason_code="managed_tx_refused",
                     )
             elif tx_family_verdict is not False and not is_exact_raw_dekey_frame(frame):
                 # Unmanaged seat: a TX-family frame, or one that cannot
@@ -3925,11 +3905,6 @@ class WebServer:
                     "blockedBy": "tx_interlock",
                     "reason": "radio_transmitting",
                 }
-            elif reason == RECEIVE_ONLY_REASON_CODE:
-                public_details = {
-                    "blockedBy": "tx_interlock",
-                    "reason": RECEIVE_ONLY_REASON_CODE,
-                }
             else:
                 return False
         elif event.state == "failed" and set(details) == {"session_id", "reason"}:
@@ -6215,14 +6190,6 @@ class WebServer:
                     "hasRxAntenna": profile.antenna_has_rx_ant,
                 }
             )
-            # MOR-7061: a receive-only profile refuses every write -- the
-            # page offers no choice or tuning control for it. The key is
-            # present only then, so any other radio's payload is unchanged.
-            if (
-                isinstance(self._radio, ReceiveOnlyCapable)
-                and self._radio.is_receive_only
-            ):
-                payload["receiveOnly"] = True
             payload.update(_serialize_scope_ref_range(profile))
             if profile.controls:
                 payload["controls"] = profile.controls
@@ -8191,19 +8158,13 @@ class WebServer:
                 )
                 step = None
             except PermissionError as exc:
-                receive_only = (
-                    isinstance(exc, ControllerError)
-                    and exc.code == RECEIVE_ONLY_REASON_CODE
-                )
                 results.append(
                     {
                         "index": index,
                         "name": name,
                         "ok": False,
-                        "status": "refused" if receive_only else "failed_validation",
-                        "error": (
-                            RECEIVE_ONLY_REASON_CODE if receive_only else "read_only"
-                        ),
+                        "status": "failed_validation",
+                        "error": "read_only",
                         "message": str(exc),
                     }
                 )
@@ -8621,9 +8582,8 @@ class WebServer:
             await self._send_controller_error(writer, exc)
             return
         except TxInterlockRefusal as exc:
-            # Like the neighbouring command handlers: an interlock
-            # refusal (a CW send on a receive-only profile) is a 403
-            # with the stable reason, never a 500 command_failed.
+            # Like the neighbouring command handlers: an interlock refusal is
+            # a 403 with its stable reason, never a 500 command_failed.
             await self._send_json(
                 writer,
                 403,

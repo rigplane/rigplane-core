@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 from collections.abc import Collection, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
@@ -29,15 +28,8 @@ from rigplane.backends.factory import create_radio
 from rigplane.backends.ic9700.serial import Ic9700SerialRadio
 from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
-from rigplane.commands import CONTROLLER_ADDR
 from rigplane.core import civ as civ_module
-from rigplane.core.acquisition_scheduler import (
-    AcquisitionPolicy,
-    AcquisitionPriority,
-    AcquisitionRequest,
-    civ_acquisition_executor_for_provider,
-    civ_route_for_query,
-)
+from rigplane.core.acquisition_scheduler import civ_route_for_query
 from rigplane.core.exceptions import (
     CommandRejectedError,
     ConnectionError,
@@ -47,18 +39,13 @@ from rigplane.core.exceptions import (
 from rigplane.core.radio_protocol import RadioIdentityStatus
 from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
-from rigplane.profiles import ReceiveOnlySpec
 from rigplane.profiles.rig_loader import discover_rigs
 from rigplane.rigctld.contract import RigctldCommand, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime import _civ_rx
-from rigplane.runtime._state_queries import (
-    acquisition_query_resolver_for_profile,
-    wire_parts_for_query,
-)
+from rigplane.runtime._state_queries import acquisition_query_resolver_for_profile
 from rigplane.runtime.callable_support import main_has_own_read
-from rigplane.runtime.tx_interlock import check_receive_only_frame
 from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo
 from rigplane_testkit.serial import CivSerialFake, civ_serial
@@ -1135,90 +1122,6 @@ async def test_sub_selected_start_stays_ready_without_main_meters(
             await radio.disconnect()
 
 
-@virtual_clock
-@pytest.mark.timeout(60)
-async def test_scope_refusal_skips_only_that_read(
-    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """(e) On a receive-only profile whose allowlist names 27 16 00 but not
-    27 16 01, the shared executor sends the poll group around the refused
-    scope read: the refusal ends only that read."""
-    with _virtual_backend_time(monkeypatch, clock):
-        base = discover_rigs(REPO_ROOT / "rigs")["IC-7610"].to_profile()
-        assert base.command_map is not None
-        edge_body = bytes(base.command_map.get("get_scope_edge")) + b"\x00"
-        edge_path = FieldPath.scope_control("display", "edge")
-        meter_path = FieldPath.receiver("0", "meters", "s_meter")
-        meter_body = bytes(base.command_map.get("get_s_meter"))
-        assert edge_body == bytes.fromhex("271600")
-        profile = dataclasses.replace(
-            base,
-            receive_only=ReceiveOnlySpec(
-                allowed=frozenset(
-                    {
-                        bytes(base.command_map.get("get_freq")),
-                        bytes(base.command_map.get("get_transceiver_id")),
-                        meter_body,
-                        edge_body,
-                    }
-                )
-            ),
-        )
-        resolve = acquisition_query_resolver_for_profile(profile)
-        # The resolver admits the scope read with the MAIN selector...
-        assert resolve(edge_path) is not None
-        assert resolve(meter_path) is not None
-        sent: list[bytes] = []
-
-        async def send_query(query, priority, acquisition_class=None):
-            # ...but the seat really sends the SUB scope receiver, and the
-            # receive-only check runs against that substituted body.
-            command, sub, data = wire_parts_for_query(query, 1)
-            body = (
-                bytes((command,))
-                + (bytes((sub,)) if sub is not None else b"")
-                + bytes(data)
-            )
-            frame = (
-                bytes((0xFE, 0xFE, profile.civ_addr, CONTROLLER_ADDR)) + body + b"\xfd"
-            )
-            check_receive_only_frame(
-                profile.receive_only_bodies, profile.civ_addr, frame
-            )
-            sent.append(body)
-            return None
-
-        executor = civ_acquisition_executor_for_provider(
-            "icom_civ",
-            send_query,
-            resolve_query=resolve,
-            # A receive-only radio sends no 29 wrapper: MAIN's read is plain.
-            supports_cmd29=lambda command, sub=None: False,
-        )
-        result = await executor.execute(
-            AcquisitionRequest(
-                id="scope-refusal",
-                paths=(edge_path, meter_path),
-                priority=AcquisitionPriority.BACKGROUND,
-                reason="test",
-                reasons=("test",),
-                requested_at_monotonic=0.0,
-                deadline_monotonic=0.0,
-                max_age=5.0,
-                timeout=None,
-                provider="icom_civ",
-                acquisition_method="poll",
-                policy=AcquisitionPolicy(),
-                capability_ids=(),
-            ),
-            already_sent_paths=frozenset(),
-        )
-        assert result.sent_paths == (meter_path,)
-        assert result.failed_paths == (edge_path,)
-        assert result.failure_reason == "receive_only_refused"
-        assert sent == [meter_body]
-
-
 def test_only_this_profile_reads_main_by_its_own_address() -> None:
     """The rule is profile data; the IC-7610 and the IC-9700 read as before."""
     rigs = discover_rigs(REPO_ROOT / "rigs")
@@ -1228,7 +1131,7 @@ def test_only_this_profile_reads_main_by_its_own_address() -> None:
 
 
 # ---------------------------------------------------------------------------
-# MOR-7005 part B: the receive-only panorama on the simulator
+# MOR-7005 part B: the panorama on the simulator
 # ---------------------------------------------------------------------------
 # The synthetic scope source (rigplane_testkit/sim/scope_synth.py) builds
 # whole 11-part USB sweeps live from the panel state: 475 points, part 1

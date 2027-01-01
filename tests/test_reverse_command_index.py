@@ -180,8 +180,8 @@ def test_all_strict_prefix_overlaps_preserve_shorter_candidates() -> None:
     """Every strict-prefix pair must keep the shorter candidate viable.
 
     The total is 33 since the IC-7110 profile declared its full command
-    set (MOR-7138): six overlaps on that profile, replacing the one the
-    receive-only profile carried (``get_transceiver_status`` ``1C 00`` as
+    set (MOR-7138): six overlaps on that profile, replacing the one it
+    carried before (``get_transceiver_status`` ``1C 00`` as
     a strict prefix of ``ptt_off`` ``1C 00 00``). The five new shapes are
     the dual-watch split (``get_dual_watch`` ``16 59`` under
     ``set_dual_watch_on``/``set_dual_watch_off`` ``16 59 01``/``00``), the

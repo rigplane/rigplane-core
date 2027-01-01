@@ -7,8 +7,7 @@ model name or id only — never from the CI-V address, never offered by
 discovery, never used as a default, never lent probe commands from, and
 never counted for ``preferred_serial_bauds``. The profile declares the
 full command set (``experimental = true`` stays: full control from the
-maker's paper only, never measured on a real radio); its ``[receive_only]``
-table is gone.
+maker's paper only, never measured on a real radio).
 
 Every row goes through the production path (``CoreRadio`` / the CI-V
 runtime over the house fake transport), not only the pure function.
@@ -172,11 +171,8 @@ class TestProfileLoads:
         assert config.has_lan is True
         assert config.has_wifi is True
         assert config.experimental is True
-        assert config.receive_only is None
         profile = config.to_profile()
         assert "tx" in profile.capabilities
-        assert profile.receive_only is None
-        assert profile.receive_only_bodies is None
         assert profile.experimental is True
 
     def test_write_commands_are_declared(self) -> None:

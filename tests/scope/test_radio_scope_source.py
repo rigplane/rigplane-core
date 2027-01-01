@@ -4,10 +4,10 @@ import pytest
 
 from rigplane.testing.timing import await_until
 from rigplane.profiles.rig_loader import load_rig
+
 from rigplane.runtime.radio_scope_source import RadioScopeSource, RadioScopeWriter
 from rigplane.scope import ScopeFrame
 from rigplane.scope.models import Coverage, FollowView, ScopeSourcePlugin, View
-from test_receive_only_profile import _load_receive_only_profile
 
 
 class Writer(RadioScopeWriter):
@@ -752,53 +752,6 @@ async def test_external_span_change_is_adopted_without_writes(model):
         assert sim.writes == []
     finally:
         await sub.close()
-
-
-@pytest.mark.parametrize("half_width", [2_500, 250_000], ids=["narrow", "wide"])
-@pytest.mark.parametrize("receiver", [0, 1])
-async def test_receive_only_follow_view_writes_no_viewport(
-    tmp_path, receiver, half_width
-):
-    """A receive-only radio is watched as it is: a follow view of either
-    receiver takes the radio's whole window, narrower or wider than the asked
-    100 kHz, and only the two flags are written. The example profile is the
-    shared helper's IC-9700 with an injected ``[receive_only]`` table, so
-    the mechanism keeps its coverage now the IC-7110 is full-control
-    (MOR-7138)."""
-    profile = _load_receive_only_profile(
-        tmp_path,
-        "IC-9700",
-        allowed=(
-            bytes.fromhex("271000"),
-            bytes.fromhex("271001"),
-            bytes.fromhex("271100"),
-            bytes.fromhex("271101"),
-        ),
-    )
-    sim = _SimRadio(profile, start_span_hz=half_width)
-    session = _sim_session(sim, profile)
-    source = RadioScopeSource(profile, session)
-    hub, encoded, Subscription = _sim_hub(source)
-    request = Subscription("radio", receiver, FollowView("vfo", 100_000), 475, 20)
-    sub = await hub.subscribe(request)
-    window = (14_100_000 - half_width, 14_100_000 + half_width)
-    second = None
-    try:
-        source.feed_frame(ScopeFrame(receiver, 0, *window, bytes(475), False))
-        await sub.receive()
-        frame = encoded[-1]
-        assert (frame.view_start_hz, frame.view_end_hz) == window
-        assert (frame.coverage_start_hz, frame.coverage_end_hz) == window
-
-        second = await hub.subscribe(request)
-        assert (second.granted.view.start_hz, second.granted.view.end_hz) == window
-    finally:
-        await sub.close()
-        if second is not None:
-            await second.close()
-    await session.flush_pending_restore()
-    assert not session.restoring
-    assert {name for name, _, _ in sim.writes} <= {"scope_on", "output_on"}
 
 
 @pytest.mark.parametrize("model", ["ic705", "ic7300"])

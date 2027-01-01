@@ -737,7 +737,6 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             # MOR-4565: present only when the profile declares that the live
             # link does not report a VFO change made on the radio.
             "frontPanelVfoChangeUnreported",
-            "receiveOnly",
         ),
     },
     "/api/v1/managed-transmit": {

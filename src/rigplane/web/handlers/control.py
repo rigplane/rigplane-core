@@ -72,7 +72,6 @@ from ...runtime._poller_types import (
 from ...runtime._dual_rx_runtime import require_receiver_for_profile
 from ...runtime.local_tx_work import received_work_is_current
 from ...runtime.tx_interlock import (
-    RECEIVE_ONLY_REASON_CODE,
     RfState,
     TxInterlockRefusal,
     classify_raw_civ_frame_tx_family,
@@ -2356,15 +2355,6 @@ class ControlHandler:
         if isinstance(exc, CwTextSendCancelledError):
             # MOR-3700: a CW stop or a transmit abort ended the send.
             error = "command_cancelled"
-        elif (
-            isinstance(exc, TxInterlockRefusal)
-            and exc.reason_code == RECEIVE_ONLY_REASON_CODE
-        ):
-            # A receive-only refusal already names its stable reason; the
-            # socket reports it, not the generic failure code, and the
-            # session keeps receiving. Every other interlock refusal keeps
-            # the answer it had before (command_failed).
-            error = exc.reason_code
         elif isinstance(
             exc,
             (
@@ -3538,21 +3528,10 @@ class ControlHandler:
                     )
                     is not False
                 ):
-                    # On a receive-only radio the answer carries the
-                    # admission refusal instead, decided from the same
-                    # authority code — never a second profile check.
-                    authority = self._managed_tx_authority
-                    reason_code = "managed_tx_refused"
-                    if (
-                        isinstance(authority, ManagedTxAuthority)
-                        and authority.radio_tx_refusal_nowait()
-                        == RECEIVE_ONLY_REASON_CODE
-                    ):
-                        reason_code = RECEIVE_ONLY_REASON_CODE
                     raise TxInterlockRefusal(
                         "raw CI-V TX-family send_civ is refused while the "
                         "radio is under managed TX authority",
-                        reason_code=reason_code,
+                        reason_code="managed_tx_refused",
                     )
                 queue_cmd = SendCiv(command=command, sub=sub, data=data)
                 put_ordered = getattr(q, "put_ordered", None)

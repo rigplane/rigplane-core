@@ -13,7 +13,6 @@ from typing import Protocol, runtime_checkable
 from rigplane.core.radio_protocol import (
     ManagedTxSupervisor,
     Radio,
-    ReceiveOnlyCapable,
     TransmitStateReadable,
 )
 from rigplane.core.state_store import StateStore
@@ -187,12 +186,6 @@ class ManagedTxComposition:
         self._effect_lane = ManagedTxEffectLane(
             actuator, poison_generation=self._poison_tx_generation
         )
-        # A receive-only actuator refuses every transmit start at admission
-        # (MOR-7010): the radio's own typed fact, read once here where the
-        # authority is built, never the profile from another layer.
-        receive_only = isinstance(actuator, ReceiveOnlyCapable) and bool(
-            actuator.is_receive_only
-        )
         computer_sound = (
             ComputerSoundDataMode(actuator, lambda: self._state_store)
             if isinstance(actuator, Radio)
@@ -206,7 +199,6 @@ class ManagedTxComposition:
             radio_tx=self,
             release_readback_is_current=self._release_readback_is_current,
             control_rf_state_since=self._control_rf_state_since,
-            is_receive_only=receive_only,
             computer_sound=computer_sound,
         )
         self._local_tx_work_runner = LocalTxWorkRunner(
