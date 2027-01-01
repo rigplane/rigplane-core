@@ -88,6 +88,8 @@ class SplitIcomTransport:
             elif data in (b"\x00", b"\x01"):
                 self.context = "vfo"
                 self.selected = "A" if data == b"\x00" else "B"
+            elif data == b"\xd2":  # MAIN is selected; the slots are its A / B
+                reply_command, reply_data = command, b"\xd2\x00"
             else:
                 raise AssertionError(f"Unexpected VFO operation: {data!r}")
         elif command == 0x05:

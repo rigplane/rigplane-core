@@ -203,7 +203,6 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
     _last_vfo: str | None
     _receiver_select_inflight: int
     _selection_known_since: float | None
-    _own_read_lock: asyncio.Lock
     # CI-V liveness, owned by CoreRadio and declared by the Radio protocol:
     # cleared on every generation advance, stamped on every valid
     # radio-originated frame (see ``_never_answered_since_connect``).
@@ -436,29 +435,47 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         command_name: str,
         own: Callable[[], Awaitable[_T]],
         plain: Callable[[], Awaitable[_T]],
-        last: Callable[[bool], _T],
+        last: Callable[[float | None], _T],
+        ttl: float,
     ) -> _T:
         """Read MAIN by its own address (25 00 / 26 00), else plainly (03 / 04).
 
         A plain read answers for the receiver selected on the panel, which may
-        have changed unseen (MOR-7005). MAIN's own read is used where the
-        profile addresses MAIN that way and the radio is known to answer it.
-        ``last`` gives the value last observed for MAIN; with True only a
-        fresh one.
+        have changed unseen (MOR-7005). MAIN's own read is used once the radio
+        is known to answer it; until then it is asked unawaited and MAIN is
+        read plainly, only while it is the selected receiver. ``last`` gives
+        the value last observed for MAIN, at most so many seconds old.
 
-        The selection is asked for together with the read: a caller may write
-        the value back through the selected receiver, and plain answers are
-        filed by it. Both are waited for outside the command queue.
+        The selection is asked for together with the own read: a caller may
+        write the value back through the selected receiver, and plain answers
+        are filed by it. No answer is waited for inside the command queue, so
+        a lost one holds up no other command.
         """
         fallback = self._selected_read_fallback
-        if fallback.answers(command_name) or not await self._learn_own_reads():
+        if self._selected_receiver() is None:
+            # The radio answers in order: once it told the selection, it is
+            # known whether this firmware answers MAIN's own reads.
+            await self._ask_if_due("get_selected_freq")
+            await self._ask_if_due("get_selected_mode")
             await self._establish_receiver_selection()
         if self._selected_receiver() is None and self._never_answered_since_connect():
             raise radio_not_ready(command_name, self._profile.model)
         if not fallback.answers(command_name):
-            if fallback.ask_due(command_name):
-                await self._ask_unawaited(command_name)  # for a later read
-            return await plain()
+            await self._ask_if_due(command_name)
+            result = await self._read_main_selected(plain, last, ttl)
+            if not fallback.answers(command_name):
+                return result
+            # The own read was answered first, so it is usable after all, and
+            # the plain answer may be SUB's: read by address below.
+        if self._civ_transport is None or not self._connected:
+            # One wait for the link, not one per question: after a Disconnect
+            # the second would start the recovery again.
+            try:
+                await self._civ_runtime._wait_for_civ_transport_recovery()
+            except (ConnectionError, TimeoutError) as exc:
+                raise StaleBeforeWireError(
+                    "CI-V transport unavailable before dispatch"
+                ) from exc
         value, asked = await asyncio.gather(
             own(), self._read_receiver_selection(), return_exceptions=True
         )
@@ -467,43 +484,89 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             asked = await self._read_receiver_selection()
         if asked is not True:
             self._last_vfo = None  # what was known may be over
-        if isinstance(value, CommandRejectedError):
-            # The IC-9700 refuses 25 / 26 in satellite mode.
-            return await plain()
         if isinstance(value, TimeoutError):
-            if self._selected_receiver() == 1:
-                return last(False)
             with suppress(ReceiverNotSelectedError, KeyError):
-                return last(True)
-        if isinstance(value, BaseException):
-            raise value
-        return value
+                return last(ttl)
+            if asked is not True:
+                raise value
+        elif not isinstance(value, CommandRejectedError):
+            if isinstance(value, BaseException):
+                raise value
+            return value
+        # Refused: the IC-9700 in satellite mode. A refusal names no
+        # command, so an older question may have taken it: no answer then.
+        return await self._read_main_selected(plain, last, ttl)
 
-    async def _learn_own_reads(self) -> bool:
-        """Ask 25 00 and 26 00 once per CI-V generation; old firmware is silent.
+    async def _read_main_selected(
+        self,
+        plain: Callable[[], Awaitable[_T]],
+        last: Callable[[float | None], _T],
+        ttl: float,
+    ) -> _T:
+        """MAIN read plainly if it is selected, else its last observed value."""
+        if self._selected_receiver() != RECEIVER_MAIN:
+            return last(None)
+        try:
+            return await plain()
+        except TimeoutError:
+            with suppress(ReceiverNotSelectedError, KeyError):
+                return last(ttl)
+            raise
 
-        The radio answers in order, so the answer to the 07 D2 that follows
-        tells whether it answered them. Concurrent first reads wait here.
-        Returns whether it asked now, the selection included.
+    async def _read_main_plain(self, civ: bytes, operation: str) -> CivFrame:
+        """A plain read that reaches the wire only while MAIN is selected."""
+        try:
+            return await self._civ_runtime.read_civ_after_dispatch(
+                civ, is_current=lambda: self._selected_receiver() == RECEIVER_MAIN
+            )
+        except StaleBeforeWireError as exc:
+            if self._selected_receiver() == RECEIVER_MAIN:
+                raise
+            raise receiver_not_selected(
+                operation,
+                RECEIVER_MAIN,
+                self._profile.model,
+                "the selection changed before the command reached the wire; ",
+            ) from exc
+
+    async def _get_main_freq_plain(self) -> int:
+        civ = self._commands.get_freq(to_addr=self._radio_addr)
+        resp = await self._read_main_plain(civ, "get_freq")
+        freq = parse_frequency_response(resp)
+        if self._civ_runtime._operating_frequency_path(resp) is not None:
+            self._state_cache.update_freq(freq)
+        return freq
+
+    async def _get_main_mode_plain(self) -> tuple[Mode, int | None]:
+        civ = self._commands.get_mode(to_addr=self._radio_addr)
+        mode, filt = parse_mode_response(
+            await self._read_main_plain(civ, "get_mode_info")
+        )
+        if filt is not None:
+            self._filter_width = filt
+        self._state_cache.update_mode(mode.name, filt)
+        return mode, filt
+
+    async def _ask_if_due(self, command_name: str) -> None:
+        """Send MAIN's own read unawaited while the radio has not answered it.
+
+        Its answer is filed when it arrives. A failed send is left to the
+        read that follows to report.
         """
-        names = ("get_selected_freq", "get_selected_mode")
         fallback = self._selected_read_fallback
-        async with self._own_read_lock:
-            if all(fallback.asked(name) for name in names):
-                return False
-            for name in names:
-                await self._ask_unawaited(name)
-            await self._read_receiver_selection()
-            return True
-
-    async def _ask_unawaited(self, command_name: str) -> None:
-        """Send one declared read; its answer is filed when it arrives."""
-        query = self._selected_read_fallback.read_query(command_name)
-        if query is None:
+        query = fallback.read_query(command_name)
+        if (
+            query is None
+            or fallback.answers(command_name)
+            or not fallback.ask_due(command_name)
+        ):
             return
+        fallback.note_asked(query)  # before the send: concurrent reads ask once
         civ = getattr(self._commands, command_name)(to_addr=self._radio_addr)
-        await self._send_civ_raw(civ, wait_response=False)
-        self._selected_read_fallback.note_asked(query)
+        try:
+            await self._send_civ_raw(civ, wait_response=False)
+        except Exception:
+            logger.debug("%s was not sent", command_name, exc_info=True)
 
     async def _get_main_freq_own(self) -> int:
         """MAIN's frequency by 25 00, waited for outside the command queue."""

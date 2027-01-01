@@ -227,10 +227,7 @@ async def test_old_ic9700_firmware_is_read_plainly_without_a_wait(
             assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         assert clock.now - began < 0.5
         # The own reads are asked once, never waited for.
-        assert _bodies(fake, start) == [
-            *("2500", "2600", "07d2", "03"),
-            *("04", "03", "04"),
-        ]
+        assert _bodies(fake, start) == ["2500", "03", "2600", "04", "03", "04"]
         # SUB selected for long: MAIN's last value, nothing sent.
         fake.select_sub()
         await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
@@ -329,10 +326,71 @@ async def test_ic9700_is_tried_again_after_satellite_mode(
         fake.refuse_next(0x25)
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         await clock.elapse(11.0)
-        # This read is still plain; the question sent with it is answered.
+        fake.select_sub()  # unseen, before the read that asks again
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
-        fake.select_sub()
+        assert _main_field(radio, "freq_hz") == _MAIN_HZ
+
+
+@virtual_clock
+async def test_lost_plain_answer_after_a_refusal_is_not_replaced_by_subs(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Satellite mode, SUB read plainly, MAIN selected unseen, 03 / 04 lost:
+    MAIN's last value is given and a PTT release does not wait."""
+    async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (
+        radio,
+        fake,
+    ):
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        await _run(clock, radio.set_ptt(True))
+        for read, own, plain, sub, main in (
+            (radio.get_mode, 0x26, 0x04, ("CW", 2), ("USB", 1)),
+            (radio.get_freq, 0x25, 0x03, _SUB_HZ, _MAIN_HZ),
+        ):
+            fake.select_sub()
+            await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
+            assert await _run(clock, read(1)) == sub
+            fake.select_main()
+            fake.refuse_next(own)
+            fake.lose_next_answer(plain)
+            start = len(fake.wire_frames)
+            pending = asyncio.create_task(read(0))
+            await clock.elapse_until(
+                lambda: f"{plain:02x}" in _bodies(fake, start),
+                limit=2.0,
+                description="the plain read on the wire",
+            )
+            release = asyncio.create_task(radio.set_ptt(False))
+            await clock.elapse_until(
+                lambda: not fake.ptt, limit=0.3, description="key up on the wire"
+            )
+            assert not pending.done()
+            await clock.elapse_until(
+                lambda: pending.done() and release.done(), limit=5.0, description="both"
+            )
+            assert await pending == main
+            await release
+            await _run(clock, radio.set_ptt(True))
+        await _run(clock, radio.set_ptt(False))
+
+
+@virtual_clock
+async def test_refusal_taken_by_an_older_question_still_reads_main(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unanswered 07 D2 of the poller takes the bare FA meant for 25 00."""
+    async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (
+        radio,
+        fake,
+    ):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        await clock.elapse(11.0)
+        fake.frequency_hz = 14_100_000
+        fake.lose_next_answer(0x07)
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2", wait_response=False))
+        fake.refuse_next(0x25)
+        assert await _run(clock, radio.get_freq(0)) == 14_100_000
 
 
 @virtual_clock
@@ -370,14 +428,18 @@ async def test_an_old_value_of_main_does_not_stand_in(
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         await clock.elapse(11.0)
+        # MAIN is confirmed as selected, so the plain read answers for it.
+        fake.frequency_hz = 14_100_000
+        fake.filter_width = 2
         fake.lose_next_answer(0x25)
+        assert await _run(clock, radio.get_freq(0)) == 14_100_000
+        fake.lose_next_answer(0x26)
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 2)
+        await clock.elapse(11.0)
+        fake.lose_next_answer(0x25)
+        fake.lose_next_answer(0x03)
         with pytest.raises(TimeoutError):
             await _run(clock, radio.get_freq(0))
-        fake.lose_next_answer(0x26)
-        with pytest.raises(TimeoutError):
-            await _run(clock, radio.get_mode(0))
-        fake.frequency_hz = 14_100_000
-        assert await _run(clock, radio.get_freq(0)) == 14_100_000
 
 
 @virtual_clock
@@ -464,7 +526,8 @@ async def test_concurrent_first_reads_wait_for_the_same_answer(
             lambda: all(read.done() for read in reads), limit=5.0, description="reads"
         )
         assert [await read for read in reads] == [("USB", 1)] * 3
-        assert "04" not in _bodies(fake, start)
+        assert _bodies(fake, start).count("2600") <= 4  # asked once, then read
+        assert _main_field(radio, "mode") == "USB"
 
 
 @virtual_clock
@@ -475,6 +538,7 @@ async def test_filter_without_a_number_is_not_subs(
         radio,
         fake,
     ):
+        assert await _run(clock, radio.get_filter(0)) == 1
         fake.select_sub()
         await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
         assert await _run(clock, radio.get_filter(1)) == 2
@@ -493,7 +557,5 @@ async def test_first_read_keeps_mains_answer(
     ):
         await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
         fake.select_sub()
-        start = len(fake.wire_frames)
         assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
-        assert "04" not in _bodies(fake, start)
         assert _main_field(radio, "mode") == "USB"

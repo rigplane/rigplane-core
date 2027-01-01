@@ -227,12 +227,6 @@ class SelectedReadFallback:
         if self.fallback_for(query) is not None:
             self._asked_at[query.command] = time.monotonic()
 
-    def asked(self, command_name: str) -> bool:
-        """Whether *command_name* was asked in this generation, or cannot be."""
-
-        query = self.read_query(command_name)
-        return query is None or query.command in self._asked_at
-
     def ask_due(self, command_name: str) -> bool:
         """Whether an unanswered *command_name* is worth asking again."""
 

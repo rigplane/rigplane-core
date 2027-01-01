@@ -203,5 +203,4 @@ async def _send_query(
             type(exc).__name__,
         )
         return False
-    radio._selected_read_fallback.note_asked(query)
     return True

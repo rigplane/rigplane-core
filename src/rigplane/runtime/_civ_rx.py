@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from .managed_tx_composition import release_managed_tx_before_retirement
-from .managed_tx_effect_lane import holds_after_write, note_written
+from .managed_tx_effect_lane import WriteCheck, holds_after_write, note_written
 from typing import TYPE_CHECKING, Any, cast
 from typing import Literal
 
@@ -5351,8 +5351,14 @@ class CivRuntime:
             return len(frame.data) == 0
         return len(frame.data) == 0
 
-    async def read_civ_after_dispatch(self, civ_frame: bytes) -> CivFrame:
-        """Queue a read's send, then collect its tracked answer off the worker."""
+    async def read_civ_after_dispatch(
+        self, civ_frame: bytes, *, is_current: Callable[[], bool] | None = None
+    ) -> CivFrame:
+        """Queue a read's send, then collect its tracked answer off the worker.
+
+        ``is_current`` is asked right before the frame is written; False
+        refuses it with :class:`StaleBeforeWireError`.
+        """
         self._check_connected()
         # Refuse before the receipt exists or anything is queued: a refused
         # read must leave no waiter behind for a later answer to settle.
@@ -5372,9 +5378,15 @@ class CivRuntime:
                 and self._host._civ_epoch == epoch
             )
 
+        # The caller's condition bounds the write, not the wait for the answer.
+        check = WriteCheck(
+            ready=lambda: current() and (is_current is None or is_current()),
+            holds=current,
+        )
+
         async def dispatch() -> CivFrame | None:
             return await self._execute_civ_raw(
-                civ_frame, is_current=current, deferred_read=receipt
+                civ_frame, is_current=check, deferred_read=receipt
             )
 
         try:
