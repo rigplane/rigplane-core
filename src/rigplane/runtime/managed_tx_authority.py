@@ -1727,6 +1727,7 @@ class ManagedTxAuthority:
                 )
                 transition = ManagedTxTransition(state, ManagedTxOutcome.ACCEPTED)
                 self._state = state
+                self._own_tx_since = self._clock()
                 self._release_drained.clear()
                 self._notify_changed_locked()
                 return transition, False

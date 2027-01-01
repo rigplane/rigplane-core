@@ -144,3 +144,21 @@ async def test_a_key_of_ours_ends_only_on_a_current_receive_answer(
     assert tci.now() == _OFF
     await tci.elapse(10)  # that answer has expired: unknown, and we hold the key
     assert tci.now() == _ON
+
+
+async def test_an_off_while_the_link_is_lost_is_told_as_receive(
+    tci: SimpleNamespace,
+) -> None:
+    """The last reading is from our own transmission: it says nothing any more."""
+    await tci.send(tci.a, "true")
+    await tci.elapse(RELEASE_CHECK_DELAY_S)
+    await tci.answer(ObservedPtt.ON)
+    tci.authority._provider_generation = None  # noqa: SLF001
+
+    assert (await tci.send(tci.a, "false")).to_sender == (_OFF,)
+    await tci.elapse(RELEASE_CHECK_DELAY_S)
+    assert tci.now() == _OFF
+
+    tci.authority._provider_generation = 7  # noqa: SLF001
+    await tci.answer(ObservedPtt.ON)  # the link is back, the radio still transmits
+    assert tci.now() == _ON
