@@ -246,7 +246,7 @@ describe('MOR-1449: Tab focus traversal on the desktop-v2 composition', () => {
 
     // Scoped, not blanket: `tabindex="-1"` is a legitimate pattern for
     // programmatically-focusable containers that are NOT part of the tab
-    // order by design (e.g. RadioLayout's `.settings-modal`,
+    // order by design (e.g. the Settings dialog's page title,
     // StatusBar's `.np-detail` — both real dialogs already in this tree). A
     // blanket "zero tabindex=-1 anywhere" assertion would false-red on those
     // and on any future modal. Instead, pin specific PRIMARY interactive

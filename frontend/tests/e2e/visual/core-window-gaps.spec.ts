@@ -85,8 +85,11 @@ test('desktop windows: settings flush control, report footer, theme chips', asyn
   await page.goto(DESKTOP_URL, { waitUntil: 'load' });
   await page.waitForSelector('body[data-harness-ready="true"]');
 
-  const settings = page.locator('.settings-modal');
-  const transmitCard = settings.locator('[data-panel-id="desktop-tx-audio"]');
+  // MOR-6325 rebuilt the desktop Settings dialog: the old .settings-modal
+  // collapsible sections are the section menu plus one page of cards now.
+  const settings = page.getByTestId('settings-dialog');
+  const transmitPage = settings.getByTestId('settings-page-transmit');
+  const transmitCard = settings.getByTestId('settings-card-tx-input');
   const showNames = page.getByTestId('tx-input-device-show-names');
   const themeButton = page.locator('.theme-picker button[title="Choose theme"]');
   const themeDropdown = page.locator('.theme-dropdown');
@@ -95,16 +98,16 @@ test('desktop windows: settings flush control, report footer, theme chips', asyn
   for (const locale of ['en-US', 'ru-RU'] as const) {
     await applyLocale(page, locale);
 
-    // ── Item 1: Settings — "Show device names" vs the TRANSMIT section card ──
+    // ── Item 1: Settings — "Show device names" vs the TX input card ──
     await page.locator('.settings-btn').click();
     await expect(settings).toBeVisible();
-    if (locale === 'ru-RU') await expect(settings.locator('.settings-title')).toHaveText('НАСТРОЙКИ');
-    const transmitHeader = transmitCard.locator('.panel-header');
-    if ((await transmitHeader.getAttribute('aria-expanded')) === 'false') await transmitHeader.click();
+    // The Transmit page opens first; no collapsible header to expand.
+    await expect(transmitPage).toBeVisible();
+    if (locale === 'ru-RU') await expect(page.getByRole('dialog').locator('h1')).toHaveText('RigPlane / Настройки');
     await expect(showNames).toBeVisible();
     await showNames.scrollIntoViewIfNeeded();
     const button = await boxOf(showNames, 'Show device names');
-    const card = await boxOf(transmitCard, 'TRANSMIT section card');
+    const card = await boxOf(transmitCard, 'TX input device card');
     // The card's border sits between the content box and the card's outer
     // edge; distances here are to the card's outer edge, like the walker's.
     const sides = {
@@ -118,7 +121,7 @@ test('desktop windows: settings flush control, report footer, theme chips', asyn
       .toBeGreaterThan(FLUSH);
 
     // ── Item 2: Report-a-problem — Cancel vs Generate preview ──
-    await settings.locator('.settings-close').click();
+    await page.getByTestId('ui-dialog-close').click();
     await expect(settings).toBeHidden();
     await page.locator('.report-btn').first().click();
     await expect(reportBackdrop).toBeVisible();
@@ -149,6 +152,25 @@ test('desktop windows: settings flush control, report footer, theme chips', asyn
     await themeButton.click();
     await expect(themeDropdown).toBeHidden();
   }
+});
+
+test('phone TX settings sheet: microphone row height, gap and help style', async ({ page }) => {
+  await page.setViewportSize(PHONE);
+  await page.goto(PHONE_URL, { waitUntil: 'load' });
+  await page.waitForSelector('body[data-harness-ready="true"]');
+  await page.getByRole('tab', { name: 'TX', exact: true }).click();
+  await page.locator('.m-tx-settings-btn').click();
+
+  const mic = page.getByTestId('tx-mic-processing');
+  const rows = mic.locator('.tx-mic-processing-row');
+  await expect(rows).toHaveCount(2);
+  for (const row of await rows.all()) {
+    await expect(row).toHaveCSS('min-height', '32px');
+    await expect(row).toHaveCSS('gap', '8px');
+  }
+  const help = mic.locator('.tx-mic-processing-help');
+  await expect(help).toHaveCSS('font-size', '11px');
+  await expect(help).toHaveCSS('margin-top', '4px');
 });
 
 test('phone setup sheet: antenna section and power button gaps', async ({ page }) => {
