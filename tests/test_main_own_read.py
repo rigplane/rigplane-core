@@ -227,7 +227,17 @@ async def test_old_ic9700_firmware_is_read_plainly_without_a_wait(
             assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
             assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
         assert clock.now - began < 0.5
-        assert _bodies(fake, start) == ["03", "04", "03", "04"]
+        # The question for the selection goes along; nothing waits for it.
+        assert _bodies(fake, start) == ["07d2", "03", "07d2", "04"] * 2
+        # SUB pressed unseen: MAIN's last value, and SUB's is not filed as its.
+        fake.select_sub()
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        fake.select_main()
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
+        fake.select_sub()
+        assert await _run(clock, radio.get_mode(0)) == ("USB", 1)
+        assert _main_field(radio, "freq_hz") == _MAIN_HZ
+        assert _main_field(radio, "mode") == "USB"
         # SUB selected for long: MAIN's last value, nothing sent.
         fake.select_sub()
         await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
@@ -463,19 +473,21 @@ async def test_ic9700_satellite_refusal_with_a_lost_selection_answer(
 
 @virtual_clock
 @_MODELS
+@pytest.mark.parametrize("lost", [0x25, 0x07])
 async def test_another_commands_refusal_beside_a_lost_answer_frees_the_queue(
     clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     model: str,
     addr: int,
     radio_cls: Any,
+    lost: int,
 ) -> None:
-    """A refusal names no command: an open 07 D2 must not take it, or the
+    """A refusal names no command: an open question must not take it, or the
     refused command would hold the queue in front of a PTT release."""
     async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
         assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
         await _run(clock, radio.set_ptt(True))
-        fake.lose_next_answer(0x07)
+        fake.lose_next_answer(lost)
         fake.refuse_next(0x14)
         start = len(fake.wire_frames)
         read = asyncio.create_task(radio.get_freq(0))
@@ -499,6 +511,64 @@ async def test_another_commands_refusal_beside_a_lost_answer_frees_the_queue(
         with pytest.raises(CommandRejectedError):
             await other
         await release
+
+
+@virtual_clock
+@_MODELS
+async def test_both_answers_lost_with_sub_selected_for_long(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """MAIN cannot be read plainly then: its last value at any age."""
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        fake.select_sub()
+        await _run(clock, radio.send_civ(0x07, data=b"\xd2"))
+        await clock.elapse(11.0)
+        fake.lose_next_answer(0x25)
+        fake.lose_next_answer(0x07)
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+
+
+@virtual_clock
+async def test_satellite_mode_at_connect_then_sub_pressed_unseen(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """25 refused when first asked: the plain read still tells SUB from MAIN."""
+    async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (
+        radio,
+        fake,
+    ):
+        fake.refuse_next(0x25)
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        fake.select_sub()
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        assert _main_field(radio, "freq_hz") == _MAIN_HZ
+
+
+@virtual_clock
+async def test_an_older_selection_answer_does_not_replace_a_newer_one(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _connected(clock, monkeypatch, "IC-7610", 0x98, Icom7610SerialRadio) as (
+        radio,
+        _fake,
+    ):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        receive = radio._civ_runtime.read_civ_after_dispatch
+
+        async def then_sub(civ: bytes, **kwargs: Any) -> Any:
+            frame = await receive(civ, **kwargs)
+            if frame.command == 0x07:  # the next poll's answer came in already
+                radio._record_selection("SUB")
+            return frame
+
+        radio._civ_runtime.read_civ_after_dispatch = then_sub
+        await _run(clock, radio.get_mode(0))
+        assert radio._selected_receiver() == 1
 
 
 @virtual_clock
@@ -587,7 +657,7 @@ async def test_silence_leaves_no_trust_in_the_selection(
 
 
 @virtual_clock
-async def test_concurrent_first_reads_wait_for_the_same_answer(
+async def test_concurrent_first_reads_all_get_mains_value(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with _connected(clock, monkeypatch, "IC-9700", 0xA2, Ic9700SerialRadio) as (

@@ -393,7 +393,9 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         data = resp.data if resp.sub is None else bytes([resp.sub]) + resp.data
         if resp.command == _CMD_VFO and len(data) >= 2 and data[0] == 0xD2:
             if data[1] in (0, 1):
-                self._record_selection("SUB" if data[1] else "MAIN")
+                # Recorded on receipt already; a newer answer may have followed.
+                if self._selected_receiver() is None:
+                    self._record_selection("SUB" if data[1] else "MAIN")
                 return True
         return False
 
@@ -442,55 +444,111 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
 
         A plain read answers for the receiver selected on the panel, which may
         have changed unseen (MOR-7005). MAIN's own read is used where the radio
-        is known to answer it; elsewhere MAIN is read plainly, and only while
-        it is the selected receiver. ``last`` gives the value last observed
-        for MAIN, at most so many seconds old.
+        is known to answer it, a plain one elsewhere, and only while MAIN is
+        the selected receiver. ``last`` gives the value last observed for
+        MAIN, at most so many seconds old.
 
-        The selection is asked for together with the own read: a caller may
-        write the value back through the selected receiver, and plain answers
-        are filed by it. No answer is waited for inside the command queue, so
-        a lost one holds up no other command.
+        Either read is paired with the question for the selection: a plain
+        answer belongs to the receiver it names, and a caller may write the
+        value back through the selected receiver. No answer is waited for
+        inside the command queue, so a lost one holds up no other command.
         """
         if self._civ_transport is None or not self._connected:
             # One wait for the link, not one per question: after a Disconnect
             # a second one would start the recovery again.
-            known = self._selected_receiver() is not None
+            may_wait = self._selected_receiver() is not None
             try:
                 await self._civ_runtime._wait_for_civ_transport_recovery(
-                    timeout=None if known else _SELECTION_READ_TIMEOUT_S
+                    timeout=None if may_wait else _SELECTION_READ_TIMEOUT_S
                 )
             except (ConnectionError, TimeoutError) as exc:
-                if not known:
+                if not may_wait:
                     return last(None)
                 raise StaleBeforeWireError(
                     "CI-V transport unavailable before dispatch"
                 ) from exc
-        if self._selected_receiver() is None:
+        known = self._selected_receiver()
+        if known is None:
             await self._learn_selection_and_own_reads()
+        confirmed = known is None and self._selected_receiver() is not None
         if self._selected_receiver() is None and self._never_answered_since_connect():
             raise radio_not_ready(command_name, self._profile.model)
-        if not self._selected_read_fallback.answers(command_name):
-            return await self._read_main_selected(plain, last, ttl)
-        value, asked = await asyncio.gather(
-            own(), self._read_receiver_selection(), return_exceptions=True
-        )
-        if asked is not True and not isinstance(value, TimeoutError):
-            # Only that answer was lost: ask once more.
-            asked = await self._read_receiver_selection()
-        if asked is not True:
-            self._last_vfo = None  # what was known may be over
-        if isinstance(value, TimeoutError):
-            with suppress(ReceiverNotSelectedError, KeyError):
-                return last(ttl)
+        if self._selected_read_fallback.answers(command_name):
+            value, asked = await self._ask_in_order(
+                own(), self._read_receiver_selection()
+            )
+            if asked is not True and not isinstance(value, TimeoutError):
+                # Only that answer was lost: ask once more.
+                asked = await self._read_receiver_selection()
             if asked is not True:
-                raise value
-        elif not isinstance(value, CommandRejectedError):
-            if isinstance(value, BaseException):
-                raise value
-            return value
-        # Refused: the IC-9700 in satellite mode. A refusal names no
-        # command, so an older question may have taken it: no answer then.
-        return await self._read_main_selected(plain, last, ttl)
+                self._last_vfo = None  # what was known may be over
+            if isinstance(value, TimeoutError):
+                selected = self._selected_receiver() if asked is True else known
+                with suppress(ReceiverNotSelectedError, KeyError):
+                    return last(ttl if selected == RECEIVER_MAIN else None)
+                if asked is not True:
+                    raise value
+            elif not isinstance(value, CommandRejectedError):
+                if isinstance(value, BaseException):
+                    raise value
+                return cast(_T, value)
+            # Refused: the IC-9700 in satellite mode. A refusal names no
+            # command, so an older question may have taken it: no answer then.
+            confirmed = asked is True
+        if self._selected_receiver() != RECEIVER_MAIN:
+            return last(None)
+        if confirmed:
+            value, asked = await self._settled(plain()), True
+        else:
+            # Asked first: a plain answer is filed under the receiver it names.
+            asked, value = await self._ask_in_order(
+                self._read_receiver_selection(), plain()
+            )
+        if isinstance(value, TimeoutError):
+            selected = self._selected_receiver()
+            self._last_vfo = None  # no answer confirms it; a write asks first
+            with suppress(ReceiverNotSelectedError, KeyError):
+                return last(ttl if selected == RECEIVER_MAIN else None)
+            raise value
+        if (
+            asked is not True
+            and not isinstance(value, BaseException)
+            and not await self._read_receiver_selection()
+        ):
+            self._last_vfo = None
+        if self._selected_receiver() not in (RECEIVER_MAIN, None):
+            return last(None)
+        if isinstance(value, BaseException):
+            raise value
+        return cast(_T, value)
+
+    @staticmethod
+    async def _settled(call: Awaitable[Any]) -> Any:
+        """The result of *call*, or the exception it ended with."""
+        return (await asyncio.gather(call, return_exceptions=True))[0]
+
+    async def _ask_in_order(
+        self, first: Awaitable[Any], second: Awaitable[Any]
+    ) -> tuple[Any, Any]:
+        """Send two questions back to back; their results or exceptions.
+
+        The radio answers in order: once the second is answered, a first one
+        without an answer has lost it. It ends there, so that its open
+        question does not take the refusal of a later command.
+        """
+        tasks = [asyncio.ensure_future(first), asyncio.ensure_future(second)]
+        try:
+            await asyncio.wait(tasks[1:])
+            if tasks[1].exception() is None and tasks[1].result() is False:
+                await asyncio.wait(tasks[:1])  # the second one was lost
+            lost = not tasks[0].done()
+        finally:
+            for task in tasks:
+                task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        if lost:
+            return TimeoutError("CI-V response timed out"), results[1]
+        return results[0], results[1]
 
     async def _learn_selection_and_own_reads(self) -> None:
         """Ask 07 D2, and in front of it the own reads not answered so far.
@@ -519,38 +577,25 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _read_main_selected(
-        self,
-        plain: Callable[[], Awaitable[_T]],
-        last: Callable[[float | None], _T],
-        ttl: float,
-    ) -> _T:
-        """MAIN read plainly if it is selected, else its last observed value."""
-        if self._selected_receiver() != RECEIVER_MAIN:
-            return last(None)
-        try:
-            return await plain()
-        except TimeoutError:
-            self._last_vfo = None  # no answer confirms it; a write asks first
-            with suppress(ReceiverNotSelectedError, KeyError):
-                return last(ttl)
-            raise
-
     async def _read_main_plain(self, civ: bytes, operation: str) -> CivFrame:
-        """A plain read that reaches the wire only while MAIN is selected."""
+        """A plain read, refused unless MAIN is selected until it is answered."""
+        refusal = receiver_not_selected(
+            operation,
+            RECEIVER_MAIN,
+            self._profile.model,
+            "the selection changed before the answer; ",
+        )
         try:
-            return await self._civ_runtime.read_civ_after_dispatch(
+            frame = await self._civ_runtime.read_civ_after_dispatch(
                 civ, is_current=lambda: self._selected_receiver() == RECEIVER_MAIN
             )
         except StaleBeforeWireError as exc:
             if self._selected_receiver() == RECEIVER_MAIN:
                 raise
-            raise receiver_not_selected(
-                operation,
-                RECEIVER_MAIN,
-                self._profile.model,
-                "the selection changed before the command reached the wire; ",
-            ) from exc
+            raise refusal from exc
+        if self._selected_receiver() != RECEIVER_MAIN:
+            raise refusal
+        return frame
 
     async def _get_main_freq_plain(self) -> int:
         civ = self._commands.get_freq(to_addr=self._radio_addr)

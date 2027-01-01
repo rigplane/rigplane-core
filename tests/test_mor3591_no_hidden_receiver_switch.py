@@ -807,7 +807,8 @@ class TestSelectionCheckedAtWireDispatch:
             await radio._civ_runtime.stop_worker()
             radio._connected = False
         sent = _civ_frames(transport.sent_packets)
-        assert sent == [b"\x1c\x00"]  # the plain read never reached the wire
+        # The plain read never reached the wire; MAIN's asks for the selection.
+        assert sent == [b"\x1c\x00"] + [b"\x07\xd2"] * (receiver == 0)
         assert opcode not in [frame[0] for frame in sent]
 
 
