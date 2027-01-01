@@ -979,6 +979,18 @@ async def test_relay_loss_without_gather_policy(
             double.transport.close()
 
 
+async def _elapse_to_the_loss(
+    virtual_clock: VirtualClock, failures: list[TurnFailureReason]
+) -> None:
+    """Stop the clock at the loss: the deletion that follows crosses a real socket.
+
+    A clock that ran on would repeat the deletion before its answer is read.
+    """
+    await virtual_clock.elapse_until(
+        lambda: failures, limit=_TRANSACTION_S, description="the relay loss"
+    )
+
+
 @pytest.mark.timeout(15)
 @pytest.mark.parametrize("silent", [False, True], ids=["refused", "silent"])
 async def test_bind_refusal_closes_relay_only_for_its_nominated_peer(
@@ -1023,7 +1035,7 @@ async def test_bind_refusal_closes_relay_only_for_its_nominated_peer(
             # The old binding is still valid: silence is no loss yet (MOR-7092).
             await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S + 1)
             assert failures == []
-            await virtual_clock.elapse(_TRANSACTION_S)
+            await _elapse_to_the_loss(virtual_clock, failures)
         await await_until(client.transport.is_closing)
         # The deletion datagram can still be on its way when the socket closes.
         await await_until(lambda: double.deletions == 1)
@@ -1083,7 +1095,7 @@ async def test_silent_refresh_reports_the_selected_relay_lost_once(
         )
         await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S + 1)
         assert failures == []
-        await virtual_clock.elapse(_TRANSACTION_S)
+        await _elapse_to_the_loss(virtual_clock, failures)
         await await_until(lambda: double.deletions == 1)
         assert failures == [TURN_ALLOCATION_LOST]
         assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
@@ -1144,11 +1156,12 @@ async def test_late_channel_renewal_keeps_the_session_and_its_data_flowing(
         double.transport.sendto(*held.result())
         await await_until(lambda: not client.transactions)
 
-        binds = len(double.binds())
+        # The first bind, and the renewal sent at 0, 0.5 and 1.5 s.
+        await await_until(lambda: len(double.binds()) == 4)
         await virtual_clock.elapse(_TRANSACTION_S)
         await connection.send(b"fourth")
         await await_until(lambda: double.channel_data[-1] == b"fourth")
-        assert len(double.binds()) == binds
+        assert len(double.binds()) == 4
         assert failures == []
         assert double.deletions == 0
 
@@ -1256,11 +1269,12 @@ async def test_an_unanswered_renewal_for_an_unused_peer_is_asked_again(
         await await_until(lambda: len(double.binds()) == 2)
         await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
         await await_until(lambda: not client.transactions)
+        # The first bind, and the renewal sent at 0, 0.5 and 1.5 s.
+        await await_until(lambda: len(double.binds()) == 4)
 
         double.drop_binds = False
-        binds = len(double.binds())
         await client.send_data(b"again", unused_peer)
-        await await_until(lambda: len(double.binds()) == binds + 1)
+        await await_until(lambda: len(double.binds()) == 5)
         assert failures == []
 
 
