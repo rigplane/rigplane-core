@@ -1515,6 +1515,22 @@ class ManagedTxAuthority:
             return self._transmit_owner
         return intent.owner_token
 
+    def microphone_may_feed_nowait(self) -> bool:
+        """Whether the page microphone may feed the held station transmission."""
+        intent = self._state.intent
+        if intent.kind is ManagedTxIntentKind.RX:
+            return False
+        if intent.kind is ManagedTxIntentKind.TRANSMIT:
+            return True
+        started = self._started_by
+        if started is None or not started[0].channel.cat:
+            return True
+        key, epoch = started
+        return not (
+            epoch == self._state.effect_epoch
+            and intent.owner_token == key.channel.owner
+        )
+
     def held_by_other(self, owner: str | None) -> bool:
         """Whether the transmitter is held by an owner other than ``owner``."""
         return (

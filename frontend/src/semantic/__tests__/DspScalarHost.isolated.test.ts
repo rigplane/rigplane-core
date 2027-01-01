@@ -117,12 +117,12 @@ describe('two-scalar DSP family host', () => {
       availability: { structural: true, operational: false, message } };
     const r = render({ view: model });
     const row = r.row('nbLevel')!;
-    expect(row.title).toBe(message ?? 'Not yet observed');
+    expect(row.title.split('\n')[1]).toBe(message ?? 'Not yet observed');
     const slider = row.querySelector<HTMLElement>('[role="slider"]')!;
     expect(slider.getAttribute('aria-disabled')).toBe('true');
     const description = slider.getAttribute('aria-describedby')!;
     expect(description).toBeTruthy();
-    expect(description.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' ')).toContain(row.title);
+    expect(description.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' ')).toContain(row.title.split('\n')[1]);
     r.dispose();
   });
   it('places both handles through the real Surface with five native and four finite controls', () => {

@@ -135,7 +135,7 @@ describe('ModePanel FreeDV (MOR-3139)', () => {
     const target = mountPanel();
     const freedv = gridButtons(target, '.mode-grid')
       .find((button) => button.textContent?.trim() === 'FreeDV');
-    expect(freedv?.getAttribute('title')).toBe(t('core.freedv.modeTitle'));
+    expect(freedv?.getAttribute('title')).toBe(t('core.tooltips.desktop.freedvMode'));
     expect(freedv?.getAttribute('title')).toContain('RADE V2');
   });
 

@@ -14,6 +14,7 @@ from rigplane.runtime.managed_tx_authority import (
     TOT_EXPIRED_LAST_ERROR,
     ManagedTxAuthority,
     ShutdownResult,
+    TxChannel,
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfig
 from rigplane.runtime.managed_tx_effect_lane import (
@@ -31,6 +32,7 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxIntent,
     ManagedTxIntentKind,
     ManagedTxOutcome,
+    ReleaseGivenUp,
     ReleasePlan,
 )
 from rigplane.testing.timing import VirtualClock
@@ -1060,6 +1062,105 @@ async def test_rekey_while_release_pending_keeps_the_new_over(
         ActuationOperation.PTT_ON,
         ActuationOperation.FORCE_RECEIVE,
     ]
+    await managed.close()
+
+
+async def _cat_key(managed: ManagedTxAuthority, owner: str) -> None:
+    submission = await managed.start_ptt_submission(
+        True, owner, channel=TxChannel(owner, cat=True)
+    )
+    await submission.wait_settlement()
+    assert submission.outcome is ManagedTxOutcome.ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_page_key_is_true() -> None:
+    """A page key may feed; receive before and after may not."""
+    managed, *_ = authority()
+    assert managed.microphone_may_feed_nowait() is False
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is True
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_cat_key_is_false() -> None:
+    """A CAT key may not feed; the settled receive after it may not either."""
+    managed, *_ = authority()
+    assert managed.microphone_may_feed_nowait() is False
+    await _cat_key(managed, "a")
+    assert managed.microphone_may_feed_nowait() is False
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_owed_cat_release_is_false() -> None:
+    """Owed and settled receive after a CAT key may not feed."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    gate = managed._lane.block_next()
+    release = await managed.submit_ptt(False, "a")
+    assert release.outcome is ManagedTxOutcome.ACCEPTED
+    assert (await managed.snapshot()).state.release_required
+    assert managed.microphone_may_feed_nowait() is False
+    gate.set()
+    await release.wait_settlement()
+    assert not (await managed.snapshot()).state.release_required
+    assert managed.microphone_may_feed_nowait() is False
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is True
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_given_up_cat_release_is_false() -> None:
+    """A given-up CAT release leaves receive, so nothing may feed."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    managed._lane.results.append(ActuationResult.UNCERTAIN)
+    release = await managed.submit_ptt(False, "a")
+    assert release.outcome is ManagedTxOutcome.ACCEPTED
+    await release.wait_settlement()
+    assert (await managed.snapshot()).state.release_required
+    async with managed._lock:
+        given_up = managed._reduce_locked(ReleaseGivenUp())  # noqa: SL001
+    assert given_up.outcome is not ManagedTxOutcome.REJECTED
+    assert not (await managed.snapshot()).state.release_required
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_latched_transmit_is_true() -> None:
+    """A latched transmit may feed; the force-off receive after it may not."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert await managed.transmit_on() is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is True
+    await managed.force_off()
+    assert managed.microphone_may_feed_nowait() is False
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_microphone_may_feed_nowait_force_off_is_false_until_page_key() -> None:
+    """A force off after a CAT key may not feed, until the page's own key."""
+    managed, *_ = authority()
+    await _cat_key(managed, "a")
+    assert await managed.force_off() is ManagedTxOutcome.ACCEPTED
+    assert not (await managed.snapshot()).state.release_required
+    assert managed.microphone_may_feed_nowait() is False
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is True
+    assert await managed.ptt_up("a") is ManagedTxOutcome.ACCEPTED
+    assert managed.microphone_may_feed_nowait() is False
     await managed.close()
 
 

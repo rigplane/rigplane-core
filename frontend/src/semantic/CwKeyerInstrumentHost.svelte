@@ -26,6 +26,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import type { ScalarAppearance } from '../../component-kit-api/src/index';
@@ -199,6 +200,7 @@
     {@const currentStatus = status(field)}
     {@const currentFeedback = feedbackOf(field)}
     {@const disabledReason = disabledFieldReasonText(current)}
+    {@const tooltip = controlTooltip(field === 'pitchHz' ? 'cwPitch' : 'keyerSpeed', disabledReason)}
     {@const accessibility = {
       description: disabledReason ?? null,
       valueText: `${label}: ${formatValue(field, canonical(field))}${currentStatus === '' ? '' : `; ${currentStatus}`}`,
@@ -215,7 +217,7 @@
       data-feedback-control={currentFeedback?.scope.control}
       data-min={min} data-max={max} data-step={step}
       aria-busy={currentFeedback?.busy}
-      title={disabledReason}
+      title={tooltip}
       style:--cw-value-min-width={valueSlotMinWidth(field)}
       use:retireHBarStatus={{ field, form }}
     >
@@ -229,7 +231,7 @@
         showValue={explicitPresentation ? presentation?.showValue ?? true : false}
         compact={explicitPresentation ? presentation?.compact ?? false : true}
         variant={presentation?.variant ?? 'modern'}
-        title={disabledReason} {accessibility}
+        title={tooltip} {accessibility}
         skin={scalarAppearance}
         {presentationIsCurrent}
         issuedStatusPresentation={form === 'hbar' ? statusPresentations[field] : undefined}

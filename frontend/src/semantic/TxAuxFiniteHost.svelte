@@ -18,6 +18,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy, type Snippet } from 'svelte';
   import '../components-v2/controls/control-button.css';
@@ -145,7 +146,7 @@
         {...{ [CAPABILITY_ATTRIBUTE]: capabilityOf(field) }}
         data-surface="hardware" data-indicator-style="dot" data-indicator-color="cyan"
         data-active={behavior.confirmed} data-disabled-reason={reasonOf(source)}
-        title={reasonTextOf(source) ?? tuningTitle(source)} aria-label={label}
+        title={controlTooltip(field === 'atu' ? 'tuner' : field, reasonTextOf(source) ?? tuningTitle(source))} aria-label={label}
         aria-describedby={reasonIdOf(field)} aria-pressed={behavior.confirmed}
         disabled={!behavior.available} onclick={() => behavior.invoke()}
       >{label}</button>
@@ -176,7 +177,7 @@
         type="button" class="tx-aux-tune v2-control-button v2-control-button--compact"
         data-surface="hardware" data-testid="tx-aux-atu-tune"
         {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.tune.id }}
-        title={tuneReason} aria-describedby={tuneDescribedBy}
+        title={controlTooltip('atuTune', tuneReason)} aria-describedby={tuneDescribedBy}
         disabled={!tuneBehavior.available} onclick={() => tuneBehavior.invoke()}
       >TUNE</button>
       {#if atuReason !== undefined}

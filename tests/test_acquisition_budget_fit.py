@@ -331,6 +331,15 @@ def test_ic705_transmit_at_the_serial_budget_stretches_but_not_to_the_ceiling() 
     assert demand == pytest.approx(ACQUISITION_BUDGET_MARGIN * _SERIAL_BUDGET_HZ)
 
 
+def test_ic7110_transmit_stays_within_the_serial_budget() -> None:
+    """IC-7110 transmit at 40 q/s (MOR-7138): the four explicit TX meters and
+    the stretched classes, Vd and Id among them, fit the 30 q/s limit."""
+
+    cadences = _window_cadences(_CIV_ACQUISITION["IC-7110"], _SERIAL_BUDGET_HZ, tx=True)
+    demand = sum(1.0 / cadence for cadence in cadences.values())
+    assert demand <= ACQUISITION_BUDGET_MARGIN * _SERIAL_BUDGET_HZ + 1e-6
+
+
 def test_ic705_transmit_under_the_lan_budget_stays_at_its_start() -> None:
     """IC-705 transmit at 100 q/s: the 16.6 q/s explicit fits, so nothing stretches."""
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type {
     FrequencyEntryRendererLease,
   } from '../primitives/frequency/frequency-entry-renderer.svelte';
@@ -9,7 +10,7 @@
 
 {#if entry}
   <label class="band-row" data-testid="band-entry" data-bounds={entry.boundsAvailable}
-    data-validation={entry.validation}>
+    data-validation={entry.validation} title={controlTooltip('frequencyEntry')}>
     <span class="band-name">{entry.label}</span>
     <input
       type="text" inputmode="decimal" data-testid="band-entry-input" data-freq-entry

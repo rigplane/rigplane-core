@@ -1,19 +1,23 @@
-"""Experimental receive-only IC-7110 profile, chosen by name only (MOR-7003).
+"""Full-control IC-7110 profile, chosen by name only (MOR-7003, MOR-7138).
 
 The IC-7110 has never been on the bench: its profile is data from the
-maker's paper (Icom CI-V Reference Guide A7897-9EX), selectable by explicit
+maker's paper (Icom CI-V Reference Guide A7897-9EX, cited "G" with its
+printed page numbers, plus the Basic Manual "B"), selectable by explicit
 model name or id only — never from the CI-V address, never offered by
 discovery, never used as a default, never lent probe commands from, and
-never counted for ``preferred_serial_bauds``. It is receive only
-(``[receive_only]``): Core sends only the exact bodies in ``allowed`` plus
-the four stops, everything else refuses before a byte reaches the wire.
+never counted for ``preferred_serial_bauds``. The profile declares the
+full command set (``experimental = true`` stays: full control from the
+maker's paper only, never measured on a real radio); its ``[receive_only]``
+table is gone.
 
 Every row goes through the production path (``CoreRadio`` / the CI-V
 runtime over the house fake transport), not only the pure function.
 Expected wire bytes are hand-written literals, never computed by the
 function under test. Replies fed to ``MockTransport`` are wrapped with
 :func:`_helpers.wrap_civ_in_udp`. Nothing here waits, so no virtual clock
-is needed; pacing sleeps are pinned to zero in the fixture.
+is needed; pacing sleeps are pinned to zero in the fixture. ACKs the
+command seats wait for are queued up front, so no response is ever
+awaited.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from _helpers import wrap_civ_in_udp
+from _helpers import observe_selected_receiver, wrap_civ_in_udp
 
 from rigplane.cli import _build_parser, _models
 from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
@@ -43,7 +47,6 @@ from rigplane.profiles.rig_loader import RigLoadError, discover_rigs, load_rig
 from rigplane.runtime._civ_rx import CivRuntime
 from rigplane.runtime.radio import CoreRadio
 from rigplane.runtime.radios import CIV_PROFILE_MAP
-from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane_testkit.leaked_radio_guard import fake_connected
 from test_radio import MockTransport
 
@@ -84,13 +87,12 @@ READ_FRAMES = {
     "scope_on": _req("2710"),
     "scope_data_output": _req("2711"),
     "get_scope_main_sub": _req("2712"),
-    "get_scope_single_dual": _req("2713"),
     "get_scope_mode": _req("2714"),
     "get_scope_span": _req("2715"),
     "get_scope_edge": _req("2716"),
 }
 # The four flag writes the shared panorama path sends (G p.20): panel and
-# waveform output on/off. Every other scope write is refused.
+# waveform output on/off.
 SCOPE_WRITE_FRAMES = {
     "scope_panel_off": _req("271000"),
     "scope_panel_on": _req("271001"),
@@ -98,12 +100,19 @@ SCOPE_WRITE_FRAMES = {
     "scope_output_on": _req("271101"),
 }
 # A span write for preset 3 (25 000 Hz): 00 50 02 00 00 is its
-# little-endian BCD. Admitted nowhere, refused before the wire.
+# little-endian BCD (G p.33). The shared session sends it with the 00
+# MAIN receiver byte.
 SPAN_WRITE_FRAME = _req("2715000050020000")
 PTT_OFF_FRAME = _req("1C0000")
-# 07 D1 selects SUB (guide): documented, but deliberately undeclared, so
-# Core never moves the operator's selection.
+PTT_ON_FRAME = _req("1C0001")
+# 07 D1 selects SUB (G p.5, the profile's sub_select).
 SUB_SELECT_FRAME = _req("07D1")
+# A bare 06 mode write, USB with filter FIL2.
+MODE_WRITE_FRAME = _req("060102")
+# 14.074 MHz tuning: 00 40 07 14 00 is its little-endian BCD.
+FREQ_SET_FRAME = _req("050040071400")
+ATT_OFF_FRAME = _req("1100")
+ATT_20_FRAME = _req("1120")
 
 # 14.074 MHz, the BCD vector pinned by tests/test_commands.py.
 _FREQ_14_074 = bcd_encode(14_074_000)
@@ -154,7 +163,7 @@ def _load_with_shared(tmp_path: pathlib.Path, name: str, text: str):
 
 
 class TestProfileLoads:
-    def test_loads_as_experimental_receive_only(self) -> None:
+    def test_loads_as_experimental_full_control(self) -> None:
         config = load_rig(RIGS_DIR / "ic7110.toml")
         assert config.model == "IC-7110"
         assert config.id == "icom_ic7110"
@@ -163,58 +172,20 @@ class TestProfileLoads:
         assert config.has_lan is True
         assert config.has_wifi is True
         assert config.experimental is True
+        assert config.receive_only is None
         profile = config.to_profile()
-        assert "tx" not in profile.capabilities
-        assert profile.receive_only is not None
+        assert "tx" in profile.capabilities
+        assert profile.receive_only is None
+        assert profile.receive_only_bodies is None
         assert profile.experimental is True
 
-    def test_hand_written_read_bodies_are_admitted_and_writes_listed(self) -> None:
-        """The hand-written reads are admitted, and the admitted set holds
-        exactly those plus the four flag writes and the six selector-form
-        scope views (27 14/15/16 with the 00/01 receiver byte)."""
-        profile = get_radio_profile("IC-7110")
-        assert profile.receive_only_bodies is not None
-        bodies = {frame[4:-1] for frame in READ_FRAMES.values()}
-        assert bodies < profile.receive_only_bodies
-        assert profile.receive_only_bodies - bodies == {
-            bytes.fromhex(body)
-            for body in (
-                "271000",
-                "271001",
-                "271100",
-                "271101",
-                "271400",
-                "271401",
-                "271500",
-                "271501",
-                "271600",
-                "271601",
-            )
-        }
-
-    def test_every_declared_get_command_is_listed(self) -> None:
+    def test_write_commands_are_declared(self) -> None:
+        """The seats below send declared commands, not invented bytes."""
         profile = get_radio_profile("IC-7110")
         assert profile.command_map is not None
-        assert profile.receive_only_bodies is not None
-        for name in profile.command_map:
-            if not name.startswith("get_"):
-                continue
-            assert bytes(profile.command_map.get(name)) in (
-                profile.receive_only_bodies
-            ), name
-
-    def test_ptt_off_passes_through_the_stops_rule_not_the_list(self) -> None:
-        """The release lives in the admission check, not in ``allowed``."""
-        profile = get_radio_profile("IC-7110")
-        assert profile.receive_only_bodies is not None
-        assert bytes.fromhex("1C0000") not in profile.receive_only_bodies
-
-    def test_span_write_body_is_admitted_nowhere(self) -> None:
-        """No viewport write may leave: the span SET body is in neither
-        the read set nor the admitted set."""
-        profile = get_radio_profile("IC-7110")
-        assert profile.receive_only_bodies is not None
-        assert SPAN_WRITE_FRAME[4:-1] not in profile.receive_only_bodies
+        assert bytes(profile.command_map.get("ptt_on")) == bytes.fromhex("1C0001")
+        assert bytes(profile.command_map.get("ptt_off")) == bytes.fromhex("1C0000")
+        assert bytes(profile.command_map.get("set_attenuator")) == bytes.fromhex("11")
 
     def test_scope_span_presets_are_half_widths(self) -> None:
         """The 27 15 ladder (G p.33): ±half-widths, published doubled."""
@@ -320,36 +291,60 @@ class TestExplicitNameOnly:
             load_rig(path)
 
 
-class TestReceiveOnlySeats:
-    async def test_set_ptt_true_refused_with_zero_bytes(self) -> None:
-        radio, transport = _connected_radio()
-        with pytest.raises(TxInterlockRefusal) as excinfo:
-            await radio.set_ptt(True)
-        assert excinfo.value.reason_code == "receive_only"
-        assert transport.sent_packets == []
+def _queue_ack(transport: MockTransport) -> None:
+    """One hand-written CI-V ACK (FB) from the radio, wrapped for the wire."""
+    transport.queue_response(wrap_civ_in_udp(_rep("FB")))
 
-    async def test_mode_write_refused_with_zero_bytes(self) -> None:
-        radio, transport = _connected_radio()
-        with pytest.raises(TxInterlockRefusal) as excinfo:
-            await radio.send_civ(0x06, data=b"\x01")
-        assert excinfo.value.reason_code == "receive_only"
-        assert transport.sent_packets == []
 
-    async def test_sub_select_refused_with_zero_bytes(self) -> None:
-        radio, transport = _connected_radio()
-        with pytest.raises(TxInterlockRefusal) as excinfo:
-            await radio._send_civ_raw(  # noqa: SLF001
-                SUB_SELECT_FRAME, wait_response=False
-            )
-        assert excinfo.value.reason_code == "receive_only"
-        assert transport.sent_packets == []
+class TestFullControlSeats:
+    """Writes the old profile refused now reach the wire (MOR-7138)."""
 
-    async def test_ptt_off_passes(self) -> None:
+    async def test_ptt_on_and_off_pass(self) -> None:
         radio, transport = _connected_radio()
+        await radio.set_ptt(True)
+        assert transport.sent_packets[-1].endswith(PTT_ON_FRAME)
         await radio.set_ptt(False)
         assert transport.sent_packets[-1].endswith(PTT_OFF_FRAME)
 
-    async def test_admitted_reads_pass(self) -> None:
+    async def test_mode_write_passes(self) -> None:
+        radio, transport = _connected_radio()
+        observe_selected_receiver(radio, 0)
+        _queue_ack(transport)
+        await radio.set_mode("USB", filter_width=2)
+        assert transport.sent_packets[-1].endswith(MODE_WRITE_FRAME)
+
+    async def test_set_freq_passes(self) -> None:
+        radio, transport = _connected_radio()
+        observe_selected_receiver(radio, 0)
+        _queue_ack(transport)
+        await radio.set_freq(14_074_000)
+        assert transport.sent_packets[-1].endswith(FREQ_SET_FRAME)
+
+    async def test_select_sub_passes(self) -> None:
+        radio, transport = _connected_radio()
+        _queue_ack(transport)
+        await radio.select_receiver("SUB")
+        assert transport.sent_packets[-1].endswith(SUB_SELECT_FRAME)
+
+    async def test_scope_span_write_passes(self) -> None:
+        radio, transport = _connected_radio()
+        await radio.scope_session().set_ready(True)
+        _queue_ack(transport)
+        await radio.set_scope_span(3)
+        assert transport.sent_packets[-1].endswith(SPAN_WRITE_FRAME)
+
+    async def test_attenuator_steps_pass(self) -> None:
+        radio, transport = _connected_radio()
+        # The writer wants an answer from the radio and the selection first.
+        transport.queue_response(wrap_civ_in_udp(REPLY_FREQ))
+        await radio.send_civ(0x03)
+        observe_selected_receiver(radio, 0)
+        await radio.set_attenuator_level(20)
+        assert transport.sent_packets[-1].endswith(ATT_20_FRAME)
+        await radio.set_attenuator_level(0)
+        assert transport.sent_packets[-1].endswith(ATT_OFF_FRAME)
+
+    async def test_reads_pass(self) -> None:
         radio, transport = _connected_radio()
         for name, frame in READ_FRAMES.items():
             assert (
@@ -358,7 +353,7 @@ class TestReceiveOnlySeats:
             ), name
             assert transport.sent_packets[-1].endswith(frame), name
 
-    async def test_admitted_scope_flag_writes_pass(self) -> None:
+    async def test_scope_flag_writes_pass(self) -> None:
         radio, transport = _connected_radio()
         for name, frame in SCOPE_WRITE_FRAMES.items():
             assert (
@@ -367,27 +362,59 @@ class TestReceiveOnlySeats:
             ), name
             assert transport.sent_packets[-1].endswith(frame), name
 
-    async def test_span_write_refused_with_zero_bytes(self) -> None:
-        radio, transport = _connected_radio()
-        with pytest.raises(TxInterlockRefusal) as excinfo:
-            await radio.set_scope_span(3)
-        assert excinfo.value.reason_code == "receive_only"
-        assert transport.sent_packets == []
-
-    async def test_scope_mode_write_refused_with_zero_bytes(self) -> None:
-        radio, transport = _connected_radio()
-        with pytest.raises(TxInterlockRefusal) as excinfo:
-            await radio.set_scope_mode(1)
-        assert excinfo.value.reason_code == "receive_only"
-        assert transport.sent_packets == []
-
-    async def test_admitted_read_round_trip_through_wrapped_reply(self) -> None:
+    async def test_read_round_trip_through_wrapped_reply(self) -> None:
         radio, transport = _connected_radio()
         transport.queue_response(wrap_civ_in_udp(REPLY_FREQ))
         got = await radio._send_civ_raw(  # noqa: SLF001
             READ_FRAMES["get_freq"], wait_response=True
         )
         assert got == parse_civ_frame(REPLY_FREQ)
+
+
+class TestTransmitBands:
+    """Transmit bands are the Basic Manual's transmitter table (USA, B p.88).
+
+    Only what the maker says cannot transmit stays receive-only: 2200m and
+    630m (below every transmitter range), the WFM broadcast and Air bands,
+    and the general-coverage receiver interval. 4m transmits on the EUR
+    version (70.0-70.5 MHz, B p.88).
+    """
+
+    @staticmethod
+    def _bands() -> tuple[tuple[str, bool], ...]:
+        profile = get_radio_profile("IC-7110")
+        return tuple(
+            (band.name, band.rx_only)
+            for freq_range in profile.freq_ranges
+            for band in freq_range.bands
+        )
+
+    def test_transmit_bands_are_the_manuals_transmitter_table(self) -> None:
+        assert {name for name, rx_only in self._bands() if not rx_only} == {
+            "160m",
+            "80m",
+            "60m",
+            "40m",
+            "30m",
+            "20m",
+            "17m",
+            "15m",
+            "12m",
+            "10m",
+            "6m",
+            "4m",
+            "2m",
+            "70cm",
+        }
+
+    def test_only_the_documented_rows_are_receive_only(self) -> None:
+        assert {name for name, rx_only in self._bands() if rx_only} == {
+            "2200m",
+            "630m",
+            "WFM",
+            "Air",
+            "Gen",
+        }
 
 
 class TestReplyFiling:
@@ -438,7 +465,9 @@ class TestReplyFiling:
         (observed,) = runtime._observations_from_frame(  # noqa: SLF001
             parse_civ_frame(REPLY_S_METER)
         )
-        assert (observed.path, observed.value) == (_MAIN_S_METER, 120)
+        # Raw 0120 is S9, filed as 0 dB over S9 by the profile's meter
+        # calibration ([meters.s_meter]: 120 -> 0.0).
+        assert (observed.path, observed.value) == (_MAIN_S_METER, 0)
 
     def test_s_meter_is_not_filed_under_main_after_d2_said_sub(self) -> None:
         runtime, radio_state = _decoder()
@@ -448,7 +477,7 @@ class TestReplyFiling:
         (observed,) = runtime._observations_from_frame(  # noqa: SLF001
             parse_civ_frame(REPLY_S_METER)
         )
-        assert (observed.path, observed.value) == (_SUB_S_METER, 120)
+        assert (observed.path, observed.value) == (_SUB_S_METER, 0)
         assert observed.path != _MAIN_S_METER
 
 

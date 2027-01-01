@@ -2828,6 +2828,8 @@ class CivRuntime:
         if (
             frame.command in (0x00, 0x01, 0x03, 0x04, 0x25, 0x26)
             and self._vfo_readback() == "selected_unselected"
+            # The relative pair is MAIN's: SUB's dial goes the common way.
+            and not any(item.path.receiver_id == "1" for item in observations)
         ):
             changeset = self._host._state_store.apply_relative_vfo_observations(
                 observations,
@@ -4031,7 +4033,8 @@ class CivRuntime:
         ``tx_receiver_rule = "main_unless_split"`` the TX band is MAIN, or
         SUB while the ``0F`` split readback is FRESH and ON. Without a
         declared rule the selected band labels the reply, which is exact
-        for single-receiver radios.
+        for single-receiver radios; with ``split_tx_target =
+        "main_unselected"`` both transmit VFOs are MAIN's, so it is MAIN.
 
         Returns ``(receiver, None)`` to label the reply, or
         ``(None, reason)`` when the split fact cannot license a label —
@@ -4042,10 +4045,10 @@ class CivRuntime:
         withdrawn immediately.
         """
 
-        if (
-            getattr(self._host._profile, "tx_receiver_rule", "none")
-            != "main_unless_split"
-        ):
+        profile = self._host._profile
+        if getattr(profile, "split_tx_target", "none") == "main_unselected":
+            return "MAIN", None
+        if getattr(profile, "tx_receiver_rule", "none") != "main_unless_split":
             return selected, None
         store = getattr(self._host, "_state_store", None)
         snapshot = store.snapshot() if store is not None else None

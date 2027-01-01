@@ -6,9 +6,10 @@ fact. They live in the profile (``[memory]`` in ``rigs/*.toml``) and reach
 the client as ``memory`` on ``/api/v1/capabilities`` and inside
 ``capabilities`` on ``/api/v1/info`` — never a client-side constant. The
 expectations below are literals read from the shipped profiles: two
-single-list radios with different ranges (FTX-1 1-99, IC-7610 1-101), a
-grouped radio whose first channel is 0 (IC-705), a radio that cannot recall
-(IC-9700) and a radio without the section (TX-500).
+single-list radios with different ranges (FTX-1 1-99, IC-7610 1-101),
+grouped radios whose first channel is 0 (IC-705, IC-7110 0-99/0-99 with
+recall), a radio that cannot recall (IC-9700) and a radio without the
+section (TX-500).
 """
 
 from __future__ import annotations
@@ -61,6 +62,14 @@ _SERVED: dict[str, MemoryCapability | None] = {
         "firstChannel": 1,
         "lastChannel": 99,
         "recall": False,
+    },
+    "IC-7110": {
+        "addressing": "group_channel",
+        "firstGroup": 0,
+        "lastGroup": 99,
+        "firstChannel": 0,
+        "lastChannel": 99,
+        "recall": True,
     },
     "TX-500": None,
 }

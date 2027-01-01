@@ -102,6 +102,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy, untrack } from 'svelte';
   import { t } from '$lib/i18n';
   import { getLocale } from '$lib/i18n/store.svelte';
@@ -650,7 +651,7 @@
         {@const widthReasonId = `${pendingFilterId}-width-reason`}
         <label class="filter-level" data-testid="filter-width" data-width-state={widthRow}
           data-disabled-reason={WIDTH_DISABLED_REASON[widthRow]}
-          title={widthReason}
+          title={controlTooltip('filterWidth', widthReason)}
           aria-describedby={widthReason !== undefined ? widthReasonId : undefined}
         >
           <!-- MOR-2535: the reset gesture lives on the label and the value
@@ -677,7 +678,7 @@
               {...feedbackIntegratedRange}
               min={numberOf(modeFilter.filterWidthMin, 50)} max={numberOf(modeFilter.filterWidthMax, 9999)} step={50}
               value={filterWidthView.displayed ?? numberOf(modeFilter.filterWidth, 0)}
-              title={widthReason}
+              title={controlTooltip('filterWidth', widthReason)}
               disabled={!filterWidthView.editable}
               data-command-phase={filterWidthView.phase ?? undefined}
               aria-busy={filterWidthView.evidence === 'command-feedback'
@@ -723,7 +724,7 @@
             {...feedbackIntegratedRange}
             value={row.view.draft ?? pendingTarget ?? numberOf(filterPassband[field], min)}
             title={display?.state === 'stale' && !filterPassband[field].availability.message?.trim()
-              ? undefined : disabledFieldReasonText(filterPassband[field])}
+              ? controlTooltip(field) : controlTooltip(field, disabledFieldReasonText(filterPassband[field]))}
             disabled={!row.view.editable}
             data-command-phase={row.view.phase ?? undefined}
             aria-busy={row.view.busy}
@@ -757,7 +758,7 @@
           aria-pressed={narrowBehavior.confirmed}
           data-pending-status={pendingNarrow !== null ? 'pending' : 'confirmed'}
           aria-describedby={pendingNarrow !== null ? narrowPendingId : undefined}
-          title={disabledFieldReasonText(filterPassband.narrow)}
+          title={controlTooltip('narrow', disabledFieldReasonText(filterPassband.narrow))}
           disabled={!narrowBehavior.available}
           onclick={() => narrowBehavior.invoke()}
         >NARROW</button>
@@ -791,7 +792,7 @@
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <label
                 class="filter-level-name" for={`${pendingFilterId}-${field}-input`}
-                title="Double-click: default"
+                title={controlTooltip(field, controlTooltip('doubleClickReset'))}
                 ondblclick={() => onPbtReset?.()}
               >{label}</label>
               <span class="pbt-slot" data-pbt-slot>
@@ -819,7 +820,7 @@
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <span
                 class="filter-level-name"
-                title="Double-click: default"
+                title={controlTooltip(field, controlTooltip('doubleClickReset'))}
                 ondblclick={() => passbandRows.ifShift.lease?.reset()}
               >{label}</span>
               {@render passbandRange(field, limits.min, limits.max, limits.step)}
@@ -837,6 +838,7 @@
              emits inner then outer in its established order. -->
         <button
           type="button" class="pbt-reset-button" data-testid="filter-pbt-reset"
+          title={controlTooltip('passbandReset')}
           onclick={() => onPbtReset?.()}
         >Reset</button>
       {/if}

@@ -310,10 +310,12 @@ describe('the CW-keyer surface is NOT a key path (decomposition R9)', () => {
     // Its only runtime dependency is i18n; it introduces no command path.
     // MOR-5396: `$lib/utils/tx-permit` LEFT the closure — the surface reads no
     // permit at all any more, so nothing from the permit utility is imported.
+    // MOR-6159: `$lib/i18n/control-tooltip` builds hover text from the catalog;
+    // its imports are pinned below, so it adds no command path either.
     expect([...new Set(specifiers)]).toEqual([
       '$lib/i18n', './CwKeyerInstrumentHost.svelte', '$lib/types/capabilities',
       './radio-view-model',
-      './pressed-of', '../primitives/reading-text', './disabled-reason', '$lib/transmit-capabilities', 'svelte',
+      './pressed-of', '../primitives/reading-text', '$lib/i18n/control-tooltip', './disabled-reason', '$lib/transmit-capabilities', 'svelte',
       '../primitives/control-feedback/control-feedback-presentation',
       '../primitives/scalar/committed-scalar.svelte',
       '../primitives/scalar/value-control-core',
@@ -322,6 +324,9 @@ describe('the CW-keyer surface is NOT a key path (decomposition R9)', () => {
     const reasonSource = readFileSync('src/semantic/disabled-reason.ts', 'utf8');
     const reasonImports = [...reasonSource.matchAll(/from\s+'([^']+)'/g)].map((m) => m[1]);
     expect([...new Set(reasonImports)]).toEqual(['$lib/i18n', './radio-view-model']);
+    const tooltipSource = readFileSync('src/lib/i18n/control-tooltip.ts', 'utf8');
+    const tooltipImports = [...tooltipSource.matchAll(/from\s+'([^']+)'/g)].map((m) => m[1]);
+    expect([...new Set(tooltipImports)]).toEqual(['./index', './types']);
   });
 
   // MOR-2688 S3 literal pin, with literal strings: `textOf`'s own formatter

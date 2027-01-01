@@ -36,6 +36,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import type { Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import enUS from '$lib/i18n/locales/en-US.json' with { type: 'json' };
@@ -997,7 +998,7 @@
           class="vfo-freq" class:display-unknown={displayHz === null && pendingHz === null}
           class:vfo-freq-unlit={!hasDigitReadout(vfo) && displayHz === null}
           {...(appearance === 'semantic' ? freq?.attributes ?? {} : {})}
-          title={linkReason}
+          title={linkReason ?? (hasDigitReadout(vfo) && !readoutDisabled(vfo) ? controlTooltip('frequencyDigit') : undefined)}
           data-vfo-freq
           data-freq-tunable={!readoutDisabled(vfo)}
           data-display-state={vfo.display?.frequencyHz.state}
@@ -1071,7 +1072,7 @@
           <span class="vfo-badge vfo-badge-memory"><MemoryTag tag={memoryTag} /></span>
         {/if}
         {#if vfo.isTxTarget}
-          <span class="vfo-badge" data-vfo-tx-badge>{t('core.vfo.txTarget.label')}</span>
+          <span class="vfo-badge" data-vfo-tx-badge title={controlTooltip('txTarget')}>{t('core.vfo.txTarget.label')}</span>
         {/if}
         {#if selectable}
           {@const selectReason = selectReasonText(vfo)}
@@ -1080,7 +1081,7 @@
             class="vfo-select"
             data-vfo-select
             disabled={selectDisabled}
-            title={selectReason}
+            title={controlTooltip('vfoSelect', selectReason)}
             aria-describedby={reasonId(`select-${i}`, selectReason)}
             aria-label={t('core.vfo.selectAction', { label: vfo.label })}
             onclick={() => selectVfo(vfo)}
@@ -1185,6 +1186,7 @@
           active={vfo.isActiveSlot}
           ariaLabel={`SELECT ${slot}`}
           disabled={disabled || vfo.isActiveSlot}
+          title={controlTooltip('vfoSelect')}
           data={{ 'standard-select-vfo': slot }}
           onclick={() => selectVfo(vfo)}
         >{slot}</HardwareButton>

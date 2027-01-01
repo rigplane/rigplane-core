@@ -4,12 +4,12 @@
 
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { t } from '$lib/i18n';
   import type { MemoryChannelTag } from '$lib/types/state';
   import LinearSMeter from '../meters/LinearSMeter.svelte';
   import FrequencyDisplayInteractive from '../../primitives/frequency/FrequencyDisplayInteractive.svelte';
   import { splitFrequencyToDigits, groupDigitsForDisplay } from '../../primitives/frequency/frequency-tuning';
   import { finiteValue, valueText } from '../../primitives/reading-text';
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import type { VfoLayoutProfile } from '../layout/vfo-layout-tokens';
   import type {
@@ -230,7 +230,7 @@
     <button
       type="button" class="panel-header" disabled={onSelectHeader === undefined}
       aria-label={onSelectHeader ? `Select ${receiverLabel}` : undefined}
-      title={headerReason ?? linkReason}
+      title={onSelectHeader ? controlTooltip('vfoSelect', headerReason ?? linkReason) : headerReason ?? linkReason}
       onclick={onSelectHeader}
     >
       <span class="vfo-label" style:min-width="var(--vfo-panel-label-width)">{receiverLabel}</span>
@@ -286,7 +286,7 @@
         data-vfo-slot={choice.slot} data-vfo-active={choice.active}
         data-vfo-active-slot={choice.activeSlot} data-vfo-tx-target={choice.txTarget}
         data-vfo-selected-slot={choice.selectedSlot === true}
-        disabled={choice.disabled} title={choice.reason}
+        disabled={choice.disabled} title={controlTooltip('vfoSelect', choice.reason)}
         aria-describedby={choice.reason ? `${staleId}-choice-${choice.key}` : undefined}
         onclick={() => onSelectSlot?.(choice.key)}
       >
@@ -305,7 +305,7 @@
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <span class="vfo-freq" data-vfo-freq data-freq-tunable={!frequencyDisabled}
           data-display-state={frequencyState} class:display-unknown={displayHz === null}
-          title={linkReason ?? (frequencyEntryButton ? t('core.vfo.freq.entryHint') : undefined)}
+          title={linkReason ?? (frequencyEntryButton ? controlTooltip('frequencyReadout') : undefined)}
           role={frequencyEntryButton ? 'button' : undefined}
           aria-label={frequencyEntryButton ? `Set frequency — ${frequencyLabel ?? receiverLabel}` : undefined}
           tabindex={frequencyEntryButton ? 0 : undefined}

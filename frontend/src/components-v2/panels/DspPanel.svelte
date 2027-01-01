@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy, untrack } from 'svelte';
   import { ValueControl } from '../controls/value-control';
   import { rawToPercentDisplay } from '../../primitives/scalar/value-control-core';
@@ -428,7 +429,7 @@
           disabled={!nbKnown}
           indicator="edge-left"
           color="orange"
-          title="NB — click to toggle; long-press for settings"
+          title={controlTooltip('noiseBlanker', controlTooltip('holdForSettings'))}
           onclick={onNbClick}
           onpointerdown={() => startLongPress('nb')}
           onpointerup={endLongPressPointer}
@@ -446,7 +447,7 @@
           disabled={!nrKnown}
           indicator="edge-left"
           color="cyan"
-          title="NR — click to toggle; long-press for settings"
+          title={controlTooltip('noiseReduction', controlTooltip('holdForSettings'))}
           onclick={onNrClick}
           onpointerdown={() => startLongPress('nr')}
           onpointerup={endLongPressPointer}
@@ -465,7 +466,7 @@
           disabled={!manualNotchKnown}
           indicator="edge-left"
           color="cyan"
-          title="Manual Notch — click to toggle; long-press for settings"
+          title={controlTooltip('manualNotch', controlTooltip('holdForSettings'))}
           armed={manualNotchArmed.armed}
           describedBy={manualNotchArmed.armed ? manualNotchArmedId : undefined}
           onclick={onNotchClick}
@@ -489,7 +490,7 @@
           disabled={!autoNotchKnown}
           indicator="edge-left"
           color="green"
-          title="Auto Notch"
+          title={controlTooltip('autoNotch')}
           armed={autoNotchArmed.armed}
           describedBy={autoNotchArmed.armed ? autoNotchArmedId : undefined}
           onclick={() => onNotchModeChange(notchMode === 'auto' ? 'off' : 'auto')}
@@ -506,7 +507,7 @@
         <HardwareButton
           indicator="edge-left"
           color="gray"
-          title="AGC Time — click for settings"
+          title={controlTooltip('agcTime')}
           onclick={() => openModalFor('agc')}
         >AGC-T {formatAgcTime(agcTimeConstant)}s</HardwareButton>
       </div>

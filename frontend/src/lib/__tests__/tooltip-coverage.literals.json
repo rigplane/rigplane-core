@@ -1,54 +1,4 @@
 {
-  "../../AppGlobalHost.svelte": {
-    "Unkey transmitter": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
-  "../../components-v2/layout/MobileRadioLayout.svelte": {
-    "Unkey transmitter": {
-      "count": 2,
-      "reason": "Untranslated tooltip string"
-    }
-  },
-  "../../components-v2/panels/AudioRoutingControl.svelte": {
-    "Route MAIN to left channel, SUB to right channel": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
-  "../../components-v2/panels/CwPanel.svelte": {
-    "APF only works in CW/CW-R": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Twin Peak Filter only works in RTTY/RTTY-R": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
-  "../../components-v2/panels/DspPanel.svelte": {
-    "AGC Time — click for settings": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Auto Notch": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Manual Notch — click to toggle; long-press for settings": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "NB — click to toggle; long-press for settings": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "NR — click to toggle; long-press for settings": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
   "../../components-v2/panels/lcd/AmberMemoryStrip.svelte": {
     "MHz": {
       "count": 1,
@@ -59,19 +9,13 @@
       "reason": "Untranslated tooltip string"
     }
   },
-  "../../components/spectrum/SpectrumPanel.svelte": {
-    "Drag to resize filter width": {
-      "count": 2,
-      "reason": "Untranslated tooltip string"
-    }
-  },
   "../../components/spectrum/SpectrumToolbar.svelte": {
     "Automatic waterfall noise floor": {
       "count": 1,
       "reason": "Untranslated tooltip string"
     },
     "Click to step up, right-click to step down": {
-      "count": 2,
+      "count": 1,
       "reason": "Untranslated tooltip string"
     },
     "Decrease span": {
@@ -83,7 +27,7 @@
       "reason": "Untranslated tooltip string"
     },
     "Decrease tuning step": {
-      "count": 2,
+      "count": 1,
       "reason": "Untranslated tooltip string"
     },
     "Display settings (BRT / REF)": {
@@ -103,7 +47,7 @@
       "reason": "Untranslated tooltip string"
     },
     "Increase tuning step": {
-      "count": 2,
+      "count": 1,
       "reason": "Untranslated tooltip string"
     },
     "Request scope viewer data": {
@@ -115,10 +59,6 @@
       "reason": "Untranslated tooltip string"
     },
     "Scope mode:": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Scope settings": {
       "count": 1,
       "reason": "Untranslated tooltip string"
     },
@@ -134,35 +74,7 @@
       "count": 1,
       "reason": "Untranslated tooltip string"
     },
-    "Show/hide band plan overlay": {
-      "count": 2,
-      "reason": "Untranslated tooltip string"
-    },
     "Switch scope receiver": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
-  "../../semantic/DspInstrumentHost.svelte": {
-    "Close": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Open": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "settings": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "— click to toggle; hold for settings": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
-  "../../semantic/DspSurface.svelte": {
-    "AGC Time — click for settings": {
       "count": 1,
       "reason": "Untranslated tooltip string"
     }

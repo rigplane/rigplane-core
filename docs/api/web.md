@@ -1986,6 +1986,16 @@ The socket stays open and this client's receive goes on; the client ends
 only the transmit attempt. Every other transmit start failure keeps its
 earlier handling (the socket closes).
 
+An `audio_start` with `direction: "tx"` may carry `source: "microphone"`
+(MOR-7091): the page's microphone stream. It feeds the radio only while
+the station itself holds a transmission no CAT channel started; receive
+never feeds, and an observed ON without an intent never opens it. Dropped
+frames die in the audio path and in the push submission guard, with a
+throttled log line only under a CAT transmission.
+Absent or any other value keeps the legacy stream, which serves whatever
+transmission is keyed while it is armed. Local and remote tickets follow
+the same rule.
+
 ### `/api/v1/ws` command envelope
 
 ```json

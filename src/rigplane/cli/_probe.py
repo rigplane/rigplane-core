@@ -1045,7 +1045,7 @@ def run(args: argparse.Namespace, prog: str = DEFAULT_PROBE_PROG) -> int:
         # URL, or an out-of-range address — all driven by profile data.
         if not getattr(args, "core_probe", False):
             print(
-                f"{candidate.model}: experimental receive-only profile. "
+                f"{candidate.model}: experimental profile. "
                 "Hardware unverified. The Pro radio-probe entry does not "
                 "probe experimental profiles.",
                 file=sys.stderr,

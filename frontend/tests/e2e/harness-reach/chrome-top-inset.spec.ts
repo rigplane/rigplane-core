@@ -216,8 +216,10 @@ for (const inset of [0, 48]) {
     await fits(page.locator('.keyboard-leader-pill'), inset, 800);
     await page.keyboard.press('Escape');
     await page.getByRole('button', { name: 'Radio Controls', exact: true }).click();
-    await fits(page.locator('.settings-backdrop'), inset, 800);
-    await fits(page.locator('.settings-modal'), inset, 800);
+    // MOR-6325 rebuilt the desktop Settings dialog on the shared UiDialog:
+    // the backdrop and the dialog keep what this clears (the chrome inset).
+    await fits(page.getByTestId('ui-dialog-backdrop'), inset, 800);
+    await fits(page.getByTestId('settings-dialog'), inset, 800);
   });
 
   for (const landscape of [false, true]) {
@@ -451,7 +453,7 @@ for (const inset of [0, 48]) {
     await page.setViewportSize({ width: 375, height: 500 });
     await open(page, '/fixtures/mobile-witness.html?fixture=topology-2-main-sub--phone', inset);
     await page.locator('[aria-controls="m-chip-panel-dsp"]').click();
-    const nr = page.getByTitle('NR — click to toggle; long-press for settings', { exact: true });
+    const nr = page.getByTitle(/^Reduces steady hiss using the radio itself\./);
     await nr.dispatchEvent('pointerdown');
     const dialog = page.getByRole('dialog', { name: 'Noise reduction settings', exact: true });
     await expect(dialog).toBeVisible();

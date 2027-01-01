@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onMount } from 'svelte';
   import {
     LCD_CONTRAST_PRESETS,
@@ -53,6 +54,7 @@
       role="radio"
       aria-checked={contrastPreset === p}
       aria-label="Contrast preset {p}"
+      title={controlTooltip('lcdContrast')}
       onclick={() => selectContrast(p)}
     >{p}</button>
   {/each}

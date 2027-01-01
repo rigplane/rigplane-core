@@ -30,6 +30,7 @@
 </script>
 
 <script lang="ts">
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { getReceiveBandPlanSegments } from '$lib/stores/band-plan-region.svelte';
   import type {

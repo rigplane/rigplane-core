@@ -10,6 +10,7 @@ import FiniteControlRendererFixture, {
 import type { RadioViewModel, RitXitViewModel } from '../radio-view-model';
 import { topologyFixtures, withRitXit, withScan } from '../fixtures/topologies';
 import RitXitScanInstrumentHostFixture from './fixtures/RitXitScanInstrumentHostFixture.svelte';
+import { controlTooltip } from '$lib/i18n/control-tooltip';
 
 const base = (): RadioViewModel => withScan(withRitXit(topologyFixtures['1/single']));
 const appearance = {
@@ -44,7 +45,7 @@ describe('RitXitScanInstrumentHost finite ownership', () => {
     flushSync();
     const xit = target.querySelector('[data-testid="ritxit-xit-toggle"]') as HTMLButtonElement;
     expect(xit.disabled).toBe(true);
-    expect(xit.title).toBe(message);
+    expect(xit.title).toBe(controlTooltip('xitToggle', message, xit.dataset.shortcutHint));
     xit.click();
     expect(onXitToggle).not.toHaveBeenCalled();
     expect((target.querySelector('[data-testid="ritxit-rit-toggle"]') as HTMLButtonElement).disabled).toBe(false);
