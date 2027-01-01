@@ -168,6 +168,9 @@ export function softLimitCurve(): Float32Array<ArrayBuffer> {
 
 export class RxPlayer {
   private ctx: AudioContext | null = null;
+  // MOR-7168: true while a context parked by stop({ keepContext: true })
+  // waits for the next start() — which clears it — or a closing stop().
+  private _kept = false;
   private preGain: GainNode | null = null;
   private mainGain: GainNode | null = null;
   private subGain: GainNode | null = null;
@@ -305,6 +308,11 @@ export class RxPlayer {
     return this.ctx !== null && this.ctx.state !== 'closed';
   }
 
+  /** True while a context parked by stop({ keepContext: true }) waits. */
+  get kept(): boolean {
+    return this._kept;
+  }
+
   /** Start (or resume) playback.
    *
    * MUST be called synchronously from a user-gesture handler (e.g. the LIVE
@@ -315,7 +323,13 @@ export class RxPlayer {
    * nudging a context that re-entered ``suspended``.
    */
   start(): void {
+    // Only a kept context is ever replaced: a live one (e.g. 'interrupted'
+    // on iOS mid-session) resumes by itself, so rebuilding it would drop it.
+    if (this._kept && this.ctx && this.ctx.state !== 'running' && this.ctx.state !== 'suspended') {
+      this.stop();
+    }
     if (this.ctx) {
+      this._kept = false;
       // A restart (audio_start, reconnect) is not a stall: the stream paused.
       this._lastScheduleAt = null;
       this._resume();
@@ -351,22 +365,41 @@ export class RxPlayer {
     this._renewalEngine = isWebKitGtkEngine(
       typeof navigator !== 'undefined' ? navigator.userAgent : '',
     );
+    this._kept = false;
     this._resume();
   }
 
-  stop(): void {
+  /** Stop playback. With keepContext the graph stays parked for the next
+   *  start() — which clears the park — instead of closing; a plain stop()
+   *  closes a parked context too. */
+  stop(options?: { keepContext?: boolean }): void {
     this._resumeAttempt++;
-    this._renewalEngine = false;
-    this._renewalStarted = false;
-    if (this._renewalTimer !== null) {
-      clearTimeout(this._renewalTimer);
-      this._renewalTimer = null;
-    }
+    this._stopScheduledSources();
+    this._resetStall();
     this._playback = emptyPlayback();
     this._decodedObservation = null;
     this._decodedObservedAt = null;
     this.resetDecoder();
     this.lastCodec = null;
+    this.nextPlayTime = 0;
+    this.opusTs = 0;
+    this._droppedSuspendedFrames = 0;
+    this._underruns = 0;
+    this._droppedFrames = 0;
+    this._renewalStarted = false;
+    if (this._renewalTimer !== null) {
+      clearTimeout(this._renewalTimer);
+      this._renewalTimer = null;
+    }
+    // Parked, not closed: everything above stopped and reset exactly as on
+    // close, but the context and graph stay for the next start(). The engine
+    // flag and listeners stay, so the first chunk re-arms the renewal.
+    if (options?.keepContext === true && this.ctx !== null) {
+      this._kept = true;
+      return;
+    }
+    this._kept = false;
+    this._renewalEngine = false;
     this._detachResumeListeners();
     if (this.ctx) {
       this.ctx.close().catch(() => {});
@@ -380,13 +413,6 @@ export class RxPlayer {
       this.limiterIn = null;
       this.limiter = null;
     }
-    this.nextPlayTime = 0;
-    this.opusTs = 0;
-    this._droppedSuspendedFrames = 0;
-    this._underruns = 0;
-    this._droppedFrames = 0;
-    this._scheduledSrcs = [];
-    this._resetStall();
   }
 
   /** Link-quality snapshot for the periodic audio_stats uplink (MOR-585).
@@ -608,15 +634,21 @@ export class RxPlayer {
     this.opusTs = 0;
   }
 
+  /** Stop every still-tracked pending source without counting drops —
+   *  shared by flush() and the kept stop (MOR-7168). */
+  private _stopScheduledSources(): void {
+    for (const entry of this._scheduledSrcs) {
+      try { entry.src.stop(); } catch { /* already ended */ }
+    }
+    this._scheduledSrcs = [];
+  }
+
   /** Flush pipeline (e.g. on reconnect): stop every still-tracked pending
    *  source so the previous session cannot keep playing under the fresh
    *  schedule, drop the backlog WITHOUT counting it as dropped frames (the
    *  session is gone — nothing audible was skipped), then re-prime. */
   flush(): void {
-    for (const entry of this._scheduledSrcs) {
-      try { entry.src.stop(); } catch { /* already ended */ }
-    }
-    this._scheduledSrcs = [];
+    this._stopScheduledSources();
     this._resetStall();
     // A decoder that still holds pending background work would otherwise
     // deliver old audio into the freshly flushed timeline; the next Opus

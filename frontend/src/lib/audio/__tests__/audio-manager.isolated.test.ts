@@ -47,15 +47,24 @@ let txSend: ((data: ArrayBuffer) => void) | null = null;
 // The members AudioManager consumes, taken from the producer's own class so a
 // changed RxPlayer member fails type checking here (review round 1).
 type ConsumedRxPlayer = Pick<RxPlayer,
-  'start' | 'stop' | 'flush' | 'feed' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot'
+  'start' | 'stop' | 'kept' | 'flush' | 'feed' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot'
   | 'setFocus' | 'setSplitStereo' | 'setChannelGainDb'
   | 'focus' | 'splitStereo' | 'mainGainDb' | 'subGainDb' | 'volume'>;
+
+// MOR-7168: the fake mirrors RxPlayer.kept — true from a kept stop until the
+// next start or a closing stop. The wrappers forward to the shared mocks so
+// existing call assertions keep working (spread preserves the arg count).
+const rxKept = { current: false };
 
 vi.mock('../rx-player', () => ({
   RxPlayer: class implements ConsumedRxPlayer {
     constructor(enabled: boolean) { rxConstruct(enabled); }
-    start = rxStart;
-    stop = rxStop;
+    start = (() => { rxKept.current = false; rxStart(); });
+    stop = ((...args: [options?: { keepContext?: boolean }]) => {
+      rxKept.current = args[0]?.keepContext === true;
+      rxStop(...args);
+    });
+    get kept(): boolean { return rxKept.current; }
     flush = rxFlush;
     feed = rxFed;
     setJitterBounds = rxSetJitterBounds;
@@ -1775,4 +1784,43 @@ describe('TX source mark (MOR-7091)', () => {
     expect(others.every((msg) => !('source' in msg))).toBe(true);
   });
 
+});
+
+describe('AudioManager kept RX context across automatic stops (MOR-7168)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.unstubAllGlobals();
+    vi.useFakeTimers();
+    rxKept.current = false;
+    vi.clearAllMocks();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('location', { protocol: 'http:', host: 'station.test' });
+  });
+
+  afterEach(async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.destroy();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('forwards keepContext to the player on an automatic stop while LIVE is wanted', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    rxStop.mockClear();
+    audioManager.stopRx({ automatic: true, keepContext: true });
+    expect(rxStop).toHaveBeenCalledTimes(1);
+    expect(rxStop).toHaveBeenLastCalledWith({ keepContext: true });
+  });
+
+  it('an explicit stop after a kept automatic stop closes the player', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    audioManager.stopRx({ automatic: true, keepContext: true });
+    rxStop.mockClear();
+    audioManager.stopRx();
+    expect(rxStop).toHaveBeenCalledTimes(1);
+    expect(rxStop).toHaveBeenLastCalledWith();
+  });
 });

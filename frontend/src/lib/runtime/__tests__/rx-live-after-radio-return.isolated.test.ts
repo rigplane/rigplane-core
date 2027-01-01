@@ -12,11 +12,17 @@ import { MockWebSocket, instances } from '../../transport/__tests__/support/fake
 import { AUDIO_HEADER_SIZE, CODEC_PCM16, FRAME_DURATION_MS, MSG_TYPE_RX, SAMPLE_RATE } from '../../audio/constants';
 
 const station = vi.hoisted(() => ({ generation: 0 }));
+// MOR-7168: the fake mirrors RxPlayer.kept — true from a kept stop until the
+// next start or a closing stop (mockClear keeps these implementations).
+const keptByPlayer = vi.hoisted(() => new WeakMap<object, boolean>());
 
 vi.mock('$lib/audio/rx-player', () => ({
   RxPlayer: class {
-    start = vi.fn();
-    stop = vi.fn();
+    start = vi.fn((): void => { keptByPlayer.set(this, false); });
+    stop = vi.fn((options?: { keepContext?: boolean }): void => {
+      keptByPlayer.set(this, options?.keepContext === true);
+    });
+    get kept(): boolean { return keptByPlayer.get(this) ?? false; }
     flush = vi.fn();
     feed = vi.fn();
     setJitterBounds = vi.fn();
@@ -532,5 +538,31 @@ describe('LIVE receive audio across a radio power cycle', () => {
 
     expect(rxStarts()).toBe(asked + 1);
     expect(runtime.rxEnabled).toBe(true);
+  });
+
+  it('keeps the player context while LIVE is wanted over an audio capability loss, and closes it on LIVE off (MOR-7168)', async () => {
+    const runtime = await listening();
+    const { audioManager } = await import('$lib/audio/audio-manager');
+    const caps = await import('$lib/stores/capabilities.svelte');
+    const player = (audioManager as unknown as {
+      rxPlayer: { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> };
+    }).rxPlayer;
+    player.start.mockClear();
+    player.stop.mockClear();
+
+    // The station stops offering audio while LIVE is still wanted: the
+    // resource stops automatically with the context kept, not closed.
+    caps.setCapabilities({ ...caps.getCapabilities()!, audio: false, capabilities: [] });
+    await settle();
+    expect(runtime.rxEnabled).toBe(false);
+    expect(player.stop).toHaveBeenCalledTimes(1);
+    expect(player.stop).toHaveBeenLastCalledWith({ keepContext: true });
+
+    // LIVE off while the link is away: no driver stop follows the release,
+    // so the kept context is closed here and none stays open.
+    runtime.setRxLive(false);
+    await settle();
+    expect(player.stop).toHaveBeenCalledTimes(2);
+    expect(player.stop).toHaveBeenLastCalledWith();
   });
 });

@@ -1450,3 +1450,144 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     }
   });
 });
+
+describe('RxPlayer kept context across automatic stops (MOR-7168)', () => {
+  it('keeps one context across a kept stop and restart, dropping the queued sound', () => {
+    let constructions = 0;
+    const factory = (globalThis as any).AudioContext;
+    (globalThis as any).AudioContext = function () { constructions++; return factory(); } as any;
+    try {
+      const p = new RxPlayer();
+      p.start();
+      expect(constructions).toBe(1);
+      ctx.currentTime = 0;
+      p.feed(pcm16(480));
+      const scheduled = ctx._lastSrc;
+      expect(scheduled.start).toHaveBeenCalledTimes(1);
+      // The link drops while LIVE is still wanted: stop playing, keep the graph.
+      p.stop({ keepContext: true });
+      expect(ctx.close).not.toHaveBeenCalled();
+      expect(p.active).toBe(true);
+      expect(p.kept).toBe(true);
+      // Nothing queued before the cut may be heard after it.
+      expect(scheduled.stop).toHaveBeenCalledTimes(1);
+      // The link returns: the same context goes on, counters start over.
+      p.start();
+      expect(p.kept).toBe(false);
+      expect(constructions).toBe(1);
+      ctx.currentTime = 10;
+      p.feed(pcm16(480));
+      expect(ctx._lastSrc.start).toHaveBeenCalledTimes(1);
+      expect(p.stats().playback.scheduledFrames).toBe(1);
+      // LIVE off afterwards still closes.
+      p.stop();
+      expect(ctx.close).toHaveBeenCalledTimes(1);
+    } finally {
+      (globalThis as any).AudioContext = factory;
+    }
+  });
+
+  it('closes a kept context on explicit stop (LIVE off during the outage)', () => {
+    const p = new RxPlayer();
+    p.start();
+    p.feed(pcm16(480));
+    p.stop({ keepContext: true });
+    expect(p.active).toBe(true);
+    expect(ctx.close).not.toHaveBeenCalled();
+    p.stop();
+    expect(p.active).toBe(false);
+    expect(ctx.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a live non-kept context alone when start meets it interrupted', () => {
+    let constructions = 0;
+    const factory = (globalThis as any).AudioContext;
+    (globalThis as any).AudioContext = function () { constructions++; return factory(); } as any;
+    try {
+      const p = new RxPlayer();
+      p.start();
+      expect(p.kept).toBe(false);
+      // iOS reports 'interrupted' mid-session and resumes by itself.
+      ctx.state = 'interrupted';
+      p.start();
+      expect(constructions).toBe(1);
+      expect(ctx.close).not.toHaveBeenCalled();
+      expect(p.kept).toBe(false);
+      expect(p.active).toBe(true);
+      p.stop();
+    } finally {
+      (globalThis as any).AudioContext = factory;
+    }
+  });
+
+  it('replaces a kept context that is neither running nor suspended at the next start', () => {
+    let constructions = 0;
+    const factory = (globalThis as any).AudioContext;
+    (globalThis as any).AudioContext = function () { constructions++; return factory(); } as any;
+    try {
+      const p = new RxPlayer();
+      p.start();
+      p.stop({ keepContext: true });
+      expect(p.kept).toBe(true);
+      expect(ctx.close).not.toHaveBeenCalled();
+      ctx.state = 'interrupted';
+      p.start();
+      expect(ctx.close).toHaveBeenCalledTimes(1);
+      expect(constructions).toBe(2);
+      expect(p.active).toBe(true);
+      p.stop();
+    } finally {
+      (globalThis as any).AudioContext = factory;
+    }
+  });
+
+  it('keeps resume listeners attached across kept stops without doubling them', () => {
+    const add = vi.spyOn(document, 'addEventListener');
+    const remove = vi.spyOn(document, 'removeEventListener');
+    try {
+      const p = new RxPlayer();
+      p.start();
+      p.stop({ keepContext: true });
+      p.start();
+      p.stop({ keepContext: true });
+      p.start();
+      const added = add.mock.calls.filter(([event]) => event === 'visibilitychange');
+      expect(added.length).toBe(1);
+      expect(remove.mock.calls.filter(([event]) => event === 'visibilitychange')).toEqual([]);
+      p.stop();
+      expect(remove).toHaveBeenCalledWith('visibilitychange', added[0][1]);
+    } finally {
+      add.mockRestore();
+      remove.mockRestore();
+    }
+  });
+
+  it('runs no renewal timer while kept stopped, and renews again after the restart', async () => {
+    const WEBKITGTK_UA =
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => WEBKITGTK_UA });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    ctx.suspend = vi.fn().mockImplementation(() => {
+      ctx.state = 'suspended';
+      return Promise.resolve();
+    });
+    ctx.resume = vi.fn().mockImplementation(() => {
+      ctx.state = 'running';
+      return Promise.resolve();
+    });
+    try {
+      const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+      p.stop({ keepContext: true });
+      expect(ctx.close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(400_000);
+      expect(ctx.suspend).not.toHaveBeenCalled();
+      p.start(); p.feed(pcm16(480));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(ctx.suspend).toHaveBeenCalledTimes(1);
+      p.stop();
+    } finally {
+      vi.useRealTimers();
+      delete (navigator as any).userAgent;
+    }
+  });
+});

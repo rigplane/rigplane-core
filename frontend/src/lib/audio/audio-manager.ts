@@ -558,7 +558,7 @@ class AudioManager {
     this.notify();
   }
 
-  stopRx(options?: { automatic?: boolean }): void {
+  stopRx(options?: { automatic?: boolean; keepContext?: boolean }): void {
     this._clearRxDiagnosticOverlay();
     this._lastRxResumeError = null;
     // A new RX session starts the silent-while-fed diff from scratch.
@@ -573,14 +573,23 @@ class AudioManager {
       setRxAttemptFailed(false);
       this.rxStartGeneration += 1;
     }
-    if (!this._rxEnabled) return;
+    if (!this._rxEnabled) {
+      // LIVE already off: the only thing left is a parked kept context.
+      if (!options?.keepContext && this.rxPlayer.kept) this.rxPlayer.stop();
+      return;
+    }
     this._rxEnabled = false;
     this.rxNoiseAck = null;
     setRxEnabled(false);
     if (this.ws?.state === 'open') {
       this.ws.send(JSON.stringify({ type: 'audio_stop', direction: 'rx' }));
     }
-    this.rxPlayer.stop();
+    if (options?.keepContext === true) {
+      // Link or radio away while LIVE is still wanted: park the graph.
+      this.rxPlayer.stop({ keepContext: true });
+    } else {
+      this.rxPlayer.stop();
+    }
     this.maybeDisconnect();
     this.notify();
   }
