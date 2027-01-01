@@ -895,8 +895,23 @@ class AudioSession:
         RX re-attach via ``bus.restart_rx`` instead of the join-if-live
         ``_arm_rx``, surfacing a dead-RX re-arm to the caller.
         """
-        desired = self._desired(tx_active=tx_active or recover)
         order = self._setup_order()
+        # MOR-6056: the last listener leaving while RECOVERING was REPORTED
+        # emits one event with the state it leaves behind, so no later
+        # snapshot replays a stale "recovering" line.
+        was_reported_recovering = self.reported_state is AudioSessionState.RECOVERING
+        if (
+            order != "rx_first"
+            and self._tx_leases
+            and not self._rx_subs
+            and (recover or was_reported_recovering)
+        ):
+            # MOR-7119: with no listener left nothing watches the shared
+            # stream, and a dead one still reads as a live TX leg that takes
+            # frames. Closed here on the frames' verdict, it is opened anew
+            # by the recovery or by the next push.
+            await self._bus.close_dead_rx()
+        desired = self._desired(tx_active=tx_active or recover)
         # Teardown disarm hint: the TX leg is down only when OBSERVED down AND
         # the session never recorded a TX-bearing state. ``self._state`` is a
         # reliable record of what WE armed (never read for ARMING decisions —
@@ -908,12 +923,6 @@ class AudioSession:
         )
 
         if desired is AudioSessionState.IDLE:
-            # MOR-6056: the last listener leaving while RECOVERING was
-            # REPORTED emits one event with state idle, so no later snapshot
-            # replays a stale "recovering" line.
-            was_reported_recovering = (
-                self.reported_state is AudioSessionState.RECOVERING
-            )
             if tx_up:
                 await self._disarm_tx()  # MOR-574: TX down BEFORE RX drops
             await self._drop_rx(closing_rx)
@@ -932,6 +941,9 @@ class AudioSession:
                 await self._drop_rx(closing_rx)
             await self._ensure_tx_live()
             self._state = AudioSessionState.TX_ONLY
+            self._rx_resume_pending = False
+            if was_reported_recovering:
+                self._emit("rx_idle")
         elif desired is AudioSessionState.RX_ONLY:
             if tx_up:
                 await self._disarm_tx()  # MOR-574: TX down before RX work

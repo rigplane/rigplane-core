@@ -644,6 +644,55 @@ async def test_recover_edge_closes_the_dead_duplex_first_and_opens_one_stream() 
     await sub.release()
 
 
+async def test_recover_edge_opens_a_new_stream_for_a_lone_transmit_lease() -> None:
+    """No listener, a held lease, the shared device gone and back (MOR-7119).
+
+    The dead duplex stream still reads as running and still takes frames, so
+    the recovery that trusted it would leave the transmission silent.
+    """
+    radio = _DeadDuplexRadio()
+    session = AudioSession(radio)
+    lease = await session.acquire_tx("web-tx")
+    await lease.push(b"\x01" * 8)
+    assert radio.opens == ["duplex"]
+    radio.opens.clear()
+
+    await session.reestablish()
+
+    assert radio.closed == 1 and radio.opens == ["duplex"]
+    assert session.state is AudioSessionState.TX_ONLY
+    await lease.release()
+    assert not radio.tx_running and session.state is AudioSessionState.IDLE
+
+
+async def test_last_listener_leaving_a_dead_stream_closes_it_for_the_next_push() -> (
+    None
+):
+    """RECOVERING, a held lease, the last listener leaves (MOR-7119): the dead
+    duplex is closed, the page is told once that nothing is being restored,
+    and the next frame opens a new stream."""
+    now = [100.0]
+    radio = _DeadDuplexRadio()
+    session = AudioSession(radio, monotonic=lambda: now[0])
+    events: list[tuple[str, AudioSessionState]] = []
+    session.add_listener(lambda event: events.append((event.reason, event.state)))
+    sub = await session.subscribe_rx("listener")
+    lease = await session.acquire_tx("web-tx")
+    now[0] += 10.0
+    session._check_liveness_locked()
+    assert session.reported_state is AudioSessionState.RECOVERING
+    radio.opens.clear()
+
+    await sub.release()
+
+    assert radio.closed == 1 and radio.opens == []
+    assert events[-1] == ("rx_idle", AudioSessionState.IDLE)
+    await lease.push(b"\x01" * 8)
+    assert radio.opens == ["duplex"]
+    assert session.state is AudioSessionState.TX_ONLY
+    await lease.release()
+
+
 async def test_recover_edge_closes_nothing_while_frames_are_fresh() -> None:
     """Frames arriving: the stream is live and the typed close is not asked."""
     radio = _DeadDuplexRadio()

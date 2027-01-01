@@ -2072,7 +2072,13 @@ class UsbAudioDriver:
         bounded resolution there re-checks the resolved pair, and the
         RX → duplex handoff (:meth:`_start_tx_exclusive`) keeps an
         rx-first sequence safe on an exclusive device.
+
+        An open duplex stream IS the exclusive topology, whatever the cache
+        says: a link reconnect retires the cached selection while the stream
+        goes on (MOR-7119).
         """
+        if self._duplex_stream is not None:
+            return "exclusive"
         rx, tx = self._selected_rx, self._selected_tx
         if rx is None or tx is None:
             return "full"

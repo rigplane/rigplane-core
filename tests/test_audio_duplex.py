@@ -1211,6 +1211,29 @@ class TestSharedDeviceTxWithoutListener:
         await lease.release()
         assert _running(backend) == []
 
+    async def test_a_link_reconnect_does_not_cut_the_press(
+        self, shared_device_radio: tuple[Any, FakeAudioBackend]
+    ) -> None:
+        """A reconnect retires the cached device selection while the stream
+        goes on; a listener then still joins and leaves the SAME stream."""
+        radio, backend = shared_device_radio
+        session = radio.audio_session
+        lease = await session.acquire_tx("web-tx")
+        await lease.push(b"\x01\x02")
+        stream = backend.duplex_streams[0]
+        driver = getattr(radio, "_serial_audio_driver", None) or radio._audio_driver
+        driver.invalidate_usb_tree()
+
+        sub = await session.subscribe_rx("web-audio")
+        await lease.push(b"\x03\x04")
+        await sub.release()
+        await lease.push(b"\x05\x06")
+
+        assert _running(backend) == [stream]
+        assert stream.written_frames == [b"\x01\x02", b"\x03\x04", b"\x05\x06"]
+        await lease.release()
+        assert _running(backend) == []
+
     async def test_listener_that_stays_keeps_receive_after_the_press(
         self, shared_device_radio: tuple[Any, FakeAudioBackend]
     ) -> None:
