@@ -122,6 +122,7 @@ vi.mock('$lib/transport/ws-client', () => ({
   sendRaw: mocks.sendRaw,
   sendCommand: mocks.sendCommand,
   onMessage: mocks.onMessage,
+  onControlSessionTransition: vi.fn(() => () => {}),
   disconnectAll: vi.fn(),
   reconnectAll: vi.fn(),
 }));

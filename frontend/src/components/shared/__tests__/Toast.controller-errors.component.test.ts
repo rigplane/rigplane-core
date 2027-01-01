@@ -78,6 +78,7 @@ vi.mock('$lib/audio/audio-manager', () => ({
   audioManager: {
     onChange: () => () => {}, onTxAudioDied: () => () => {}, rxEnabled: false,
     setOperatorNotifier: vi.fn(), setControllerBinding: vi.fn(), destroy: vi.fn(),
+    notifyControlConnected: vi.fn(),
   },
 }));
 

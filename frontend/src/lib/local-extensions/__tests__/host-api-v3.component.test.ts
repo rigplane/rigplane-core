@@ -48,6 +48,7 @@ vi.mock('$lib/audio/audio-manager', async () => {
   const audioManager = {
   onChange: () => () => {}, onTxAudioDied: () => () => {}, get rxEnabled() { return rxEnabled; },
   setOperatorNotifier: vi.fn<BrowserAudio['setOperatorNotifier']>(), setControllerBinding: vi.fn<BrowserAudio['setControllerBinding']>(), destroy: vi.fn<BrowserAudio['destroy']>(),
+  notifyControlConnected: vi.fn<BrowserAudio['notifyControlConnected']>(),
   startRx: () => setEnabled(true), stopRx: () => {
     if (audioBoundary.deferStop) audioBoundary.finishStop = () => setEnabled(false); else setEnabled(false);
   }, stopTx() {},
