@@ -238,9 +238,8 @@ async def test_lan_late_opus_packet_of_another_length(
 ) -> None:
     """An Opus packet twice as long as its neighbours comes out of order.
 
-    While it is still buffered, every position stays exact. After its slot was
-    concealed with the usual length, nobody can tell how far the next packet is,
-    so a new generation starts.
+    While it is still buffered, every position stays exact. Once its slot was
+    concealed, it changes nothing: that loss starts a new generation anyway.
     """
     twenty = b"\xf8\xff\xfe"
     forty = b"\xf9\xff\xfe\xff\xfe"
@@ -296,7 +295,7 @@ async def test_lan_late_opus_packet_of_another_length(
         (960, 960),
         (1920, 960),
         (2880, 960),
-        (3840, 960),  # 7: once the length varied, nobody can tell again
+        (3840, 960),  # 7 is lost
         (0, 960),
         (960, 960),
     ]
@@ -307,18 +306,13 @@ async def test_lan_late_opus_packet_of_another_length(
 
 
 @pytest.mark.parametrize(
-    ("frames", "lost", "known"),
-    [
-        ((20, 20, 20, 20), 20, True),
-        ((10, 10, 10, 10), 10, True),
-        ((20, 40, 20, 40), 20, False),
-    ],
+    ("frames", "lost"), [((20, 20, 20, 20), 20), ((20, 40, 20, 40), 20)]
 )
 @virtual_clock
-async def test_lan_opus_loss_is_known_only_for_a_constant_length(
-    clock: VirtualClock, frames: tuple[int, ...], lost: int, known: bool
+async def test_lan_opus_loss_has_no_known_length(
+    clock: VirtualClock, frames: tuple[int, ...], lost: int
 ) -> None:
-    packet = {10: b"\xf0\xff\xfe", 20: b"\xf8\xff\xfe", 40: b"\xf9\xff\xfe\xff\xfe"}
+    packet = {20: b"\xf8\xff\xfe", 40: b"\xf9\xff\xfe\xff\xfe"}
     fake = LanAudioFake(clock)
     fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.OPUS_1CH)
     await fake.stream.start_rx(fake.record)
@@ -332,37 +326,14 @@ async def test_lan_opus_loss_is_known_only_for_a_constant_length(
     finally:
         await fake.stream.stop_rx()
     first, *_, last = [_span(p) for _, p in fake.output if not p.concealed]
-    assert (last.generation == first.generation) is known
-    assert last.start == ((sum(frames) + lost) * 48 if known else 0)
-
-
-@pytest.mark.parametrize("lengths", [(20, 40, 20, 20), (40, None, 20, 20)])
-@virtual_clock
-async def test_lan_opus_varied_lengths_forget_the_pattern(
-    clock: VirtualClock, lengths: tuple[int | None, ...]
-) -> None:
-    """Two lengths were seen, so a lost packet's length stays unknown."""
-    packet = {20: b"\xf8\xff\xfe", 40: b"\xf9\xff\xfe\xff\xfe"}
-    fake = LanAudioFake(clock)
-    fake.stream = AudioStream(fake.transport, rx_codec=AudioCodec.OPUS_1CH)
-    await fake.stream.start_rx(fake.record)
-    try:
-        for index, ms in enumerate(lengths):
-            if ms is not None:
-                fake.send_payload(index, packet[ms])
-            await clock.elapse((ms or 20) / 1000)
-        await clock.elapse(20 / 1000)  # packet 4 is lost
-        fake.send_payload(5, packet[20])
-        await clock.elapse(0.3)
-    finally:
-        await fake.stream.stop_rx()
-    *_, previous, last = [_span(p) for _, p in fake.output if not p.concealed]
-    assert last.generation > previous.generation
+    assert last.generation > first.generation
     assert last.start == 0
 
 
-def test_opus_packet_that_misses_its_slot_still_counts_as_another_length() -> None:
-    """It arrives after its slot ended and before the delayed timer runs."""
+def test_opus_packet_that_misses_its_slot_keeps_the_positions() -> None:
+    """It arrives after its slot ended and before the delayed timer runs, so
+    its length is known. Only the packet that never comes ends the generation.
+    """
     twenty, forty = b"\xf8\xff\xfe", b"\xf9\xff\xfe\xff\xfe"
     clock = ManualClock()
     buffer = _RxPlayoutBuffer(AudioCodec.OPUS_1CH, 48_000, clock)

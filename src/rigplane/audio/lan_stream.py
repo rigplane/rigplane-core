@@ -462,11 +462,9 @@ class _RxPlayoutBuffer:
         self._fragment_pattern: tuple[float, ...] = ()
         self._fragment_phase = 0
         # Durations of the last consecutive datagrams of a stream that does not
-        # flag the first fragment of a block (G7250, Opus).
+        # flag the first fragment of a block (G7250).
         self._run: deque[float] = deque(maxlen=2 * _RX_MAX_FRAGMENTS)
         self._run_next = 0
-        # Every duration an Opus packet of this stream has had.
-        self._opus_durations: set[float] = set()
         # A lost datagram's duration was only a guess.
         self._gap_unknown = False
         self._buffer: dict[int, _RxDatagram] = {}
@@ -690,16 +688,13 @@ class _RxPlayoutBuffer:
 
     def _learn_repetition(self, seq: int, duration: float) -> None:
         """Without a flag: take whole blocks whose sizes came twice in a row."""
-        if len(self._opus_durations) > 1:  # a lost packet can have any of them
-            return
         if seq != self._run_next:
             self._run.clear()
         self._run.append(duration)
         run = list(self._run)
-        # Opus packets are not fragments: only a constant length is a layout.
-        for count in range(1, (len(run) // 2 if self._frame_bytes else 1) + 1):
+        for count in range(1, len(run) // 2 + 1):
             blocks = sum(run[-count:]) / _RX_BLOCK
-            whole = abs(blocks - round(blocks)) < 1e-6 or not self._frame_bytes
+            whole = abs(blocks - round(blocks)) < 1e-6
             if whole and run[-count:] == run[-2 * count : -count]:
                 self._fragment_pattern = tuple(run[-count:])
                 self._fragment_phase = seq + 1
@@ -720,15 +715,6 @@ class _RxPlayoutBuffer:
         if self._next_seq is None:
             self._next_seq = packet.send_seq
             self._media_at = self._covered = now
-        if not self._frame_bytes and duration not in self._opus_durations:
-            # Learnt on arrival: the packet may never be played.
-            self._opus_durations.add(duration)
-            if len(self._opus_durations) > 1:
-                self._fragment_pattern = ()
-                # Slots passed since the last played packet had the old length.
-                self._gap_unknown |= (
-                    self._committed and self._run_next != self._next_seq
-                )
         delta = ((packet.send_seq - self._next_seq + 0x8000) & 0xFFFF) - 0x8000
         seq = self._next_seq + delta
         # Whether the datagram shows the radio further than ever before.
@@ -761,9 +747,6 @@ class _RxPlayoutBuffer:
                 # cursor (``pop``) until ingress reaches it.
                 self._behind = True
             missed_at = self._missed.pop(seq, None)
-            if missed_at is not None and not self._frame_bytes:
-                # Its slot was given the length of its neighbours.
-                self._gap_unknown |= duration != self._guess_duration(seq)
             if (
                 missed_at is not None
                 and now - missed_at <= 2 * _RX_MAX_DELAY
@@ -957,8 +940,8 @@ class _RxPlayoutBuffer:
                     self._fragment_pattern = ()
             if self._frame_bytes:
                 self._learn_fragments(seq, datagram.packet.ident, duration)
-            if self._block_start is None:
-                self._learn_repetition(seq, duration)
+                if self._block_start is None:
+                    self._learn_repetition(seq, duration)
             self._run_next = seq + 1
             self._silence_elapsed = 0.0
             if not expired:
@@ -976,6 +959,7 @@ class _RxPlayoutBuffer:
         if datagram is not None:
             self.stale_count += 1
         else:
+            # Always so for Opus: its packets can have any length.
             self._gap_unknown |= not self._fragment_pattern
             self._missed[seq] = missed_at
             if len(self._missed) > _RX_MAX_DATAGRAMS:
