@@ -1422,6 +1422,8 @@ export interface RadioWideIndicatorsViewModel {
 export interface RadioViewModel {
   topologyId: string;
   vfoScheme: VfoScheme;
+  /** Served side `vfo_equalize` overwrites (MOR-6159); absent when not claimed. */
+  readonly vfoEqualizeDirection?: string;
   activeReceiver: ActiveRx;
   vfos: readonly VfoViewModel[];
   /** Orthogonal wire booleans (state.ts `split`/`dualWatch`; independent CI-V
@@ -2636,7 +2638,7 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
     'txTarget', 'txPermit', 'scope', 'disabledReasons', 'txAux', 'meters', 'rxAudio', 'modeFilter',
     'filterPassband', 'dsp', 'rfFrontEnd', 'band', 'repeater', 'ritXit', 'antenna', 'scan', 'cwKeyer',
     'scopeControls', 'scopeDisplay', 'receiverIndicators', 'radioWideIndicators',
-    'memoryTag',
+    'memoryTag', 'vfoEqualizeDirection',
   ], '$');
   if (!Array.isArray(v.vfos)) invalid('$.vfos', 'an array');
   if (!Array.isArray(v.disabledReasons)) invalid('$.disabledReasons', 'an array');
@@ -2731,6 +2733,8 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
   return {
     topologyId: str(v.topologyId, '$.topologyId'),
     vfoScheme: oneOf(v.vfoScheme, VFO_SCHEMES, '$.vfoScheme'),
+    ...(v.vfoEqualizeDirection !== undefined
+      ? { vfoEqualizeDirection: str(v.vfoEqualizeDirection, '$.vfoEqualizeDirection') } : {}),
     activeReceiver: validateActiveRx(v.activeReceiver, '$.activeReceiver'),
     vfos,
     split: validateBooleanFact(v.split, '$.split'),

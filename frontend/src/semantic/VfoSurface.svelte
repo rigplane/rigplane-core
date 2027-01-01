@@ -1123,6 +1123,7 @@
     <VfoOperationGroup
       {appearance}
       scheme={viewModel.vfoScheme}
+      equalizeDirection={viewModel.vfoEqualizeDirection}
       projection={vfoOperations}
       controls={operationControls}
       digest={hasVfoPair ? {
@@ -1139,6 +1140,7 @@
     <VfoOperationGroup
       {appearance}
       scheme={viewModel.vfoScheme}
+      equalizeDirection={viewModel.vfoEqualizeDirection}
       projection={vfoOperations}
       controls={operationControls}
       onIntent={handleOperationIntent}

@@ -1649,11 +1649,19 @@ describe('VFO ops disabled reasons (MOR-1481)', () => {
     }
   });
 
+  it('names the side A=B overwrites from the served direction (MOR-6159)', () => {
+    const model = validateRadioViewModel({ ...withRadioWide(), vfoEqualizeDirection: 'main_to_sub' });
+    const target = mountSurface({ viewModel: model });
+    expect(target.querySelector<HTMLButtonElement>('[data-vfo-equalize]')!.title)
+      .toBe('Copies the MAIN frequency and mode to SUB.');
+  });
+
   it('puts a split-specific reason on the split fact-toggle while split is unknown', () => {
     const model = validateRadioViewModel({ ...withRadioWide(), split: { status: 'unknown' } });
     const target = mountSurface({ viewModel: model });
     // Neither equalize nor swap depends on split — neither carries this reason.
-    expect(target.querySelector<HTMLButtonElement>('[data-vfo-equalize]')!.title).not.toContain('\n');
+    expect(target.querySelector<HTMLButtonElement>('[data-vfo-equalize]')!.title)
+      .toBe('Copies the frequency and mode of one VFO or receiver to the other.');
     const toggle = target.querySelector<HTMLButtonElement>('[data-vfo-split]')!;
     expect(toggle.title.split('\n')[1]).toBe('The radio has not confirmed the split state yet.');
     expect(describedText(target, toggle)).toBe('The radio has not confirmed the split state yet.');

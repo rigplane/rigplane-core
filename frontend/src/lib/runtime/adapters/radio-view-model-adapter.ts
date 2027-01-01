@@ -2576,6 +2576,8 @@ function deriveRadioViewModel(
   return {
     topologyId: `${topology.structuralCount}/${topology.scheme}`,
     vfoScheme: topology.scheme,
+    ...(caps.vfoEqualizeDirection !== undefined
+      ? { vfoEqualizeDirection: caps.vfoEqualizeDirection } : {}),
     activeReceiver,
     vfos,
     split,
