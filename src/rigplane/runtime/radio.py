@@ -112,7 +112,7 @@ from rigplane.runtime.session_lifecycle import (
     LifecycleState,
 )
 from rigplane.audio import AudioPacket, AudioState, AudioStream
-from rigplane.core.civ import CivRequestTracker
+from rigplane.core.civ import CivRequestKey, CivRequestTracker
 from rigplane.core.command_service import power_scale_for_radio
 from rigplane.commands.commander import IcomCommander, Priority
 from rigplane.commands import (
@@ -2661,6 +2661,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             if receiver == RECEIVER_MAIN:
                 main_freq = await self._read_answered_main(
                     0x25,
+                    "get_freq",
                     self._get_selected_freq,
                     lambda: int(
                         cast(
@@ -2689,7 +2690,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         return int(cast(int, self._observed_freq_mode(receiver, "freq_hz", "get_freq")))
 
     async def _read_answered_main(
-        self, command: int, read: Callable[[], Awaitable[_T]], last: Callable[[], _T]
+        self,
+        command: int,
+        operation: str,
+        read: Callable[[], Awaitable[_T]],
+        last: Callable[[], _T],
     ) -> _T | None:
         """Read MAIN by 25 00 / 26 00, or ``None``: read it plainly as before.
 
@@ -2698,15 +2703,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         MAIN's own address takes its place only where the profile says that
         selector 00 is MAIN and this radio already answered *command* in this
         CI-V generation (the state poll asks it), so firmware that never
-        answers it costs no wait. A refusal (IC-9700 in satellite mode) means
+        answers it costs no wait, and while the poll's own question is not
+        open: the repeat would wait behind it. Like the plain read it is
+        refused when the selection changes before the wire. A refusal (IC-9700 in satellite mode) means
         a plain read; after a lost answer ``last`` gives the value MAIN's own
         address last answered.
         """
         if not (
             selector_zero_is_main(self._profile, control_transport_of(self))
             and self._selected_read_fallback.selected_answered(command)
+        ) or self._civ_request_tracker.awaits_answer(
+            CivRequestKey(command, None, data_prefix=b"\x00")
         ):
             return None
+        self._require_cmd29_route(
+            command, None, receiver=RECEIVER_MAIN, operation=operation
+        )
         try:
             return await read()
         except CommandRejectedError:
@@ -2866,6 +2878,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             if receiver == RECEIVER_MAIN:
                 main_mode = await self._read_answered_main(
                     0x26,
+                    "get_mode_info",
                     self._get_selected_mode,
                     lambda: self._observed_mode_info(
                         receiver, own_read=(0x26, self._cache_ttl_mode)

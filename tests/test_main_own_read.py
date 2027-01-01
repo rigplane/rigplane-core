@@ -286,6 +286,34 @@ async def test_with_sub_known_selected_nothing_is_asked(
         assert _bodies(fake, start) == []
 
 
+@virtual_clock
+@_MODELS
+async def test_a_lost_poll_answer_does_not_hold_the_direct_read(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    addr: int,
+    radio_cls: Any,
+) -> None:
+    """The next 25 00 answer belongs to the open poll question, so a direct
+    25 00 would hold the command queue for a whole window, a PTT release too."""
+    async with _connected(clock, monkeypatch, model, addr, radio_cls) as (radio, fake):
+        assert await _run(clock, radio.get_freq(0)) == _MAIN_HZ
+        await _poll_main(clock, radio)
+        for command, plain, read, value in (
+            (0x25, "03", radio.get_freq, _MAIN_HZ),
+            (0x26, "04", radio.get_mode, ("USB", 1)),
+        ):
+            fake.lose_next_answer(command)
+            await _run(
+                clock, radio.send_civ(command, data=b"\x00", wait_response=False)
+            )
+            start, began = len(fake.wire_frames), clock()
+            assert await _run(clock, read(0)) == value
+            assert clock() - began < _ANSWER_WINDOW_S / 2
+            assert _bodies(fake, start) == [plain]
+
+
 def test_which_profiles_address_main() -> None:
     """Profile data: 25 00 / 26 00 address MAIN on every Icom with two receivers."""
     rigs = discover_rigs(REPO_ROOT / "rigs")
