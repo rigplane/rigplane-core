@@ -2316,7 +2316,7 @@ class AudioBroadcaster:
             and self._radio is not None
             and CAP_LAN_DUAL_RX_AUDIO_ROUTING in self._radio.capabilities
         ):
-            receivers = ("MAIN", "SUB")
+            receivers: tuple[str, ...] = ("MAIN", "SUB")
         elif isinstance(profile, RadioProfile) and profile.receiver_count == 1:
             receivers = ("MAIN",)
         else:
