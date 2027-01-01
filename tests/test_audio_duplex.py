@@ -767,9 +767,9 @@ class TestYaesuExclusiveDuplexTx:
             assert len(backend.rx_streams) == 1
             assert backend.duplex_streams == [] and backend.tx_streams == []
             # RX frames reach the bus BEFORE the TX arm.
-            backend.rx_streams[0].inject_frame(b"\x01\x02")
+            backend.rx_streams[0].inject_frame(b"\x01\x02" * 960)
             pkt = await sub.get(timeout=1.0)
-            assert pkt is not None and pkt.data == b"\x01\x02"
+            assert pkt is not None and pkt.data == b"\x01\x02" * 960
             assert pkt.span is not None
             generations = [pkt.span.generation]
 
@@ -782,9 +782,9 @@ class TestYaesuExclusiveDuplexTx:
                 assert backend.duplex_streams[0].running
                 # RX frames keep flowing DURING the TX arm — the bus
                 # callback survived the RX → duplex handoff.
-                backend.duplex_streams[0].inject_frame(b"\x03\x04")
+                backend.duplex_streams[0].inject_frame(b"\x03\x04" * 960)
                 pkt = await sub.get(timeout=1.0)
-                assert pkt is not None and pkt.data == b"\x03\x04"
+                assert pkt is not None and pkt.data == b"\x03\x04" * 960
                 assert pkt.span is not None
                 generations.append(pkt.span.generation)
                 # TX frames ride the duplex stream's TX queue.
@@ -798,9 +798,9 @@ class TestYaesuExclusiveDuplexTx:
             assert not backend.duplex_streams[0].running
             running_rx = [s for s in backend.rx_streams if s.running]
             assert len(running_rx) == 1
-            running_rx[0].inject_frame(b"\x07\x08")
+            running_rx[0].inject_frame(b"\x07\x08" * 960)
             pkt = await sub.get(timeout=1.0)
-            assert pkt is not None and pkt.data == b"\x07\x08"
+            assert pkt is not None and pkt.data == b"\x07\x08" * 960
             # MOR-6858: the device was closed twice for an unknown time.
             assert pkt.span is not None
             generations.append(pkt.span.generation)

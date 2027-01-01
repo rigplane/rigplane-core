@@ -91,6 +91,9 @@ class _FakeTranscoder:
     def __init__(self) -> None:
         self.frames: list[bytes] = []
 
+    def set_opus_bitrate(self, bps: int) -> None:
+        assert bps in (64000, 128000)
+
     def pcm_to_opus(self, pcm: bytes) -> bytes:
         self.frames.append(bytes(pcm))
         return b"opus-frame"
@@ -1283,6 +1286,30 @@ class TestRxOpusProfiles:
                 await handler._stop_rx()
         assert not source._rx_wire_seq
 
+    async def test_wire_sequence_continues_over_a_repeated_start(self) -> None:
+        """The same socket asks again and names no identity."""
+        radio, bus = _make_radio()
+        handler = AudioHandler(_make_ws(), radio, AudioBroadcaster(radio))
+        seen: list[int] = []
+        with patch(
+            "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+            return_value=_FakeTranscoder(),
+        ):
+            try:
+                for _ in range(2):
+                    await handler._start_rx(
+                        preferred_rx_codec=AUDIO_CODEC_PCM16, rx_opus_profile="digital"
+                    )
+                    queue = handler._frame_queue
+                    await _inject(bus, queue, payload=PCM_PAYLOAD * 2)
+                    seen += [
+                        struct.unpack_from("<H", queue.get_nowait(), 2)[0]
+                        for _ in range(2)
+                    ]
+            finally:
+                await handler._stop_rx()
+        assert seen == [0, 1, 2, 3]
+
     async def test_wire_sequence_continues_across_same_identity_resubscribe(
         self,
     ) -> None:
@@ -1498,6 +1525,30 @@ class TestDigitalRxReviewFindings:
             assert source._client_opus_transcoders == {}
         finally:
             await handler._stop_rx()
+
+    @pytest.mark.parametrize("timed_first", [True, False])
+    async def test_opus_native_header_is_not_shared_between_kinds_of_clients(
+        self, timed_first: bool
+    ) -> None:
+        """A packet without a position goes out as 0x10 to both clients; only
+        the one that asked for positions gets the packet's own duration."""
+        radio, bus = _make_radio(codec=AudioCodec.OPUS_1CH)
+        source = AudioBroadcaster(radio)
+        plain = AudioHandler(_make_ws(), radio, source)
+        timed = AudioHandler(_make_ws(), radio, source)
+        for handler in (timed, plain) if timed_first else (plain, timed):
+            await handler._start_rx(rx_timeline=handler is timed)
+        try:
+            payload = b"\xf8" + bytes(59)  # one 20 ms Opus frame
+            bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=0, data=payload))
+            (plain_frame,) = await _drain(plain._frame_queue, 1)
+            (timed_frame,) = await _drain(timed._frame_queue, 1)
+            assert plain_frame[AUDIO_HEADER_SIZE:] == payload
+            assert timed_frame[AUDIO_HEADER_SIZE:] == payload
+            assert (plain_frame[7], timed_frame[7]) == (1, 20)
+        finally:
+            await timed._stop_rx()
+            await plain._stop_rx()
 
     async def test_opus_native_passthrough_legacy_client_keeps_frame_ms(
         self,

@@ -124,12 +124,12 @@ def test_an_old_first_burst_does_not_set_the_delay() -> None:
     assert played.delay_ms(2)[1] <= clean.delay_ms(2)[1] + 1
 
 
-def test_audio_that_waited_through_an_outage_is_forgotten() -> None:
+@pytest.mark.parametrize("read_first", [True, False])
+def test_audio_that_waited_through_an_outage_is_forgotten(read_first: bool) -> None:
     """A burst nobody read, then silence past the outage: it never plays.
 
-    The first read after the outage returns nothing and forgets the burst,
-    so playback starts with the next audio of the same generation at its
-    usual delay.
+    The first read or write after the outage forgets the burst, so playback
+    starts with the next audio of the same generation at its usual delay.
     """
     timeline = MediaTimeline(np, RATE, 1)
     for index in range(10):
@@ -138,7 +138,8 @@ def test_audio_that_waited_through_an_outage_is_forgotten() -> None:
             MediaSpan(1, index * FRAME, FRAME),
             _sound(index * FRAME, FRAME).reshape(-1, 1),
         )
-    assert timeline.read(1.5, FRAME) is None
+    if read_first:
+        assert timeline.read(1.5, FRAME) is None
     heard: list[int] = []
     for block in range(75):
         now = 1.5 + (block + 1) * 0.02

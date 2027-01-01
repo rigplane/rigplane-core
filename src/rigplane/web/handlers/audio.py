@@ -928,6 +928,8 @@ def _parse_client_identity(msg: dict[str, Any]) -> str | None:
 
 class _AudioPacketLike(Protocol):
     data: bytes
+    concealed: bool
+    span: MediaSpan | None
 
 
 class _AudioSubscription(Protocol):
@@ -1175,6 +1177,11 @@ class AudioBroadcaster:
                 ):
                     self.invalidate_rx_start_status()
             wire_seq = self._seq
+            if ws is not None:
+                # Wire frame numbers go on over a repeated request on one socket.
+                for old_id, old in self._client_ws.items():
+                    if old is ws:
+                        wire_seq = self._rx_wire_seq.get(old_id, wire_seq)
             if identity is not None:
                 for old_id in [
                     cid
@@ -2790,11 +2797,11 @@ class AudioBroadcaster:
                 # (decode → DSP → taps) is shared; from here each browser
                 # WS client gets its own negotiated wire codec.  Pass-
                 # through payloads (PCM16, Opus-native) reuse one cached
-                # frame per codec and stay strictly 1:1; Opus transcodes
+                # frame per codec and header duration and stay strictly 1:1; Opus transcodes
                 # are per-client and N:M — the reframing accumulator may
                 # emit 0..N exact 20 ms frames per radio packet (MOR-596),
                 # legacy clients use the source seq, profiled clients count wire frames.
-                shared_frames: dict[int, bytes] = {}
+                shared_frames: dict[tuple[int, int], bytes] = {}
                 dead_ids: list[int] = []
                 for client_id, q in list(self._clients.items()):
                     ws = self._client_ws.get(client_id)
@@ -2834,7 +2841,9 @@ class AudioBroadcaster:
                             sequence = self._seq
                         else:
                             self._rx_wire_seq[client_id] = (sequence + 1) & 0xFFFF
-                        frame = shared_frames.get(codec) if shared else None
+                        frame = (
+                            shared_frames.get((codec, hdr_frame_ms)) if shared else None
+                        )
                         if span is not None and start is not None:
                             frame = encode_timed_rx_frame(
                                 codec,
@@ -2862,7 +2871,7 @@ class AudioBroadcaster:
                                 payload,
                             )
                             if shared:
-                                shared_frames[codec] = frame
+                                shared_frames[codec, hdr_frame_ms] = frame
                         try:
                             q.put_nowait(frame)
                         except asyncio.QueueFull:

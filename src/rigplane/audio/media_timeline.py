@@ -143,6 +143,8 @@ class MediaTimeline:
             self.late_samples += len(pcm)
             return
         if self._cursor is None:
+            if now - self._last_at > _OUTAGE_S:
+                self._waiting.clear()  # nobody played it in time
             if not self._waiting:
                 self._first_at = now
             self._newest = max(self._newest, span.start + len(pcm))

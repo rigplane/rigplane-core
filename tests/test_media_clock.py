@@ -278,7 +278,11 @@ async def test_lan_late_opus_packet_of_another_length(
             limit=1.0,
         )
         concealed.send_payload(2, forty)  # after its slot
-        await clock.elapse(0.1)
+        # The sender goes on in the usual length; 7 never comes.
+        for seq in (4, 5, 6, 8, 9):
+            await clock.elapse(0.02 if seq != 8 else 0.04)
+            concealed.send_payload(seq, twenty)
+        await clock.elapse(0.3)
     finally:
         await concealed.stream.stop_rx()
     output = _up_to_last_received(concealed.output)
@@ -288,10 +292,17 @@ async def test_lan_late_opus_packet_of_another_length(
         (960, 960),
         (1920, 960),
         (0, 960),
+        (960, 960),
+        (1920, 960),
+        (2880, 960),
+        (3840, 960),  # 7: once the length varied, nobody can tell again
+        (0, 960),
+        (960, 960),
     ]
-    assert [p.concealed for p in output] == [False, False, True, False]
-    assert len({span.generation for span in spans[:3]}) == 1
-    assert spans[2].generation < spans[3].generation
+    assert [seq for seq, p in enumerate(output) if p.concealed] == [2, 7]
+    assert [span.generation - spans[0].generation for span in spans] == (
+        [0] * 3 + [1] * 5 + [2] * 2
+    )
 
 
 @pytest.mark.parametrize(
@@ -435,25 +446,24 @@ async def test_restarted_lan_stream_is_a_new_generation(clock: VirtualClock) -> 
 
 async def _icom_usb(
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[Any, Any, Callable[[bytes], None]]:
-    radio, driver = _make_radio()
-    return radio, driver, driver.emit_rx_pcm
+) -> tuple[Any, Any, Callable[[bytes], None], bytes]:
+    radio, driver = _make_radio()  # IC-7610: its audio is labelled stereo
+    return radio, driver, driver.emit_rx_pcm, b"\x01\x02\x03\x04"
 
 
 async def _yaesu_usb(
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[Any, Any, Callable[[bytes], None]]:
+) -> tuple[Any, Any, Callable[[bytes], None], bytes]:
     radio, driver = _make_traced_radio(monkeypatch)
-    return radio, driver, driver.inject_rx_frame
+    return radio, driver, driver.inject_rx_frame, b"\x01\x02"
 
 
 @pytest.mark.parametrize("source", [_icom_usb, _yaesu_usb], ids=["icom", "yaesu"])
 async def test_usb_capture_counts_frames_until_the_stream_is_replaced(
     source: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    radio, driver, emit = await source(monkeypatch)
-    # 20 ms of mono, also where the codec says stereo: a mono device clamps it.
-    frame = b"\x01\x02" * 960
+    radio, driver, emit, sample = await source(monkeypatch)
+    frame = sample * 960
     driver.rx_capture = CaptureStream(1, 20)
     packets: list[AudioPacket] = []
     await radio.connect()
@@ -463,7 +473,7 @@ async def test_usb_capture_counts_frames_until_the_stream_is_replaced(
         emit(frame)
         # E.g. the duplex handoff around TX, which brings its own frame length.
         driver.rx_capture = CaptureStream(2, 40)
-        emit(b"\x01\x02" * 1920)
+        emit(sample * 1920)
     finally:
         await radio.stop_rx()
         await radio.disconnect()
@@ -481,15 +491,15 @@ async def test_short_usb_frame_has_no_position_and_restarts_the_next(
     source: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A capture that fell back to another rate has no honest position."""
-    radio, driver, emit = await source(monkeypatch)
+    radio, driver, emit, sample = await source(monkeypatch)
     driver.rx_capture = CaptureStream(1, 20)
     packets: list[AudioPacket] = []
     await radio.connect()
     await radio.start_rx(packets.append)
     try:
-        emit(b"\x01\x02" * 960)
-        emit(b"\x01\x02" * 480)
-        emit(b"\x01\x02" * 960)
+        emit(sample * 960)
+        emit(sample * 480)
+        emit(sample * 960)
     finally:
         await radio.stop_rx()
         await radio.disconnect()
