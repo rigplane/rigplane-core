@@ -1,4 +1,5 @@
 import { acknowledgeCommand, applyCommandLifecycleProjection, beginCommand, cancelPendingCommands, failCommand, isDirectVfoSlot, markCommandDispatched, type CommandLifecycle } from '$lib/stores/commands.svelte';
+import { getCapabilities } from '$lib/stores/capabilities.svelte';
 import { makeCommandId } from '$lib/types/protocol';
 import * as controlTransport from '$lib/transport/ws-client';
 import { getControlSession, onCommandDelivery, onControlSessionTransition, sendCommand } from '$lib/transport/ws-client';
@@ -179,6 +180,21 @@ export interface RadioIntentDispatchResult {
   readonly transportAccepted: boolean;
 }
 
+/**
+ * MOR-7061: the intents that retune or reselect what a receiver gets --
+ * frequency, band, mode, filter, receiver/VFO selection and memory recall.
+ * On a receive-only radio (`receiveOnly`, a `[receive_only]` profile) Core
+ * refuses every one of them, and the page offers none of them, so a send
+ * from any path (panorama drag, wheel, digit, dialog, keyboard, recall)
+ * is dropped here, at the one funnel every path shares, with no message.
+ * Unkey, emergency and release paths never use these names and are
+ * unaffected, as is every intent not listed here.
+ */
+const RECEIVE_ONLY_SILENT_INTENTS: ReadonlySet<string> = new Set<RadioIntentName>([
+  'set_freq', 'set_vfo_freq', 'set_band', 'set_mode', 'set_filter',
+  'set_vfo', 'set_memory_mode', 'memory_to_vfo',
+]);
+
 export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentDispatchResult {
   if (typeof intent !== 'object' || intent === null || Array.isArray(intent)) throw new TypeError('Invalid radio intent envelope');
   const candidate = intent as unknown as Record<PropertyKey, unknown>;
@@ -203,6 +219,18 @@ export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentD
   }
   const id = (candidate.id as string | undefined) ?? makeCommandId();
   const originalEpoch = getControlSession().epoch;
+  if (RECEIVE_ONLY_SILENT_INTENTS.has(name) && getCapabilities()?.receiveOnly === true) {
+    // Not offered, so never sent: no lifecycle is begun (nothing observes
+    // it) and the stillborn record below only satisfies the signatures the
+    // tuning accumulator and the extension host read. `cancelled` with no
+    // error is silent everywhere and retires any in-flight burst at once.
+    const now = Date.now();
+    const stillborn: CommandLifecycle = {
+      id, name, params: params as Record<string, unknown>, originalEpoch,
+      createdAt: now, updatedAt: now, timeoutMs: 0, status: 'cancelled',
+    };
+    return { lifecycle: stillborn, transportAccepted: false };
+  }
   const lifecycle = beginCommand({ id, name, params: params as Record<string, unknown>, originalEpoch });
   const wireParams = specsByName.get(name)?.level === 'normalized'
     ? { ...(params as Record<string, unknown>), level_unit: 'normalized' }
