@@ -45,7 +45,7 @@ describe('fetchCapabilities', () => {
     [{ 'X-RigPlane-Remote-Station': '0' }, undefined],
     [{}, undefined],
   ])('takes the remote station from the host header only (MOR-7056) %j', async (headers, remoteStation) => {
-    mockCapabilities(makeCapabilities(), headers);
+    mockCapabilities(makeCapabilities(remoteStation ? {} : { remoteStation: true }), headers);
     const { fetchCapabilities } = await import('../http-client');
     expect((await fetchCapabilities()).remoteStation).toBe(remoteStation);
   });
