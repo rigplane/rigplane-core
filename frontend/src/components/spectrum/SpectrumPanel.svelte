@@ -165,6 +165,8 @@
 
   const vfoHandlers = getVfoHandlers();
   const filterHandlers = getFilterHandlers();
+  /** MOR-7061: a receive-only radio refuses tuning and every change of its own scope window. */
+  let radioWritable = $derived(runtime.caps?.receiveOnly !== true);
   const scopeHandlers = bindSemanticSurfaceHandlers().scopeControls;
   // This lifecycle is presentation-only: it never replaces radio-confirmed
   // state. It preserves the release target while the existing command
@@ -1359,8 +1361,9 @@
       spanHz > 0 ? spanHz : 100_000);
   });
   // MOR-4386: the overlay's [S] / [B] targets come from the same presets.
+  // MOR-7061: on the radio's own scope they move its window, which a receive-only radio refuses.
   let scopeOverlay = $derived(scopeOverlayTargets(
-    scopePresetOptions, spectrumAuthority?.frequencyHz ?? displayFrequencyHz ?? null));
+    radioWritable || sdrSource ? scopePresetOptions : [], spectrumAuthority?.frequencyHz ?? displayFrequencyHz ?? null));
   // MOR-4386: S/B pin an absolute view and the radio answers in a window it
   // owns (FIX). Returning the radio to CTR is the way back to following the
   // VFO, so leaving a radio-owned window retires the pin.
@@ -2366,8 +2369,8 @@
         <span>{t('core.overlay.scopeOutOfRange', {
           start: (startFreq / 1e6).toFixed(3), end: (endFreq / 1e6).toFixed(3),
         })}</span>
-        <button type="button" title={controlTooltip('scopeSwitchToCtr')} onpointerdown={(event) => event.stopPropagation()}
-          onclick={() => scopeHandlers.onModeChange(0)}>{t('core.overlay.scopeSwitchToCtr')}</button>
+        {#if radioWritable}<button type="button" title={controlTooltip('scopeSwitchToCtr')} onpointerdown={(event) => event.stopPropagation()}
+          onclick={() => scopeHandlers.onModeChange(0)}>{t('core.overlay.scopeSwitchToCtr')}</button>{/if}
       </div>
     {/if}
   {/snippet}
@@ -2542,7 +2545,7 @@
         {#if sdrSource}<SdrTxFrozenIndicator active={sdrTxFrozen} />{/if}
       </div>
       {/key}
-      {#if !audioFft}<DxOverlay spots={dxSpots} startFreq={viewportStartFreq} endFreq={viewportEndFreq} onTune={handleTune} />{/if}
+      {#if !audioFft}<DxOverlay spots={dxSpots} startFreq={viewportStartFreq} endFreq={viewportEndFreq} onTune={radioWritable ? handleTune : undefined} />{/if}
       <!-- Tuning + passband indicator overlays the waterfall -->
       {#if tuneVisible && spanHz > 0}
         {#if pbWidthPct > 0}
@@ -2578,7 +2581,7 @@
       <!-- MOR-4387 (owner build-4): a ZOOM− that is a no-op at the fixed
            edges says why and offers the one-tap CTR return — the same
            reason the disabled SPAN keys carry in FIX. -->
-      {#if zoomFixedHint && isSpanDisabledScope(scopeMode)}
+      {#if zoomFixedHint && radioWritable && isSpanDisabledScope(scopeMode)}
         <div class="passband-unknown scope-zoom-hint" data-testid="zoom-fixed-hint" role="status">
           <span>{t('core.scope.spanWorksInCtr')}</span>
           <button
@@ -2597,7 +2600,7 @@
   </div>
 </div>
 
-{#if !audioFft}<EiBiBrowser bind:visible={showEiBi} />{/if}
+{#if !audioFft}<EiBiBrowser bind:visible={showEiBi} tunable={radioWritable} />{/if}
 {/key}
 
 <style>

@@ -57,7 +57,7 @@ function startApp() {
   flushSync();
 }
 function response(status: number, body: unknown = {}) {
-  return { status, ok: status === 200, json: async () => body };
+  return { status, ok: status === 200, headers: new Headers(), json: async () => body };
 }
 
 beforeEach(() => {

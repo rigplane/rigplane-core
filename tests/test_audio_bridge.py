@@ -30,7 +30,7 @@ from rigplane.audio.backend import (
 )
 from rigplane.audio.bus import AudioBus
 from rigplane.audio.lan_stream import AudioPacket
-from rigplane.audio.session import AudioSession
+from rigplane.audio.session import AudioSession, AudioSessionState
 from rigplane.audio_bridge import (
     AudioBridge,
     CHANNELS,
@@ -1993,6 +1993,105 @@ async def test_failed_state_after_max_retries():
     await waiter.wait_for(BridgeState.FAILED, timeout=2.0)
     assert bridge.bridge_state == BridgeState.FAILED
     assert any(e.reason == "max_retries" for e in waiter.events)
+
+
+@pytest.mark.parametrize("radio_type", [LanLikeRadio, ExclusiveUsbRadio])
+async def test_exhausted_reconnect_holds_no_radio_audio(
+    radio_type: type[LanLikeRadio] | type[ExclusiveUsbRadio],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-7119: every attempt takes the transmit lease first and then finds
+    the radio's receive sound missing. The bridge that gave up must not keep
+    that lease: the next press from the page would leave the device open."""
+    radio = radio_type()
+    backend = _bridge_backend()
+    waiter = _StateWaiter()
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        backend=backend,
+        max_retries=2,
+        retry_base_delay=0.01,
+        on_state_changed=waiter,
+    )
+    await bridge.start()
+    session = bridge._session
+    assert session is not None and session.tx_demand == 1
+
+    async def _no_receive(callback: object, *, jitter_depth: int | None = None) -> None:
+        raise ConnectionError("radio is away")
+
+    monkeypatch.setattr(radio, "start_rx", _no_receive)
+    backend.tx_streams[0].fail_on_write = OSError("gone")
+    radio.audio_bus._on_opus_packet(
+        AudioPacket(ident=0x80, send_seq=3, data=b"\xbb" * 100)
+    )
+    await waiter.wait_for(BridgeState.FAILED, timeout=2.0)
+
+    assert (session.rx_demand, session.tx_demand) == (0, 0)
+    lease = await session.acquire_tx("web")
+    await lease.push(b"\x01\x00" * 160)
+    await bridge.stop()  # not the owner of the page's transmission
+    assert session.state is AudioSessionState.TX_ONLY
+    await lease.release()
+    assert session.state is AudioSessionState.IDLE
+
+
+async def test_failed_receive_release_still_returns_the_transmit_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-7119: the radio refuses to settle receive while the bridge cleans up
+    a failed attempt; the transmit lease goes back all the same."""
+    radio = LanLikeRadio()
+    bridge = AudioBridge(
+        radio, device_name="RigPlane Virtual Cable", backend=_bridge_backend()
+    )
+    await bridge.start()
+    session, rx_sub = bridge._session, bridge._rx_sub
+    assert session is not None and rx_sub is not None and session.tx_demand == 1
+    release = rx_sub.release
+
+    async def _release_then_fail() -> None:
+        await release()
+        raise ConnectionError("radio is away")
+
+    monkeypatch.setattr(rx_sub, "release", _release_then_fail)
+    with pytest.raises(ConnectionError):
+        await bridge._teardown_streams()
+    assert (session.rx_demand, session.tx_demand) == (0, 0)
+    assert session.state is AudioSessionState.IDLE
+    await bridge.stop()
+
+
+async def test_stop_during_the_cleanup_of_a_failed_attempt_ends_the_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-7119: a cleanup that swallows the cancellation of stop() must not
+    bring an endlessly retrying bridge back to life."""
+    bridge = AudioBridge(
+        LanLikeRadio(),
+        device_name="RigPlane Virtual Cable",
+        backend=_bridge_backend(),
+        max_retries=0,
+        retry_base_delay=0.0,
+    )
+    calls = 0
+
+    async def _setup() -> None:
+        raise ConnectionError("radio is away")
+
+    async def _teardown() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # the cleanup after the first failed attempt
+            bridge._set_state(BridgeState.IDLE, "stopped")
+
+    monkeypatch.setattr(bridge, "_setup_streams", _setup)
+    monkeypatch.setattr(bridge, "_teardown_streams", _teardown)
+    bridge._set_state(BridgeState.RECONNECTING, "device_lost")
+    await bridge._reconnect_loop()
+    assert calls == 2
+    assert bridge.bridge_state is BridgeState.IDLE
 
 
 async def test_stop_cancels_reconnect_task():

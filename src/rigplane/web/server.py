@@ -186,6 +186,7 @@ from .api_contract import (  # noqa: TID251
     CivIngressPayload,
     ConnectionIdentityRecord,
     ConnectionSessionRecord,
+    FrontPanelVfoChangeCapability,
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
     MemoryCapability,
@@ -273,6 +274,7 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    ReceiveOnlyCapable,
     attenuator_steps,
     provider_meter_calibrations,
     provider_mode_catalog,
@@ -916,9 +918,26 @@ def _serialize_cw_text(profile: "RadioProfile", radio: object) -> dict[str, obje
 def _serialize_vfo_readback(profile: "RadioProfile", radio: object) -> str:
     effective: str = profile.vfo_readback_for_transport(control_transport_of(radio))
     # Keep the existing presentation for absolute frequency-only links.
-    if effective == "absolute" and profile.vfo_readback == "none":
+    if effective == "unlabeled" or (
+        effective == "absolute" and profile.vfo_readback == "none"
+    ):
         return "none"
     return effective
+
+
+def _serialize_front_panel_vfo_change(
+    profile: "RadioProfile", radio: object
+) -> FrontPanelVfoChangeCapability:
+    """Publish the profile's VFO-change fact for the live link (MOR-4565).
+
+    ``frontPanelVfoChangeUnreported`` is present, and ``True``, only when
+    ``[vfo].front_panel_vfo_change_by_transport`` says ``"unreported"`` for
+    the control transport of the radio in use, never from the model name
+    or ``has_lan``. A link with no entry gets no key.
+    """
+    if not profile.front_panel_vfo_change_unreported(control_transport_of(radio)):
+        return {}
+    return {"frontPanelVfoChangeUnreported": True}
 
 
 def _serialize_filter_config(profile: "RadioProfile") -> dict[str, dict[str, object]]:
@@ -974,6 +993,18 @@ def _serialize_agc_s_meter_stop(profile: "RadioProfile") -> dict[str, int]:
     """The AGC mode that can stop the S-meter, only for radios that declare it."""
     mode = profile.agc_s_meter_stops_mode
     return {} if mode is None else {"agcSMeterStopsMode": mode}
+
+
+def _serialize_computer_voice(
+    profile: "RadioProfile", transport: RadioTransport
+) -> dict[str, bool]:
+    """Said only for a link that carries the computer's voice with DATA on.
+
+    The page then keys after its TX sound has started, so the key is known to
+    carry it and DATA is switched on before the key (MOR-4822).
+    """
+    needed = profile.computer_voice_needs_data_on(transport)
+    return {"computerVoiceNeedsData": True} if needed else {}
 
 
 def _serialize_scan_domains(profile: "RadioProfile") -> dict[str, object]:
@@ -2674,6 +2705,18 @@ class WebServer:
             return
         self._spawn(self._read_managed_tx_keyed(authority))
 
+    async def reread_managed_tx_keyed(self) -> None:
+        """Take ``tx_active_hint`` from the authority now.
+
+        For the end of :meth:`stop`, which detaches the change listener before
+        the last release: without this the hint keeps the old key (MOR-7062).
+        """
+        authority = self._managed_tx_authority()
+        if authority is None:
+            self._managed_tx_keyed = False
+            return
+        await self._read_managed_tx_keyed(authority)
+
     async def _read_managed_tx_keyed(self, authority: object) -> None:
         try:
             projection = await authority.snapshot()  # type: ignore[attr-defined]
@@ -2717,6 +2760,10 @@ class WebServer:
             # A newer change notification already built a fresher document;
             # never queue an older record behind it.
             return
+        # The page now shows this reading: the next broadcast compares with it.
+        self._last_announced_observed_ptt = ObservedPtt(
+            document["txObservation"]["observedPtt"]
+        )
         event = {"type": "event", "name": "managed_transmit_changed", "data": document}
         for q in list(self._control_event_queues):
             if (
@@ -5158,6 +5205,7 @@ class WebServer:
                     "filterConfig": _serialize_filter_config(profile),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": _serialize_vfo_readback(profile, self._radio),
+                    **_serialize_front_panel_vfo_change(profile, self._radio),
                     "hasLan": profile.has_lan,
                     "attValues": (
                         list(profile.att_values) if profile.att_values else None
@@ -6111,6 +6159,7 @@ class WebServer:
                     **_serialize_memory(profile),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": _serialize_vfo_readback(profile, self._radio),
+                    **_serialize_front_panel_vfo_change(profile, self._radio),
                     "freqRanges": freq_ranges,
                     **(
                         {"ctcssTones": list(profile.ctcss_tones_centihz)}
@@ -6158,11 +6207,22 @@ class WebServer:
                     "dataModeInputs": _serialize_mod_inputs(
                         profile, control_transport_of(self._radio)
                     ),
+                    **_serialize_computer_voice(
+                        profile, control_transport_of(self._radio)
+                    ),
                     "keyboard": _serialize_keyboard_config(profile),
                     "antennas": profile.antenna_tx_count,
                     "hasRxAntenna": profile.antenna_has_rx_ant,
                 }
             )
+            # MOR-7061: a receive-only profile refuses every write -- the
+            # page offers no choice or tuning control for it. The key is
+            # present only then, so any other radio's payload is unchanged.
+            if (
+                isinstance(self._radio, ReceiveOnlyCapable)
+                and self._radio.is_receive_only
+            ):
+                payload["receiveOnly"] = True
             payload.update(_serialize_scope_ref_range(profile))
             if profile.controls:
                 payload["controls"] = profile.controls

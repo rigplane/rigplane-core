@@ -50,6 +50,7 @@ class _OpuslibBackend:
 
     def __init__(self, opuslib_module: Any) -> None:
         self._opuslib = opuslib_module
+        self._lib: Any | None = None
 
     def create_encoder(self, sample_rate: int, channels: int) -> Any:
         application = getattr(self._opuslib, "APPLICATION_AUDIO", 2049)
@@ -57,6 +58,23 @@ class _OpuslibBackend:
 
     def create_decoder(self, sample_rate: int, channels: int) -> Any:
         return self._opuslib.Decoder(sample_rate, channels)
+
+    def set_bitrate(self, encoder: Any, bps: int) -> None:
+        # opus_encoder_ctl is variadic. Apple arm64 requires the exact fixed
+        # prefix. Keep this prototype private, separate from opuslib's binding.
+        if self._lib is None:
+            self._lib = ctypes.CDLL(self._opuslib.api.libopus._name)
+        ctl = self._lib.opus_encoder_ctl
+        ctl.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        ctl.restype = ctypes.c_int
+        state = encoder.encoder_state
+        actual = ctypes.c_int()
+        if (
+            ctl(state, 4002, ctypes.c_int(bps))  # OPUS_SET_BITRATE
+            or ctl(state, 4003, ctypes.byref(actual))  # OPUS_GET_BITRATE
+            or actual.value != bps
+        ):
+            raise AudioCodecBackendError("Opus bitrate negotiation failed")
 
     def encode(self, encoder: Any, pcm_data: bytes, frame_samples: int) -> bytes:
         out: bytes = encoder.encode(pcm_data, frame_samples)
@@ -155,6 +173,7 @@ class PcmOpusTranscoder:
         *,
         backend: _OpusBackend | None = None,
     ) -> None:
+        self._target_bps: int | None = None
         self._fmt = fmt if fmt is not None else PcmAudioFormat()
         self._validate_format(self._fmt)
 
@@ -179,6 +198,17 @@ class PcmOpusTranscoder:
     def fmt(self) -> PcmAudioFormat:
         """Active PCM format."""
         return self._fmt
+
+    def set_opus_bitrate(self, bps: int) -> None:
+        """Retune one live encoder, keeping its history and buffered samples."""
+        if bps not in (64000, 128000):
+            raise AudioFormatError("Unsupported RX Opus bitrate")
+        if bps == self._target_bps:
+            return
+        if not isinstance(self._backend, _OpuslibBackend):
+            raise AudioCodecBackendError("Encoder bitrate control unavailable")
+        self._backend.set_bitrate(self._encoder, bps)
+        self._target_bps = bps
 
     def pcm_to_opus(self, pcm_data: bytes | bytearray | memoryview) -> bytes:
         """Encode one PCM frame to Opus."""

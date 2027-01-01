@@ -1813,10 +1813,13 @@ Notable fields:
 |------|------|-------|
 | `receivers` | `int` | Receiver count of the state the server serves: from the active profile. For a provider-owned backend (an external rigctld) it is the provider's own — `2` when it reports `dual_rx`, else `1` — whatever model is configured |
 | `modeFamilies` | `object` | Profile `[modes] families`: family name -> mode names, e.g. `{"cw": ["CW-U", "CW-L"]}`. `{}` when the profile declares none. Also in `/api/v1/info` `capabilities`. Use it instead of guessing a radio's CW mode names. |
+| `computerVoiceNeedsData` | `true` (optional) | This control link puts the computer's voice on the air only with DATA on (`[data_mode].computer_voice_by_transport`; the Xiegu G7250 over USB). RigPlane turns DATA on before a key that carries the sound and puts it back after the release. A client that sends its own sound waits for `audio_tx_format` before it keys, so the key is known to carry it. Absent on every other radio and link, and on older servers |
 | `vfoScheme` | `"ab"` \| `"main_sub"` \| `"ab_shared"` \| `"single"` | VFO label scheme of the state: from the active profile. For a provider-owned backend it is the shape of the state the provider reports (`single` for an external rigctld: one receiver-level readout), also when the configured model resolves to a profile (`--model FT-991A`): the profile then lends its catalogs only, and `vfoReadback` is absent. The A/B selection the daemon still accepts is a separate fact: the `vfo` entry of `capabilities` (present exactly when the daemon answered its VFO and accepts `set_vfo`); a `single` readout with that entry keeps the A/B selector, one without it has none |
 | `powerOnByCommand` | `"from_standby"` \| `"unsupported"` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1 (which has only the separate `powerOnCommand` field saying the profile binds a power-on command, not that it brings a powered-off radio back). Whether a power-on command turns the radio back on over the active connection's transport (profile `[power].power_on_by_command`; `unsupported` for a rigctld or unknown backend). `from_standby`: it does, but only from standby: the radio must still be powered and its control link (USB serial port, LAN server) still up after power-off; on radios with a "Power OFF Setting (for Remote Control)" menu (IC-7610, IC-9700) power-on by command, over USB as well as LAN, also needs that menu set to Standby. `unsupported`: the radio cannot be turned back on by command reliably, or it is not proven (IC-7300 over USB: two bench power cycles passed, but after a later power-off Windows lost USB enumeration of the radio until the cable was replugged). The `from_standby` values (IC-7610, IC-905, IC-9700) are from Icom documentation, not bench-proven. More values may be added: a client must treat a value it does not know as `unsupported` and must not fail on it |
 | `powerOnByCommandByTransport` | `{"serial": string, "lan": string}` | **Added in 3.6.0 (not yet released)** — absent from v3.5.1. The same value for each transport (`unsupported` for a transport the radio does not have), so a client can tell what another connection would allow. Same values and the same rule for unknown values as `powerOnByCommand` |
+| `receiveOnly` | `true` (optional) | Present only when the radio's profile forbids transmit (a `[receive_only]` table): the page offers no band/mode/filter choice and sends no tuning command for it. Absent on every other radio; clients treat absence as false |
 | `unappliedWrites` | `{command_name: reason}` | Optional map of write command names to human-readable reasons, for the active control transport. Entries identify writes known not to apply; reads remain independent. Absence of an entry does not prove a write works. Clients must tolerate unknown fields and command names. |
+| `frontPanelVfoChangeUnreported` | `true` (optional) | **Added in 3.6.10 (not yet released)**. Present, and `true`, only when the active profile declares `[vfo].front_panel_vfo_change_by_transport` `"unreported"` for the active control transport (the Xiegu G7250 over LAN): a VFO change made on the radio's own front panel does not reach Core over that link, so the served VFO readings can be those of a VFO the radio has since left. Absent when the profile claims nothing for the link, which does not mean the radio reports it. |
 | `freqRanges[].bands[].bsrCode` | `int` (optional) | Band Stack Register code for `set_band` |
 | `maxPowerW` | `int` (optional) | The profile's flat rated maximum TX power in watts (`[power].max_watts`): the base the per-band `txBands[].maxPowerW` rows are compared with. Absent when the profile declares none. Also in `/api/v1/info` `capabilities` |
 | `txBands[].maxPowerW` | `int` (optional) | Rated maximum TX power of that band in watts (profile band row `max_power_w`), never above `maxPowerW`. The RF power slider follows the band the active receiver is on, by `powerUnit`: `raw_255` keeps the full range and labels the level in watts (level x band maximum); `watts` scales the range to the band maximum over the flat `maxPowerW`. Full range and a percent label when no band declares a maximum, `powerUnit` is absent or the frequency is unknown. It is display data only: a power value that is sent is never clamped or rescaled by it |
@@ -1983,6 +1986,16 @@ The socket stays open and this client's receive goes on; the client ends
 only the transmit attempt. Every other transmit start failure keeps its
 earlier handling (the socket closes).
 
+An `audio_start` with `direction: "tx"` may carry `source: "microphone"`
+(MOR-7091): the page's microphone stream. It feeds the radio only while
+the station itself holds a transmission no CAT channel started; receive
+never feeds, and an observed ON without an intent never opens it. Dropped
+frames die in the audio path and in the push submission guard, with a
+throttled log line only under a CAT transmission.
+Absent or any other value keeps the legacy stream, which serves whatever
+transmission is keyed while it is armed. Local and remote tickets follow
+the same rule.
+
 ### `/api/v1/ws` command envelope
 
 ```json
@@ -2104,6 +2117,25 @@ The shared golden `tests/fixtures/managed-tx-refusal-wire.json` is replayed by
 `tests/test_managed_tx_refusal_contract.py` through the HTTP/WS handlers and by
 `frontend/src/lib/transport/__tests__/managed-tx-refusal.isolated.test.ts`
 through the browser WS consumer.
+
+### Managed-transmit notices
+
+`managedTransmit.notice` carries notice-only codes, never a failed state: the
+key went out (or the release ended) and the operator is told what the radio
+answered. A notice survives the release that follows and the next accepted key
+clears it; it never refuses, unkeys or blocks anything.
+
+| Code | Meaning |
+|------|---------|
+| `radio_not_transmitting` | An accepted key the readback kept reporting receive for (MOR-5433). |
+| `tx_state_unknown` | An accepted key with an unreadable TX state (MOR-5433 round 2). |
+| `release_unconfirmed` | An owed release whose repeats ended unconfirmed (MOR-6189). |
+| `computer_sound_needs_data_on` | An accepted key whose DATA switch for the computer's sound failed (MOR-4822). |
+
+The vocabulary is `runtime/managed_tx_state.py: NOTICE_LAST_ERRORS`. The SDK body
+record is `web/api_contract.py: ManagedTransmitBlockRecord`. Receivers must
+tolerate unknown codes, show a generic notice and retain the original code for
+support reports.
 
 ### Pushed fact records (`/api/v1/ws`, MOR-4279)
 

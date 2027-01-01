@@ -118,6 +118,12 @@
     /** Selects this VFO from its header; frequency gestures remain independent. */
     onSelectHeader?: () => void;
     headerReason?: string;
+    /** MOR-4565: the tooltip of the VFO name (the header, after its own
+     *  `headerReason`) and of the frequency readout, for a link that does
+     *  not report a VFO change made on the radio. Already localized by the
+     *  caller; absent on every other link. A tooltip only: nothing in this
+     *  panel is disabled or withheld by it. */
+    linkReason?: string;
   }
 
   let {
@@ -134,6 +140,7 @@
     onSelectSlot,
     onSelectHeader,
     headerReason,
+    linkReason,
   }: Props = $props();
 
   let meterVariant = $derived(layoutProfile === 'wide' ? 'vfo-wide' : 'vfo');
@@ -223,7 +230,7 @@
     <button
       type="button" class="panel-header" disabled={onSelectHeader === undefined}
       aria-label={onSelectHeader ? `Select ${receiverLabel}` : undefined}
-      title={onSelectHeader ? controlTooltip('vfoSelect', headerReason) : headerReason}
+      title={onSelectHeader ? controlTooltip('vfoSelect', headerReason ?? linkReason) : headerReason ?? linkReason}
       onclick={onSelectHeader}
     >
       <span class="vfo-label" style:min-width="var(--vfo-panel-label-width)">{receiverLabel}</span>
@@ -298,9 +305,9 @@
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <span class="vfo-freq" data-vfo-freq data-freq-tunable={!frequencyDisabled}
           data-display-state={frequencyState} class:display-unknown={displayHz === null}
+          title={linkReason ?? (frequencyEntryButton ? controlTooltip('frequencyReadout') : undefined)}
           role={frequencyEntryButton ? 'button' : undefined}
           aria-label={frequencyEntryButton ? `Set frequency — ${frequencyLabel ?? receiverLabel}` : undefined}
-          title={frequencyEntryButton ? controlTooltip('frequencyReadout') : undefined}
           tabindex={frequencyEntryButton ? 0 : undefined}
           onclickcapture={handleFrequencyClick}
           onkeydowncapture={handleFrequencyKeydown}

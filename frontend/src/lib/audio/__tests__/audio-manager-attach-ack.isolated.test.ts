@@ -23,6 +23,7 @@ import type { TxCaptureFailure, TxCodec, TxCodecSwitch, TxMic } from '../tx-mic'
 import type * as audioStore from '../../stores/audio.svelte';
 import type * as connectionStore from '../../stores/connection.svelte';
 import type * as capabilitiesStore from '$lib/stores/capabilities.svelte';
+import type { Capabilities } from '$lib/types/capabilities';
 import apiChannelGolden from '../../transport/api-channel-golden.json';
 import apiChannelWire from '../../transport/api-channel-wire.json';
 
@@ -123,7 +124,7 @@ const connectionStoreDouble = {
   setAudioConnected: vi.fn((_v: boolean) => {}),
 } satisfies Pick<typeof connectionStore, 'setAudioConnected'>;
 const capabilitiesStoreDouble = {
-  getCapabilities: vi.fn((): null => null),
+  getCapabilities: vi.fn((): Capabilities | null => null),
   subscribeCapabilities: vi.fn((): (() => void) => () => {}),
 } satisfies Pick<typeof capabilitiesStore, 'getCapabilities' | 'subscribeCapabilities'>;
 
@@ -238,5 +239,69 @@ describe('audio channel attach acknowledgement compatibility (MOR-4478)', () => 
     expect(rxFed.mock.lastCall?.[0]).toBe(frame);
 
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('the key of a local page and the start of its TX sound (MOR-4822)', () => {
+  beforeEach(() => {
+    vi.resetModules(); vi.clearAllMocks(); vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:8080' });
+  });
+  afterEach(async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.destroy();
+    capabilitiesStoreDouble.getCapabilities.mockReturnValue(null);
+    vi.unstubAllGlobals(); vi.useRealTimers();
+  });
+
+  async function pressed() {
+    const { audioManager } = await import('../audio-manager');
+    const settled = vi.fn();
+    void audioManager.startTx().then(settled);
+    await vi.advanceTimersByTimeAsync(0);
+    return { audioManager, settled, socket: FakeWebSocket.instances[0] };
+  }
+  const needsData = () => capabilitiesStoreDouble.getCapabilities.mockReturnValue(
+    { computerVoiceNeedsData: true } satisfies Partial<Capabilities> as Capabilities,
+  );
+
+  it('waits for the station to have the sound where the radio needs DATA for it', async () => {
+    needsData();
+    const { settled, socket } = await pressed();
+    socket.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
+    socket.onmessage?.({ data: txFormatAudio.text });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toHaveBeenCalledWith(null);
+  });
+
+  it('a release before the answer settles the start as cancelled', async () => {
+    needsData();
+    const { audioManager, settled, socket } = await pressed();
+    socket.open();
+    audioManager.stopTx();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalledWith(null);
+  });
+
+  it('a start the station never answers fails instead of keying late', async () => {
+    needsData();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { audioManager, settled, socket } = await pressed();
+    socket.open();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(settled).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalledWith(null);
+    expect(audioManager.txEnabled).toBe(false);
+    expect(socket.readyState).toBe(3);
+  });
+
+  it('keeps the immediate start on every other radio', async () => {
+    const { settled } = await pressed();
+    expect(settled).toHaveBeenCalledWith(null);
   });
 });

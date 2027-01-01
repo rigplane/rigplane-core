@@ -129,6 +129,12 @@
     /** MOR-4605: set while the toolbar's AUTO waterfall floor is on — the REF
      *  slot then shows and steps this local offset and never calls onRefChange. */
     refOffset?: ScopeRefOffset;
+    /** MOR-7061: the payload's `receiveOnly` key, read at the wiring seam
+     *  (this contract carries no capabilities field). Hides the radio-held
+     *  More section — every row in it writes to the radio — while the
+     *  browser-side screen groups stay. Defaults to false, so every mount
+     *  that does not pass it renders exactly as before. */
+    receiveOnly?: boolean;
     /**
      * MOR-2545 PR2 — the toolbar's screen-only control group (VIEW, AUTO,
      * AVG/PEAK, BRT, palette, band-plan layers, the STEP overflow copy),
@@ -161,7 +167,7 @@
   type Props = ExistingProps & RendererSelection;
   let {
     view, onToggleChange, onChoiceChange, spanHz = null, onSpanChange, onSpeedChange, onRefChange, refOffset,
-    moreScreen, rowTail, moreAsSheet = false, finiteAppearance, rendererContext,
+    moreScreen, rowTail, moreAsSheet = false, finiteAppearance, rendererContext, receiveOnly = false,
   }: Props = $props();
 
   /** Absent group ⇒ this surface renders nothing (S0 optional-group doctrine). */
@@ -543,7 +549,7 @@
             testid="scope-more" width={hosted ? undefined : '30px'}
             bind:element={moreKeyEl} onclick={() => { moreOpen = !moreOpen; }} />
           {#snippet menu()}
-            {@render moreSection('radio', radioHeld)}
+            {#if !receiveOnly}{@render moreSection('radio', radioHeld)}{/if}
             {#if moreScreen}
               <div data-testid="scope-more-screen">
                 {@render moreScreen(() => { moreOpen = false; }, refOffset && !moreAsSheet ? waterfallOffset : undefined)}

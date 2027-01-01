@@ -19,6 +19,8 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.core.state_store import StateStore
+from rigplane.runtime.managed_tx_authority import OwnTx
+from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from support.key_registry import KeyRegistry
 
 
@@ -421,24 +423,34 @@ class StubAuthority(KeyRegistry):
             owner=self.owner,
         )
 
+    def own_tx_nowait(self) -> OwnTx:
+        held = self.owner is not None or self.other_owner is not None
+        return OwnTx(held=held, since=float("-inf"), settled=True)
+
     async def submit_ptt(self, on: bool, owner: str, **kwargs: Any) -> Any:
         from types import SimpleNamespace
 
         self.submit_calls.append((on, owner))
         if on:
             if self.held_by_other(owner) or self.radio_tx is not None:
-                return SimpleNamespace(outcome="REJECTED")
+                return SimpleNamespace(outcome=ManagedTxOutcome.REJECTED)
             self.owner = owner
-            return SimpleNamespace(outcome="ACCEPTED")
-        if self.owner == owner:
+            return SimpleNamespace(outcome=ManagedTxOutcome.ACCEPTED)
+        released = self.owner == owner
+        if released:
             self.owner = None
-        return SimpleNamespace(outcome="ACCEPTED")
+        return SimpleNamespace(
+            outcome=ManagedTxOutcome.ACCEPTED
+            if released
+            else ManagedTxOutcome.REJECTED,
+            transition=SimpleNamespace(effects=("force_receive",) if released else ()),
+        )
 
     async def owner_disconnect(self, owner: str) -> Any:
         self.disconnect_calls.append(owner)
         if self.owner == owner:
             self.owner = None
-        return "ACCEPTED"
+        return ManagedTxOutcome.ACCEPTED
 
 
 def make_handler(

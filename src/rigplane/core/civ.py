@@ -383,6 +383,18 @@ class CivRequestTracker:
             if waiter.response_key is not None and waiter.created_monotonic > cutoff
         )
 
+    def sink_awaits_answer(self, key: CivRequestKey) -> bool:
+        """Whether a fire-and-forget question with this very key is open.
+
+        A blocking repeat would wait behind it: ``resolve`` gives the next
+        answer to the question sent first, also when that one's own answer
+        was lost. (Blocking questions are serialized by the commander.)
+        """
+        return any(
+            w.response_key == key and w.generation == self._generation
+            for w in self._ack_waiters
+        )
+
     @property
     def ack_sink_count(self) -> int:
         """Number of fire-and-forget ACK sink waiters currently tracked."""

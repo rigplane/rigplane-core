@@ -15,7 +15,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
-import { mount, flushSync } from 'svelte';
+import { mount, unmount, flushSync } from 'svelte';
 import type { ComponentProps } from 'svelte';
 import type { ReceiverId } from '../radio-view-model';
 import {
@@ -154,12 +154,16 @@ function standardFixture(
 }
 
 let targets: HTMLElement[] = [];
+// Mounted components are unmounted after each test: a left-mounted meter keeps
+// its animation-frame loop running into later test files of the same worker
+// (the `fast` project does not isolate files), MOR-6983.
+let mounted: ReturnType<typeof mount>[] = [];
 
 function mountSurface(props: ComponentProps<typeof VfoSurface>): HTMLElement {
   const target = document.createElement('div');
   document.body.appendChild(target);
   targets.push(target);
-  mount(VfoSurface, { target, props });
+  mounted.push(mount(VfoSurface, { target, props }));
   flushSync();
   return target;
 }
@@ -169,6 +173,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const component of mounted) unmount(component);
+  mounted = [];
   while (document.body.firstChild) document.body.removeChild(document.body.firstChild);
 });
 
@@ -2205,13 +2211,13 @@ describe('bridge hardware keys (MOR-2509 package C)', () => {
       const onIntent = vi.fn();
       const target = document.createElement('div');
       document.body.appendChild(target);
-      mount(VfoOperationGroup, {
+      mounted.push(mount(VfoOperationGroup, {
         target,
         props: {
           appearance: 'standard', scheme: 'main_sub',
           projection: projectVfoOperations(vfoMemoryInput('memory')), onIntent,
         },
-      });
+      }));
       flushSync();
       target.querySelector<HTMLButtonElement>('[data-vfo-memory]')!.click();
       expect(onIntent).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle-vfo-memory' });
