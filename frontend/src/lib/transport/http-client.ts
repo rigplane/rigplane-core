@@ -18,7 +18,13 @@ async function fetchApiResponse(path: string, signal?: AbortSignal): Promise<Res
 export async function fetchCapabilities(): Promise<Capabilities> {
   const res = await fetchApiResponse(`${BASE}/capabilities`);
   if (!res.ok) throw new Error(`fetchCapabilities: ${res.status}`);
-  return validateCapabilities(await res.json());
+  const caps = validateCapabilities(await res.json());
+  // MOR-7056: asked again for every control session, so it always speaks of the
+  // radio these capabilities describe.
+  const station = res.headers.get('X-RigPlane-Remote-Station');
+  if (station) caps.remoteStation = station;
+  else delete caps.remoteStation; // never from the body: only the host knows it
+  return caps;
 }
 
 export async function fetchInfo(signal?: AbortSignal): Promise<InfoResponse> {

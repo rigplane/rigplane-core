@@ -32,12 +32,23 @@ describe('fetchCapabilities', () => {
     };
   }
 
-  function mockCapabilities(payload: unknown) {
+  function mockCapabilities(payload: unknown, headers: Record<string, string> = {}) {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
+      headers: new Headers(headers),
       json: () => Promise.resolve(payload),
     }));
   }
+
+  it.each([
+    [{ 'X-RigPlane-Remote-Station': '5f1c' }, '5f1c'],
+    [{ 'X-RigPlane-Remote-Station': '' }, undefined],
+    [{}, undefined],
+  ])('takes the remote station from the host header only (MOR-7056) %j', async (headers, remoteStation) => {
+    mockCapabilities(makeCapabilities({ remoteStation: 'body' }), headers);
+    const { fetchCapabilities } = await import('../http-client');
+    expect((await fetchCapabilities()).remoteStation).toBe(remoteStation);
+  });
 
   it('returns the same validated raw object with additive extensions intact', async () => {
     const caps = makeCapabilities({ extension: { future: true } });

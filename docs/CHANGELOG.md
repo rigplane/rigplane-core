@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A page whose host says that the radio is at a station on another computer (`X-RigPlane-Remote-Station` on the capabilities answer) starts listening (LIVE) by itself, unless LIVE, RADIO or MUTE was chosen for that model at a remote station before, or somebody muted the station. Without that header a radio never listened to here still starts on RADIO, as before. The listening choice is now remembered separately for a radio on this computer and for one at a station. (MOR-7056)
+
 ### Fixed
 
 - Xiegu G7250 over USB: speech from the computer goes on the air in voice modes. The radio sends it only with DATA on, so RigPlane turns DATA on before a transmission that carries the computer's sound and puts it back after the release; if the radio refuses, a notice says so and the transmission goes on. (MOR-4822)

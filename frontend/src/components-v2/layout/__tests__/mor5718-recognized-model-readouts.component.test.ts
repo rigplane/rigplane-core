@@ -128,7 +128,7 @@ vi.mock('$lib/api/api-fetch', async (importOriginal) => {
       if (path === '/api/v1/capabilities') {
         const documents = fixtures[h.modelKey as keyof typeof fixtures];
         return {
-          ok: true, status: 200,
+          ok: true, status: 200, headers: new Headers(),
           json: async () => {
             const capabilities = structuredClone(documents.capabilities);
             if (h.withoutVfo) {
