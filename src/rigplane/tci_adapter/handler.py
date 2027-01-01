@@ -744,7 +744,8 @@ class TciAdapterHandler:
         except Exception:
             logger.debug("tci %s: managed unkey failed", self._owner, exc_info=True)
             return await self._sender_current(self._read_trx())
-        if receipt.outcome is not ManagedTxOutcome.ACCEPTED:
+        if not receipt.transition.effects:
+            # Accepted or not, this off ended nothing: say what the state is.
             return await self._sender_current(self._read_trx())
         return self._reply("trx:0,false;")
 

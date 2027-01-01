@@ -436,10 +436,15 @@ class StubAuthority(KeyRegistry):
                 return SimpleNamespace(outcome=ManagedTxOutcome.REJECTED)
             self.owner = owner
             return SimpleNamespace(outcome=ManagedTxOutcome.ACCEPTED)
-        if self.owner != owner:
-            return SimpleNamespace(outcome=ManagedTxOutcome.REJECTED)
-        self.owner = None
-        return SimpleNamespace(outcome=ManagedTxOutcome.ACCEPTED)
+        released = self.owner == owner
+        if released:
+            self.owner = None
+        return SimpleNamespace(
+            outcome=ManagedTxOutcome.ACCEPTED
+            if released
+            else ManagedTxOutcome.REJECTED,
+            transition=SimpleNamespace(effects=("force_receive",) if released else ()),
+        )
 
     async def owner_disconnect(self, owner: str) -> Any:
         self.disconnect_calls.append(owner)
