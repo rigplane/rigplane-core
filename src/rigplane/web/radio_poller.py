@@ -2793,7 +2793,9 @@ class RadioPoller:
                     self._refuse_unsupported_receiver(
                         receiver, operation="select_vfo_slot"
                     )
-                    if self._vfo_readback() == "selected_unselected":
+                    # The relative readback (25/26 00, 01) is MAIN's only, so
+                    # SUB's slot is selected without it (MOR-7138).
+                    if receiver == 0 and self._vfo_readback() == "selected_unselected":
                         await self._select_and_read_vfos(
                             slot,
                             receiver=receiver,
@@ -2807,6 +2809,10 @@ class RadioPoller:
                         set_vfo_slot = getattr(radio, "set_vfo_slot", None)
                         if set_vfo_slot is not None:
                             await set_vfo_slot(slot, receiver=receiver)
+                            if receiver == 1:
+                                # Nothing polls SUB's dial: read its new VFO.
+                                await radio.get_freq(receiver=1)
+                                await radio.get_mode(receiver=1)
                         else:
                             legacy_set_vfo = getattr(radio, "set_vfo", None)
                             if legacy_set_vfo is None:

@@ -2828,6 +2828,8 @@ class CivRuntime:
         if (
             frame.command in (0x00, 0x01, 0x03, 0x04, 0x25, 0x26)
             and self._vfo_readback() == "selected_unselected"
+            # The relative pair is MAIN's: SUB's dial goes the common way.
+            and not any(item.path.receiver_id == "1" for item in observations)
         ):
             changeset = self._host._state_store.apply_relative_vfo_observations(
                 observations,

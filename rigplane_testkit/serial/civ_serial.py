@@ -390,7 +390,7 @@ class CivSerialFake(UsbPresenceListeners):
             command_map.has("set_unselected_mode")
             and profile.supports_command("set_unselected_mode")
         )
-        self._selects_vfo_slot = self._answers_unselected_vfo and (
+        self._selects_vfo_slot = relative_vfo and (
             command_map.has("set_vfo") and profile.supports_command("set_vfo")
         )
         self._data_mode_count = profile.data_mode_count
@@ -445,6 +445,8 @@ class CivSerialFake(UsbPresenceListeners):
         self._sub_mode = mode
         self._sub_data_mode = 0  # SUB DATA flag: the 1A 06 write routes it here
         self._sub_filter_width = filter_width
+        self._sub_other_slot = (frequency_hz, mode, 0, filter_width)
+        self._sub_selected_slot = 0
         self._sub_s_meter = s_meter
         self._sub_squelch_open = True
 
@@ -1331,6 +1333,22 @@ class CivSerialFake(UsbPresenceListeners):
             self._filter_width,
         )
 
+    def _swap_sub_slots(self) -> None:
+        """Show SUB's other VFO; no command reads the one that is not shown."""
+        shown = (
+            self._sub_frequency_hz,
+            self._sub_mode,
+            self._sub_data_mode,
+            self._sub_filter_width,
+        )
+        (
+            self._sub_frequency_hz,
+            self._sub_mode,
+            self._sub_data_mode,
+            self._sub_filter_width,
+        ) = self._sub_other_slot
+        self._sub_other_slot = shown
+
     def _swap_main_sub(self) -> None:
         """Exchange the MAIN and SUB banks (07 B0, MOR-7138): frequency,
         mode, DATA flag and filter of each receiver trade places. The VFO
@@ -1383,8 +1401,8 @@ class CivSerialFake(UsbPresenceListeners):
 
         The reads also serve dual-band panels (scheme "main_sub"): 25 01 /
         26 01 address MAIN's other VFO there, never the SUB receiver, and so
-        do the writes the profile declares (MOR-7138). The ``07 00/01``
-        select stays A/B-only.
+        do the writes the profile declares (MOR-7138). ``07 00/01`` selects
+        the VFO of the receiver the panel shows.
 
         ``None``: not one of these requests (the caller NAKs it).
         """
@@ -1439,7 +1457,11 @@ class CivSerialFake(UsbPresenceListeners):
                 return self._ack()
             return None
         if cmd == _CMD_VFO and self._selects_vfo_slot and data in (b"\x00", b"\x01"):
-            if data[0] != self._selected_slot:
+            if self._uses_sub_bank():
+                if data[0] != self._sub_selected_slot:
+                    self._sub_selected_slot = data[0]
+                    self._swap_sub_slots()
+            elif data[0] != self._selected_slot:
                 self._selected_slot = data[0]
                 self._swap_selected_unselected()
             return self._ack()

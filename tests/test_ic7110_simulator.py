@@ -58,6 +58,7 @@ from rigplane.runtime._state_queries import (
 from rigplane.runtime.callable_support import main_has_own_read
 from rigplane.runtime.tx_interlock import check_receive_only_frame
 from rigplane.testing.timing import VirtualClock, virtual_clock
+from rigplane.web.radio_poller import CommandQueue, RadioPoller, SelectVfo
 from rigplane_testkit.serial import CivSerialFake, civ_serial
 from rigplane_testkit.sim.identity import UNVERIFIED_IDENTITY_TOKEN
 
@@ -790,6 +791,49 @@ async def test_sub_mode_and_filter_writes_leave_main_alone(
                 bytes.fromhex("1A060000"),
             ]
             assert (fake.mode, fake.filter_width) == (0x01, 1)
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock
+@pytest.mark.timeout(60)
+async def test_vfo_choice_on_sub_keeps_subs_own_frequency(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VFO B chosen on the page while SUB is selected: 07 01 goes out and no
+    25/26 answer, which is always MAIN's, is filed as SUB's. On MAIN the same
+    choice shows MAIN's other VFO."""
+    with _virtual_backend_time(monkeypatch, clock):
+        fake = _profile_fake()
+        # SUB: VFO A on 2 m, VFO B on 7 MHz; MAIN's pair is on 14 MHz.
+        assert await _ask(fake, "FEFEBAE007D1FD") == _literal("FEFEE0BAFBFD")
+        fake.sub_frequency_hz, fake.sub_mode = _FREQ_2M, 0x05
+        assert await _ask(fake, "FEFEBAE00701FD") == _literal("FEFEE0BAFBFD")
+        fake.sub_frequency_hz = _FREQ_SUB
+        assert await _ask(fake, "FEFEBAE00700FD") == _literal("FEFEE0BAFBFD")
+        assert await _ask(fake, "FEFEBAE007D0FD") == _literal("FEFEE0BAFBFD")
+        radio = _radio_for(fake)
+        try:
+            await _connect(clock, radio)
+            store = radio.state_store
+            poller = RadioPoller(radio, CommandQueue(), state_store=store)
+            main, sub = (FieldPath.active(rx, "freq_mode", "freq_hz") for rx in "01")
+            await _read(clock, radio.select_receiver(1))
+            assert await _read(clock, radio.get_freq(receiver=1)) == _FREQ_2M
+            assert store.field(sub).value == _FREQ_2M
+
+            await _read(clock, radio.set_freq(_FREQ_2M + 25_000, receiver=1))
+            await _read(clock, poller._execute(SelectVfo("B")))  # noqa: SLF001
+            assert _literal("FEFEBAE00701FD") in fake.wire_frames
+            assert store.field(sub).value == fake.sub_frequency_hz == _FREQ_SUB
+            await _read(clock, poller._execute(SelectVfo("A")))  # noqa: SLF001
+            assert store.field(sub).value == _FREQ_2M + 25_000
+            assert fake.frequency_hz == _FREQ_MAIN
+
+            await _read(clock, radio.select_receiver(0))
+            await _read(clock, radio.set_freq(14_100_000, receiver=0))
+            await _read(clock, poller._execute(SelectVfo("B")))  # noqa: SLF001
+            assert store.field(main).value == fake.frequency_hz == _FREQ_MAIN
         finally:
             await radio.disconnect()
 

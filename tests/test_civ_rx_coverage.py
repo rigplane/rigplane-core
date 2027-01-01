@@ -6543,9 +6543,9 @@ def test_tx_target_receiver_follows_fresh_split_not_selected_band(
 
 
 @pytest.mark.parametrize("selected_sub", [False, True])
-@pytest.mark.parametrize("split_reply", [b"\x00", b"\x01", b"\x11", b"\x12"])
+@pytest.mark.parametrize("split_reply", ["00", "01", "11", "12"])
 def test_ic7110_tx_target_is_the_radios_answer_on_main(
-    selected_sub: bool, split_reply: bytes
+    selected_sub: bool, split_reply: str
 ) -> None:
     """MOR-7138: both transmit VFOs of the IC-7110 are MAIN's, so its 1C 03
     answer names MAIN with split, DUP-/DUP+ and SUB selected, and the web
@@ -6554,14 +6554,14 @@ def test_ic7110_tx_target_is_the_radios_answer_on_main(
     radio = IcomRadio("192.168.1.100", model="IC-7110")
     radio._radio_state = RadioState()
     store = radio._state_store
-    for cmd, sub, data in (
-        (0x25, None, b"\x00" + bcd_encode(145_500_000)),
-        (0x07, None, b"\xd2" + bytes([selected_sub])),
-        (0x0F, None, split_reply),
-        (0x1C, 0x03, bcd_encode(144_900_000)),
+    for body in (
+        "25 00 00 00 50 45 01",  # MAIN receives on 145.500 MHz
+        f"07 D2 0{int(selected_sub)}",
+        f"0F {split_reply}",
+        "1C 03 00 00 90 44 01",  # and transmits on 144.900 MHz
     ):
         radio._civ_runtime._update_state_cache_from_frame(
-            _make_frame(cmd=cmd, sub=sub, data=data)
+            parse_civ_frame(bytes.fromhex(f"FE FE E0 BA {body} FD"))
         )
     RadioPoller(radio, CommandQueue(), state_store=store)._publish_tx_target()
 
