@@ -198,7 +198,7 @@ describe('ReceiverInstrumentHost', () => {
     expect(tune).toHaveBeenCalledExactlyOnceWith('MAIN', 14_250_001);
   });
 
-  it('without a tune handler the readout stays a reading: no digit selection, no wheel (MOR-7061)', () => {
+  it('without a tune handler the readout stays a reading: no digit selection, no wheel', () => {
     const publisher = new Publisher(publication());
     const root = mountFixture(publisher);
     const readout = root.querySelector<HTMLElement>('[data-frequency-owner="MAIN"] [data-alternate-frequency-readout]')!;

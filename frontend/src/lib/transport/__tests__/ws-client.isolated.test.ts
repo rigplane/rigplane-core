@@ -254,7 +254,6 @@ vi.mock('../../stores/radio.svelte', () => ({
 vi.mock('../../stores/capabilities.svelte', () => ({
   capabilitiesMatchGeneration: vi.fn(() => true),
   clearCapabilities: vi.fn(),
-  getCapabilities: vi.fn(() => null),
   setCapabilities: vi.fn(() => true),
 }));
 

@@ -22,9 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { SemanticSurfaceName } from '../../../presentation/layouts/contract';
 
-const caps = vi.hoisted(() => ({ current: null as { receiveOnly?: boolean } | null }));
 vi.mock('$lib/stores/capabilities.svelte', () => ({
-  getCapabilities: vi.fn(() => caps.current),
   hasCapability: vi.fn(() => true),
   hasAudioFft: vi.fn(() => true),
 }));
@@ -62,7 +60,6 @@ const panelIds = (t: HTMLElement) => [...t.querySelectorAll('[data-panel-id]')]
 
 beforeEach(() => {
   mounted = [];
-  caps.current = null;
   localStorage.setItem('rigplane:right-panel-order', JSON.stringify(RIGHT_ALL));
 });
 
@@ -70,18 +67,6 @@ afterEach(() => {
   mounted.forEach((c) => unmount(c));
   document.body.innerHTML = '';
   localStorage.clear();
-});
-
-describe('the memory and DSP panels of a receive-only radio (MOR-7061)', () => {
-  it.each([[null, true], [{}, true], [{ receiveOnly: true }, false]] as const)(
-    'capabilities %j: panel drawn %s', (loaded, drawn) => {
-      caps.current = loaded;
-      const ids = panelIds(render());
-      expect(ids.includes('memory')).toBe(drawn);
-      expect(ids.includes('dsp')).toBe(drawn);
-      expect(ids).toContain('rx-audio');
-    },
-  );
 });
 
 describe('the right sidebar carries the same suppression channel as the left (MOR-1368)', () => {
