@@ -113,6 +113,12 @@ const sharedShellMounts = (manifest: LayoutManifest): boolean => {
     && manifest.zones.some((zone) => zone.surfaces.includes('vfo'));
 };
 
+// MOR-6666: LcdLayout mounts the host bare and renders the deferred rx-tx body
+// in its own transmit bar, so the proof needs both halves.
+const lcdMountsSurfacesAndTransmitBar =
+  /<SemanticRadioSurfaces\s+deferRxTx\s+bind:deferredRxTx\s*\/>/.test(lcdLayoutSource)
+  && /\{@render deferredRxTx\(\)\}/.test(lcdLayoutSource);
+
 /**
  * Per-manifest DOM-backing proof, read off the ACTUAL skin source — never a
  * hardcoded boolean. Five dedicated shells each mount `SemanticRadioSurfaces`
@@ -123,8 +129,8 @@ const sharedShellMounts = (manifest: LayoutManifest): boolean => {
 const DOM_BACKED: Readonly<Record<string, () => boolean>> = {
   'sdr-test': () => sharedShellMounts(sdrTestLayout),
   'desktop-v2': () => sharedShellMounts(desktopV2Layout),
-  'lcd-cockpit': () => /<SemanticRadioSurfaces\s*\/>/.test(lcdLayoutSource),
-  'lcd-scope': () => /<SemanticRadioSurfaces\s*\/>/.test(lcdLayoutSource),
+  'lcd-cockpit': () => lcdMountsSurfacesAndTransmitBar,
+  'lcd-scope': () => lcdMountsSurfacesAndTransmitBar,
   // MOR-1245: MobileRadioLayout passes `suppressModInputTxWarning` beside
   // the composition — same attribute-order-free form as `flagship-probe`,
   // pinning the dedup prop at the source level. MOR-2816: the portrait

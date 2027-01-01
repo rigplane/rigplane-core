@@ -238,6 +238,20 @@
     scopeManaged?: boolean;
     /** MOR-2442 — the managed region output for the bare `scopeManaged` consumer. */
     managedScopeRegion?: ManagedScopeRegion | undefined;
+    /**
+     * MOR-6666 — LCD transmit bar. When true, the single/default composition
+     * below does NOT render the `rxTx` surface inline; the shell renders it
+     * instead through the `deferredRxTx` snippet below. Only the bare mount
+     * (`LcdLayout`) passes it — the `regions` and `dual` compositions never
+     * do, so their placement is untouched.
+     */
+    deferRxTx?: boolean;
+    /**
+     * MOR-6666 — the deferred `rxTx` body for the `deferRxTx` shell above.
+     * The snippet stays defined here, beside the single `<RxTxSurface>` tag
+     * it renders, so single TX authority remains a property of the source.
+     */
+    deferredRxTx?: Snippet | undefined;
   }
   /**
    * MOR-2231 — `regions` routes `vfo`/`rxTx` through the generic `zoned()`
@@ -260,7 +274,7 @@
    * `zoneOwning()` returns non-null on both faces.
    */
   let {
-    children: hostedChildren, externalPresentation = null, strips = 'single', stripBy = 'receiver', regions = false, regionContent, scopeControlsInRegionContent = false, regionExtras, vfoAppearance = 'semantic', vfoTiles = 'all', suppressModInputTxWarning = false, bandPermitCaption = true, displayFrameSource, readonlyDisplay, displayAudioScope = false, scopeManaged = false, managedScopeRegion = $bindable(),
+    children: hostedChildren, externalPresentation = null, strips = 'single', stripBy = 'receiver', regions = false, regionContent, scopeControlsInRegionContent = false, regionExtras, vfoAppearance = 'semantic', vfoTiles = 'all', suppressModInputTxWarning = false, bandPermitCaption = true, displayFrameSource, readonlyDisplay, displayAudioScope = false, scopeManaged = false, managedScopeRegion = $bindable(), deferRxTx = false, deferredRxTx = $bindable<Snippet | undefined>(undefined),
   }: Props = $props();
 
   /**
@@ -2219,7 +2233,31 @@
       dualWatchUnknown: t('core.vfo.dualWatch.unknownReason'),
     },
   });
+
+  // MOR-6666 — the LCD transmit bar renders this body in its own column.
+  $effect(() => {
+    deferredRxTx = deferRxTx ? deferredRxTxBody : undefined;
+  });
 </script>
+
+<!-- MOR-6666: these two snippets sit at top level so the script block can
+     hand the deferred body to the LCD transmit bar. -->
+{#snippet rxTxSurface(standard = false)}
+  {#if view}
+    <RxTxSurface {view} tx={txState} {standard} hasTx={runtime.caps?.tx ?? null}
+      momentary={runtime.pttStyle === 'momentary'} onPttDown={tx.pttOn} onPttUp={tx.pttOff}
+      onRequestKey={requestKey} onRequestUnkey={requestUnkey} />
+  {/if}
+{/snippet}
+<!--
+  MOR-6666 — the deferred body the `deferRxTx` shell renders in its own
+  column. It renders the snippet above, so the file still declares exactly
+  one `<RxTxSurface>` tag and one mount; a saved workspace `zoneOrder` can
+  reorder the surfaces that stay inline, but it cannot move this one back.
+-->
+{#snippet deferredRxTxBody()}
+  {@render rxTxSurface()}
+{/snippet}
 
 <div class="semantic-surfaces" class:hosted={hostedChildren !== undefined || externalPresentation !== null} data-testid="semantic-radio-surfaces">
   <!-- MOR-6204: the one Memory window dialog, outside every zone — every
@@ -2528,7 +2566,7 @@
     `regions` says. Standard and SDR now request declared region hosts;
     other single compositions retain the existing bare VFO/TX path.
 
-    The snippet is deliberate: it keeps exactly ONE `<RxTxSurface>` tag in
+    The `rxTxSurface` snippet (declared above the markup) is deliberate: it keeps exactly ONE `<RxTxSurface>` tag in
     this file, so single TX authority stays a property of the SOURCE rather
     than of which branch happens to be taken. Pinned as such by
     `presentation/layouts/__tests__/cockpit-responsive-composition.test.ts`.
@@ -2537,14 +2575,6 @@
     must exist even while `view` is still null — see the alerts comment
     below), so the view-model gate now lives on the snippet itself.
   -->
-  {#snippet rxTxSurface(standard = false)}
-    {#if view}
-      <RxTxSurface {view} tx={txState} {standard} hasTx={runtime.caps?.tx ?? null}
-        momentary={runtime.pttStyle === 'momentary'} onPttDown={tx.pttOn} onPttUp={tx.pttOff}
-        onRequestKey={requestKey} onRequestUnkey={requestUnkey} />
-    {/if}
-  {/snippet}
-
   <!-- Server failure stays visible beside every RX/TX presentation. -->
   {#snippet txFaultRecovery()}
     {#if txState.phase === 'failed' || txState.notice}
@@ -3428,7 +3458,7 @@
         {#if surface === 'vfo'}
           {@render vfoSurface()}
         {:else}
-          {@render rxTxSurface()}
+          {#if !deferRxTx}{@render rxTxSurface()}{/if}
           {@render txFaultRecovery()}
         {/if}
       {/if}
@@ -3463,7 +3493,7 @@
     )}
     {#if surfacePlan() === null}
       {#each singleOrder as surface (surface)}
-        {#if surface === 'rxTx'}
+        {#if surface === 'rxTx' && !deferRxTx}
           {@render rxTxSurface()}
         {/if}
       {/each}
