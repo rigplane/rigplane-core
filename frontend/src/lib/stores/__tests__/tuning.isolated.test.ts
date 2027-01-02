@@ -13,7 +13,7 @@
  * - CW default 10 -> 100 Hz (owner's ruling in MOR-7236, was 10).
  * - A manual or companion step no longer disables AUTO (owner's ruling in
  *   MOR-1486/MOR-1515: the choice is remembered for the pair instead).
- * - Re-enabling AUTO restores the remembered step, not the table default.
+ * - Re-enabling AUTO restores the remembered step, not the default.
  * - CW-U/CW-L, RTTY-L/RTTY-U, AM-N, WFM and DATA-* now resolve through
  *   their family (were the 1 kHz default); FM-family DATA follows FM.
  * - No PUT back to the companion after a companion-originated change.
@@ -144,22 +144,12 @@ describe('automatic step for every mode name in the 13 rig profiles (MOR-7236)',
     expect(tuning.getTuningStep()).toBe(100);
   });
 
-  it('every table row carries a step from the list, and every family x band is covered', () => {
-    const bands = ['broadcast', 'hf', 'vhf-up'] as const;
-    const families = ['cw', 'ssb', 'rtty', 'am', 'fm', 'dv', 'other'] as const;
-    for (const band of bands) {
-      for (const family of families) {
-        const step = tuning.defaultStepFor(family, band);
-        expect(tuning.TUNING_STEPS as readonly number[]).toContain(step);
-      }
-    }
-    expect(tuning.TUNING_STEP_TABLE).toHaveLength(bands.length * families.length);
-  });
-
-  it('keeps the owner-ruled CW 100 Hz and SSB 1 kHz defaults in every band', () => {
-    for (const band of ['broadcast', 'hf', 'vhf-up'] as const) {
-      expect(tuning.defaultStepFor('cw', band)).toBe(100);
-      expect(tuning.defaultStepFor('ssb', band)).toBe(1_000);
+  it('CW starts at 100 Hz and SSB at 1 kHz in every kind of band', () => {
+    for (const freqHz of [1_000_000, 14_200_000, 145_000_000]) {
+      tuning.driveAutoStep('CW', freqHz);
+      expect(tuning.getTuningStep()).toBe(100);
+      tuning.driveAutoStep('USB', freqHz);
+      expect(tuning.getTuningStep()).toBe(1_000);
     }
   });
 });
@@ -180,7 +170,7 @@ describe('band classes (MOR-7236)', () => {
   it('remembers per band class: the same mode follows each band separately', () => {
     setReceiver('FM', 14_200_000);
     tuning.setTuningStep(5_000);
-    // Same mode on VHF has no memory yet — the table default applies.
+    // Same mode on VHF has no memory yet — the default applies.
     tuning.driveAutoStep('FM', 145_000_000);
     expect(tuning.getTuningStep()).toBe(25_000);
     // Back on HF the manual choice is still there.
@@ -214,7 +204,7 @@ describe('remembered manual steps (MOR-7236, replaces the MOR-1442 auto-off)', (
     expect(tuning.getTuningStep()).toBe(500);
   });
 
-  it('modes without a manual choice keep following the table default', () => {
+  it('modes without a manual choice keep following the default', () => {
     setReceiver('USB', 14_200_000);
     tuning.setTuningStep(500);
     tuning.driveAutoStep('CW', 14_200_000);
@@ -237,7 +227,7 @@ describe('remembered manual steps (MOR-7236, replaces the MOR-1442 auto-off)', (
     expect(tuning.getTuningStep()).toBe(5_000);
   });
 
-  it('re-enabling AUTO restores the remembered step, not the table default', () => {
+  it('re-enabling AUTO restores the remembered step, not the default', () => {
     setReceiver('AM', 14_200_000);
     tuning.setTuningStep(50);
     tuning.setAutoStep(false);

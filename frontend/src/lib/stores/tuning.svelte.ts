@@ -3,6 +3,7 @@
 // remembered per band/mode pair, and AUTO off means one fixed step.
 
 import { localSupervisorAdvertised } from '../local-extensions/manifest';
+import type { ReceiverState } from '../types/state';
 import { radio } from './radio.svelte';
 import { findActiveBroadcastBand } from '../../components-v2/controls/broadcast-presets';
 
@@ -20,8 +21,6 @@ const HF_VHF_BOUNDARY_HZ = 30_000_000;
 
 /** Mode families for step resolution. Data variants resolve to their base mode's family. */
 type TuningModeFamily = 'cw' | 'ssb' | 'rtty' | 'am' | 'fm' | 'dv' | 'other';
-
-const MODE_FAMILIES: readonly TuningModeFamily[] = ['cw', 'ssb', 'rtty', 'am', 'fm', 'dv', 'other'];
 
 /** Upper-cased mode name to family (every mode the rig profiles declare; else 'other'). */
 const MODE_FAMILY: Record<string, TuningModeFamily> = {
@@ -48,47 +47,13 @@ export function resolveBandClass(freqHz: number): TuningBandClass {
   return freqHz >= HF_VHF_BOUNDARY_HZ ? 'vhf-up' : 'hf';
 }
 
-interface TuningStepRule {
-  band: TuningBandClass;
-  family: TuningModeFamily;
-  stepHz: number;
-}
-
-// Owner-ruled (MOR-7236): CW 100 Hz (was 10), SSB 1 kHz.
-const CW_STEP_HZ = 100;
-const SSB_STEP_HZ = 1_000;
-
-/** Automatic step by band class and mode family. */
-export const TUNING_STEP_TABLE: readonly TuningStepRule[] = [
-  // CW/SSB rows carry the owner's rulings; the rest keep historical defaults.
-  { band: 'broadcast', family: 'cw', stepHz: CW_STEP_HZ },
-  { band: 'broadcast', family: 'ssb', stepHz: SSB_STEP_HZ },
-  { band: 'broadcast', family: 'rtty', stepHz: 100 },
-  { band: 'broadcast', family: 'am', stepHz: 1_000 },
-  { band: 'broadcast', family: 'fm', stepHz: 25_000 },
-  { band: 'broadcast', family: 'dv', stepHz: 1_000 },
-  { band: 'broadcast', family: 'other', stepHz: 1_000 },
-  { band: 'hf', family: 'cw', stepHz: CW_STEP_HZ },
-  { band: 'hf', family: 'ssb', stepHz: SSB_STEP_HZ },
-  { band: 'hf', family: 'rtty', stepHz: 100 },
-  { band: 'hf', family: 'am', stepHz: 1_000 },
-  { band: 'hf', family: 'fm', stepHz: 25_000 },
-  { band: 'hf', family: 'dv', stepHz: 1_000 },
-  { band: 'hf', family: 'other', stepHz: 1_000 },
-  { band: 'vhf-up', family: 'cw', stepHz: CW_STEP_HZ },
-  { band: 'vhf-up', family: 'ssb', stepHz: SSB_STEP_HZ },
-  { band: 'vhf-up', family: 'rtty', stepHz: 100 },
-  { band: 'vhf-up', family: 'am', stepHz: 1_000 },
-  { band: 'vhf-up', family: 'fm', stepHz: 25_000 },
-  { band: 'vhf-up', family: 'dv', stepHz: 1_000 },
-  { band: 'vhf-up', family: 'other', stepHz: 1_000 },
-];
-
 const DEFAULT_STEP = 1_000;
 
-export function defaultStepFor(family: TuningModeFamily, band: TuningBandClass): number {
-  return TUNING_STEP_TABLE.find((row) => row.family === family && row.band === band)?.stepHz ?? DEFAULT_STEP;
-}
+/** The automatic step before the operator chose one. CW and SSB are the
+ *  owner's decisions; no band has its own default so far. */
+const FAMILY_STEP: Record<TuningModeFamily, number> = {
+  cw: 100, ssb: 1_000, rtty: 100, am: 1_000, fm: 25_000, dv: 1_000, other: DEFAULT_STEP,
+};
 
 /** Remembered manual steps, keyed `${band}:${family}`. Plain data, mutated in place. */
 type RememberedSteps = Record<string, number>;
@@ -117,7 +82,7 @@ export function parseRememberedSteps(raw: unknown): RememberedSteps {
     if (band !== 'broadcast' && band !== 'hf' && band !== 'vhf-up') {
       continue;
     }
-    if (!(MODE_FAMILIES as readonly string[]).includes(family)) {
+    if (!Object.hasOwn(FAMILY_STEP, family)) {
       continue;
     }
     if (typeof value !== 'number' || !(TUNING_STEPS as readonly number[]).includes(value)) {
@@ -193,33 +158,27 @@ let _remembered: RememberedSteps = _readRememberedSteps();
 // Sync initial step to companion on load.
 _syncToCompanion(_readStoredStep());
 
-function _currentPair(): { band: TuningBandClass; family: TuningModeFamily } | null {
+function _activeReceiver(): ReceiverState | null | undefined {
   const s = radio.current;
-  const rx = s?.active === 'SUB' ? s?.sub : s?.main;
-  const mode = rx?.mode ?? '';
-  const freqHz = rx?.freqHz ?? 0;
-  if (!mode || !(freqHz > 0)) {
-    return null;
-  }
-  return { band: resolveBandClass(freqHz), family: resolveModeFamily(mode) };
+  return s?.active === 'SUB' ? s?.sub : s?.main;
 }
 
 function _rememberCurrentPair(hz: number): void {
-  const pair = _currentPair();
-  if (!pair) {
+  const rx = _activeReceiver();
+  if (!rx?.mode || !(rx.freqHz && rx.freqHz > 0)) {
     return;
   }
-  _remembered[_rememberedKey(pair.band, pair.family)] = hz;
+  _remembered[_rememberedKey(resolveBandClass(rx.freqHz), resolveModeFamily(rx.mode))] = hz;
 }
 
-/** The automatic step for a mode and frequency: remembered, else table default ('other' for unknown modes). */
+/** The automatic step for a mode and frequency: remembered, else the family's default. */
 export function resolveAutoStep(mode: string, freqHz: number): number {
   if (!mode || !(freqHz > 0)) {
     return DEFAULT_STEP;
   }
   const band = resolveBandClass(freqHz);
   const family = resolveModeFamily(mode);
-  return _remembered[_rememberedKey(band, family)] ?? defaultStepFor(family, band);
+  return _remembered[_rememberedKey(band, family)] ?? FAMILY_STEP[family];
 }
 
 export function getTuningStep(): number {
@@ -252,9 +211,9 @@ export function setTuningStepFromCompanion(hz: number): void {
 export function setAutoStep(on: boolean): void {
   _autoStep = on;
   if (on) {
-    const pair = _currentPair();
-    if (pair) {
-      _step = _remembered[_rememberedKey(pair.band, pair.family)] ?? defaultStepFor(pair.family, pair.band);
+    const rx = _activeReceiver();
+    if (rx?.mode && rx.freqHz) {
+      _step = resolveAutoStep(rx.mode, rx.freqHz);
     }
   }
   _persistState();
