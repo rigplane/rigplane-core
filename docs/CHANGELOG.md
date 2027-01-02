@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A radio that cannot be told to use VFO A or VFO B no longer shows keys for it. The Yaesu FT-991A, for example, can only exchange its two VFOs: the A and B keys on the page did nothing there. Choosing between the MAIN and SUB receivers is unchanged. (MOR-7262)
 - Mac with a radio whose USB sound is one shared device (FTX-1, Icom and Xiegu radios over USB): a transmission from the page carries the operator's voice also when the page's receive sound is off. Before, only the first press after a start did; every later one keyed the radio without sound. Receive sound switched on or off during a transmission no longer cuts it. (MOR-7119)
 - Icom over LAN: a connect right after a radio search, or soon after the program was closed, no longer waits about a minute and a half (measured on an IC-705). Radio searches and "is it there" checks of one computer now come from one sender, UDP port 28613. The wait can still occur when that port is taken, when the computer's address has just changed, or when two network adapters reach the radio. (MOR-7093, MOR-6463)
 - Xiegu G7250 over USB: speech from the computer goes on the air in voice modes. The radio sends it only with DATA on, so RigPlane turns DATA on before a transmission that carries the computer's sound and puts it back after the release; if the radio refuses, a notice says so and the transmission goes on. (MOR-4822)
