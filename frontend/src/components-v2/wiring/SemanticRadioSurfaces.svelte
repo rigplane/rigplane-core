@@ -57,7 +57,6 @@
   import { EMPTY_SCOPE_PASSBAND_DISPLAY, projectScopePassbandDisplay } from '$lib/runtime/adapters/scope-passband-display';
   import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
-  import { notifyOperator } from '$lib/runtime/commands/radio-intents';
   import {
     EMPTY_PBT_PRESENTATION, projectPbtPresentation, type PbtField,
     type PbtPresentationEvidence, type PbtPresentationState,
@@ -79,7 +78,7 @@
     getModeArmed, getAgcArmed, getAttenuatorArmed,
     getFilterShapeControlFeedback,
     deriveMemoryPanelProps, getMemoryHandlers,
-    getLocalTuneBlockedReason, getMemoryActionState, requestRadioClear, requestRadioStore,
+    getLocalTuneBlockedReason, getMemoryActionState, notifyOperator, requestRadioClear, requestRadioStore,
   } from '$lib/runtime/adapters/panel-adapters';
   import { publishMemoryNames } from '$lib/runtime/memory-names.svelte';
   import { rfPowerScale, singleReadoutAbSelection, toRitXitProps, tuningSourceView } from '$lib/runtime/props/panel-props';
