@@ -53,6 +53,33 @@ class TestReplayEchoSkip:
         assert responder.respond(request) == reply
         assert list(responder.unsolicited()) == []
 
+    def test_nak_goes_to_the_echoed_write_not_the_read_already_sent(self) -> None:
+        """MOR-7197: the client sends a read before the radio has refused the
+        write before it. The NAK follows the write's echo, so it is the
+        write's; the read keeps its echo and reply."""
+        write = _civ(0x1C, b"\x00\x00", to=_RADIO_ADDR, frm=_CONTROLLER)
+        read = _civ(0x1C, b"\x00", to=_RADIO_ADDR, frm=_CONTROLLER)
+        nak = _civ(0xFA, to=_CONTROLLER, frm=_RADIO_ADDR)
+        reply = _civ(0x1C, b"\x00\x00", to=_CONTROLLER, frm=_RADIO_ADDR)
+        order = [
+            ("c2r", write),
+            ("c2r", read),
+            ("r2c", write),
+            ("r2c", nak),
+            ("r2c", read),
+            ("r2c", reply),
+        ]
+        recording = Recording(
+            [
+                Record(t=i / 100, direction=d, port="civ", data=_civ_packet(f))
+                for i, (d, f) in enumerate(order)
+            ]
+        )
+        responder = ReplayResponder(recording)
+        assert list(responder.unsolicited()) == []
+        assert responder.respond(write) == nak
+        assert responder.respond(read) == reply
+
     def test_r2c_frame_with_no_pending_request_stays_unsolicited(self) -> None:
         """An r2c frame arriving with no pending request is unsolicited even
         when its bytes equal a request-shaped frame (the echo skip is scoped
