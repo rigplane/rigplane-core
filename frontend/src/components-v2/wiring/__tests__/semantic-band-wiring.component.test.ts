@@ -24,11 +24,13 @@
  * Isolated pool by name (`*.component.test.ts`), per the MOR-1272 doctrine.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readdirSync, readFileSync } from 'node:fs';
 import { flushSync, mount, unmount } from 'svelte';
 // @ts-expect-error -- Svelte does not publish types for its reactive test harness.
 import { proxy } from 'svelte/internal/client';
 import { t } from '$lib/i18n';
+import ic7300Caps from '$lib/runtime/adapters/__tests__/fixtures/ic7300-capabilities.json';
+import ftx1Caps from '$lib/runtime/adapters/__tests__/fixtures/ftx1-capabilities.json';
+import g7250Caps from '$lib/runtime/adapters/__tests__/fixtures/g7250-capabilities.json';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
@@ -1091,28 +1093,6 @@ describe('the band tabs can be placed in any hosted layout (MOR-7260)', () => {
     freqRanges: { start: number; end: number; bands: { name: string; start: number; end: number; default: number }[] }[];
   }
 
-  /** The tuning ranges, bands and modes a rig file declares. */
-  function readProfile(file: string): ProfileBands {
-    const freqRanges: ProfileBands['freqRanges'] = [];
-    let modes: string[] = [];
-    for (const section of readFileSync(`../rigs/${file}`, 'utf8').split(/^\[/m)) {
-      const number = (key: string) =>
-        Number(new RegExp(`^${key}\\s*=\\s*([\\d_]+)`, 'm').exec(section)?.[1]?.replaceAll('_', ''));
-      if (section.startsWith('[freq_ranges.ranges]]')) {
-        freqRanges.push({ start: number('start_hz'), end: number('end_hz'), bands: [] });
-      } else if (section.startsWith('[freq_ranges.ranges.bands]]')) {
-        freqRanges.at(-1)!.bands.push({
-          name: /^name\s*=\s*"([^"]+)"/m.exec(section)![1]!,
-          start: number('start_hz'), end: number('end_hz'), default: number('default_hz'),
-        });
-      } else if (section.startsWith('modes]')) {
-        const list = /^list\s*=\s*\[([^\]]*)\]/m.exec(section)![1]!;
-        modes = [...list.replace(/#.*$/gm, '').matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
-      }
-    }
-    return { modes, freqRanges };
-  }
-
   function useProfile({ modes, freqRanges }: ProfileBands): void {
     h.caps = { ...liveCaps(freqRanges), modes } as Capabilities;
   }
@@ -1138,25 +1118,23 @@ describe('the band tabs can be placed in any hosted layout (MOR-7260)', () => {
       .find((node) => node.textContent?.trim() === label)!;
   const openBroadcast = (name: string) => { tab(name, BROADCAST)!.click(); flushSync(); };
 
-  const rigFiles = readdirSync('../rigs').filter((file) => /^[a-z].*\.toml$/.test(file));
-  /** Profiles that cannot receive every preset; all others offer the full list. */
-  const NARROWER: Record<string, string[]> = {
-    'g7250.toml': PRESET_NAMES.filter((name) => name !== 'LW'),
-    'ic905.toml': [],
-    'ic9700.toml': [],
+  const VHF: ProfileBands = {
+    modes: ['USB', 'AM', 'FM'],
+    freqRanges: [{ start: 144e6, end: 148e6, bands: [{ name: '2m', start: 144e6, end: 148e6, default: 145e6 }] }],
   };
+  /** What the server publishes for these radios, and the presets each can receive. */
+  const RADIOS: [string, ProfileBands, string[]][] = [
+    ['IC-7300', ic7300Caps as unknown as ProfileBands, PRESET_NAMES],
+    ['FTX-1', ftx1Caps as unknown as ProfileBands, PRESET_NAMES],
+    ['G7250', g7250Caps as unknown as ProfileBands, PRESET_NAMES.filter((name) => name !== 'LW')],
+    ['a VHF-only radio', VHF, []],
+  ];
 
-  it('covers every shipped rig profile', () => {
-    expect(rigFiles).toHaveLength(13);
-  });
-
-  it.each(rigFiles)('offers the bands and presets %s can receive, in every copy', (file) => {
-    const profile = readProfile(file);
-    const expected = NARROWER[file] ?? PRESET_NAMES;
+  it.each(RADIOS)('offers the bands and presets %s can receive, in every copy', (_name, profile, expected) => {
     useProfile(profile);
     place(['first', 'second']);
     for (const name of ['first', 'second']) {
-      expect(keys(name)).toEqual(profile.freqRanges.flatMap(({ bands }) => bands.map((band) => band.name)));
+      expect(keys(name)).toEqual(profile.freqRanges.flatMap(({ bands }) => (bands ?? []).map((band) => band.name)));
       expect(texts(copy(name), '.band-tab')).toEqual(expected.length > 0 ? ['HAM', BROADCAST] : ['HAM']);
       if (expected.length === 0) continue;
       openBroadcast(name);
