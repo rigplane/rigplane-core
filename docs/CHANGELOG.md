@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remote access over WebRTC through a relay: on a slow or overloaded link the session no longer ends, after 8 minutes or more, because the relay confirmed a renewal later than 2 seconds. The old relay binding is valid for a while longer, so the session now waits for the late answer, and audio and control go on meanwhile. A refusal by the relay still ends the session at once. (MOR-7092)
 - TCI programs (loggers, digital programs) are now told the transmit state that the radio last reported. Before, when one program sent "off" while another one was transmitting, every program was told "receive"; and a radio that kept transmitting after "off" was shown as receiving until its next change. (MOR-7065)
 - LCD Cockpit and LCD Scope keep the transmit control on screen: Key and Unkey moved from the scrolling right column into a TX bar under the display, so the stop button stays visible while the radio transmits. (MOR-7188)
+- Xiegu G7250 over LAN: when the radio does not keep a new frequency, the page now says that the radio did not accept it, instead of "the VFO selection changed on the radio", and the previous value is no longer written to the radio again. (MOR-7214)
+- Phone: with the list of tuning steps open, the first touch on PTT or UNKEY now works. Before, it only closed the list. (MOR-7259)
 
 ## [3.6.14] - 2026-12-31
 

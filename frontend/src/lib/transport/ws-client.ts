@@ -2,7 +2,7 @@ import { tick } from 'svelte';
 import type { WsCommand, WsIncoming } from '../types/protocol';
 import { makeCommandId } from '../types/protocol';
 import { managedTxRefusalToastCode } from '../types/managed-transmit';
-import { messageFromReasonCode } from '../i18n';
+import { commandOutcomeText, messageFromReasonCode } from '../i18n';
 import { refusalBlockedReason, type KeyBlockedReason } from '../../semantic/rx-tx-surface';
 import { isLiveRadioAvailable, setWsConnected, markStateUpdated, setReconnecting, setRadioStatus } from '../stores/connection.svelte';
 import { setRxSilent, setAudioSessionState } from '../stores/rx-silence.svelte';
@@ -18,11 +18,16 @@ import { controllerClient, ControllerClientError, CONTROLLER_TOAST_CODES, type R
 import { applyStateDelta, stateDeltaOps } from './state-delta';
 import type { MessageTransport } from './message-transport';
 import { canReconnectChannel, currentBundle } from './transport-bundle';
+import type { CommandLifecycleOutcome } from '$lib/stores/commands.svelte';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 export interface ControlSessionTransition {
   state: ConnectionState;
   epoch: number;
+}
+export interface ControlSession extends ControlSessionTransition {
+  /** Commands whose outcome this server reports; absent when it reports none. */
+  commandOutcomes?: readonly string[];
 }
 export type CommandDeliveryKind = 'transport-sent' | 'ack' | 'response-ok' | 'response-error' | 'error';
 export interface CommandDeliveryEvent {
@@ -33,6 +38,8 @@ export interface CommandDeliveryEvent {
   error?: string;
   errorCode?: string;
   cancelled?: boolean;
+  /** The server replaced the command on arrival and sends nothing more about it. */
+  superseded?: true;
   /** Sanitized finite 0..1 `result.admitted_level`, only on a response-ok frame. */
   admittedLevel?: number;
   /** Sanitized non-negative safe-integer `result.admitted_width` (Hz), only on a response-ok frame. */
@@ -47,6 +54,7 @@ export interface CommandLifecycleDeliveryEvent {
   reason?: string;
   expiresAt?: number;
   error?: string;
+  outcome?: CommandLifecycleOutcome;
 }
 export interface CommandReconciliationDeliveryEvent {
   commandId: string;
@@ -502,6 +510,11 @@ export class WsChannel {
             this.messageHandlers.forEach((h) => h(errNote));
             return;
           }
+          if (raw.type === 'notification' && isPlainRecord(raw.params) && commandOutcomeText(raw.params) !== null) {
+            // The outcome has its own text; `reason` is the English cause older pages show.
+            const { reason: _reason, ...params } = raw.params;
+            raw.params = params;
+          }
           const msg = raw as unknown as WsIncoming;
           this.messageHandlers.forEach((h) => h(msg));
           if (msg.type === 'error') {
@@ -897,6 +910,7 @@ export class WsChannel {
         raw.ok === false ? undefined : admittedLevelOf(raw),
         raw.ok === false ? undefined : admittedWidthOf(raw),
         raw.ok === false ? errorCode : undefined,
+        raw.ok !== false && isPlainRecord(raw.result) && raw.result.superseded === true,
       );
       this.trackedNonPttCommands.delete(id);
     } else if (raw.type === 'error' || raw.status === 'error') {
@@ -952,6 +966,7 @@ export class WsChannel {
     let reason: string | undefined;
     let expiresAt: number | undefined;
     let error: string | undefined;
+    let outcome: CommandLifecycleOutcome | undefined;
     if (state === 'queued') {
       const details = raw.details;
       if (!isPlainRecord(details) || details.heldBy !== 'tx_interlock' || details.reason !== 'tx_active') return;
@@ -979,6 +994,15 @@ export class WsChannel {
       }
       reason = refusalReason;
       error = refusalReason ?? (typeof raw.message === 'string' ? raw.message : undefined);
+      // The read-back outcome rides `details.outcome` on terminal frames,
+      // from a closed literal set per state. Anything else stays as today.
+      if (isPlainRecord(raw.details) && typeof raw.details.outcome === 'string') {
+        const candidate = raw.details.outcome;
+        const known = state === 'failed'
+          ? candidate === 'not_applied' || candidate === 'refused'
+          : candidate === 'no_answer' || candidate === 'unverifiable';
+        if (known) outcome = candidate as CommandLifecycleOutcome;
+      }
     }
     if (tracked.seen.has(kind)) return;
     tracked.seen.add(kind);
@@ -986,6 +1010,7 @@ export class WsChannel {
       commandId: id, kind, originalEpoch: tracked.originalEpoch, eventEpoch,
       ...(reason ? { reason } : {}), ...(expiresAt !== undefined ? { expiresAt } : {}),
       ...(error !== undefined ? { error } : {}),
+      ...(outcome !== undefined ? { outcome } : {}),
     }));
     if (kind !== 'held') this.trackedLifecycleCommands.delete(id);
   }
@@ -1026,6 +1051,7 @@ export class WsChannel {
     admittedLevel?: number,
     admittedWidth?: number,
     errorCode?: string,
+    superseded = false,
   ): void {
     if (tracked.seen.has(kind)) return;
     tracked.seen.add(kind);
@@ -1038,6 +1064,7 @@ export class WsChannel {
       ...(errorCode !== undefined ? { errorCode } : {}),
       ...(admittedLevel !== undefined ? { admittedLevel } : {}),
       ...(admittedWidth !== undefined ? { admittedWidth } : {}),
+      ...(superseded ? { superseded: true as const } : {}),
     });
   }
 
@@ -1104,12 +1131,25 @@ export class WsChannel {
 
 // ─── Control channel singleton (backward-compat API) ───────────────────────
 
+// Commands whose outcome the server reports, as named in its hello. Forgotten
+// on every disconnect; none named means the page decides by itself.
+const OUTCOME_ADVERTISED_NAMES: readonly string[] = ['set_nb', 'set_nr', 'set_agc'];
+let _commandOutcomes: readonly string[] = [];
+
+function setCommandOutcomes(value: unknown): void {
+  _commandOutcomes = Array.isArray(value)
+    ? value.filter((entry): entry is string =>
+      typeof entry === 'string' && OUTCOME_ADVERTISED_NAMES.includes(entry))
+    : [];
+}
+
 const _ctrl = new WsChannel();
 setCommandNotSentSink(() => _ctrl.warnActionNotSentWhileDown());
 _ctrl.onStateChange((s) => {
   setWsConnected(s === 'connected');
   setReconnecting(s === 'connecting' || s === 'reconnecting');
   if (s === 'disconnected') {
+    _commandOutcomes = [];
     _fullState = null;
     _hasReceivedFullState = false;
     _acceptedProviderGeneration = null;
@@ -1375,6 +1415,10 @@ function applyDeltaEnvelope(envelope: Record<string, unknown>): Record<string, u
 }
 
 _ctrl.onMessage((msg) => {
+  // The hello names the commands whose outcome this server reports.
+  if (msg.type === 'hello') {
+    setCommandOutcomes((msg as unknown as Record<string, unknown>)['commandOutcomes']);
+  }
   if (msg.type === 'state_update' && msg.data) {
     const state = applyDeltaEnvelope(msg.data as Record<string, unknown>);
     if (state) {
@@ -1446,8 +1490,11 @@ export function onControlSessionTransition(handler: ControlSessionTransitionHand
   return _ctrl.onSessionTransition(handler);
 }
 
-export function getControlSession(): ControlSessionTransition {
-  return { state: _ctrl.state, epoch: _ctrl.sessionEpoch };
+export function getControlSession(): ControlSession {
+  return {
+    state: _ctrl.state, epoch: _ctrl.sessionEpoch,
+    ...(_commandOutcomes.length > 0 ? { commandOutcomes: _commandOutcomes } : {}),
+  };
 }
 
 /**
