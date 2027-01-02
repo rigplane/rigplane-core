@@ -721,7 +721,7 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
       antennas: 2,
       capabilities: ['scope', 'audio', 'tx', 'dual_rx', 'rit', 'xit',
         'preamp', 'attenuator', 'rf_gain'],
-      modes: ['LSB', 'USB', 'CW'],
+      modes: ['LSB', 'USB', 'CW', 'AM'],
       filters: ['FIL1', 'FIL2', 'FIL3'],
       freqRanges: HAM_RANGES,
     } as Capabilities;
@@ -734,7 +734,7 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
     // not from `runtime.caps` — without this the grid is empty and the band
     // pin below would only ever be about the tab strip.
     vi.mocked(getCapabilities).mockReturnValue(
-      { freqRanges: HAM_RANGES, modes: ['LSB', 'USB', 'CW'], filters: ['FIL1', 'FIL2', 'FIL3'] } as never,
+      { freqRanges: HAM_RANGES, modes: ['LSB', 'USB', 'CW', 'AM'], filters: ['FIL1', 'FIL2', 'FIL3'] } as never,
     );
     vi.mocked(hasCapability).mockImplementation((tag: string) => tag === 'cw');
     vi.mocked(hasAnyScope).mockReturnValue(true);
@@ -2401,7 +2401,7 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
   /** Two HAM bands the legacy `BandSelector` grid renders by name — so the
    *  "HAM half is gone" pin below is about content, not just a tab strip. */
   const HAM_RANGES = [{
-    start: 1_800_000, end: 30_000_000, label: 'HF',
+    start: 100_000, end: 30_000_000, label: 'HF',
     bands: [
       { name: '40m', start: 7_000_000, end: 7_300_000, default: 7_100_000 },
       { name: '20m', start: 14_000_000, end: 14_350_000, default: 14_225_000, bsrCode: 5 },
@@ -2609,6 +2609,22 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
     const names = texts(panel, '.grid button');
     expect(names).toEqual([...BROADCAST_LW_MW_BANDS, ...BROADCAST_SW_BANDS].map(({ name }) => name));
     expect(names).toHaveLength(16);
+  });
+
+  // IC-905 and IC-9700: VHF/UHF ham bands only. The undeclared layout takes
+  // the same unhosted path as the LCD sidebar.
+  it.each([
+    ['desktop-v2', ['HAM']], ['no-such-layout', ['HAM']], ['sdr-test', null],
+  ] as const)('a VHF/UHF radio: %s draws its ham bands and never an empty BANDS panel', (layout, expected) => {
+    const vhf = { freqRanges: [{
+      start: 144_000_000, end: 148_000_000, label: '2m',
+      bands: [{ name: '2m', start: 144_000_000, end: 148_000_000, default: 145_000_000 }],
+    }], modes: ['AM', 'FM'], filters: [] };
+    h.caps = { ...(h.caps as object), ...vhf };
+    vi.mocked(getCapabilities).mockReturnValue(vhf as never);
+    const panel = renderAll(layout as SkinId).querySelector('.left-sidebar [data-panel-id="band"]');
+    if (expected === null) expect(panel).toBeNull();
+    else expect(texts(panel, '.band-tab')).toEqual(expected);
   });
 
   it('an undeclared layout renders both HAM and Broadcast in the sidebar', () => {
