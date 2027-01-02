@@ -912,7 +912,7 @@ describe('operational audio-scope availability (scope=false + audioFft=true)', (
     // field does, and the general form is required.
     .replace(/tx-aux-reason-\d+-/g, 'tx-aux-reason-N-')
     // `$props.id()`: the bare id, or a control's own part after it (MOR-7248).
-    .replace(/(?:id|aria-describedby)="[^"]*"/g, (ids) => ids.replace(/\bc\d+(?=[-" ])/g, 'cN'))
+    .replace(/(?<=\s(?:id|aria-describedby)="(?:[^"]*\s)?)c\d+(?=[-\s"])/g, 'cN')
     // MOR-2150: `scopeControls` now mounts through the same dual-composition
     // `zoned()` path as every other optional surface, and unlike the other
     // eight its OWN gate (`hasCap(caps, 'scope')`, radio-view-model-adapter
