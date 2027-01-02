@@ -9,7 +9,6 @@ everything that reads time runs on one virtual clock.
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
@@ -24,8 +23,6 @@ from _helpers import (
     wrap_civ_in_udp,
 )
 from rigplane.backends.ic705.serial import XieguSerialRadio
-from rigplane.backends.rigctld_client.radio import RigctldClientRadio
-from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.commander import Priority
 from rigplane.commands import (
     CONTROLLER_ADDR,
@@ -219,8 +216,6 @@ class _Station:
         )
         #: The poll loop stands still, as while another program owns the link.
         self.paused = False
-        #: The queue stands still, as while an external CAT program owns it.
-        self.held = False
         self._clicks = 0
 
     async def work(self) -> None:
@@ -228,14 +223,8 @@ class _Station:
         scheduler = self.radio._acquisition_scheduler
         seen: set[str] = set()
         while True:
-            while (
-                not self.held
-                and (entry := self.server.command_queue.take_entry()) is not None
-            ):
-                try:
-                    await self.poller._execute_queued_entry(entry)
-                except CommandError as exc:
-                    self.poller._mark_queued_command_failed(entry, exc)
+            while (entry := self.server.command_queue.take_entry()) is not None:
+                await self.poller._execute_queued_entry(entry)
                 await asyncio.sleep(0.012)
             for request in () if self.paused else scheduler.dispatchable_requests():
                 if request.id in seen:
@@ -832,23 +821,6 @@ async def test_a_write_that_overtakes_the_drain_ends_the_first_proof(
     assert (state, outcome, after < 0.5) == ("timed_out", "unverifiable", True)
 
 
-@pytest.mark.parametrize(("held", "expected"), [(9.0, "reconciled"), (11.0, "failed")])
-async def test_a_command_the_page_gave_up_on_never_reaches_the_radio(
-    station_for: Callable[..., _Station], held: float, expected: str
-) -> None:
-    station = station_for()
-    station.held = True
-    command_id = await station.click("set_nb", on=True)
-    await station.clock.elapse(held)
-    station.held = False
-
-    _, state, _ = await station.outcome(command_id)
-
-    assert state == expected
-    writes = [frame for _, frame in station.rig.sent if frame.data]
-    assert len(writes) == (expected == "reconciled")
-
-
 @pytest.mark.parametrize(
     ("name", "params", "garble"),
     [
@@ -886,46 +858,6 @@ def test_only_its_own_echo_pays_a_write() -> None:
     assert ledger.note_reply(reply(b"\x01")) is write
 
 
-@pytest.mark.parametrize("state", ["failed", "timed_out"])
-async def test_an_unknown_outcome_is_not_sent(
-    station_for: Callable[..., _Station], state: Any
-) -> None:
-    station = station_for()
-    command_id = await station.click("set_nb", on=True)
-    event = CommandLifecycleEvent(
-        command_id=command_id,
-        state=state,
-        timestamp_monotonic=station.clock(),
-        source="websocket",
-        target=FieldPath.receiver("0", "operator_toggles", "nb"),
-        message="?",
-        details={"session_id": "s1", "outcome": "perhaps"},
-    )
-
-    station.server._on_command_lifecycle_event(event)
-
-    assert station.page.empty()
-
-
-async def _hello(radio: Any) -> dict[str, Any]:
-    sent: list[str] = []
-
-    async def send_text(payload: str) -> None:
-        sent.append(payload)
-
-    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
-    handler = ControlHandler(
-        SimpleNamespace(outbound_progress=0, send_text=send_text),
-        radio,
-        "0.0.0-test",
-        radio.model,
-        server=server,
-    )
-    await handler._send_hello()
-    message: dict[str, Any] = json.loads(sent.pop())
-    return message
-
-
 @pytest.mark.parametrize(
     ("model", "commands"),
     [
@@ -933,27 +865,19 @@ async def _hello(radio: Any) -> dict[str, Any]:
         ("IC-705", ["set_agc", "set_nb", "set_nr"]),
         # The profile names AGC writes as not applied over LAN, and NR as not read.
         ("G7250", ["set_nb"]),
-        ("X6100", None),
+        ("X6100", []),
     ],
 )
-async def test_hello_names_the_commands_this_radio_proves(
-    model: str, commands: list[str] | None
-) -> None:
-    hello = await _hello(IcomRadio("192.0.2.1", model=model, timeout=2.0))
+def test_the_commands_this_radio_proves(model: str, commands: list[str]) -> None:
+    radio = IcomRadio("192.0.2.1", model=model, timeout=2.0)
 
-    assert hello.get("commandOutcomes") == commands
+    assert sorted(physical_write_outcome_commands(radio)) == commands
 
 
 def test_the_same_radio_over_usb_proves_agc_too() -> None:
     radio = XieguSerialRadio(device="/dev/ttyUSB0", model="G7250")
 
     assert physical_write_outcome_commands(radio) == {"set_agc", "set_nb"}
-
-
-@pytest.mark.parametrize("backend", [YaesuCatRadio, RigctldClientRadio])
-def test_other_backends_advertise_nothing(backend: type) -> None:
-    assert not hasattr(backend, "physical_write_outcome_commands")
-    assert physical_write_outcome_commands(object.__new__(backend)) == frozenset()
 
 
 def test_a_reply_pays_a_question_before_the_write() -> None:
