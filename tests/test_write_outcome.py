@@ -33,6 +33,7 @@ from rigplane.core.command_service import (
     command_intent_from_request,
 )
 from rigplane.core.exceptions import CommandError
+from rigplane.core.exceptions import ConnectionError as RigplaneConnectionError
 from rigplane.core.radio_protocol import physical_write_outcome_commands
 from rigplane.core.state_pipeline_contracts import (
     CommandIntent,
@@ -184,8 +185,9 @@ class _Rig:
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
-        # A link keeps the order in which the radio answered.
-        self._last_arrival = max(self._last_arrival, self.clock() + delay)
+        # A link keeps the order in which the radio answered. The loop keeps no
+        # order between two calls due at one instant, so each is a bit later.
+        self._last_arrival = max(self._last_arrival + 1e-4, self.clock() + delay)
         asyncio.get_running_loop().call_at(self._last_arrival, arrive)
 
     def questions(self, sub: int, receiver: int = 0) -> list[float]:
@@ -694,7 +696,7 @@ async def test_a_write_that_fails_on_the_link_leaves_nothing_behind(
     if how == "error":
         assert raised is failure
     else:
-        assert isinstance(raised, ConnectionError)
+        assert isinstance(raised, RigplaneConnectionError)
 
 
 async def test_a_command_held_past_its_limit_is_never_written(
