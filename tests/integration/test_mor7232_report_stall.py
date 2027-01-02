@@ -57,8 +57,18 @@ def _free_port() -> int:
 
 @pytest.mark.skipif(not pty_supported(), reason="requires a PTY")
 @pytest.mark.timeout(600)
-@pytest.mark.parametrize("log_mib", [0, 5])
-async def test_ptt_while_the_report_is_built(tmp_path, log_mib: int) -> None:
+@pytest.mark.parametrize(
+    ("log_mib", "paced", "rivals", "switch"),
+    [
+        (5, "0", 0, "0.005"),
+        (5, "0", 2, "0.0156"),
+        (5, "1", 2, "0.0156"),
+        (0, "0", 2, "0.0156"),
+    ],
+)
+async def test_ptt_while_the_report_is_built(
+    tmp_path, log_mib: int, paced: str, rivals: int, switch: str
+) -> None:
     log_dir = tmp_path / "logs"
     if log_mib:
         _fill_logs(log_dir, log_mib * 1024 * 1024)
@@ -71,18 +81,34 @@ async def test_ptt_while_the_report_is_built(tmp_path, log_mib: int) -> None:
         RIGPLANE_LOG_DIR=str(log_dir),
         ICOM_LOG_FILE=str(tmp_path / "core-runtime.log"),
         HOME=str(tmp_path),
+        MOR7232_PACED=paced,
         XDG_CONFIG_HOME=str(tmp_path / "cfg"),
     )
     env.pop("RIGPLANE_DISABLE_DIAGNOSTIC_LOGGING", None)
     out = (tmp_path / "core.out").open("wb")
     core = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "rigplane",
+        sys.executable, "-c",
+        "import runpy, sys; sys.setswitchinterval(float(sys.argv.pop(1))); "
+        "runpy.run_module('rigplane', run_name='__main__', alter_sys=True)",
+        switch,
         "--backend", "serial", "--model", "IC-7300",
         "--serial-port", endpoint.device, "--serial-baud", "115200",
         "web", "--listen", "127.0.0.1", "--port", str(web),
         "--rigctld-port", str(rig), "--no-discovery",
         env=env, stdout=out, stderr=out,
     )
+    busy: list[asyncio.subprocess.Process] = []
+    if rivals:
+        # A slower computer: Core shares one CPU with busy processes.
+        cpu = max(os.sched_getaffinity(0))
+        os.sched_setaffinity(core.pid, {cpu})
+        os.sched_setaffinity(0, os.sched_getaffinity(0) - {cpu})
+        for _ in range(rivals):
+            rival = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", "while True: pass"
+            )
+            os.sched_setaffinity(rival.pid, {cpu})
+            busy.append(rival)
     edges: list[tuple[float, bool]] = []
     rows: list[dict] = []
     polls: list[tuple[float, str, float]] = []
@@ -98,6 +124,7 @@ async def test_ptt_while_the_report_is_built(tmp_path, log_mib: int) -> None:
 
     watcher = asyncio.create_task(watch_ptt())
     preview: asyncio.Task | None = None
+    tag = f"paced={paced} rivals={rivals} logs={log_mib}"
     try:
         deadline = time.monotonic() + 90
         while True:
@@ -131,9 +158,9 @@ async def test_ptt_while_the_report_is_built(tmp_path, log_mib: int) -> None:
             await ask("m")
             seen = len(edges)
             down, down_reply, answer = await ask("T 1")
-            await poll(1.5)
+            await poll(0.15)
             up, up_reply, answer_up = await ask("T 0")
-            await poll(1.0)
+            await poll(0.4)
             on = [t for t, v in edges[seen:] if v]
             off = [t for t, v in edges[seen:] if not v]
             rows.append(
@@ -153,7 +180,7 @@ async def test_ptt_while_the_report_is_built(tmp_path, log_mib: int) -> None:
                 break
             await asyncio.sleep(0.5)
         await poll(5)
-        for _ in range(8):
+        for _ in range(25):
             await key("before")
 
         preview_s: list[float] = []
@@ -173,19 +200,32 @@ async def test_ptt_while_the_report_is_built(tmp_path, log_mib: int) -> None:
 
         preview = asyncio.create_task(ask_preview())
         await asyncio.sleep(0.2)
-        while not preview.done() and len(rows) < 60:
+        while not preview.done() and len(rows) < 120:
             await key("report")
         await preview
-        for _ in range(6):
+        for _ in range(10):
             await key("after")
         for row in rows:
-            print("ROW", log_mib, json.dumps(row))
+            if row["phase"] == "report":
+                print("ROW", tag, json.dumps(row))
+        for phase in ("before", "report", "after"):
+            part = [r for r in rows if r["phase"] == phase]
+            for name in ("t1_reply_ms", "t1_radio_ms", "t0_reply_ms", "t0_radio_ms"):
+                v = sorted(r[name] for r in part if r[name] is not None)
+                if v:
+                    print(
+                        "STAT", tag, phase, name, "n", len(v),
+                        "median", v[len(v) // 2], "max", v[-1],
+                    )
         t_report = preview_s[0]
-        print("SUMMARY", log_mib, "preview_s", round(t_report, 2))
+        print("SUMMARY", tag, "preview_s", round(t_report, 2))
         slow = sorted(polls, key=lambda p: -p[2])[:12]
-        print("SLOWEST", log_mib, [(c, round(d * 1000)) for _, c, d in slow])
+        print("SLOWEST", tag, [(c, round(d * 1000)) for _, c, d in slow])
     finally:
         stop.set()
+        for rival in busy:
+            rival.kill()
+            await rival.wait()
         await asyncio.gather(watcher, return_exceptions=True)
         if preview is not None and not preview.done():
             preview.cancel()

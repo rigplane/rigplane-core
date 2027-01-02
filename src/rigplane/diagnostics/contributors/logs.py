@@ -49,8 +49,13 @@ class LogsContributor:
             try:
                 with src.open("r", encoding="utf-8", errors="replace") as fin:
                     with tmp.open("w", encoding="utf-8") as fout:
-                        for line in fin:
+                        paced = os.environ.get("MOR7232_PACED") == "1"
+                        for number, line in enumerate(fin):
                             fout.write(_redact_line(line))
+                            if paced and number % 50 == 49:
+                                import time
+
+                                time.sleep(0.002)
                 os.replace(tmp, dst)
             except OSError as exc:
                 # Never fall back to an unredacted copy — that would leak PII.

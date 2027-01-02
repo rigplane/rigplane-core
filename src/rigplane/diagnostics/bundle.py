@@ -79,6 +79,15 @@ def _redacted_bytes(path: Path) -> bytes:
         return data
     if "\x00" in text:
         return data
+    if os.environ.get("MOR7232_PACED") == "1" and len(text) > 65536:
+        import time
+
+        lines = text.splitlines(keepends=True)
+        out = []
+        for start in range(0, len(lines), 50):
+            out.append(redact_diagnostic_text("".join(lines[start : start + 50])))
+            time.sleep(0.002)
+        return "".join(out).encode("utf-8")
     return redact_diagnostic_text(text).encode("utf-8")
 
 
