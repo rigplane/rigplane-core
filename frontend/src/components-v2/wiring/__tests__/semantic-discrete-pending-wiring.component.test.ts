@@ -63,7 +63,7 @@ import SemanticRadioSurfaces from '../SemanticRadioSurfaces.svelte';
 import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
 import { setRadioState, resetRadioState } from '$lib/stores/radio.svelte';
 import {
-  acknowledgeCommand, failCommand, getCommandLifecycles, resetCommandLifecycle,
+  acknowledgeCommand, applyCommandLifecycleProjection, failCommand, getCommandLifecycles, resetCommandLifecycle,
 } from '$lib/stores/commands.svelte';
 import { dispatchRadioIntent } from '$lib/runtime/commands/radio-intents';
 import { sendCommand } from '$lib/transport/ws-client';
@@ -500,6 +500,39 @@ describe('discrete pending markers reach the mounted DOM over the real wiring pa
     flushSync();
     expect(key()).toBe(node);
     expect(key().dataset.outcome).toBe('pending');
+  });
+
+  it('marks the clicked AGC mode while set_agc is in flight, then shows the refusal on that key only (MOR-7250)', () => {
+    resetRadioState();
+    clearCapabilities();
+    expect(setCapabilities({ ...liveCaps(), capabilities: [...liveCaps().capabilities, 'agc'],
+      agcModes: [1, 2, 3], agcLabels: { '1': 'FAST', '2': 'MID', '3': 'SLOW' } })).toBe(true);
+    const state = liveState();
+    expect(setRadioState({ ...state, main: { ...state.main, agc: 2 },
+      fieldStatus: { ...state.fieldStatus, 'main.agc': fresh } } as unknown as ServerState)).toBe(true);
+    render();
+    const fast = q<HTMLButtonElement>('[data-testid="dsp-agcMode-1"]')!;
+    const mid = q<HTMLButtonElement>('[data-testid="dsp-agcMode-2"]')!;
+    fast.click();
+    flushSync();
+    expect(fast.dataset.outcome).toBe('pending');
+    expect(fast.dataset.armed).toBe('true');
+    expect(mid.dataset.armed).toBeUndefined();
+    expect(fast.getAttribute('aria-checked')).toBe('false');
+    expect(mid.getAttribute('aria-checked')).toBe('true');
+    expect(q('[data-testid="dsp-nbActive"]')!.dataset.outcome).toBe('idle');
+
+    const [command] = getCommandLifecycles().filter((item) => item.name === 'set_agc');
+    applyCommandLifecycleProjection({
+      commandId: command.id, originalEpoch: command.originalEpoch, eventEpoch: command.originalEpoch,
+      kind: 'failed', outcome: 'refused',
+    }, command.originalEpoch);
+    flushSync();
+    expect(fast.dataset.armed).toBeUndefined();
+    expect(fast.dataset.outcome).toBe('refused');
+    expect(fast.title).toContain('The radio refused AGC.');
+    expect(mid.title).not.toContain('The radio refused AGC.');
+    expect(mid.getAttribute('aria-checked')).toBe('true');
   });
 
   it('marks the clicked notch choice pending while its command is in flight, the other choices untouched (DspSurface)', () => {
