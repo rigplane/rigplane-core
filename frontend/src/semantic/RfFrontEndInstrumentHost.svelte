@@ -61,6 +61,7 @@
     type ContinuousScalarView,
   } from '../primitives/scalar/continuous-scalar.svelte';
   import { disabledFieldReasonText } from './disabled-reason';
+  import InstrumentPlacement from './InstrumentPlacement.svelte';
   import { formatKnownLevel } from './format-level';
   import { readingText, valueText } from '../primitives/reading-text';
   import type { RadioViewModel, RfFrontEndField, DisabledReason, DisabledReasonCode } from './radio-view-model';
@@ -121,11 +122,8 @@
   let preMutex = $derived(
     presentation.view?.disabledReasons.find((reason) => reason.field === 'rfFrontEnd.preamp') ?? null,
   );
-  const preampId = $props.id();
-  const pendingPreampId = `${preampId}-pending`;
-  const preampMutexId = `${preampId}-mutex`;
-  const attenuatorMutexId = `${preampId}-att-mutex`;
-  const pendingAttId = `${preampId}-att-pending`;
+  // Every description id is derived inside its handle snippet from the
+  // `InstrumentPlacement` id, so a handle drawn twice repeats no id.
 
   const safeGeneration = (value: unknown): value is number =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -624,131 +622,143 @@
 
 {#snippet preamp()}
   {#if rf?.preamp.availability.structural}
-    {#if finiteAppearance}
-      {#key rendererContext}{#key finiteAppearance.choice}<ControlInstrumentRendererHost
-        seat={preampSeat} renderer={finiteAppearance.choice}
-      />{/key}{/key}
-    {:else}
-      <div
-        class="rf-front-end-row" role="radiogroup" aria-label="Preamp"
-        data-testid="rf-front-end-preamp"
-        data-shortcut-hint={preShortcut() ?? undefined} title={controlTooltip('preamp', preampReasonText(), preShortcut())}
-        data-observed={usable(rf.preamp)}
-        data-disabled-reason={preampDisabledReason()?.code}
-        data-preamp-status={pendingPreamp !== null ? 'pending' : 'confirmed'}
-        aria-describedby={[
-          preampNoteText() === undefined ? null : preampMutexId,
-          pendingPreamp === null ? null : pendingPreampId,
-        ].filter(Boolean).join(' ') || undefined}
-      >
-        <span class="rf-front-end-row-label">PRE</span>
-        <div class="rf-front-end-choices">
-          {#each rf.preValues as value (value)}
-            <button
-              type="button" role="radio" class="rf-front-end-choice"
-              data-testid={`rf-front-end-preamp-${value}`}
-              data-shortcut-hint={preShortcut() ?? undefined}
-              aria-checked={preampBehavior.isSelected(value)} title={controlTooltip('preamp', preampReasonText(), preShortcut())}
-              data-pending={pendingPreamp === value}
-              disabled={!preampBehavior.available}
-              onclick={() => preampBehavior.invoke(value)}
-            >{preampChoiceText(value)}</button>
-          {/each}
-        </div>
-        {#if preampDisabledReason()?.code !== 'receiver-lacks-control'}
-          {#if rf.preamp.reading.status === 'known' && !rf.preValues.includes(rf.preamp.reading.value)}
-            <!-- MOR-2527: a KNOWN level the model does not list shows its
-                 true code in the visible slot — never a fabricated choice
-                 name, never a `?`. -->
-            <output class="rf-front-end-unknown" aria-label="PRE value" data-testid="rf-front-end-preamp-value">{preampChoiceText(rf.preamp.reading.value)}</output>
-          {:else}
-            <!-- MOR-2527: an unread reading renders the SAME sr-only output
-                 a known reading renders, EMPTY — no value text and no extra
-                 grid row, so the row's element set, row count and height are
-                 identical unread vs known. -->
-            <output class="sr-only" aria-label="PRE value" data-testid="rf-front-end-preamp-value">{readingText(rf.preamp, preampChoiceText)}</output>
-          {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const pendingPreampId = `${placementId}-pending`}
+        {@const preampMutexId = `${placementId}-mutex`}
+        {#if finiteAppearance}
+          {#key rendererContext}{#key finiteAppearance.choice}<ControlInstrumentRendererHost
+            seat={preampSeat} renderer={finiteAppearance.choice}
+          />{/key}{/key}
+        {:else}
+          <div
+            class="rf-front-end-row" role="radiogroup" aria-label="Preamp"
+            data-testid="rf-front-end-preamp"
+            data-shortcut-hint={preShortcut() ?? undefined} title={controlTooltip('preamp', preampReasonText(), preShortcut())}
+            data-observed={usable(rf.preamp)}
+            data-disabled-reason={preampDisabledReason()?.code}
+            data-preamp-status={pendingPreamp !== null ? 'pending' : 'confirmed'}
+            aria-describedby={[
+              preampNoteText() === undefined ? null : preampMutexId,
+              pendingPreamp === null ? null : pendingPreampId,
+            ].filter(Boolean).join(' ') || undefined}
+          >
+            <span class="rf-front-end-row-label">PRE</span>
+            <div class="rf-front-end-choices">
+              {#each rf.preValues as value (value)}
+                <button
+                  type="button" role="radio" class="rf-front-end-choice"
+                  data-testid={`rf-front-end-preamp-${value}`}
+                  data-shortcut-hint={preShortcut() ?? undefined}
+                  aria-checked={preampBehavior.isSelected(value)} title={controlTooltip('preamp', preampReasonText(), preShortcut())}
+                  data-pending={pendingPreamp === value}
+                  disabled={!preampBehavior.available}
+                  onclick={() => preampBehavior.invoke(value)}
+                >{preampChoiceText(value)}</button>
+              {/each}
+            </div>
+            {#if preampDisabledReason()?.code !== 'receiver-lacks-control'}
+              {#if rf.preamp.reading.status === 'known' && !rf.preValues.includes(rf.preamp.reading.value)}
+                <!-- MOR-2527: a KNOWN level the model does not list shows its
+                     true code in the visible slot — never a fabricated choice
+                     name, never a `?`. -->
+                <output class="rf-front-end-unknown" aria-label="PRE value" data-testid="rf-front-end-preamp-value">{preampChoiceText(rf.preamp.reading.value)}</output>
+              {:else}
+                <!-- MOR-2527: an unread reading renders the SAME sr-only output
+                     a known reading renders, EMPTY — no value text and no extra
+                     grid row, so the row's element set, row count and height are
+                     identical unread vs known. -->
+                <output class="sr-only" aria-label="PRE value" data-testid="rf-front-end-preamp-value">{readingText(rf.preamp, preampChoiceText)}</output>
+              {/if}
+            {/if}
+            {#if preampNoteText() !== undefined}
+              <p id={preampMutexId} class="rf-front-end-reason" data-testid="rf-front-end-preamp-mutex-reason">{preampNoteText()}</p>
+            {/if}
+            {#if pendingPreamp !== null}
+              <span id={pendingPreampId} class="sr-only">{t('core.rfFrontEnd.preamp.pendingAnnouncement')}</span>
+            {/if}
+          </div>
         {/if}
-        {#if preampNoteText() !== undefined}
-          <p id={preampMutexId} class="rf-front-end-reason" data-testid="rf-front-end-preamp-mutex-reason">{preampNoteText()}</p>
-        {/if}
-        {#if pendingPreamp !== null}
-          <span id={pendingPreampId} class="sr-only">{t('core.rfFrontEnd.preamp.pendingAnnouncement')}</span>
-        {/if}
-      </div>
-    {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 
 {#snippet attenuator(compact = false)}
   {#if rf?.attenuator.availability.structural}
-    {#if finiteAppearance}
-      {#key rendererContext}{#key finiteAppearance.choice}<ControlInstrumentRendererHost
-        seat={attenuatorSeat} renderer={finiteAppearance.choice}
-      />{/key}{/key}
-    {:else}
-      <div
-        class="rf-front-end-row" role={compact ? undefined : 'radiogroup'} aria-label="Attenuator"
-        data-testid="rf-front-end-attenuator"
-        data-observed={usable(rf.attenuator)}
-        data-shortcut-hint={attShortcut() ?? undefined} title={controlTooltip('attenuator', attenuatorReasonText(), attShortcut())}
-        data-disabled-reason={attenuatorDisabledReason()?.code}
-        data-att-status={pendingAtt !== null ? 'pending' : 'confirmed'}
-        aria-describedby={[
-          attenuatorNoteText() === undefined ? null : attenuatorMutexId,
-          pendingAtt === null ? null : pendingAttId,
-        ].filter(Boolean).join(' ') || undefined}
-      >
-        <span class="rf-front-end-row-label">ATT</span>
-        {#if compact}
-          <fieldset class="rf-front-end-att-control" disabled={!attenuatorBehavior.available || attenuatorDisabledReason() !== undefined}>
-            <AttenuatorControl
-              values={[...rf.attValues]}
-              selected={rf.attenuator.reading.status === 'known' ? rf.attenuator.reading.value : Number.NaN}
-              pendingValue={pendingAtt}
-              onchange={(value) => attenuatorBehavior.invoke(value)}
-              testIdPrefix="rf-front-end-attenuator"
-              ariaLabel="Attenuator"
-              shortcutHint={attShortcut()}
-              title={controlTooltip('attenuator', attenuatorReasonText(), attShortcut())}
-            />
-          </fieldset>
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const pendingAttId = `${placementId}-att-pending`}
+        {@const attenuatorMutexId = `${placementId}-att-mutex`}
+        {#if finiteAppearance}
+          {#key rendererContext}{#key finiteAppearance.choice}<ControlInstrumentRendererHost
+            seat={attenuatorSeat} renderer={finiteAppearance.choice}
+          />{/key}{/key}
         {:else}
-          <div class="rf-front-end-choices">
-            {#each rf.attValues as value (value)}
-              <button
-                type="button" role="radio" class="rf-front-end-choice"
-                data-testid={`rf-front-end-attenuator-${value}`}
-                data-shortcut-hint={attShortcut() ?? undefined}
-                aria-checked={attenuatorBehavior.isSelected(value)} title={controlTooltip('attenuator', attenuatorReasonText(), attShortcut())}
-                disabled={!attenuatorBehavior.available || attenuatorDisabledReason() !== undefined}
-                onclick={() => attenuatorBehavior.invoke(value)}
-              >{attenuatorChoiceText(value)}</button>
-            {/each}
+          <div
+            class="rf-front-end-row" role={compact ? undefined : 'radiogroup'} aria-label="Attenuator"
+            data-testid="rf-front-end-attenuator"
+            data-observed={usable(rf.attenuator)}
+            data-shortcut-hint={attShortcut() ?? undefined} title={controlTooltip('attenuator', attenuatorReasonText(), attShortcut())}
+            data-disabled-reason={attenuatorDisabledReason()?.code}
+            data-att-status={pendingAtt !== null ? 'pending' : 'confirmed'}
+            aria-describedby={[
+              attenuatorNoteText() === undefined ? null : attenuatorMutexId,
+              pendingAtt === null ? null : pendingAttId,
+            ].filter(Boolean).join(' ') || undefined}
+          >
+            <span class="rf-front-end-row-label">ATT</span>
+            {#if compact}
+              <fieldset class="rf-front-end-att-control" disabled={!attenuatorBehavior.available || attenuatorDisabledReason() !== undefined}>
+                <AttenuatorControl
+                  values={[...rf.attValues]}
+                  selected={rf.attenuator.reading.status === 'known' ? rf.attenuator.reading.value : Number.NaN}
+                  pendingValue={pendingAtt}
+                  onchange={(value) => attenuatorBehavior.invoke(value)}
+                  testIdPrefix="rf-front-end-attenuator"
+                  ariaLabel="Attenuator"
+                  shortcutHint={attShortcut()}
+                  title={controlTooltip('attenuator', attenuatorReasonText(), attShortcut())}
+                />
+              </fieldset>
+            {:else}
+              <div class="rf-front-end-choices">
+                {#each rf.attValues as value (value)}
+                  <button
+                    type="button" role="radio" class="rf-front-end-choice"
+                    data-testid={`rf-front-end-attenuator-${value}`}
+                    data-shortcut-hint={attShortcut() ?? undefined}
+                    aria-checked={attenuatorBehavior.isSelected(value)} title={controlTooltip('attenuator', attenuatorReasonText(), attShortcut())}
+                    disabled={!attenuatorBehavior.available || attenuatorDisabledReason() !== undefined}
+                    onclick={() => attenuatorBehavior.invoke(value)}
+                  >{attenuatorChoiceText(value)}</button>
+                {/each}
+              </div>
+            {/if}
+            {#if attenuatorDisabledReason()?.code !== 'receiver-lacks-control'}
+              {#if rf.attenuator.reading.status === 'known' && !rf.attValues.includes(rf.attenuator.reading.value)}
+                <!-- MOR-2527: a KNOWN level the model does not list shows its
+                     true code in the visible slot — never a fabricated choice
+                     name, never a `?`. -->
+                <output class="rf-front-end-unknown" aria-label="ATT value" data-testid="rf-front-end-attenuator-value">{attenuatorChoiceText(rf.attenuator.reading.value)}</output>
+              {:else}
+                <!-- MOR-2527: an unread reading renders the SAME sr-only output
+                     a known reading renders, EMPTY — no value text and no extra
+                     grid row, so the row's element set, row count and height are
+                     identical unread vs known. -->
+                <output class="sr-only" aria-label="ATT value" data-testid="rf-front-end-attenuator-value">{readingText(rf.attenuator, attenuatorChoiceText)}</output>
+              {/if}
+            {/if}
+            {#if attenuatorNoteText() !== undefined}
+              <p id={attenuatorMutexId} class="rf-front-end-reason" data-testid="rf-front-end-attenuator-mutex-reason">{attenuatorNoteText()}</p>
+            {/if}
+            {#if pendingAtt !== null}
+              <span id={pendingAttId} class="sr-only">{t('core.rfFrontEnd.att.pendingAnnouncement')}</span>
+            {/if}
           </div>
         {/if}
-        {#if attenuatorDisabledReason()?.code !== 'receiver-lacks-control'}
-          {#if rf.attenuator.reading.status === 'known' && !rf.attValues.includes(rf.attenuator.reading.value)}
-            <!-- MOR-2527: a KNOWN level the model does not list shows its
-                 true code in the visible slot — never a fabricated choice
-                 name, never a `?`. -->
-            <output class="rf-front-end-unknown" aria-label="ATT value" data-testid="rf-front-end-attenuator-value">{attenuatorChoiceText(rf.attenuator.reading.value)}</output>
-          {:else}
-            <!-- MOR-2527: an unread reading renders the SAME sr-only output
-                 a known reading renders, EMPTY — no value text and no extra
-                 grid row, so the row's element set, row count and height are
-                 identical unread vs known. -->
-            <output class="sr-only" aria-label="ATT value" data-testid="rf-front-end-attenuator-value">{readingText(rf.attenuator, attenuatorChoiceText)}</output>
-          {/if}
-        {/if}
-        {#if attenuatorNoteText() !== undefined}
-          <p id={attenuatorMutexId} class="rf-front-end-reason" data-testid="rf-front-end-attenuator-mutex-reason">{attenuatorNoteText()}</p>
-        {/if}
-        {#if pendingAtt !== null}
-          <span id={pendingAttId} class="sr-only">{t('core.rfFrontEnd.att.pendingAnnouncement')}</span>
-        {/if}
-      </div>
-    {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 

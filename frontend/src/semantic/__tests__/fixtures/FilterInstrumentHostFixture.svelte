@@ -8,7 +8,7 @@
 
   interface Props {
     view: RadioViewModel | null;
-    presentation?: 'grouped' | 'independent' | 'standard';
+    presentation?: 'grouped' | 'independent' | 'standard' | 'repeated';
     renderSurface?: boolean;
     pendingFilter?: number | null;
     pendingMode?: string | null;
@@ -67,6 +67,23 @@
           {#if presentation === 'standard'}
             {#if handles.standardMode}{@render handles.standardMode()}{/if}
             {#if handles.standardDataMode}{@render handles.standardDataMode()}{/if}
+          {:else if presentation === 'repeated'}
+            <div data-slot="mode-a">{@render handles.mode()}</div>
+            <div data-slot="mode-b">{@render handles.mode()}</div>
+            <div data-slot="filter-a">{@render handles.filter()}</div>
+            <div data-slot="filter-b">{@render handles.filter()}</div>
+            <div data-slot="shape-a">{@render handles.shape()}</div>
+            <div data-slot="shape-b">{@render handles.shape()}</div>
+            <div data-slot="data-mode-a">{@render handles.dataMode()}</div>
+            <div data-slot="data-mode-b">{@render handles.dataMode()}</div>
+            {#if handles.standardMode}
+              <div data-slot="standard-mode-a">{@render handles.standardMode()}</div>
+              <div data-slot="standard-mode-b">{@render handles.standardMode()}</div>
+            {/if}
+            {#if handles.standardDataMode}
+              <div data-slot="standard-data-a">{@render handles.standardDataMode()}</div>
+              <div data-slot="standard-data-b">{@render handles.standardDataMode()}</div>
+            {/if}
           {:else if presentation === 'grouped'}
             {@render handles.mode()}{@render handles.filter()}{@render handles.shape()}{@render handles.dataMode()}
           {:else}

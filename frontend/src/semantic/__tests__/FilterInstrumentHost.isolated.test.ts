@@ -245,4 +245,81 @@ describe('FilterInstrumentHost finite ownership', () => {
     expect(select.disabled).toBe(true);
     unmount(component);
   });
+
+  // MOR-7249: a layout may render the same handle snippet more than
+  // once. Each placement owns its ids (see `InstrumentPlacement`), so every
+  // description resolves inside its own copy.
+  describe('repeated placements', () => {
+    const slot = (name: string): HTMLElement =>
+      target.querySelector<HTMLElement>(`[data-slot="${name}"]`)!;
+    const expectUniqueIds = (): void => {
+      const ids = [...target.querySelectorAll('[id]')].map((node) => node.id);
+      expect(new Set(ids).size).toBe(ids.length);
+    };
+    /** A copy is described by `count` elements, each inside that copy. */
+    const expectOwnDescription = (element: Element, name: string, count = 1): void => {
+      const nodes = (element.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean)
+        .map((id) => document.getElementById(id)!);
+      expect(nodes.length).toBe(count);
+      for (const node of nodes) {
+        expect(slot(name).contains(node)).toBe(true);
+        expect(node.textContent).not.toBe('');
+      }
+    };
+
+    it('gives two waiting filter and shape copies distinct ids that resolve inside their own placement', () => {
+      const component = mount(FilterInstrumentHostFixture, { target, props: {
+        view: base(), presentation: 'repeated', pendingFilter: 2, pendingFilterShape: 1,
+      } });
+      flushSync();
+      expectUniqueIds();
+      for (const name of ['filter-a', 'filter-b']) {
+        const group = slot(name).querySelector('[data-testid="filter-select"]')!;
+        expect(group.getAttribute('data-filter-status')).toBe('pending');
+        expectOwnDescription(group, name);
+      }
+      for (const name of ['shape-a', 'shape-b']) {
+        const group = slot(name).querySelector('[data-testid="filter-shape"]')!;
+        expectOwnDescription(group, name);
+        expect(group.querySelector('[data-testid="filter-shape-1"]')!.getAttribute('data-pending')).toBe('true');
+      }
+      unmount(component);
+    });
+
+    it('gives the grouped and the Standard DATA copies and two MOD IN selects distinct ids', () => {
+      const component = mount(FilterInstrumentHostFixture, { target, props: {
+        view: base(), presentation: 'repeated', pendingDataMode: 1, pendingModInput: 3,
+      } });
+      flushSync();
+      expectUniqueIds();
+      for (const name of ['data-mode-a', 'data-mode-b']) {
+        const group = slot(name).querySelector('[data-testid="filter-data-mode"]')!;
+        expect(group.getAttribute('data-data-mode-status')).toBe('pending');
+        expectOwnDescription(group, name);
+      }
+      for (const name of ['standard-data-a', 'standard-data-b']) {
+        const key = slot(name).querySelector('[data-testid="standard-data-mode-1"] button')!;
+        expect(key.getAttribute('data-armed')).toBe('true');
+        expectOwnDescription(key, name);
+        const select = slot(name).querySelector<HTMLSelectElement>('[data-testid="mod-input-select"]')!;
+        expect(select.dataset.pendingValue).toBe('3');
+        expectOwnDescription(select, name);
+      }
+      unmount(component);
+    });
+
+    it('gives two waiting Standard mode keys distinct ids that resolve inside their own placement', () => {
+      const component = mount(FilterInstrumentHostFixture, { target, props: {
+        view: base(), presentation: 'repeated', pendingMode: 'CW',
+      } });
+      flushSync();
+      expectUniqueIds();
+      for (const name of ['standard-mode-a', 'standard-mode-b']) {
+        const key = slot(name).querySelector('[data-testid="standard-mode-CW"] button')!;
+        expect(key.getAttribute('data-armed')).toBe('true');
+        expectOwnDescription(key, name);
+      }
+      unmount(component);
+    });
+  });
 });
