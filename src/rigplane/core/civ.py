@@ -401,6 +401,18 @@ class CivRequestTracker:
         return sum(1 for w in self._ack_waiters if w.future is None)
 
     @property
+    def last_sent_order(self) -> int:
+        """Wire order of the frame last handed to the transport."""
+        return self._send_order
+
+    @property
+    def oldest_owed_order(self) -> int | None:
+        """Wire order of the sent entry that the next bare FA belongs to, if any."""
+        owed = [w for w in self._ack_waiters if w.generation == self._generation]
+        oldest = self._oldest_sent(owed)
+        return None if oldest is None else oldest.sent_order
+
+    @property
     def generation(self) -> int:
         """Current generation for CI-V request lifecycle."""
         return self._generation

@@ -453,12 +453,19 @@ async def test_a_reading_asked_before_the_write_proves_nothing(
 
 
 @pytest.mark.parametrize(
-    ("apply_after", "expected"), [(0.0, "reconciled"), (0.2, "unverifiable")]
+    ("mode", "apply_after", "expected"),
+    [
+        ("apply", 0.0, "reconciled"),
+        ("apply", 0.2, "unverifiable"),
+        # The acknowledgement of this write is lost.
+        ("no_fb", 0.2, "unverifiable"),
+    ],
 )
 async def test_a_late_refusal_of_another_command_is_not_this_writes(
-    station_for: Callable[..., _Station], apply_after: float, expected: str
+    station_for: Callable[..., _Station], mode: str, apply_after: float, expected: str
 ) -> None:
     station = station_for()
+    station.rig.mode = mode
     station.rig.apply_after = apply_after
     await station.radio.send_civ(0x14, sub=0x02, data=b"\x01\x00", wait_response=False)
     station.rig.bare(0xFA, delay=0.04)
@@ -512,6 +519,41 @@ async def test_an_echo_of_a_write_is_not_the_answer_of_the_read(
     command_id = await station.click("set_nb", on=True)
     await station.clock.elapse(0.08)
     assert station.rig.questions(_NB)
+
+    _, state, outcome = await station.outcome(command_id)
+
+    assert (state, outcome) == ("timed_out", "unverifiable")
+
+
+async def test_the_late_echo_of_an_older_write_is_no_answer(
+    station_for: Callable[..., _Station],
+) -> None:
+    """On, read, off, read; then both echoes and both answers, in order."""
+    station = station_for()
+    station.rig.mode = "echo"
+    station.rig.latency = 0.9
+    await station.click("set_nb", on=True)
+    await station.clock.elapse(0.1)
+    station.paused = True
+    command_id = await station.click("set_nb", on=False)
+    await station.clock.elapse(0.55)
+    station.paused = False
+
+    _, state, outcome = await station.outcome(command_id)
+
+    assert (state, outcome) == ("reconciled", None)
+    assert station.told("notification") == []
+
+
+async def test_the_second_of_two_equal_echoes_is_no_answer(
+    station_for: Callable[..., _Station],
+) -> None:
+    station = station_for()
+    station.rig.mode = "echo_only"
+    station.rig.latency = 0.3
+    await station.click("set_nb", on=True)
+    await station.clock.elapse(0.1)
+    command_id = await station.click("set_nb", on=True)
 
     _, state, outcome = await station.outcome(command_id)
 

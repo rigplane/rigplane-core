@@ -833,7 +833,9 @@ class _WriteWatch:
     replied: bool = False
     observed: Any = None
     verdict: PhysicalWriteReadbackStatus | None = None
-    #: A bare FA came since the write; and a bare FB, or an echo of the write.
+    #: The place of the write in the wire order of the request tracker.
+    order: int = 0
+    #: A bare FA came for the write; and a bare FB, or an echo of the write.
     refused: bool = False
     accepted: bool = False
 
@@ -876,8 +878,8 @@ class WriteOutcomes:
 
     Another value than the wanted one means that the radio did not apply the
     write if the question was sent ``_WRITE_SETTLE_S`` after it, or if a bare
-    FA and no FB came since. The FA names no command: a late one of another
-    command comes with the FB of this write, and then it proves nothing.
+    FA and no FB came for it. The FA names no command. It is the write's only
+    if nothing sent before the write still waits for an answer.
     """
 
     def __init__(self, runtime: "CivRuntime") -> None:
@@ -887,8 +889,8 @@ class WriteOutcomes:
         self._fields: _OutcomeFields = {}
         self._ledgers: dict[_FieldKey, _FieldReplyLedger] = {}
         self._watches: dict[_FieldKey, _WriteWatch] = {}
-        #: What the last write of a field carried, until an FB or its echo.
-        self._echoes: dict[_FieldKey, bytes] = {}
+        #: What the writes of a field carried, each until an FB or its echo.
+        self._echoes: dict[_FieldKey, list[bytes]] = {}
         self.on_result: Callable[[PhysicalWriteReadbackResult], None] | None = None
         self.on_dispatch: Callable[[PhysicalWriteDispatch], None] | None = None
 
@@ -988,7 +990,7 @@ class WriteOutcomes:
             for key in self._keys(frame, write=True):
                 # What is read from now on is this write's doing.
                 self._end(key, "superseded" if correlation else "unverifiable")
-                self._echoes[key] = frame.data
+                self._echoes.setdefault(key, []).append(frame.data)
             if correlation is not None and self.on_dispatch is not None:
                 sending.watch = self._watch(frame, correlation)
         elif frame.from_addr == CONTROLLER_ADDR:
@@ -1016,6 +1018,7 @@ class WriteOutcomes:
             path=paths.get(key[2]) or next(iter(paths.values())),
             # A write carries its value exactly as the reply does.
             expected=self._value(frame) if self._valid(frame) else None,
+            order=self._host._civ_request_tracker.last_sent_order,
         )
         if key in keys and watch.expected is not None:
             self._watches[key] = watch
@@ -1028,6 +1031,7 @@ class WriteOutcomes:
         """The transport refused the frame before sending it."""
         for key, entry in sending.owed:
             self._ledger(key).discard(entry)
+        sending.owed.clear()
 
     def after_send(self, sending: _Sending, written: bool) -> None:
         """Settle what :meth:`before_send` opened, however the send ended."""
@@ -1105,9 +1109,9 @@ class WriteOutcomes:
             watch = self._watches.get(key)
             if watch is not None:
                 watch.replied = True
-            if frame.data and self._echoes.get(key) == frame.data:
-                # Perhaps the radio's confirmation of the write, no answer.
-                del self._echoes[key]
+            if frame.data in (echoes := self._echoes.get(key, [])):
+                # Perhaps the radio's confirmation of a write, no answer.
+                echoes.remove(frame.data)
                 if watch is not None:
                     watch.accepted = True
                 continue
@@ -1134,9 +1138,10 @@ class WriteOutcomes:
             return
         if frame.command == 0xFB:
             self._echoes.clear()
+        owner = self._host._civ_request_tracker.oldest_owed_order
         for watch in self._watches.values():
             watch.accepted |= frame.command == 0xFB
-            watch.refused |= frame.command == 0xFA
+            watch.refused |= frame.command == 0xFA and owner == watch.order
 
     def settle(self, keys: tuple[_FieldKey, ...]) -> None:
         """Act on :meth:`note_frame` once the frame's value is in the store."""
@@ -1152,6 +1157,7 @@ class WriteOutcomes:
         """
         for key in tuple(self._watches):
             self._end(key, "provider_lost")
+        self._echoes.clear()
 
     def _decoded(self, frame: CivFrame) -> tuple[Observation, ...]:
         try:
