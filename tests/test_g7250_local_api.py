@@ -74,6 +74,7 @@ from rigplane.commands import (
     parse_civ_frame,
 )
 from rigplane.core import serial_open
+from rigplane.core.command_service import FrequencyRefusedError
 from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_state import RadioState
 from rigplane.core.radio_transport import RadioTransport
@@ -92,7 +93,13 @@ from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.serial import CivSerialFake
-from test_web_server import _addr, _http_get
+from test_web_server import (
+    _addr,
+    _http_get,
+    _ws_connect,
+    _ws_recv_frame,
+    _ws_send_text,
+)
 from test_web_split_writes import _request
 from testkit.test_g7250_session_wire import (
     _ANSWER_WINDOW_S,
@@ -1035,6 +1042,108 @@ async def test_delayed_tuning_burst_completes_through_the_local_api(
         assert fake._slot_hz == (targets[-1], _SLOT_B_HZ)
         state = await _http_state(host, port)
         assert state["main"]["freqHz"] == targets[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_ignored_write_notifies_its_session_with_frequency_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ignored write on the shipped link toasts its session, no write-back.
+
+    MOR-7214: on the shipped G7250 LAN link both registers are read for
+    every write, so the pre-write values are known. The radio acknowledges
+    the write but keeps the previous value while the selection stands
+    still, so the failure carries the MOR-6250 refusal details, the
+    issuing session gets the frequencyRefused notice, and nothing is
+    written back.
+    """
+    async with _station(monkeypatch, lan=True, manual_consumer=False) as (
+        web,
+        _radio,
+        fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        fake.frequency_hz = _SLOT_A_HZ
+        ignored = 7_123_000
+        apply = fake._apply_slot_write
+        monkeypatch.setattr(
+            fake,
+            "_apply_slot_write",
+            lambda slot, hz: None if hz == ignored else apply(slot, hz),
+        )
+        poller.start()
+        reader, writer, _accept = await _ws_connect(host, port, "/api/v1/ws")
+        try:
+            await _ws_send_text(
+                writer,
+                json.dumps(
+                    {
+                        "type": "cmd",
+                        "id": "tune-ignored",
+                        "name": "set_freq",
+                        "params": {"freq": ignored, "receiver": 0},
+                    }
+                ),
+            )
+            refused: dict[str, Any] | None = None
+            async with asyncio.timeout(10):
+                while refused is None:
+                    _opcode, raw = await _ws_recv_frame(reader)
+                    note = json.loads(raw)
+                    if (
+                        note.get("type") == "notification"
+                        and note.get("code") == "frequencyRefused"
+                    ):
+                        refused = note
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert refused["level"] == "error"
+        assert refused["params"] == {"requested": "7.123000", "kept": "7.100000"}
+        assert _frequency_writes(fake) == [b"\x00" + bcd_encode(ignored)]
+
+
+@pytest.mark.asyncio
+async def test_selection_change_on_the_shipped_link_keeps_mismatch_and_write_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other VFO really takes over on the shipped link: mismatch stands.
+
+    MOR-7214: the radio's selected VFO moves to the other slot (whose
+    value differs) right after the write. The readback disagrees with the
+    request for a real selection reason, so the failure keeps today's
+    mismatch error and the slot is written back.
+    """
+    async with _station(monkeypatch, lan=True) as (
+        _web,
+        radio,
+        fake,
+        *_rest,
+    ):
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        fake._selected = 0
+        fake.frequency_hz = _SLOT_A_HZ
+        target = 7_123_000
+
+        def other_vfo_takes_over() -> None:
+            fake._after_slot_write = None
+            fake._selected = 1
+            fake.frequency_hz = fake._slot_hz[1]
+
+        fake._after_slot_write = other_vfo_takes_over
+        with pytest.raises(CommandError, match="selection changed") as failure:
+            await radio.set_freq(target)
+        assert not isinstance(failure.value, FrequencyRefusedError)
+        assert _frequency_writes(fake) == [
+            b"\x00" + bcd_encode(target),
+            b"\x00" + bcd_encode(_SLOT_A_HZ),
+        ]
+        assert fake._slot_hz == (_SLOT_A_HZ, _SLOT_B_HZ)
 
 
 @pytest.mark.asyncio

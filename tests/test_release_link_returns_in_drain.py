@@ -19,6 +19,7 @@ import contextlib
 import json
 import logging
 import socket
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -89,6 +90,8 @@ class _Rig:
     virtual_drain: bool = False
     #: Loop time and outcome of every try to open the link.
     opens: list[tuple[float, bool]] = field(default_factory=list)
+    #: Loop time every try began, including one still running or cancelled.
+    begun: list[float] = field(default_factory=list)
     #: Makes the returned link leave its first read unanswered; and the
     #: frames the returned link's radio saw, to say which came first.
     mute_first_read: Callable[[], None] | None = None
@@ -102,6 +105,7 @@ class _Rig:
     def record(self, open_link: Callable[..., Awaitable[Any]]) -> Any:
         async def recorded(*args: Any, **kwargs: Any) -> Any:
             started = asyncio.get_running_loop().time()
+            self.begun.append(started)
             try:
                 result = await open_link(*args, **kwargs)
             except Exception:
@@ -121,6 +125,7 @@ class _Rig:
     async def lose_link(self) -> None:
         await self.drop()
         self.opens.clear()
+        self.begun.clear()
         await await_until(
             lambda: any(not ok for _, ok in self.opens),
             timeout=60,
@@ -376,6 +381,42 @@ async def _start(rig: _Rig, config_path: Path, previous_exit_clean: bool) -> Non
     )
 
 
+@asynccontextmanager
+async def _loop_stalls(rig: _Rig) -> AsyncIterator[list[float]]:
+    """The longest the event loop stood still, in real seconds (MOR-7241).
+
+    The LAN row reopens over real sockets inside the 1 s link-try window, so a
+    red has to tell a host stall from a slow reopen. Not run on a virtual
+    drain, whose timers are the clock under test.
+    """
+    worst = [0.0]
+    if rig.virtual_drain:
+        yield worst
+        return
+
+    async def tick() -> None:
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            worst[0] = max(worst[0], now - last - 0.01)
+            last = now
+
+    ticking = asyncio.create_task(tick())
+    try:
+        yield worst
+    finally:
+        ticking.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ticking
+
+
+def _link_facts(rig: _Rig, stopped: float, worst: list[float]) -> str:
+    begun = [round(at - stopped, 2) for at in rig.begun]
+    stall = "not measured" if rig.virtual_drain else f"{worst[0]:.2f} s"
+    return f"tries begun at {begun}; longest loop stall {stall}"
+
+
 async def _quit(rig: _Rig) -> bool:
     """The CLI's drain; whether the exit is recorded as clean."""
     return await cli._shutdown_managed_tx_composition(rig.composition)
@@ -490,10 +531,13 @@ async def test_link_back_before_the_deadline_is_always_released(
     stopped = loop.time()
     with caplog.at_level(logging.ERROR, logger="rigplane.cli"):
         async with (
-            VirtualClock.on_running_loop()
-            if rig.virtual_drain
-            else contextlib.nullcontext()
-        ) as clock:
+            _loop_stalls(rig) as stalls,
+            (
+                VirtualClock.on_running_loop()
+                if rig.virtual_drain
+                else contextlib.nullcontext()
+            ) as clock,
+        ):
             draining = asyncio.create_task(_quit(rig))
             if clock is not None:
                 await clock.elapse(link_back_s)
@@ -513,10 +557,11 @@ async def test_link_back_before_the_deadline_is_always_released(
             drained_s = loop.time() - stopped
 
     tries = [(round(at - stopped, 2), ok) for at, ok in rig.opens]
-    assert clean, f"the late link did not carry the release; tries: {tries}"
+    facts = _link_facts(rig, stopped, stalls)
+    assert clean, f"the late link did not carry the release; tries: {tries}; {facts}"
     assert not rig.keyed(), (
         f"RADIO LEFT KEYED: link back {back:.2f} s into the drain, "
-        f"over at {drained_s:.2f} s; tries: {tries}"
+        f"over at {drained_s:.2f} s; tries: {tries}; {facts}"
     )
     assert not rig.composition.release_required, "a clean drain still owes a release"
     assert rig.ons() == ons, "a key was sent on the returned link"
@@ -662,10 +707,13 @@ async def test_link_back_whose_first_read_is_unanswered_still_carries_the_releas
     rig.mute_first_read()
     with caplog.at_level(logging.ERROR, logger="rigplane.cli"):
         async with (
-            VirtualClock.on_running_loop()
-            if rig.virtual_drain
-            else contextlib.nullcontext()
-        ) as clock:
+            _loop_stalls(rig) as stalls,
+            (
+                VirtualClock.on_running_loop()
+                if rig.virtual_drain
+                else contextlib.nullcontext()
+            ) as clock,
+        ):
             draining = asyncio.create_task(_quit(rig))
             if clock is not None:
                 await clock.elapse(_UNANSWERED_LINK_BACK_S)
@@ -694,7 +742,8 @@ async def test_link_back_whose_first_read_is_unanswered_still_carries_the_releas
     expected = _FIRST_FRAMES[row]
     assert not rig.keyed(), (
         f"RADIO LEFT KEYED: link back {_UNANSWERED_LINK_BACK_S:.2f} s into the "
-        f"drain, over at {drained_s:.2f} s; tries: {tries}"
+        f"drain, over at {drained_s:.2f} s; tries: {tries}; "
+        f"{_link_facts(rig, stopped, stalls)}"
     )
     assert frames[: len(expected)] == expected, (
         f"the returned link's frames, from the reopen: {frames}"

@@ -1,4 +1,4 @@
-import { acknowledgeCommand, applyCommandLifecycleProjection, beginCommand, cancelPendingCommands, failCommand, isDirectVfoSlot, markCommandDispatched, type CommandLifecycle } from '$lib/stores/commands.svelte';
+import { acknowledgeCommand, applyCommandLifecycleProjection, applyCommandReconciliation, beginCommand, cancelPendingCommands, failCommand, getCommandLifecycle, getCommandLifecycles, isCommandLifecycleSuperseded, isDirectVfoSlot, isReportedCommandOutdated, markCommandDispatched, type CommandLifecycle } from '$lib/stores/commands.svelte';
 import { makeCommandId } from '$lib/types/protocol';
 import * as controlTransport from '$lib/transport/ws-client';
 import { getControlSession, onCommandDelivery, onControlSessionTransition, sendCommand } from '$lib/transport/ws-client';
@@ -141,10 +141,37 @@ onCommandDelivery((event) => {
   else if (event.kind === 'ack') acknowledgeCommand(event.commandId, event.originalEpoch, event.eventEpoch);
   else if (event.kind === 'response-ok') {
     acknowledgeCommand(event.commandId, event.originalEpoch, event.eventEpoch, event.admittedLevel, event.admittedWidth);
+    if (event.superseded && getCommandLifecycle(event.commandId, event.originalEpoch)?.advertised === true) {
+      applyCommandLifecycleProjection({ commandId: event.commandId, kind: 'superseded',
+        originalEpoch: event.originalEpoch, eventEpoch: event.eventEpoch }, getControlSession().epoch);
+    }
   } else failCommand(event.commandId, event.originalEpoch, event.eventEpoch, event.error, event.errorCode);
 });
 if (Object.prototype.hasOwnProperty.call(controlTransport, 'onCommandLifecycleDelivery')) {
   controlTransport.onCommandLifecycleDelivery((event) => applyCommandLifecycleProjection(event, getControlSession().epoch));
+}
+if (Object.prototype.hasOwnProperty.call(controlTransport, 'onCommandReconciliationDelivery')) {
+  controlTransport.onCommandReconciliationDelivery((event) => applyCommandReconciliation(event, getControlSession().epoch));
+}
+
+// Commands whose outcome the server can report. Asking again for the value
+// already waiting on the same control and receiver sends nothing; a different
+// value is sent and replaces the waiting one through `beginCommand`.
+const OUTCOME_VALUE_KEYS = { set_nb: 'on', set_nr: 'on', set_agc: 'mode' } as const;
+
+function waitingOutcomeCommand(name: keyof typeof OUTCOME_VALUE_KEYS, params: Record<PropertyKey, unknown>): CommandLifecycle | undefined {
+  const key = OUTCOME_VALUE_KEYS[name];
+  const receiver = params.receiver;
+  const value = params[key];
+  const epoch = getControlSession().epoch;
+  for (const command of getCommandLifecycles()) {
+    if (command.name !== name || isReportedCommandOutdated(command, epoch)) continue;
+    if (command.status !== 'pending' && command.status !== 'acknowledged') continue;
+    if (isCommandLifecycleSuperseded(command)) continue;
+    if (command.params.receiver !== receiver || command.params[key] !== value) continue;
+    return command;
+  }
+  return undefined;
 }
 onControlSessionTransition((transition) => {
   if (transition.state === 'disconnected') cancelPendingCommands(transition.epoch);
@@ -175,7 +202,8 @@ export function dispatchRadioIntent(intent: RadioIntent): CommandLifecycle {
 
 export interface RadioIntentDispatchResult {
   readonly lifecycle: CommandLifecycle;
-  /** Result of sendCommand; offline queueing can return false without failing the lifecycle. */
+  /** Result of sendCommand; offline queueing can return false without failing the lifecycle.
+   *  True for a repeat of a command still waiting: that one already carries the request. */
   readonly transportAccepted: boolean;
 }
 
@@ -203,7 +231,16 @@ export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentD
   }
   const id = (candidate.id as string | undefined) ?? makeCommandId();
   const originalEpoch = getControlSession().epoch;
-  const lifecycle = beginCommand({ id, name, params: params as Record<string, unknown>, originalEpoch });
+  const advertised = (name === 'set_nb' || name === 'set_nr' || name === 'set_agc')
+    && getControlSession().commandOutcomes?.includes(name) === true;
+  if (advertised) {
+    const waiting = waitingOutcomeCommand(name, paramsRecord);
+    if (waiting) return { lifecycle: waiting, transportAccepted: true };
+  }
+  const lifecycle = beginCommand({
+    id, name, params: params as Record<string, unknown>, originalEpoch,
+    ...(advertised ? { advertised: true as const } : {}),
+  });
   const wireParams = specsByName.get(name)?.level === 'normalized'
     ? { ...(params as Record<string, unknown>), level_unit: 'normalized' }
     : params as Record<string, unknown>;

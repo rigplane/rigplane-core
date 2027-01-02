@@ -185,8 +185,10 @@ vi.mock('$lib/stores/connection.svelte', () => ({
   markScopeFrame: vi.fn(),
 }));
 
-vi.mock('$lib/stores/tuning.svelte', () => ({
-  applyModeDefault: vi.fn(),
+vi.mock('$lib/stores/tuning.svelte', async (importOriginal) => ({
+  // MOR-7236: the suite mounts App, so the page-wide `TuningStepDriver`
+  // needs the real step store (`isAutoStep`, `driveAutoStep`, ...).
+  ...await importOriginal<typeof import('$lib/stores/tuning.svelte')>(),
 }));
 
 import RadioLayout from './fixtures/HostedRadioLayoutFixture.svelte';
@@ -527,17 +529,25 @@ describe('SpectrumPanel hideScopeControls channel (MOR-1369 S6b-1, MOR-1370 S6b-
   });
 });
 
-// MOR-1486 ruling B (owner, session 19) — RadioLayout owns the
-// `applyModeDefault()` mode-follow driver (the `$effect` above), so it must
-// NOT hide the AUTO toggle: an operator here can re-enable mode-follow and
-// it will actually keep following. Contrast with MobileRadioLayout, which
-// has no driver and explicitly hides the toggle (see
-// `MobileRadioLayout.component.svelte.test.ts`).
+// MOR-1486 ruling B (owner, session 19) — the step follows the mode here
+// (`TuningStepDriver`), so this layout must NOT hide the AUTO toggle.
+// MobileRadioLayout still hides it: its own STEP picker is not shared yet.
 describe('SpectrumPanel hideAutoStepToggle channel (MOR-1486 ruling B)', () => {
-  it('never hides the AUTO toggle — RadioLayout owns the mode-follow driver', () => {
+  it('never hides the AUTO toggle — the step follows the mode here', () => {
     const t = mountLayout('desktop-v2');
     const stub = t.querySelector('.spectrum-panel-stub');
     expect(stub?.getAttribute('data-hide-auto-step-toggle')).toBe('false');
+  });
+
+  // Behavioural: the real tuning store is behind the mock, so a mode change
+  // with no driver in the tree must leave the shared step exactly alone.
+  it('never drives the step itself: a mode change leaves the shared step alone', async () => {
+    const { getTuningStep } = await import('$lib/stores/tuning.svelte');
+    mountLayout('desktop-v2');
+    const before = getTuningStep();
+    radio.current = { active: 'MAIN', main: { mode: 'CW', freqHz: 14_200_000 }, sub: null } as never;
+    flushSync();
+    expect(getTuningStep()).toBe(before);
   });
 });
 
