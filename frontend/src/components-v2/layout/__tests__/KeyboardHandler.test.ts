@@ -6,11 +6,10 @@ import type { RadioViewModel } from '../../../semantic/radio-view-model';
 import KeyboardHandler from '../KeyboardHandler.svelte';
 import {
   ALT_HINTS_DELAY_MS,
-  FREQUENCY_DIGIT_EVENT,
+  answerFrequencyDigits,
   resolveSequenceContinuation,
   resolveSequenceStarts,
   type KeyboardConfig,
-  type FrequencyDigitEvent,
   type KeyboardActionConfig,
 } from '../keyboard-map';
 import VfoSurface, { type VfoSelection } from '../../../semantic/VfoSurface.svelte';
@@ -1311,8 +1310,8 @@ describe('KeyboardHandler', () => {
 
   // MOR-1444 / MOR-1480 / MOR-7237: every rig profile's keyboard config binds
   // "1".."9" to band_select. A digit typed on a VFO frequency display never
-  // reaches that binding: it is handed to the display itself, whose tile knows
-  // the receiver and the VFO. Everywhere else the band hotkeys are untouched.
+  // reaches that binding: the tile around the display, which knows the receiver
+  // and the VFO, answers it. Everywhere else the band hotkeys are untouched.
   describe('a digit typed on a VFO frequency display (MOR-7237)', () => {
     const configWithDigitBinding: KeyboardConfig = {
       ...config,
@@ -1343,10 +1342,10 @@ describe('KeyboardHandler', () => {
       tile.appendChild(wrapper);
       document.body.appendChild(tile);
       const digits: string[] = [];
-      tile.addEventListener(FREQUENCY_DIGIT_EVENT, (event) => {
-        expect(event.target).toBe(readout);
-        digits.push((event as FrequencyDigitEvent).detail.digit);
-      });
+      answerFrequencyDigits((trigger, digit) => {
+        expect(trigger).toBe(readout);
+        digits.push(digit);
+      })(tile);
       return { readout, digits };
     }
 
@@ -1433,6 +1432,27 @@ describe('KeyboardHandler', () => {
       expect(onAction).not.toHaveBeenCalled();
     });
 
+    // A browser runs microtasks between two listeners of one key press, so the
+    // dialog's field already has the focus when the press reaches `window`.
+    it('disarms the leader and picks no band when the answer has moved the focus to a field', () => {
+      const onAction = vi.fn();
+      const target = mountHandler({ config: configWithDigitBinding, onAction });
+      const readout = document.createElement('div'), field = document.createElement('input');
+      readout.setAttribute('data-vfo-freq', '');
+      readout.tabIndex = 0;
+      document.body.append(readout, field);
+      answerFrequencyDigits(() => field.focus())(readout);
+
+      press('g');
+      expect(target.querySelector('.keyboard-leader-pill')).not.toBeNull();
+      readout.focus();
+      press('7');
+
+      expect(document.activeElement).toBe(field);
+      expect(target.querySelector('.keyboard-leader-pill')).toBeNull();
+      expect(onAction).not.toHaveBeenCalled();
+    });
+
     // MOR-1444 B3: Cmd+1 switches tabs in most browsers.
     it.each(['ctrlKey', 'metaKey', 'altKey'] as const)('leaves a %s digit to the browser', (modifier) => {
       mountHandler({ config: configWithDigitBinding });
@@ -1467,7 +1487,7 @@ describe('KeyboardHandler', () => {
       components.push(mount(FrequencyDisplayInteractive, { target, props: { freq: 14074000, active } }));
       flushSync();
       const received = vi.fn();
-      target.addEventListener(FREQUENCY_DIGIT_EVENT, received);
+      answerFrequencyDigits(received)(target);
       target.querySelector<HTMLElement>('.freq')!.focus();
 
       expect(press('7').defaultPrevented).toBe(true);

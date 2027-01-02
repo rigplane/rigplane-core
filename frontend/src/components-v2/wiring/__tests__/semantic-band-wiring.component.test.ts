@@ -49,6 +49,7 @@ const h = vi.hoisted(() => ({
   audioConnected: true,
   rxEnabled: true,
   finiteAppearance: false,
+  selectedPresentationId: undefined as string | undefined,
 }));
 
 vi.mock('../../../component-kits/activation', async (importOriginal) => {
@@ -56,6 +57,7 @@ vi.mock('../../../component-kits/activation', async (importOriginal) => {
   const renderer = await import('../../../primitives/control-instruments/__tests__/support/FiniteControlRendererFixture.svelte');
   return {
     ...actual,
+    getSelectedPresentationId: () => h.selectedPresentationId,
     getSelectedFiniteControlAppearance: () => h.finiteAppearance ? {
       name: 'Band authority probe', action: renderer.default,
       toggle: renderer.default, choice: renderer.default,
@@ -92,6 +94,7 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
   getSmeterCalibration: vi.fn(() => null),
   getSmeterRedline: vi.fn(() => null),
   getScopeSource: vi.fn(() => null),
+  hasAnyScope: vi.fn(() => false),
 }));
 vi.mock('$lib/audio/audio-manager', () => ({
   audioManager: {
@@ -101,6 +104,7 @@ vi.mock('$lib/audio/audio-manager', () => ({
 }));
 vi.mock('$lib/runtime/frontend-runtime', () => ({
   runtime: {
+    bootstrap: async () => async () => {},
     onTxAudioDied: () => () => {},
     get state() { return h.state; },
     get caps() { return h.caps; },
@@ -134,6 +138,23 @@ vi.mock('$lib/runtime', async () => ({
 }));
 vi.mock('$lib/runtime/tx-controller/managed-app-host', () => ({
   getManagedAppTxController: () => h.txController,
+  provideManagedAppTxHost: () => ({ refreshAuthority: vi.fn(), dispose: vi.fn() }),
+}));
+// Only for the rows that mount the real App: what it owns beside the presentation.
+vi.mock('$lib/runtime/system-controller', () => ({
+  systemController: { registerPreDisconnectBarrier: vi.fn() },
+}));
+vi.mock('$lib/runtime/swap-bridge', () => ({ acquireSwapBridge: () => () => {} }));
+vi.mock('$lib/stores/band-plan-region.svelte', async (importOriginal) => ({
+  ...await importOriginal<typeof import('$lib/stores/band-plan-region.svelte')>(),
+  loadReceiveBandPlanSegments: async () => {},
+}));
+vi.mock('$lib/media/media-session', () => ({ initMediaSession: vi.fn(), destroyMediaSession: vi.fn() }));
+vi.mock('../../../AppGlobalHost.svelte', async () => ({
+  default: (await import('../../layout/__tests__/SpectrumPanelStub.svelte')).default,
+}));
+vi.mock('$lib/local-extensions/LocalExtensionsHost.svelte', async () => ({
+  default: (await import('../../layout/__tests__/SpectrumPanelStub.svelte')).default,
 }));
 vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
   deriveModInputTxGuardProps: () => ({ visible: false, sourceLabel: 'MIC' }),
@@ -149,6 +170,9 @@ import FaceA from '../../../../component-kit-api/fixtures/external-kit/src/FaceA
 import FixtureFrequencyRenderer from '../../../../component-kit-api/fixtures/external-kit/src/FixtureFrequencyRenderer.svelte';
 import FixtureSignalMeter from '../../../../component-kit-api/fixtures/external-kit/src/FixtureSignalMeter.svelte';
 import FixtureLevelMeter from '../../../../component-kit-api/fixtures/external-kit/src/FixtureLevelMeter.svelte';
+import {
+  commitExternalPresentationBatch, prepareExternalPresentationBatch, type ExternalPresentationRecord,
+} from '../../../skins/registry';
 import KeyboardHandler from '../../layout/KeyboardHandler.svelte';
 import type { KeyboardConfig } from '../../layout/keyboard-map';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
@@ -517,8 +541,8 @@ describe('digits typed on a focused VFO frequency open the dialog for that VFO (
     })),
   };
   /** Standard, the LCD side column (semantic tiles, in-page band entry beside
-   *  them) and the two-column surface. The last row proves the surface alone:
-   *  this test mounts the KeyboardHandler, the shipped dual cockpit has none. */
+   *  them) and the two-column surface. The last row proves that surface beside a
+   *  KeyboardHandler; the shipped dual cockpit mounts none and has its own row. */
   const compositions = [
     ['Standard', { vfoAppearance: 'standard' }],
     ['LCD', { deferRxTx: true }],
@@ -1003,6 +1027,52 @@ describe('digits typed on a focused VFO frequency open the dialog for that VFO (
       ['warning', t('core.vfo.ops.identityUnknownReason'), ''],
     ]);
     expect(onAction).not.toHaveBeenCalled();
+  });
+
+  // The App itself, its own selection and loader, and nothing added by hand:
+  // neither of these compositions mounts a KeyboardHandler.
+  describe('in the compositions the App mounts without a KeyboardHandler', () => {
+    afterEach(() => {
+      h.selectedPresentationId = undefined;
+      window.history.replaceState(null, '', '/');
+    });
+    function selectExternalFace(): void {
+      const batch = prepareExternalPresentationBatch([{
+        id: 'mor-7237-face', kind: 'external-instruments-v1', layoutId: 'desktop-v2', resources: [],
+        loader: async () => FaceA,
+        appearances: { meter: { signal: FixtureSignalMeter, level: FixtureLevelMeter } },
+      } as unknown as ExternalPresentationRecord]);
+      commitExternalPresentationBatch(batch);
+      h.selectedPresentationId = 'mor-7237-face';
+    }
+
+    it.each([
+      ['an external hosted face', selectExternalFace, '[data-external-face="a"]',
+        '.receiver:nth-of-type(2) [data-vfo-freq] [tabindex]'],
+      ['the dual cockpit', () => window.history.replaceState(null, '', '/?layout=dual-receiver-cockpit'),
+        '[data-testid="dual-receiver-cockpit"]',
+        '.vfo-tile[data-vfo-receiver="SUB"] [data-vfo-freq] [tabindex]'],
+    ] as const)('types 7100 on SUB in %s and tunes it', async (_name, select, root, readoutSelector) => {
+      h.state = mainSubState(); h.caps = mainSubCaps();
+      select();
+      const { default: App } = await import('../../../App.svelte');
+      target = document.createElement('div');
+      document.body.appendChild(target);
+      component = mount(App, { target });
+      await vi.waitFor(() => { flushSync(); expect(q(root)).not.toBeNull(); }, { timeout: 20_000 });
+      const readout = q<HTMLElement>(readoutSelector)!;
+      readout.focus();
+      expect(document.activeElement).toBe(readout);
+
+      await press('7');
+      expect(dialog()?.textContent).toContain('Set frequency — SUB');
+      await type('100');
+      expect(field().value).toBe('7100');
+      await press('Enter');
+
+      expect(setFreqCalls()).toEqual([['set_freq', { freq: 7_100_000, receiver: 1 }]]);
+      expect(dialog()).toBeNull();
+    }, 30_000);
   });
 
   // The field starts with the typed digit and the next key continues it, also

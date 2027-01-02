@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   answerFrequencyDigits,
   DEFAULT_KEYBOARD_CONFIG,
-  FREQUENCY_DIGIT_EVENT,
   focusedElementOwnsArrowKey,
   formatShortcut,
   hasCommandModifier,
@@ -412,15 +411,36 @@ describe('answerFrequencyDigits (MOR-7237)', () => {
     const detach = [outer, inner].map((owner) => answerFrequencyDigits((trigger, digit) => {
       answers.push([owner, trigger, digit]);
     })(owner));
+    document.body.append(outer);
+    const heard = vi.fn();
+    document.body.addEventListener('keydown', heard);
     const typeDigit = () => digits.dispatchEvent(
-      new CustomEvent(FREQUENCY_DIGIT_EVENT, { bubbles: true, detail: { digit: '7' } }),
+      new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true }),
     );
 
     typeDigit();
     expect(answers).toEqual([[inner, button ? readout : digits, '7']]);
+    // The key itself goes on: no listener further out loses it.
+    expect(heard).toHaveBeenCalledOnce();
 
     detach.forEach((stop) => stop());
     typeDigit();
     expect(answers).toHaveLength(1);
+    document.body.removeEventListener('keydown', heard);
+    outer.remove();
+  });
+
+  it.each([
+    ['a text field inside the readout', '<span data-vfo-freq><input></span>', 'input'],
+    ['a control beside the readout', '<span data-vfo-freq></span><button></button>', 'button'],
+  ])('leaves a digit typed in %s alone', (_name, html, selector) => {
+    const owner = document.createElement('div');
+    owner.innerHTML = html;
+    const answer = vi.fn();
+    answerFrequencyDigits(answer)(owner);
+    const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
+    owner.querySelector(selector)!.dispatchEvent(event);
+    expect(answer).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
   });
 });

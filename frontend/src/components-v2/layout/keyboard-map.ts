@@ -411,40 +411,49 @@ export function isDigitKey(key: string): boolean {
  *
  * MOR-1480 owner ruling A: a digit typed here never selects a band, whichever
  * receiver is active. MOR-7237: it opens the frequency dialog for the VFO the
- * display shows (`FREQUENCY_DIGIT_EVENT`).
+ * display shows (`answerFrequencyDigits`).
  */
 export function isFrequencyDisplayFocused(activeElement: Element | null): boolean {
   return activeElement != null && activeElement.closest('[data-vfo-freq]') !== null;
 }
 
 /**
- * MOR-7237: a digit typed on a focused VFO frequency. `KeyboardHandler.svelte`
- * dispatches it on the focused element; it bubbles to the nearest element that
- * knows which receiver and slot the readout shows (`answerFrequencyDigits`).
+ * MOR-7237: a plain digit pressed on a VFO frequency. Judged by the element the
+ * key was pressed on, not by the focus of the moment: the dialog the digit opens
+ * can take the focus before the same event reaches `window`. A Ctrl/Cmd/Alt
+ * digit is a browser or OS shortcut, and text typed into a field is text.
  */
-export const FREQUENCY_DIGIT_EVENT = 'rigplane:frequency-digit';
-export type FrequencyDigitEvent = CustomEvent<{ readonly digit: string }>;
+export function isFrequencyDigit(event: KeyboardEvent): boolean {
+  if (!isDigitKey(event.key) || event.ctrlKey || event.metaKey || event.altKey) return false;
+  const pressedOn = event.target instanceof Element ? event.target : document.activeElement;
+  return !shouldIgnoreEvent(pressedOn) && isFrequencyDisplayFocused(pressedOn);
+}
 
 /**
- * The attachment for the element that knows which VFO a readout inside it shows.
+ * MOR-7237: the attachment for the element that knows which VFO a readout inside
+ * it shows. It answers the key itself, so a composition that mounts no
+ * `KeyboardHandler` (a hosted face, the dual cockpit) needs nothing else.
+ *
  * `trigger` is the focus-return node, the same as for a click: the readout's own
- * button, or the focused digits where the readout has no button. The event stops
- * here, so an outer owner never answers it a second time.
+ * button, or the focused digits where the readout has no button. The event keeps
+ * travelling, so no other listener loses a key; `preventDefault` tells an outer
+ * owner that the digit is already answered. A held digit counts once.
  */
 export function answerFrequencyDigits(
   answer: (trigger: HTMLElement, digit: string) => void,
 ): (owner: HTMLElement) => () => void {
   return (owner) => {
-    const handle = (event: Event): void => {
-      event.stopPropagation();
-      if (!(event.target instanceof HTMLElement)) return;
-      const readout = event.target.closest<HTMLElement>('[data-vfo-freq]');
-      answer(
-        readout?.hasAttribute('tabindex') ? readout : event.target,
-        (event as FrequencyDigitEvent).detail.digit,
-      );
+    const handle = (event: KeyboardEvent): void => {
+      const pressedOn = event.target;
+      // Text being composed belongs to the input method, not to the radio.
+      if (event.defaultPrevented || event.isComposing || !isFrequencyDigit(event)
+        || !(pressedOn instanceof HTMLElement)) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      const readout = pressedOn.closest<HTMLElement>('[data-vfo-freq]');
+      answer(readout?.hasAttribute('tabindex') ? readout : pressedOn, event.key);
     };
-    owner.addEventListener(FREQUENCY_DIGIT_EVENT, handle);
-    return () => owner.removeEventListener(FREQUENCY_DIGIT_EVENT, handle);
+    owner.addEventListener('keydown', handle);
+    return () => owner.removeEventListener('keydown', handle);
   };
 }

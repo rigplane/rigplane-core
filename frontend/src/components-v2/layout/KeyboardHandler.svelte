@@ -7,12 +7,9 @@
     resolveSequenceStarts,
     shouldIgnoreEvent,
     focusedElementOwnsArrowKey,
-    isDigitKey,
-    isFrequencyDisplayFocused,
+    isFrequencyDigit,
     formatShortcut,
     ALT_HINTS_DELAY_MS,
-    FREQUENCY_DIGIT_EVENT,
-    type FrequencyDigitEvent,
     type KeyboardActionConfig,
     type KeyboardBindingConfig,
     type KeyboardConfig,
@@ -104,6 +101,17 @@
     // as the RF chord's Shift — means a chord, and keeps the hints hidden
     // for the rest of that Alt hold.
     if (event.key !== 'Alt' && altHoldActive()) suppressAltHold();
+
+    // MOR-1444 / MOR-1480 owner ruling A: every rig profile binds "1".."9" to
+    // band_select, and a digit typed on ANY VFO frequency display, active
+    // receiver or not, must never change the band. MOR-7237: the owner of the
+    // readout has answered it (`answerFrequencyDigits`); here it only disarms a
+    // pending leader sequence. First, because the dialog it opened may already
+    // hold the focus the checks below look at.
+    if (isFrequencyDigit(event)) {
+      if (pendingSequences.length && !event.isComposing) clearLeaderState();
+      return;
+    }
     if (shouldIgnoreEvent(document.activeElement)) return;
 
     // MOR-2507: a widget that declared data-owns-arrows owns exactly those
@@ -111,29 +119,6 @@
     // pending leader must be disarmed, like the Tab guard below.
     if (focusedElementOwnsArrowKey(document.activeElement, event)) {
       if (pendingSequences.length) clearLeaderState();
-      return;
-    }
-
-    // MOR-1444 / MOR-1480 owner ruling A: every rig profile binds "1".."9" to
-    // band_select, and a digit typed on ANY VFO frequency display, active
-    // receiver or not, must never change the band. MOR-7237: it opens the
-    // frequency dialog for that display's own VFO instead; the tile around the
-    // readout answers the event. A Ctrl/Cmd/Alt digit is a browser or OS
-    // shortcut and stays untouched.
-    if (
-      isDigitKey(event.key) && !event.ctrlKey && !event.metaKey && !event.altKey
-      && isFrequencyDisplayFocused(document.activeElement)
-    ) {
-      // Text being composed belongs to the input method, not to the radio.
-      if (event.isComposing) return;
-      // An early return must still disarm a pending leader sequence.
-      if (pendingSequences.length) clearLeaderState();
-      event.preventDefault();
-      if (event.repeat) return;
-      const digit: FrequencyDigitEvent = new CustomEvent(FREQUENCY_DIGIT_EVENT, {
-        bubbles: true, detail: { digit: event.key },
-      });
-      document.activeElement?.dispatchEvent(digit);
       return;
     }
 
