@@ -37,7 +37,7 @@ from ...core.exceptions import (
     VfoNotRestoredError,
 )
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
-from ...core.radio_protocol import TuningSource
+from ...core.radio_protocol import TuningSource, physical_write_outcome_commands
 from ...core.radio_transport import control_transport_of
 from ...core.state_pipeline_contracts import CommandIntent, CommandSource, FieldPath
 from ...core.types import MemoryProfile
@@ -298,13 +298,7 @@ class _ManagedPttRefused(CommandRejectedError):
         self.reason = reason
 
 
-class ControlHello(TypedDict):
-    """The control-channel ``hello`` (server -> client) as ONE typed
-    producer output: the handler sends it, and the api-channel payload
-    contract and golden documents commit the same keys in the same
-    order (key order is the wire order —
-    :func:`control_hello_message` builds it, nothing else)."""
-
+class _ControlHelloRequired(TypedDict):
     type: Literal["hello"]
     proto: int
     server: str
@@ -315,6 +309,16 @@ class ControlHello(TypedDict):
     capabilities: list[str]
 
 
+class ControlHello(_ControlHelloRequired, total=False):
+    """The control-channel ``hello`` (server -> client) as ONE typed
+    producer output: the handler sends it, and the api-channel payload
+    contract and golden documents commit the same keys in the same
+    order (key order is the wire order —
+    :func:`control_hello_message` builds it, nothing else)."""
+
+    commandOutcomes: list[str]
+
+
 def control_hello_message(
     *,
     version: str,
@@ -322,15 +326,17 @@ def control_hello_message(
     connected: bool,
     radio_ready: bool,
     capabilities: Iterable[str],
+    command_outcomes: Iterable[str] = (),
 ) -> ControlHello:
     """Build the control-channel ``hello`` payload (MOR-4489).
 
     The first server text frame on the control channel: it proves the
     attach (the control channel has no separate ack). ``capabilities``
     is the active radio's projected tag set; the builder sorts it, so
-    the wire list is stable.
+    the wire list is stable. ``command_outcomes`` are the commands that end
+    with what the radio really did (MOR-7239); the key is absent without any.
     """
-    return ControlHello(
+    hello = ControlHello(
         type="hello",
         proto=1,
         server="rigplane",
@@ -340,6 +346,9 @@ def control_hello_message(
         radio_ready=radio_ready,
         capabilities=sorted(capabilities),
     )
+    if outcomes := sorted(command_outcomes):
+        hello["commandOutcomes"] = outcomes
+    return hello
 
 
 def _ptt_refusal_names_holder(submission: object, owner: str | None) -> bool:
@@ -1548,6 +1557,12 @@ class ControlHandler:
             connected=raw_connected if isinstance(raw_connected, bool) else False,
             radio_ready=self._radio_ready(),
             capabilities=self._capabilities(),
+            # Only the server connects the radio's evidence to the commands.
+            command_outcomes=(
+                ()
+                if self._server is None
+                else physical_write_outcome_commands(self._radio)
+            ),
         )
         await self._send_direct(encode_json(msg))
 

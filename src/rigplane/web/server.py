@@ -68,6 +68,7 @@ from ..core.state_diagnostics import StateDiagnosticsRecorder
 from ..core.command_service import (
     COMMAND_OUTCOME_INVALIDATED,
     FrequencyRefusal,
+    WriteOutcome,
     CommandExecutionResult,
     CommandService,
     command_intent_from_request,
@@ -274,8 +275,10 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 )
 from ..radio_protocol import (
     CivTransactionCapable,
+    PhysicalWriteOutcomeCapable,
     ProviderOwnedStateCapable,
     attenuator_steps,
+    physical_write_outcome_commands,
     provider_meter_calibrations,
     provider_mode_catalog,
     provider_preamp_values,
@@ -1727,6 +1730,15 @@ class WebServer:
         # subscribed — self._http_command_service below executes synchronously
         # and its caller already sees the exception directly.
         self.command_service.subscribe_lifecycle(self._on_command_lifecycle_event)
+        if isinstance(radio, PhysicalWriteOutcomeCapable) and (
+            physical_write_outcome_commands(radio)
+        ):
+            radio.set_physical_write_result_callback(
+                self.command_service.settle_physical_write
+            )
+            radio.set_physical_write_dispatch_callback(
+                self.command_service.track_physical_write
+            )
         self._http_command_service = CommandService(
             executor=_HttpCommandExecutor(self),
             state_store=self.command_state_store,
@@ -3974,6 +3986,11 @@ class WebServer:
             # No identifiable issuing session (e.g. a non-websocket source) —
             # the issuer-only doctrine means there is no one left to notify.
             return
+        write = WriteOutcome.from_event(event)
+        if write is not None and write.outcome == "unverifiable":
+            # Nothing is known to have failed: the wait just ends.
+            self._send_lifecycle(event)
+            return
         reason = event.message or "unknown error"
         # MOR-2847: classify by the structured fencing outcome the failure
         # was recorded with (command_service.py: COMMAND_OUTCOME_INVALIDATED),
@@ -3985,7 +4002,9 @@ class WebServer:
             if outcome == COMMAND_OUTCOME_INVALIDATED
             else "commandExecutionFailed"
         )
-        params = {"reason": reason}
+        params: dict[str, Any] = {"reason": reason}
+        if write is not None:
+            params |= asdict(write)
         refusal = FrequencyRefusal.from_details(event.details)
         if refusal is not None:
             # MOR-6250: no ``reason`` here -- the toast would append its
@@ -4098,6 +4117,10 @@ class WebServer:
             if details.get("reason") != "receiver_not_selected":
                 return False
             public_details = {"reason": "receiver_not_selected"}
+        elif (write := WriteOutcome.from_event(event)) is not None:
+            # Rebuilt from its own literal; an outcome it does not know falls
+            # through to the refusals below.
+            public_details = {"outcome": write.outcome}
         elif event.state == "failed" and set(details) == {
             "session_id",
             "outcome",

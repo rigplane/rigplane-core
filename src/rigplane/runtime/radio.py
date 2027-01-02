@@ -227,6 +227,8 @@ from rigplane.runtime._dual_rx_runtime import (
 )
 from rigplane.core.radio_protocol import (
     ManagedTxSupervisor,
+    PhysicalWriteDispatch,
+    PhysicalWriteReadbackResult,
     RadioIdentity,
     RadioIdentityStatus,
     TuningSource,
@@ -1658,6 +1660,23 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     ) -> None:
         """Register callback for CI-V state change notifications."""
         self._on_state_change = callback
+
+    @property
+    def physical_write_outcome_commands(self) -> frozenset[str]:
+        """Commands whose outcome a later reading proves on this connection."""
+        return self._civ_runtime.write_outcomes.commands
+
+    def set_physical_write_result_callback(
+        self, callback: Callable[[PhysicalWriteReadbackResult], None] | None
+    ) -> None:
+        """Register callback for what a tracked write really did (MOR-7239)."""
+        self._civ_runtime.write_outcomes.on_result = callback
+
+    def set_physical_write_dispatch_callback(
+        self, callback: Callable[[PhysicalWriteDispatch], None] | None
+    ) -> None:
+        """Register callback for a tracked write reaching the wire."""
+        self._civ_runtime.write_outcomes.on_dispatch = callback
 
     def set_reconnect_callback(self, callback: Callable[[], None] | None) -> None:
         """Register callback invoked after successful soft reconnect."""
