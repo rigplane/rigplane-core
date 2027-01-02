@@ -60,18 +60,20 @@ def _free_port() -> int:
 @pytest.mark.parametrize(
     ("log_mib", "paced", "rivals", "switch"),
     [
+        (0, "old", 2, "0.0156"),
+        (0, "50:0.005:0.001", 2, "0.0156"),
         (5, "old", 2, "0.0156"),
         (5, "50:0.005:0.001", 2, "0.0156"),
-        (5, "50:0.003:0.001", 2, "0.0156"),
-        (5, "50:0.003:0.003", 2, "0.0156"),
-        (5, "old", 0, "0.0156"),
-        (5, "50:0.003:0.001", 0, "0.0156"),
-        (5, "50:0.003:0.003", 0, "0.0156"),
+        (5, "old", -1, "0.0156"),
+        (5, "50:0.005:0.001", -1, "0.0156"),
+        (5, "50:0.005:0.001", 0, "0.0156"),
     ],
 )
 async def test_ptt_while_the_report_is_built(
     tmp_path, log_mib: int, paced: str, rivals: int, switch: str
 ) -> None:
+    gone = rivals < 0
+    rivals = 2 if gone else rivals
     log_dir = tmp_path / "logs"
     if log_mib:
         _fill_logs(log_dir, log_mib * 1024 * 1024)
@@ -105,7 +107,8 @@ async def test_ptt_while_the_report_is_built(
         # A slower computer: Core shares one CPU with busy processes.
         cpu = max(os.sched_getaffinity(0))
         os.sched_setaffinity(core.pid, {cpu})
-        os.sched_setaffinity(0, os.sched_getaffinity(0) - {cpu})
+        cpus = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, cpus - {cpu})
         for _ in range(rivals):
             rival = await asyncio.create_subprocess_exec(
                 sys.executable, "-c", "while True: pass"
@@ -127,7 +130,7 @@ async def test_ptt_while_the_report_is_built(
 
     watcher = asyncio.create_task(watch_ptt())
     preview: asyncio.Task | None = None
-    tag = f"paced={paced} rivals={rivals} logs={log_mib}"
+    tag = f"paced={paced} rivals={rivals} logs={log_mib} gone={gone}"
     try:
         deadline = time.monotonic() + 90
         while True:
@@ -188,7 +191,7 @@ async def test_ptt_while_the_report_is_built(
 
         preview_s: list[float] = []
 
-        async def one_preview() -> None:
+        async def one_preview(leave: bool = False) -> None:
             started = time.monotonic()
             r, w = await asyncio.open_connection("127.0.0.1", web)
             w.write(
@@ -196,6 +199,10 @@ async def test_ptt_while_the_report_is_built(
                 "Content-Type: application/json\r\nContent-Length: 2\r\n"
                 "Connection: close\r\n\r\n{}".encode()
             )
+            if leave:
+                await asyncio.sleep(1)
+                w.close()
+                return
             status = await r.readline()
             preview_s.append(time.monotonic() - started)
             print("PREVIEW", status, round(preview_s[-1], 2))
@@ -203,6 +210,8 @@ async def test_ptt_while_the_report_is_built(
 
         async def ask_preview() -> None:
             for _ in range(2):
+                if gone:
+                    await one_preview(leave=True)
                 await one_preview()
 
         preview = asyncio.create_task(ask_preview())
@@ -232,6 +241,8 @@ async def test_ptt_while_the_report_is_built(
         for rival in busy:
             rival.kill()
             await rival.wait()
+        if rivals:
+            os.sched_setaffinity(0, cpus)
         await asyncio.gather(watcher, return_exceptions=True)
         if preview is not None and not preview.done():
             preview.cancel()
