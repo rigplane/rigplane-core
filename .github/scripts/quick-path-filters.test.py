@@ -595,6 +595,23 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         )
         self.assertIn("uv run pytest tests/web tests/test_web_*.py", quick)
 
+    def test_web_subset_runs_the_tests_that_read_frontend_files(self) -> None:
+        # MOR-7275: a new component turned main red because the contract test
+        # that lists frontend components ran nowhere before the merge.
+        quick = QUICK_YML.read_text(encoding="utf-8")
+        selector = re.search(r"\$\((grep [^)]*)\)", quick)
+        self.assertIsNotNone(selector)
+        selected = subprocess.run(
+            ["bash", "-c", selector.group(1)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        self.assertIn(
+            "tests/architecture/test_ui_radio_control_contract.py", selected
+        )
+
     def test_quick_halves_run_in_parallel_behind_the_required_aggregator(
         self,
     ) -> None:
