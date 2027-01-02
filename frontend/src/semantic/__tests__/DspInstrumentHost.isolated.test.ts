@@ -421,183 +421,184 @@ describe('DspInstrumentHost finite ownership', () => {
     });
   });
 
-describe('MOR-7250 — NB/NR/AGC show the command outcome', () => {
-  // Fixture readings the table asserts against: nrActive known true,
-  // nbActive known false, agcMode known 2. Every requested value below
-  // differs from its reading, while waiting and after failure alike.
-  const REQUESTED = { nb: true, nr: false, agc: 1 } as const;
-  const PHASES = ['queued', 'pending', 'idle', 'refused', 'not-applied', 'no-answer'] as const;
-  const FAILURE_TEXT: Record<'nb' | 'nr' | 'agc', Record<string, string>> = {
-    nb: {
-      refused: 'The radio refused NB.',
-      'not-applied': 'NB was not applied by the radio.',
-      'no-answer': 'No answer from the radio about NB.',
-    },
-    nr: {
-      refused: 'The radio refused NR.',
-      'not-applied': 'NR was not applied by the radio.',
-      'no-answer': 'No answer from the radio about NR.',
-    },
-    agc: {
-      refused: 'The radio refused AGC.',
-      'not-applied': 'AGC was not applied by the radio.',
-      'no-answer': 'No answer from the radio about AGC.',
-    },
-  };
-  const normalTestid = { nb: 'dsp-nbActive', nr: 'dsp-nrActive' } as const;
-  const compactTestid = { nb: 'dsp-compact-nb', nr: 'dsp-compact-nr' } as const;
-  const pressedOf = { nb: 'false', nr: 'true' } as const;
-  const forControl = (control: 'nb' | 'nr', phase: ControlOutcomePhase): DspControlOutcomes =>
-    control === 'nb'
-      ? outcomesWith({ nb: outcome('nb', phase, REQUESTED.nb) })
-      : outcomesWith({ nr: outcome('nr', phase, REQUESTED.nr) });
-  const isWaiting = (phase: string): boolean => phase === 'queued' || phase === 'pending';
-  const isFailed = (phase: string): boolean =>
-    phase === 'refused' || phase === 'not-applied' || phase === 'no-answer';
+  describe('MOR-7250 — NB/NR/AGC show the command outcome', () => {
+    // Fixture readings the table asserts against: nrActive known true,
+    // nbActive known false, agcMode known 2. Every requested value below
+    // differs from its reading, while waiting and after failure alike.
+    const REQUESTED = { nb: true, nr: false, agc: 1 } as const;
+    const PHASES = ['queued', 'pending', 'idle', 'refused', 'not-applied', 'no-answer'] as const;
+    const FAILURE_TEXT: Record<'nb' | 'nr' | 'agc', Record<string, string>> = {
+      nb: {
+        refused: 'The radio refused NB.',
+        'not-applied': 'NB was not applied by the radio.',
+        'no-answer': 'No answer from the radio about NB.',
+      },
+      nr: {
+        refused: 'The radio refused NR.',
+        'not-applied': 'NR was not applied by the radio.',
+        'no-answer': 'No answer from the radio about NR.',
+      },
+      agc: {
+        refused: 'The radio refused AGC.',
+        'not-applied': 'AGC was not applied by the radio.',
+        'no-answer': 'No answer from the radio about AGC.',
+      },
+    };
+    const normalTestid = { nb: 'dsp-nbActive', nr: 'dsp-nrActive' } as const;
+    const compactTestid = { nb: 'dsp-compact-nb', nr: 'dsp-compact-nr' } as const;
+    const pressedOf = { nb: 'false', nr: 'true' } as const;
+    const forControl = (control: 'nb' | 'nr', phase: ControlOutcomePhase): DspControlOutcomes =>
+      control === 'nb'
+        ? outcomesWith({ nb: outcome('nb', phase, REQUESTED.nb) })
+        : outcomesWith({ nr: outcome('nr', phase, REQUESTED.nr) });
+    const isWaiting = (phase: string): boolean => phase === 'queued' || phase === 'pending';
+    const isFailed = (phase: string): boolean =>
+      phase === 'refused' || phase === 'not-applied' || phase === 'no-answer';
 
-  it.each(PHASES)('normal and compact keys read %s alike, pressed from the confirmed reading', (phase) => {
-    for (const control of ['nb', 'nr'] as const) {
-      const component = mount(DspInstrumentHostFixture, { target, props: {
-        view: base(), presentation: 'repeated' as const, outcomes: forControl(control, phase),
-      } });
-      flushSync();
-      for (const testid of [normalTestid[control], compactTestid[control]]) {
-        const button = target.querySelector(`[data-testid="${testid}"]`)!;
-        expect(button.getAttribute('data-outcome')).toBe(phase);
-        expect(button.getAttribute('data-pending-status')).toBe(isWaiting(phase) ? 'pending' : 'confirmed');
-        expect(button.getAttribute('aria-pressed')).toBe(pressedOf[control]);
+    it.each(PHASES)('normal and compact keys read %s alike, pressed from the confirmed reading', (phase) => {
+      for (const control of ['nb', 'nr'] as const) {
+        const component = mount(DspInstrumentHostFixture, { target, props: {
+          view: base(), presentation: 'repeated' as const, outcomes: forControl(control, phase),
+        } });
+        flushSync();
+        for (const testid of [normalTestid[control], compactTestid[control]]) {
+          const button = target.querySelector(`[data-testid="${testid}"]`)!;
+          expect(button.getAttribute('data-outcome')).toBe(phase);
+          expect(button.getAttribute('data-pending-status')).toBe(isWaiting(phase) ? 'pending' : 'confirmed');
+          expect(button.getAttribute('aria-pressed')).toBe(pressedOf[control]);
+        }
+        unmount(component);
+        target.innerHTML = '';
       }
-      unmount(component);
-      target.innerHTML = '';
-    }
-  });
+    });
 
-  it.each(PHASES)('the AGC key for the requested mode reads %s with the confirmed selection untouched', (phase) => {
-    const component = mount(DspInstrumentHostFixture, { target, props: {
-      view: base(), presentation: 'independent' as const,
-      outcomes: outcomesWith({ agc: outcome('agc', phase, REQUESTED.agc) }),
-    } });
-    flushSync();
-    const requested = target.querySelector('[data-testid="dsp-agcMode-1"]')!;
-    const confirmed = target.querySelector('[data-testid="dsp-agcMode-2"]')!;
-    expect(requested.getAttribute('data-outcome')).toBe(phase);
-    expect(confirmed.getAttribute('aria-checked')).toBe('true');
-    expect(requested.getAttribute('aria-checked')).toBe('false');
-    if (isWaiting(phase)) {
-      expect(requested.getAttribute('data-armed')).toBe('true');
-      expect(document.getElementById(requested.getAttribute('aria-describedby')!)?.textContent)
-        .toBe('Pending, not yet confirmed');
-      expect(requested.getAttribute('title')).not.toContain('was not applied');
-    } else if (isFailed(phase)) {
-      expect(requested.getAttribute('data-armed')).toBeNull();
-      expect(document.getElementById(requested.getAttribute('aria-describedby')!)?.textContent)
-        .toBe(FAILURE_TEXT.agc[phase]);
-      expect(requested.getAttribute('title')).toContain(FAILURE_TEXT.agc[phase]);
-      expect(confirmed.getAttribute('data-armed')).toBeNull();
-    } else {
-      expect(requested.hasAttribute('aria-describedby')).toBe(false);
-      expect(requested.getAttribute('data-armed')).toBeNull();
-    }
-    unmount(component);
-    target.innerHTML = '';
-  });
-
-  it.each(PHASES)('a waiting key is announced, a failed key carries its failure text (%s)', (phase) => {
-    if (phase === 'idle') return;
-    for (const control of ['nb', 'nr'] as const) {
-      const component = mount(DspInstrumentHostFixture, { target, props: {
-        view: base(), presentation: 'independent' as const, outcomes: forControl(control, phase),
-      } });
-      flushSync();
-      const button = target.querySelector(`[data-testid="${normalTestid[control]}"]`)!;
-      const describedBy = button.getAttribute('aria-describedby')!;
-      const expected = isWaiting(phase) ? 'Pending, not yet confirmed' : FAILURE_TEXT[control][phase];
-      expect(document.getElementById(describedBy)?.textContent).toBe(expected);
-      if (isFailed(phase)) {
-        expect(button.getAttribute('title')).toContain(expected);
-      } else {
-        expect(button.getAttribute('title')).not.toContain('was not applied');
-        expect(button.getAttribute('title')).not.toContain('No answer');
-        expect(button.getAttribute('title')).not.toContain('refused');
-      }
-      unmount(component);
-      target.innerHTML = '';
-    }
-  });
-
-  it('null outcomes mean no waiting and no failure', () => {
-    const component = mount(DspInstrumentHostFixture, { target, props: {
-      view: base(), presentation: 'independent' as const, outcomes: null,
-    } });
-    flushSync();
-    expect(target.querySelector('[data-testid="dsp-nbActive"]')!.getAttribute('data-outcome')).toBe('idle');
-    expect(target.querySelector('[data-testid="dsp-nrActive"]')!.dataset.pendingStatus).toBe('confirmed');
-    expect(target.querySelector('[data-testid="dsp-agcMode-1"]')!.getAttribute('data-outcome')).toBe('idle');
-    expect(target.querySelector('.sr-only')).toBeNull();
-    unmount(component);
-  });
-
-  it('no view means no keys, no waiting and no failure', () => {
-    const component = mount(DspInstrumentHostFixture, { target, props: {
-      view: null as unknown as RadioViewModel, presentation: 'independent' as const,
-      outcomes: outcomesWith({ nb: outcome('nb', 'refused', true) }),
-    } });
-    flushSync();
-    expect(target.querySelectorAll('button')).toHaveLength(0);
-    expect(target.textContent).not.toContain('refused');
-    unmount(component);
-  });
-
-  it('the kit seats keep only requested for queued and pending', () => {
-    for (const phase of PHASES) {
-      const onToggle = vi.fn();
+    it.each(PHASES)('the AGC key for the requested mode reads %s with the confirmed selection untouched', (phase) => {
       const component = mount(DspInstrumentHostFixture, { target, props: {
         view: base(), presentation: 'independent' as const,
-        finiteAppearance: appearance, rendererContext: createFiniteRendererContext(),
-        outcomes: outcomesWith({ nr: outcome('nr', phase, false) }), onToggle,
+        outcomes: outcomesWith({ agc: outcome('agc', phase, REQUESTED.agc) }),
       } });
       flushSync();
-      const external = target.querySelector('[data-testid="external-NR"]')!;
-      expect(external.getAttribute('aria-pressed')).toBe('true');
-      (external as HTMLButtonElement).click();
-      expect(onToggle).toHaveBeenCalledExactlyOnceWith('nrActive', false);
-      expect(target.textContent).not.toContain('was not applied');
-      expect(target.textContent).not.toContain('No answer');
+      const requested = target.querySelector('[data-testid="dsp-agcMode-1"]')!;
+      const confirmed = target.querySelector('[data-testid="dsp-agcMode-2"]')!;
+      expect(requested.getAttribute('data-outcome')).toBe(phase);
+      expect(confirmed.getAttribute('aria-checked')).toBe('true');
+      expect(requested.getAttribute('aria-checked')).toBe('false');
+      if (isWaiting(phase)) {
+        expect(requested.getAttribute('data-armed')).toBe('true');
+        expect(document.getElementById(requested.getAttribute('aria-describedby')!)?.textContent)
+          .toBe('Pending, not yet confirmed');
+        expect(requested.getAttribute('title')).not.toContain('was not applied');
+      } else if (isFailed(phase)) {
+        expect(requested.getAttribute('data-armed')).toBeNull();
+        expect(document.getElementById(requested.getAttribute('aria-describedby')!)?.textContent)
+          .toBe(FAILURE_TEXT.agc[phase]);
+        expect(requested.getAttribute('title')).toContain(FAILURE_TEXT.agc[phase]);
+        expect(confirmed.getAttribute('data-armed')).toBeNull();
+      } else {
+        expect(requested.hasAttribute('aria-describedby')).toBe(false);
+        expect(requested.getAttribute('data-armed')).toBeNull();
+      }
+      unmount(component);
+      target.innerHTML = '';
+    });
+
+    it.each(PHASES)('a waiting key is announced, a failed key carries its failure text (%s)', (phase) => {
+      if (phase === 'idle') return;
+      for (const control of ['nb', 'nr'] as const) {
+        const component = mount(DspInstrumentHostFixture, { target, props: {
+          view: base(), presentation: 'independent' as const, outcomes: forControl(control, phase),
+        } });
+        flushSync();
+        const button = target.querySelector(`[data-testid="${normalTestid[control]}"]`)!;
+        const describedBy = button.getAttribute('aria-describedby')!;
+        const expected = isWaiting(phase) ? 'Pending, not yet confirmed' : FAILURE_TEXT[control][phase];
+        expect(document.getElementById(describedBy)?.textContent).toBe(expected);
+        if (isFailed(phase)) {
+          expect(button.getAttribute('title')).toContain(expected);
+        } else {
+          expect(button.getAttribute('title')).not.toContain('was not applied');
+          expect(button.getAttribute('title')).not.toContain('No answer');
+          expect(button.getAttribute('title')).not.toContain('refused');
+        }
+        unmount(component);
+        target.innerHTML = '';
+      }
+    });
+
+    it('null outcomes mean no waiting and no failure', () => {
+      const component = mount(DspInstrumentHostFixture, { target, props: {
+        view: base(), presentation: 'independent' as const, outcomes: null,
+      } });
+      flushSync();
+      expect(target.querySelector('[data-testid="dsp-nbActive"]')!.getAttribute('data-outcome')).toBe('idle');
+      expect(target.querySelector('[data-testid="dsp-nrActive"]')!.dataset.pendingStatus).toBe('confirmed');
+      expect(target.querySelector('[data-testid="dsp-agcMode-1"]')!.getAttribute('data-outcome')).toBe('idle');
+      expect(target.querySelector('.sr-only')).toBeNull();
+      unmount(component);
+    });
+
+    it('no view means no keys, no waiting and no failure', () => {
+      const component = mount(DspInstrumentHostFixture, { target, props: {
+        view: null as unknown as RadioViewModel, presentation: 'independent' as const,
+        outcomes: outcomesWith({ nb: outcome('nb', 'refused', true) }),
+      } });
+      flushSync();
+      expect(target.querySelectorAll('button')).toHaveLength(0);
       expect(target.textContent).not.toContain('refused');
       unmount(component);
-      target.innerHTML = '';
-      resetRetainedInvocations();
-    }
-  });
+    });
 
-  it('one press on the NB key gives one callback in every phase', () => {
-    for (const phase of PHASES) {
-      const onToggle = vi.fn();
-      const component = mount(DspInstrumentHostFixture, { target, props: {
-        view: base(), presentation: 'independent' as const,
-        outcomes: outcomesWith({ nb: outcome('nb', phase, true) }), onToggle,
-      } });
-      flushSync();
-      (target.querySelector('[data-testid="dsp-nbActive"]') as HTMLButtonElement).click();
-      expect(onToggle).toHaveBeenCalledExactlyOnceWith('nbActive', true);
-      unmount(component);
-      target.innerHTML = '';
-    }
-  });
+    it('the kit seats keep only requested for queued and pending', () => {
+      for (const phase of PHASES) {
+        const onToggle = vi.fn();
+        const component = mount(DspInstrumentHostFixture, { target, props: {
+          view: base(), presentation: 'independent' as const,
+          finiteAppearance: appearance, rendererContext: createFiniteRendererContext(),
+          outcomes: outcomesWith({ nr: outcome('nr', phase, false) }), onToggle,
+        } });
+        flushSync();
+        const external = target.querySelector('[data-testid="external-NR"]')!;
+        expect(external.getAttribute('aria-pressed')).toBe('true');
+        (external as HTMLButtonElement).click();
+        expect(onToggle).toHaveBeenCalledExactlyOnceWith('nrActive', false);
+        expect(target.textContent).not.toContain('was not applied');
+        expect(target.textContent).not.toContain('No answer');
+        expect(target.textContent).not.toContain('refused');
+        unmount(component);
+        target.innerHTML = '';
+        resetRetainedInvocations();
+      }
+    });
 
-  it('one press on the requested AGC key gives one callback in every phase', () => {
-    for (const phase of PHASES) {
-      const onAgcModeChange = vi.fn();
-      const component = mount(DspInstrumentHostFixture, { target, props: {
-        view: base(), presentation: 'independent' as const,
-        outcomes: outcomesWith({ agc: outcome('agc', phase, 1) }), onAgcModeChange,
-      } });
-      flushSync();
-      (target.querySelector('[data-testid="dsp-agcMode-1"]') as HTMLButtonElement).click();
-      expect(onAgcModeChange).toHaveBeenCalledExactlyOnceWith(1);
-      unmount(component);
-      target.innerHTML = '';
-    }
+    it('one press on the NB key gives one callback in every phase', () => {
+      for (const phase of PHASES) {
+        const onToggle = vi.fn();
+        const component = mount(DspInstrumentHostFixture, { target, props: {
+          view: base(), presentation: 'independent' as const,
+          outcomes: outcomesWith({ nb: outcome('nb', phase, true) }), onToggle,
+        } });
+        flushSync();
+        (target.querySelector('[data-testid="dsp-nbActive"]') as HTMLButtonElement).click();
+        expect(onToggle).toHaveBeenCalledExactlyOnceWith('nbActive', true);
+        unmount(component);
+        target.innerHTML = '';
+      }
+    });
+
+    it('one press on the requested AGC key gives one callback in every phase', () => {
+      for (const phase of PHASES) {
+        const onAgcModeChange = vi.fn();
+        const component = mount(DspInstrumentHostFixture, { target, props: {
+          view: base(), presentation: 'independent' as const,
+          outcomes: outcomesWith({ agc: outcome('agc', phase, 1) }), onAgcModeChange,
+        } });
+        flushSync();
+        (target.querySelector('[data-testid="dsp-agcMode-1"]') as HTMLButtonElement).click();
+        expect(onAgcModeChange).toHaveBeenCalledExactlyOnceWith(1);
+        unmount(component);
+        target.innerHTML = '';
+      }
+    });
   });
 
   it('does not select an offered choice for out-of-list or unknown truth', () => {

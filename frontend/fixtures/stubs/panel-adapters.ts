@@ -166,10 +166,8 @@ export function getPendingFilterSelection(_receiver: 0 | 1): number | null {
 export function getPendingPreampLevel(_receiver: 0 | 1): number | null {
   return null;
 }
-export function getPendingNbOn(_receiver: 0 | 1): boolean | null {
-  return null;
-}
-export function getPendingNrOn(_receiver: 0 | 1): boolean | null {
+/** MOR-7250: no command was sent, so there is no outcome to show. */
+export function getControlOutcomeView(_control: 'nb' | 'nr' | 'agc', _receiver: 0 | 1 | null): null {
   return null;
 }
 /** MOR-2640 — the NARROW pending accessor, inert like the accessors
