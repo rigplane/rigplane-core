@@ -520,7 +520,9 @@
       },
       // A press that moved nothing fires no `change`, only `click`.
       onclick: () => releaseRange(row, 'pointer'),
-      onkeyup: () => releaseRange(row, 'key'),
+      onkeyup: (event: KeyboardEvent) => {
+        if (RANGE_KEYS.has(event.key)) releaseRange(row, 'key');
+      },
     };
   }
 

@@ -1118,6 +1118,8 @@ describe('full Filter Width scalar feedback', () => {
         s.move(2450);
         s.change();
         s.show(SUB);
+        s.key('keydown', 'Shift');
+        s.key('keyup', 'Shift');
         s.key('keydown', 'ArrowRight', true);
         s.move(2150);
         s.change();
