@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import type { Capabilities, MeterCalPoint } from '$lib/types/capabilities';
 import { clearCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
 import {
-  SSB_STEPS, CW_STEPS, AM_STEPS, FM_STEPS, DEFAULT_STEPS,
-  getStepsForMode, formatStep, formatSValue, formatDbm, formatPower,
+  formatSValue, formatDbm, formatPower,
 } from '../mobile-layout-logic';
 import {
   calibratedToSUnit, calibratedToDbm, formatDbm as canonicalFormatDbm,
@@ -60,58 +59,11 @@ afterEach(() => {
   clearCapabilities();
 });
 
-describe('getStepsForMode', () => {
-  it('returns SSB_STEPS for USB', () => {
-    expect(getStepsForMode('USB')).toBe(SSB_STEPS);
-  });
-
-  it('returns SSB_STEPS for LSB', () => {
-    expect(getStepsForMode('LSB')).toBe(SSB_STEPS);
-  });
-
-  it('returns SSB_STEPS for lowercase usb', () => {
-    expect(getStepsForMode('usb')).toBe(SSB_STEPS);
-  });
-
-  it('returns CW_STEPS for CW', () => {
-    expect(getStepsForMode('CW')).toBe(CW_STEPS);
-  });
-
-  it('returns CW_STEPS for CW-R', () => {
-    expect(getStepsForMode('CW-R')).toBe(CW_STEPS);
-  });
-
-  it('returns AM_STEPS for AM', () => {
-    expect(getStepsForMode('AM')).toBe(AM_STEPS);
-  });
-
-  it('returns FM_STEPS for FM', () => {
-    expect(getStepsForMode('FM')).toBe(FM_STEPS);
-  });
-
-  it('returns DEFAULT_STEPS for unknown mode', () => {
-    expect(getStepsForMode('RTTY')).toBe(DEFAULT_STEPS);
-  });
-
-  it('returns DEFAULT_STEPS for empty string', () => {
-    expect(getStepsForMode('')).toBe(DEFAULT_STEPS);
-  });
-});
-
-describe('formatStep', () => {
-  it('formats Hz for values below 1000', () => {
-    expect(formatStep(100)).toBe('100 Hz');
-    expect(formatStep(50)).toBe('50 Hz');
-    expect(formatStep(10)).toBe('10 Hz');
-  });
-
-  it('formats kHz for values >= 1000', () => {
-    expect(formatStep(1000)).toBe('1 kHz');
-    expect(formatStep(5000)).toBe('5 kHz');
-    expect(formatStep(10000)).toBe('10 kHz');
-    expect(formatStep(12500)).toBe('12.5 kHz');
-  });
-});
+// MOR-7236: the per-mode step presets and the phone-local `formatStep`
+// are gone — the phone reads the shared tuning-step store
+// (`$lib/stores/tuning.svelte`), so its picker and tune buttons show one
+// value with the spectrum toolbar. Step tables now live in the store and
+// are pinned by `tuning.isolated.test.ts`.
 
 describe('formatSValue (calibrated radio)', () => {
   it('returns S9 for a calibrated 0 dB-rel-S9 reading', () => {
