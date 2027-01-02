@@ -775,7 +775,9 @@ jobs:
         # Core selection already runs all of tests/ below — in
         # quick-python-tests (MOR-4373). A frontend change can also break a
         # test outside tests/web that reads frontend/ (MOR-7275), so every
-        # test module that names it runs too: a rule, not a list.
+        # test module that names it runs too: a rule, not a list. Some of them
+        # run npm: "Install dependencies" has its packages, because `uv sync`
+        # builds the web UI with `npm ci` first (hatch_build.py).
         if: needs.classify.outputs.web == 'true' && needs.classify.outputs.core != 'true'
         run: >-
           uv run pytest tests/web tests/test_web_*.py
