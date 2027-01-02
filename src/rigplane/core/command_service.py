@@ -1663,6 +1663,8 @@ def command_intent_from_request(
         normalized["nb"] = bool(normalized["on"])
     elif command_name == "set_nr":
         normalized["nr"] = bool(normalized["on"])
+    elif command_name == "set_agc" and "mode" in normalized:
+        normalized["agc"] = _int_param(normalized["mode"], "mode")
     elif command_name == "set_digisel":
         normalized["digisel"] = bool(normalized["on"])
     elif command_name in ("set_ip_plus", "set_ipplus"):

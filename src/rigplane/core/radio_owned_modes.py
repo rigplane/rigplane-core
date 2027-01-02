@@ -28,6 +28,8 @@ class ModeWriteCorrelation:
     command_id: str
     source: CommandSource | None = None
     session_id: str | None = None
+    #: ``time.monotonic()`` after which the write must not leave any more.
+    expires_at: float | None = None
 
 
 mode_write_correlation: ContextVar[ModeWriteCorrelation | None] = ContextVar(

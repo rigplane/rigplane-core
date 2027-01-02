@@ -10,16 +10,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
-from dataclasses import asdict
+import time
+from collections.abc import AsyncIterator, Callable
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from _helpers import CIV_HEADER_SIZE
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.commands import parse_civ_frame
 from rigplane.core.capabilities import CAP_AGC, CAP_NB, CAP_NR
 from rigplane.core.command_service import (
     COMMAND_OUTCOME_INVALIDATED,
@@ -29,7 +32,7 @@ from rigplane.core.command_service import (
     observable_field_path,
 )
 from rigplane.core.exceptions import CommandError
-from rigplane.core.radio_owned_modes import mode_write_correlation
+from rigplane.core.radio_owned_modes import ModeWriteCorrelation, mode_write_correlation
 from rigplane.core.radio_protocol import (
     PhysicalWriteDispatch,
     PhysicalWriteOutcomeCapable,
@@ -43,7 +46,13 @@ from rigplane.core.state_pipeline_contracts import (
     FieldPath,
 )
 from rigplane.profiles import resolve_radio_profile
-from rigplane.runtime._poller_types import CommandQueueEntry, PttOff
+from rigplane.radio import IcomRadio
+from rigplane.runtime import _civ_rx
+from rigplane.runtime._poller_types import (
+    CommandQueueEntry,
+    PttOff,
+    execute_command_queue_entry,
+)
 from rigplane.runtime.managed_tx_authority import (
     ManagedTxAuthority,
     ManagedTxSubmission,
@@ -57,9 +66,11 @@ from rigplane.runtime.managed_tx_state import (
     reduce_managed_tx,
 )
 from rigplane.testing.timing import VirtualClock
+from rigplane.types import CivFrame
 from rigplane.web.handlers import ControlHandler
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
+from rigplane_testkit.leaked_radio_guard import fake_connected
 
 pytestmark = [
     pytest.mark.timeout(60),
@@ -508,6 +519,195 @@ async def test_a_proved_command_waits_ten_seconds_to_go_out(
     assert radio.calls == ([("nb", 0, True)] if sent else [])
     [event] = station.ended("nb")
     assert event.state == ("timed_out" if sent else "failed")
+
+
+class _Wire:
+    """A CI-V transport that keeps what was written, and may hold a write."""
+
+    ordered_ingress = True
+    my_id = 1
+    remote_id = 2
+
+    def __init__(self) -> None:
+        self.sent: list[CivFrame] = []
+        #: Each write waits for it, after its own currency check.
+        self.drained = asyncio.Event()
+        self.drained.set()
+
+    async def send_tracked(
+        self, data: bytes, *, is_current: Callable[[], bool] | None = None
+    ) -> None:
+        if is_current is not None and not is_current():
+            raise CommandError("Tracked write is no longer current")
+        self.sent.append(parse_civ_frame(bytes(data[CIV_HEADER_SIZE:])))
+        await self.drained.wait()
+
+    def payloads(self, sub: int) -> list[bytes]:
+        return [frame.data for frame in self.sent if frame.sub == sub]
+
+
+@pytest.fixture
+async def icom(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[IcomRadio]:
+    """A real Icom runtime and commander on a wire of ours."""
+
+    class _ClockTime:
+        monotonic = staticmethod(virtual_clock)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+    # Only the time: the runtime's own waits must wait for ``elapse`` too.
+    monkeypatch.setattr(_civ_rx, "time", _ClockTime())
+    radio = IcomRadio("192.0.2.1", model="IC-705", timeout=2.0)
+    radio._civ_transport = radio._ctrl_transport = _Wire()  # type: ignore[assignment]
+    radio._ctrl_transport._udp_transport = object()  # type: ignore[assignment]
+    fake_connected(radio)
+    radio._civ_min_interval = 0.0
+    monkeypatch.setattr(radio._civ_runtime, "start_pump", lambda: None)
+    radio._civ_runtime.start_worker()
+    yield radio
+    await radio._civ_runtime.stop_worker()
+    radio._civ_transport = radio._ctrl_transport = None
+    radio._connected = False
+
+
+def _run_nb(
+    station: _Station, radio: IcomRadio, limit: float | None
+) -> asyncio.Task[None]:
+    """Take the queued NB command and write it through the Icom runtime."""
+    entry = replace(station.take(), expires_at_monotonic=limit)
+
+    async def write(_entry: CommandQueueEntry) -> None:
+        await radio.set_nb(True)
+
+    async def run() -> None:
+        try:
+            await execute_command_queue_entry(entry, write)
+        except CommandError as exc:
+            station.poller._mark_queued_command_failed(entry, exc)
+
+    return asyncio.create_task(run())
+
+
+@pytest.mark.parametrize("held_by", ["busy commander", "reconnect"])
+@pytest.mark.parametrize(
+    ("held", "limit", "sent"),
+    [(9.5, 10.0, True), (10.1, 10.0, False), (11, None, True)],
+)
+async def test_the_limit_holds_until_the_bytes_leave(
+    virtual_clock: VirtualClock,
+    icom: IcomRadio,
+    monkeypatch: pytest.MonkeyPatch,
+    held_by: str,
+    held: float,
+    limit: float | None,
+    sent: bool,
+) -> None:
+    station = _Station(virtual_clock, _ProvingRadio())
+    wire: Any = icom._civ_transport
+    limit = None if limit is None else virtual_clock() + limit
+    await station.click("nb")
+    blocker: asyncio.Task[Any] | None = None
+    if held_by == "busy commander":
+        wire.drained.clear()
+        blocker = asyncio.create_task(icom.send_civ(0x07, wait_response=False))
+        await asyncio.sleep(0)
+    else:
+        monkeypatch.setattr(icom, "_civ_recovery_wait_timeout", 30.0, raising=False)
+        monkeypatch.setattr(
+            icom._civ_runtime, "_await_fast_soft_reconnect", AsyncMock()
+        )
+        monkeypatch.setattr(icom, "_civ_recovering", True)
+        icom._civ_transport = None
+    running = _run_nb(station, icom, limit)
+    await virtual_clock.elapse(held)
+    assert wire.payloads(0x22) == []
+
+    icom._civ_transport = wire
+    wire.drained.set()
+    await virtual_clock.elapse(0.5)
+
+    assert running.done()
+    await running
+    if blocker is not None:
+        await blocker
+    assert wire.payloads(0x22) == ([b"\x01"] if sent else [])
+    ended = [(event.state, event.message) for event in station.ended("nb")]
+    expired = ("failed", "queued command expired before dispatch")
+    assert ended == ([] if sent else [expired])
+
+
+async def test_a_limit_that_passes_after_the_write_ends_nothing(
+    virtual_clock: VirtualClock, icom: IcomRadio
+) -> None:
+    station = _Station(virtual_clock, _ProvingRadio())
+    wire: Any = icom._civ_transport
+    wire.drained.clear()
+    await station.click("nb")
+    running = _run_nb(station, icom, virtual_clock() + 10.0)
+    await virtual_clock.elapse(9.9)
+    assert wire.payloads(0x22) == [b"\x01"]
+
+    await virtual_clock.elapse(0.5)
+    wire.drained.set()
+    await running
+
+    assert station.ended("nb") == []
+
+
+@pytest.mark.parametrize("name", ["read", "another task"])
+async def test_the_limit_binds_only_its_own_write(
+    virtual_clock: VirtualClock, icom: IcomRadio, name: str
+) -> None:
+    """A read has no limit, and a reconnect's own tasks do not inherit one."""
+    wire: Any = icom._civ_transport
+    scope = mode_write_correlation.set(
+        ModeWriteCorrelation("nb", "websocket", "s1", expires_at=virtual_clock() + 1)
+    )
+    later: list[asyncio.Task[Any]] = []
+    try:
+        if name == "another task":
+            send = wire.send_tracked
+
+            async def send_and_spawn(data: bytes, **guard: Any) -> None:
+                wire.send_tracked = send
+                later.append(asyncio.create_task(release()))
+                await send(data, **guard)
+
+            async def release() -> None:
+                await asyncio.sleep(2.0)
+                await icom.send_civ(0x1C, sub=0, data=b"\x00", wait_response=False)
+
+            icom._commander, commander = None, icom._commander
+            wire.send_tracked = send_and_spawn
+            await icom.set_nb(True)
+            icom._commander = commander
+        await virtual_clock.elapse(3.0)
+        if name == "read":
+            await icom.send_civ(0x1C, sub=0, wait_response=False)
+    finally:
+        mode_write_correlation.reset(scope)
+    await asyncio.gather(*later)
+
+    assert wire.payloads(0) == [b"\x00" if later else b""]
+
+
+@pytest.mark.parametrize("receiver", [0, 1])
+async def test_agc_expects_the_mode_it_was_set_to(
+    virtual_clock: VirtualClock, receiver: int
+) -> None:
+    station = _Station(virtual_clock, _ProvingRadio())
+
+    await station.click("agc", "set_agc", receiver, mode=3)
+
+    [expected] = station.service.readback_expectations(
+        source="websocket", session_id="s1", command_id="agc"
+    )
+    path = FieldPath.receiver(str(receiver), "operator_controls", "agc")
+    assert observable_field_path(expected.path) == observable_field_path(path)
+    assert expected.value == 3
 
 
 async def test_only_proved_commands_expire(virtual_clock: VirtualClock) -> None:
