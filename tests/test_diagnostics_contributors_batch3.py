@@ -19,12 +19,14 @@ from typing import Any
 import pytest
 
 from rigplane.diagnostics import _discovery, _error_ring
+from rigplane.diagnostics import bundle as _bundle_module
 from rigplane.diagnostics.contributor import BundleContext
 from rigplane.diagnostics.contributors import (
     ErrorsContributor,
     LogsContributor,
     StateContributor,
 )
+from test_diagnostics_bundle import _oracle_log_member_bytes
 
 
 @pytest.fixture(autouse=True)
@@ -389,3 +391,69 @@ def test_errors_redacts_paths_in_tracebacks(tmp_path: Path) -> None:
     # Each traceback_line should contain <USER> token after redaction.
     tb_lines = payload["items"][0]["traceback_lines"]
     assert any("<USER>" in line for line in tb_lines)
+
+
+# ------------------------------------------------- logs: MOR-7232 oracle parity
+
+
+def _contribute_log(log_bytes: bytes, tmp_path: Path) -> bytes:
+    """Line-pass output of one log, then the bundle scrub — the member bytes."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "rigplane.log").write_bytes(log_bytes)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    LogsContributor().contribute(_make_ctx(log_dir=log_dir), out_dir)
+    return _bundle_module._redacted_bytes(out_dir / "rigplane.log")
+
+
+def test_logs_match_oracle_text(tmp_path: Path) -> None:
+    """Cross-line secrets scrub exactly like the old line + whole passes."""
+    log_bytes = (
+        b"2026-05-03 boot: cwd=/Users/fakeuser/work\n"
+        b"connect: host=203.0.113.7 password =\n"
+        b"FAKETEST-PW-B3-1\n"
+        b"token: " + b"K" * 32 + b"\n"
+        b"-----BEGIN PRIVATE KEY-----\n"
+        b"FAKEPEM-BODY-B3\n"
+        b"-----END PRIVATE KEY-----\n"
+    )
+    assert _contribute_log(log_bytes, tmp_path) == (
+        _oracle_log_member_bytes(log_bytes, tmp_path / "oracle")
+    )
+
+
+def test_logs_match_oracle_crlf_nul_binary(tmp_path: Path) -> None:
+    log_bytes = (
+        b"a=1\r\npassword = FAKETEST-PW-B3-CRLF\r\n"
+        b"mid\x00dle token =\n" + b"L" * 32 + b"\n"
+        b"tail \xff\xfe end\n"
+    )
+    assert _contribute_log(log_bytes, tmp_path) == (
+        _oracle_log_member_bytes(log_bytes, tmp_path / "oracle")
+    )
+
+
+def test_logs_read_error_leaves_no_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OSError while reading one log never leaves an unredacted copy."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    src = log_dir / "rigplane.log"
+    src.write_bytes(b"password = FAKETEST-PW-B3-ERR\n")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    real_open = Path.open
+
+    def _failing_open(self: Path, *args: object, **kwargs: object) -> object:
+        if self == src:
+            raise OSError("simulated read failure")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", _failing_open)
+    LogsContributor().contribute(_make_ctx(log_dir=log_dir), out_dir)
+
+    assert not (out_dir / "rigplane.log").exists()
+    assert list(out_dir.iterdir()) == []
