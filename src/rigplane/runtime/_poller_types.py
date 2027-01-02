@@ -1329,7 +1329,10 @@ async def execute_command_queue_entry(
 class _CommandQueueSegment:
     kind: Literal["coalesced", "ordered", "tuning"]
     ptt: list[CommandQueueEntry] = field(default_factory=list)
-    dedup: dict[int | type | tuple[str, FieldPath | None], CommandQueueEntry] = field(
+    dedup: dict[
+        int | type | tuple[type, int] | tuple[str, FieldPath | None],
+        CommandQueueEntry,
+    ] = field(
         default_factory=dict,
     )
     ordered: list[CommandQueueEntry] = field(default_factory=list)
@@ -1528,10 +1531,20 @@ class CommandQueue:
                 ptt_segment = pending
             (ptt_segment or self._coalesced_tail()).ptt.append(entry)
         else:
-            key = (
-                (cmd.name, cmd.target) if isinstance(cmd, CommandIntent) else type(cmd)
-            )
-            self._coalesced_tail().dedup[key] = entry
+            if isinstance(cmd, CommandIntent):
+                key = (cmd.name, cmd.target)
+            elif "receiver" in getattr(type(cmd), "__dataclass_fields__", {}):
+                # One entry per receiver: a SUB write no longer drops the
+                # MAIN one queued ahead of it (MOR-2026).
+                key = (type(cmd), getattr(cmd, "receiver"))
+            else:
+                key = type(cmd)
+            segment = self._coalesced_tail()
+            # Plain assignment keeps the replaced entry's queue position.
+            previous = segment.dedup.get(key)
+            segment.dedup[key] = entry
+            if previous is not None:
+                self._supersede_replaced_entry(previous)
         self._notify.set()
 
     @staticmethod
