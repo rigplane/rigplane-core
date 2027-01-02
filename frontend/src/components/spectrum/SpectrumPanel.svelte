@@ -105,12 +105,6 @@
   // `hideScopeControls={declared.has('scopeControls')}`, which is `true`
   // there. This prop stays a pure pass-through, no logic of its own.
   //
-  // `hideAutoStepToggle` is forwarded the same way (MOR-1486 ruling B,
-  // owner session 19): it hides the toolbar's AUTO (mode-follow) toggle on
-  // layouts that have no `applyModeDefault()` driver for the shared
-  // tuning-step store. `MobileRadioLayout` passes `true`; `RadioLayout`
-  // omits it (defaults `false`, toggle shown) because it owns the driver.
-  //
   // MOR-2545 PR2: `scopeControls` may take a second optional argument — the
   // toolbar's screen-only More group — and `scopeStatusIndicator` is the
   // compact scope-display indicator snippet the toolbar mounts at the row's
@@ -132,12 +126,12 @@
   // DOM overlay below reads, and the `data-scope-color-roles` JSON on the
   // panel root — one resolution for all three, pinned by `resolves the roles
   // once per mount for both the root attribute and the renderer options`.
-  let { hideSourceControls = false, hideScopeControls = false, hideAutoStepToggle = false, hideToolbar = false,
+  let { hideSourceControls = false, hideScopeControls = false, hideToolbar = false,
     enableAvg = $bindable(true), enablePeakHold = $bindable(true), enableSmooth = $bindable(true), autoFloor = $bindable(true), showBandPlan = $bindable(true), scopeControls,
     scopeControlsHasAutoFloor = false,
     scopeStatusIndicator, scopeRegion, scopeDemanded = true, onScopeDemandChange, colorRoles,
     captureTraceTimeline = false, onTraceComplete, defaultSplitRatio = 0.3, messageLayer = false }: {
-    hideSourceControls?: boolean; hideScopeControls?: boolean; hideAutoStepToggle?: boolean; hideToolbar?: boolean;
+    hideSourceControls?: boolean; hideScopeControls?: boolean; hideToolbar?: boolean;
     /** MOR-6056 web part: the phone's landscape mount. The scope messages
      *  (the `.scope-disconnected-overlay` family) render from a layer over the
      *  spectrum row instead of inside `.spectrum-area`, where the row's clip
@@ -2392,7 +2386,7 @@
        tab instead. An audio-FFT source keeps its original no-toolbar
        branch. -->
   {:else if !hideToolbar}
-    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef {autoFloorEnabled} bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
+    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef {autoFloorEnabled} bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {scopeControls} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
   {/if}
   {#if (audioFft || hideToolbar) && scopeError}{@render panelScopeStatus()}{/if}
   <div

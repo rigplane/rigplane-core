@@ -56,7 +56,6 @@
     onScopeDemandChange?: (enabled: boolean) => void;
     hideSourceControls?: boolean;
     hideScopeControls?: boolean;
-    hideAutoStepToggle?: boolean;
     scopeControls?: Snippet<[
       allowBare?: boolean, screenGroup?: MoreScreenSnippet, rowTail?: Snippet, moreAsSheet?: boolean,
       refOffset?: ScopeRefOffset,
@@ -124,24 +123,7 @@
      * `SemanticRadioSurfaces.svelte`, not here).
      */
     hideScopeControls = false,
-    /**
-     * MOR-1486 ruling B (owner, session 19): the AUTO toggle re-enables
-     * mode-follow, which only does anything ongoing when the active layout
-     * actually drives `applyModeDefault()` on mode changes (currently only
-     * `RadioLayout.svelte` — see its `$effect` — and, per ruling A,
-     * `LcdLayout.svelte`). `MobileRadioLayout.svelte` has no such driver
-     * AND its own STEP picker is disconnected local state that can
-     * disagree with this shared store on the same screen (defect tracked
-     * as MOR-1509). The right mobile step UX is an owner-commissioned
-     * design-research ticket, MOR-1513, not solved by this ticket. Showing
-     * a toggle that silently does nothing on subsequent mode changes would
-     * be exactly the invisible-state-change dishonesty this ticket exists
-     * to close, so the gate is structural — a prop the
-     * owning layout passes — NOT a skin-name string check. Defaults
-     * `false` (toggle shown) so `RadioLayout`, which does have the driver,
-     * needs no change; `MobileRadioLayout` passes `true` explicitly.
-     */
-    hideAutoStepToggle = false,
+    // The AUTO toggle is always shown; TuningStepDriver does the mode-follow.
     scopeControls,
     scopeStatusIndicator,
   }: Props = $props();
@@ -247,15 +229,7 @@
     adjustTuningStep('down');
   }
 
-  /**
-   * MOR-1486: the 'A' badge used to be a passive, non-interactive glyph —
-   * `setAutoStep(true)` was unreachable from any control once a manual step
-   * change (this control, ArrowUp/Down, or the RC-28 companion) disabled
-   * it; only a fresh browser profile ever restored it. This makes the
-   * state a real toggle: `aria-pressed` + a title explaining both states
-   * (see `core.spectrum.autoStep.*` in the i18n catalog) so the operator
-   * can always find their way back.
-   */
+  /** Flips AUTO; manual steps stay remembered per band/mode pair. */
   function toggleAutoStep(e: MouseEvent) {
     e.preventDefault();
     setAutoStep(!autoStep);
@@ -462,9 +436,7 @@
           title={moreText('increase', { control: moreText('step') })} aria-label={moreText('increase', { control: moreText('step') })}>{moreText('glyph.next')}</button>
       </span>
     </div>
-    {#if !hideAutoStepToggle}
-      {@render displayKey('autoStep', '', autoStep, toggleAutoStep, true)}
-    {/if}
+    {@render displayKey('autoStep', '', autoStep, toggleAutoStep, true)}
   {/snippet}
   {#snippet bands()}
     {#if hasBandPlan}
@@ -556,15 +528,13 @@
       onclick={cycleStep}
       title={moreText('increase', { control: moreText('step') })}
     >▶</button>
-    {#if !hideAutoStepToggle}
-      <button
-        class="toolbar-btn small auto-step-toggle"
-        class:active={autoStep}
-        aria-pressed={autoStep}
-        onclick={toggleAutoStep}
-        title={autoStep ? t('core.spectrum.autoStep.onTitle') : t('core.spectrum.autoStep.offTitle')}
-      >AUTO</button>
-    {/if}
+    <button
+      class="toolbar-btn small auto-step-toggle"
+      class:active={autoStep}
+      aria-pressed={autoStep}
+      onclick={toggleAutoStep}
+      title={autoStep ? t('core.spectrum.autoStep.onTitle') : t('core.spectrum.autoStep.offTitle')}
+    >AUTO</button>
   </div>
   {#if hasCapability('scope')}
     <div class="toolbar-separator"></div>

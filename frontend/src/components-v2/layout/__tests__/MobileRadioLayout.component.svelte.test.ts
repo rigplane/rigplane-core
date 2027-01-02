@@ -132,7 +132,12 @@ vi.mock('$lib/utils/tx-permit', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/utils/tx-permit')>(),
   getTxPermit: vi.fn(() => 'allowed'),
 }));
-vi.mock('$lib/stores/tuning.svelte', () => ({ applyModeDefault: vi.fn() }));
+vi.mock('$lib/stores/tuning.svelte', async (importOriginal) => ({
+  // MOR-7259: the phone reads the real shared tuning-step store (its
+  // picker and tune buttons must show the store's value), so this is a
+  // pass-through, not a stub.
+  ...await importOriginal<typeof import('$lib/stores/tuning.svelte')>(),
+}));
 vi.mock('$lib/stores/capabilities.svelte', () => ({
   hasTx: vi.fn(() => true), hasDualReceiver: vi.fn(() => false), hasAnyScope: vi.fn(() => false),
   hasSpectrum: vi.fn(() => false), getCapabilities: vi.fn(() => ({ freqRanges: [], modes: [], filters: [] })),
@@ -843,8 +848,7 @@ describe('MobileRadioLayout landscape spans the viewport (MOR-2240)', () => {
   });
 
   // jsdom computes no CSS, so the full-width contract is pinned in the
-  // component source — the same raw-source idiom "hides the AUTO toggle"
-  // below applies to the SpectrumPanel branch's `hideAutoStepToggle` prop.
+  // component source.
   it('declares the landscape surface at full viewport width', () => {
     const block = mobileLayoutSource.match(/\.m-landscape\s*\{[^}]*\}/)?.[0] ?? '';
     expect(block).toContain('width: 100dvw');
@@ -863,24 +867,34 @@ describe('MobileRadioLayout landscape spans the viewport (MOR-2240)', () => {
   });
 });
 
-// MOR-1486 ruling B (owner, session 19) — mobile has no `applyModeDefault()`
-// mode-follow driver (only RadioLayout and, per ruling A, LcdLayout have
-// one) and its own STEP picker is disconnected local state that can
-// disagree with the shared tuning-step store on the same screen (MOR-1509).
-// Both `<SpectrumPanel>` mounts (landscape + portrait) must pass
-// `hideAutoStepToggle` so the toolbar never shows a toggle promising
-// continuous mode-follow this layout can't provide. `hasSpectrum()` is a
-// module-level `vi.fn(() => false)` mock here (not wired to a per-test
-// harness), so this is proven at the source level rather than by mounting
-// the spectrum branch — same idiom LcdLayout's lifecycle suite uses for its
-// import-absence assertion.
-describe('MobileRadioLayout hides the AUTO toggle (MOR-1486 ruling B)', () => {
-  it('passes hideAutoStepToggle={true} on both SpectrumPanel mounts', () => {
-    const matches = mobileLayoutSource.match(/<SpectrumPanel\b[^/]*\/>/g) ?? [];
-    expect(matches.length).toBeGreaterThan(0);
-    for (const tag of matches) {
-      expect(tag).toContain('hideAutoStepToggle={true}');
-    }
+describe('MobileRadioLayout shares the tuning step (MOR-7259)', () => {
+  it('the picker lists the shared steps including 9 kHz and 12.5 kHz', () => {
+    const t = mountMobile();
+    t.querySelector<HTMLButtonElement>('.m-tune-step')!.click();
+    flushSync();
+    const options = [...t.querySelectorAll<HTMLElement>('.m-step-option')];
+    expect(options).toHaveLength(12);
+    expect(options.map((option) => option.textContent!.trim())).toContain('9kHz');
+    expect(options.map((option) => option.textContent!.trim())).toContain('12.5kHz');
+  });
+
+  it('a picker choice drives the tune buttons: one shared store value', async () => {
+    const { setTuningStep } = await import('$lib/stores/tuning.svelte');
+    (radio as unknown as { current: { active?: 'MAIN' | 'SUB' } | null }).current = { active: 'SUB' };
+    const t = mountMobile();
+    t.querySelector<HTMLButtonElement>('.m-tune-step')!.click();
+    flushSync();
+    const options = [...t.querySelectorAll<HTMLButtonElement>('.m-step-option')];
+    options.find((option) => option.textContent!.trim() === '9kHz')!.click();
+    flushSync();
+    const callsBefore = radioIntentSpy.mock.calls.length;
+    t.querySelectorAll<HTMLButtonElement>('.m-tune-btn')[2].click();
+    flushSync();
+    expect(radioIntentSpy.mock.calls.length).toBe(callsBefore + 1);
+    // Default-mock VFO world: both receivers read 14074000, so +1 with the
+    // picked 9 kHz step tunes the active SUB receiver on channel 1.
+    expect(radioIntentSpy.mock.lastCall).toEqual([14074000 + 9_000, 1, 'step']);
+    setTuningStep(1_000);
   });
 });
 
@@ -1693,8 +1707,8 @@ describe('mobile header follows the active receiver (MOR-2511)', () => {
     setActiveReceiver('SUB');
     const t = mountMobile();
     const callsBefore = radioIntentSpy.mock.calls.length;
-    // Tuning strip order: [-10, -1, +1, +10]; USB keeps the 1000 Hz default
-    // step (SSB_STEPS contains it), so +1 tunes SUB to 14.200.400 + 1000.
+    // Tuning strip order: [-10, -1, +1, +10]; the shared store keeps the
+    // 1000 Hz default, so +1 tunes SUB to 14.200.400 + 1000.
     t.querySelectorAll<HTMLButtonElement>('.m-tune-btn')[2].click();
     flushSync();
     expect(radioIntentSpy.mock.calls.length).toBe(callsBefore + 1);
