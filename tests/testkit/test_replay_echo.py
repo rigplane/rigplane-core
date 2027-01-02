@@ -80,6 +80,31 @@ class TestReplayEchoSkip:
         assert responder.respond(write) == nak
         assert responder.respond(read) == reply
 
+    def test_an_answered_echo_does_not_claim_the_same_request_sent_again(
+        self,
+    ) -> None:
+        """An echo belongs to the send it answered. The same write repeated
+        with its echo missing must not take the NAK of a later request."""
+        write = _civ(0x1C, b"\x00\x00", to=_RADIO_ADDR, frm=_CONTROLLER)
+        other = _civ(0x07, b"\x00", to=_RADIO_ADDR, frm=_CONTROLLER)
+        ack = _civ(0xFB, to=_CONTROLLER, frm=_RADIO_ADDR)
+        nak = _civ(0xFA, to=_CONTROLLER, frm=_RADIO_ADDR)
+        order = [
+            ("c2r", write),
+            ("r2c", write),
+            ("r2c", ack),
+            ("c2r", write),
+            ("c2r", other),
+            ("r2c", nak),
+        ]
+        recording = Recording(
+            [
+                Record(t=i / 100, direction=d, port="civ", data=_civ_packet(f))
+                for i, (d, f) in enumerate(order)
+            ]
+        )
+        assert ReplayResponder(recording).respond(other) == nak
+
     def test_r2c_frame_with_no_pending_request_stays_unsolicited(self) -> None:
         """An r2c frame arriving with no pending request is unsolicited even
         when its bytes equal a request-shaped frame (the echo skip is scoped

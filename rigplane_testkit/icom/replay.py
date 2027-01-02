@@ -153,6 +153,8 @@ class ReplayResponder:
             match = self._match(pending, frame, echoed)
             if match is not None:
                 pending.remove(match)
+                if match == echoed:
+                    echoed = None  # an echo counts for one send only
                 self.answers[request_key(match)] = frame
             else:
                 self._unsolicited.append((_t, frame))
