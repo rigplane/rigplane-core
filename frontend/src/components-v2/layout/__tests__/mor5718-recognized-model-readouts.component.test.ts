@@ -133,6 +133,7 @@ vi.mock('$lib/api/api-fetch', async (importOriginal) => {
             const capabilities = structuredClone(documents.capabilities);
             if (h.withoutVfo) {
               capabilities.capabilities = capabilities.capabilities.filter((tag) => tag !== 'vfo');
+              capabilities.vfoSelect = false;
             }
             return capabilities;
           },

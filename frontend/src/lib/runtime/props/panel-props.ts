@@ -136,6 +136,20 @@ export function relativeVfoIdentityUnknown(
 }
 
 /**
+ * MOR-7235 — can the operator choose VFO A or VFO B on this radio? The one
+ * answer on the page: the keys and the `set_vfo` intent both read it. The
+ * server states it in `vfoSelect`; an older server does not, and then the
+ * scheme decides, or the provider's tag on a single readout.
+ */
+export function vfoSlotSelectable(caps: Capabilities | null | undefined): boolean {
+  if (caps == null) return false;
+  if (caps.vfoSelect !== undefined) return caps.vfoSelect;
+  return caps.vfoScheme === 'ab' || caps.vfoScheme === 'main_sub'
+    || (caps.vfoScheme === 'single'
+      && Array.isArray(caps.capabilities) && caps.capabilities.includes('vfo'));
+}
+
+/**
  * MOR-5718 — can the operator switch the radio's A/B selection on a `single`
  * state? The state's SHAPE (one receiver-level readout: the selected VFO)
  * and the SELECTION are two facts, gated independently. A provider-owned
@@ -146,8 +160,7 @@ export function relativeVfoIdentityUnknown(
  * to select.
  */
 export function singleReadoutAbSelection(caps: Capabilities | null | undefined): boolean {
-  return caps != null && caps.vfoScheme === 'single'
-    && Array.isArray(caps.capabilities) && caps.capabilities.includes('vfo');
+  return caps?.vfoScheme === 'single' && vfoSlotSelectable(caps);
 }
 
 /**

@@ -216,6 +216,9 @@
    *  switches the radio's A/B selection -- the identity selectors render
    *  for that readout. False keeps the readout with no selector. */
   abSelectionOnReadout?: boolean;
+  /** MOR-7235: the radio can be told to use VFO A or B. False draws no A/B
+   *  selection at all; choosing a receiver is another matter and stays. */
+  slotSelectable?: boolean;
   /**
    * MOR-4565 — a PLAIN boolean, not a capability lookup (the
    * `hasDualReceiver` precedent: this surface stays capability-blind, so
@@ -284,6 +287,7 @@
     indicatorReceiver,
     suppressIdentitySelectors = false,
     abSelectionOnReadout = false,
+    slotSelectable = true,
     frontPanelVfoChangeUnreported = false,
     continuitySession,
     frequencyLifetimeKey,
@@ -316,7 +320,7 @@
   // the selectors address that readout's receiver. A daemon without the
   // tag shows the readout with no selector.
   let relativeReceiver = $derived(
-    viewModel.vfos.find((vfo) => vfo.slot.kind === 'relative')?.receiver
+    !slotSelectable ? null : viewModel.vfos.find((vfo) => vfo.slot.kind === 'relative')?.receiver
       ?? (abSelectionOnReadout
         ? viewModel.vfos.find((vfo) => vfo.receiver === 'MAIN')?.receiver ?? null
         : null),
@@ -615,7 +619,8 @@
   }
 
   function isSelectable(vfo: VfoViewModel): boolean {
-    return hasVfoPair && vfo.slot.kind !== 'relative' && !vfo.isActive;
+    return hasVfoPair && vfo.slot.kind !== 'relative' && !vfo.isActive
+      && (slotSelectable || vfo.slot.kind === 'unslotted');
   }
 
   function selectVfo(vfo: VfoViewModel): void {
@@ -1148,7 +1153,7 @@
   {/snippet}
 
   {#snippet standardPairSelectors(pair: { receiver: ReceiverId; left: VfoViewModel; right: VfoViewModel; absolute: boolean })}
-    {#if pair.absolute}
+    {#if pair.absolute && slotSelectable}
     <!--
       MOR-2509 bridge: the A/B selector keys render through HardwareButton;
       the edge-left indicator says which slot is active
@@ -1241,7 +1246,8 @@
               frequencyText: formatFrequency(observationValue(choice.display?.frequencyHz, choice.frequencyHz)),
               active: choice.isActive, activeSlot: choice.isActiveSlot, txTarget: choice.isTxTarget,
               selectedSlot: choice.isSelectedSlot === true,
-              disabled: disabled || choice.slot.kind === 'unknown' || choice.slot.kind === 'relative',
+              disabled: disabled || choice.slot.kind === 'unknown' || choice.slot.kind === 'relative'
+                || (!slotSelectable && choice.slot.kind === 'slotted'),
               reason: choice.slot.kind === 'relative' ? identityOnlyReasonText() : selectReasonText(choice),
             }]
           : [])}
