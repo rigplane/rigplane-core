@@ -127,9 +127,12 @@ __all__ = [
     "ControlDomainCapable",
     "SplitCapable",
     "StateNotifyCapable",
+    "PhysicalWriteDispatch",
+    "PhysicalWriteOutcomeCapable",
     "PhysicalWriteReadbackCapable",
     "PhysicalWriteReadbackResult",
     "PhysicalWriteReadbackStatus",
+    "physical_write_outcome_commands",
     "ObservationPollable",
     "ObservationPoller",
     "StatePollable",
@@ -919,6 +922,7 @@ PhysicalWriteReadbackStatus = Literal[
     "provider_lost",
     "cancelled",
     "superseded",
+    "unverifiable",
 ]
 
 
@@ -943,6 +947,44 @@ class PhysicalWriteReadbackCapable(Protocol):
     ) -> None:
         """Register a result callback, or clear it with ``None``."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalWriteDispatch:
+    """One command's write that has just reached the wire (MOR-7239).
+
+    ``close`` ends the provider's observation of it and returns what was
+    proved until then; the provider publishes nothing for it afterwards.
+    """
+
+    command_id: str
+    source: "CommandSource"
+    session_id: str | None
+    path: "FieldPath"
+    close: Callable[[], PhysicalWriteReadbackResult]
+
+
+@runtime_checkable
+class PhysicalWriteOutcomeCapable(PhysicalWriteReadbackCapable, Protocol):
+    """Provider that proves by a later reading what a write really did."""
+
+    @property
+    def physical_write_outcome_commands(self) -> frozenset[str]:
+        """The commands it proves on this connection."""
+        ...
+
+    def set_physical_write_dispatch_callback(
+        self, callback: Callable[[PhysicalWriteDispatch], None] | None
+    ) -> None:
+        """Register a dispatch callback, or clear it with ``None``."""
+        ...
+
+
+def physical_write_outcome_commands(radio: object) -> frozenset[str]:
+    """The commands whose outcome *radio* proves; empty for every other radio."""
+    if getattr_static(radio, "physical_write_outcome_commands", None) is None:
+        return frozenset()
+    return cast(PhysicalWriteOutcomeCapable, radio).physical_write_outcome_commands
 
 
 @runtime_checkable

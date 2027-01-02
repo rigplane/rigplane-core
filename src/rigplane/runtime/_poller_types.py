@@ -1256,10 +1256,20 @@ async def execute_command_queue_entry(
     async def invoke() -> Any:
         if reply is not None and reply.cancelled():
             return None
+        # An intent's expiry is its caller's timeout and a key (no command) has
+        # its own check: only a plain command's limit covers the write itself.
+        plain = entry.command is not None and not isinstance(
+            entry.command, CommandIntent
+        )
         correlation = (
             None
             if entry.command_id is None
-            else ModeWriteCorrelation(entry.command_id, entry.source, entry.session_id)
+            else ModeWriteCorrelation(
+                entry.command_id,
+                entry.source,
+                entry.session_id,
+                expires_at=entry.expires_at_monotonic if plain else None,
+            )
         )
         token = mode_write_correlation.set(correlation)
         received_work_is_current.set(entry._work_is_current)
