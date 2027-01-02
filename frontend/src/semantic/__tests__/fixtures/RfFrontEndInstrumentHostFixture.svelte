@@ -75,7 +75,7 @@
     subscribeControlAuthority: SubscribeRfFrontEndAuthority;
     controlModel: RfSqlControlModel;
     rfSqlFeedback?: RfFrontEndLevelFeedback | null;
-    layout?: 'grouped' | 'independent';
+    layout?: 'grouped' | 'independent' | 'repeated';
     renderSurface?: boolean;
     /** Passes a finite layout to the surface, the way the Standard face's
      *  seats do (MOR-2524). */
@@ -128,6 +128,21 @@
         {view} levelHandles={handles}
         finiteLayout={surfaceFiniteLayout ? seatFiniteLayout : undefined}
       />
+    {:else if layout === 'repeated'}
+      {#key layout}
+        <section data-testid="repeated-rf-front-end-composition" data-handle-kind={handles.kind}>
+          <div data-slot="preamp-a">{@render handles.preamp()}</div>
+          <div data-slot="preamp-b">{@render handles.preamp()}</div>
+          <div data-slot="attenuator-a">{@render handles.attenuator()}</div>
+          <div data-slot="attenuator-b">{@render handles.attenuator()}</div>
+          <div data-slot="attenuator-compact-a">{@render handles.attenuator(true)}</div>
+          <div data-slot="attenuator-compact-b">{@render handles.attenuator(true)}</div>
+          <div data-slot="digiSel-a">{@render handles.digiSel()}</div>
+          <div data-slot="digiSel-b">{@render handles.digiSel()}</div>
+          <div data-slot="ipPlus-a">{@render handles.ipPlus()}</div>
+          <div data-slot="ipPlus-b">{@render handles.ipPlus()}</div>
+        </section>
+      {/key}
     {:else}
       {#key layout}
         <section data-layout={layout} data-handle-kind={handles.kind}>

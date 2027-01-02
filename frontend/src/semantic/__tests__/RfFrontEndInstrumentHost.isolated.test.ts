@@ -285,9 +285,11 @@ type FiniteOverrides = Partial<{
   onAttenuatorChange: (db: number) => void;
   onToggle: (field: RfFrontEndToggleField, next: boolean) => void;
   pendingPreamp: number | null;
+  pendingAtt: number | null;
   finiteAppearance: FiniteControlAppearance<RfFrontEndFiniteChoiceValue>;
   rendererContext: FiniteRendererContext | null;
   renderSurface: boolean;
+  layout: 'repeated';
 }>;
 
 /** A minimal mount dedicated to the four finite handles: they read directly
@@ -998,6 +1000,81 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
     const value = r.el('preamp-value')!;
     expect(value.classList.contains('rf-front-end-unknown')).toBe(true);
     expect(value.textContent).toBe('P9');
+  });
+
+  // MOR-7249: a layout may render the same handle snippet more than
+  // once. Each placement owns its ids (see `InstrumentPlacement`), so every
+  // description resolves inside its own copy.
+  describe('repeated placements', () => {
+    const slot = (name: string): HTMLElement =>
+      target.querySelector<HTMLElement>(`[data-slot="${name}"]`)!;
+    const row = (name: string): HTMLElement => slot(name).querySelector('.rf-front-end-row')!;
+    const expectUniqueIds = (): void => {
+      const ids = [...target.querySelectorAll('[id]')].map((node) => node.id);
+      expect(new Set(ids).size).toBe(ids.length);
+    };
+    /** A copy's row is described by `count` elements, each inside that copy. */
+    const expectOwnDescription = (name: string, count = 1): void => {
+      const nodes = (row(name).getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean)
+        .map((id) => document.getElementById(id)!);
+      expect(new Set(nodes).size).toBe(count);
+      for (const node of nodes) {
+        expect(slot(name).contains(node)).toBe(true);
+        expect(node.textContent).not.toBe('');
+      }
+    };
+    const ATTENUATOR_COPIES = ['attenuator-a', 'attenuator-b', 'attenuator-compact-a', 'attenuator-compact-b'];
+
+    it('gives each waiting preamp and attenuator copy its own id, resolving inside that copy', () => {
+      renderFinite(finiteBase(), { layout: 'repeated', pendingPreamp: 2, pendingAtt: 12 });
+      expectUniqueIds();
+      for (const name of ['preamp-a', 'preamp-b']) {
+        expect(row(name).dataset.preampStatus).toBe('pending');
+        expect(row(name).querySelector('[data-testid="rf-front-end-preamp-2"]')!.getAttribute('data-pending')).toBe('true');
+        expectOwnDescription(name);
+      }
+      for (const name of ATTENUATOR_COPIES) {
+        expect(row(name).dataset.attStatus).toBe('pending');
+        expectOwnDescription(name);
+      }
+    });
+
+    it('gives each greyed preamp and attenuator copy its own reason note', () => {
+      const view: RadioViewModel = {
+        ...finiteBase(),
+        disabledReasons: [
+          { field: 'rfFrontEnd.preamp', code: 'mutually-exclusive-control' },
+          { field: 'rfFrontEnd.attenuator', code: 'receiver-lacks-control' },
+        ] as DisabledReason[],
+      };
+      renderFinite(view, { layout: 'repeated' });
+      expectUniqueIds();
+      const notes = new Set<string>();
+      for (const name of ['preamp-a', 'preamp-b']) {
+        const note = row(name).querySelector<HTMLElement>('[data-testid="rf-front-end-preamp-mutex-reason"]')!;
+        expect(note.textContent).toBe(t(DISABLED_REASON_LABEL['mutually-exclusive-control']!));
+        expectOwnDescription(name);
+        notes.add(note.id);
+      }
+      for (const name of ATTENUATOR_COPIES) {
+        const note = row(name).querySelector<HTMLElement>('[data-testid="rf-front-end-attenuator-mutex-reason"]')!;
+        expect(note.textContent).toBe('Not available on this receiver');
+        expectOwnDescription(name);
+        notes.add(note.id);
+      }
+      // Same reason, distinct notes — one per placement.
+      expect(notes.size).toBe(6);
+    });
+
+    it('describes a waiting, greyed preamp copy by its own note and its own announcement', () => {
+      const view: RadioViewModel = {
+        ...finiteBase(),
+        disabledReasons: [{ field: 'rfFrontEnd.preamp', code: 'mutually-exclusive-control' }] as DisabledReason[],
+      };
+      renderFinite(view, { layout: 'repeated', pendingPreamp: 2 });
+      expectUniqueIds();
+      for (const name of ['preamp-a', 'preamp-b']) expectOwnDescription(name, 2);
+    });
   });
 });
 
