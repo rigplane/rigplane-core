@@ -1,5 +1,6 @@
 <script lang="ts">
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
   import { onDestroy } from 'svelte';
   import { runtime } from '$lib/runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
@@ -78,11 +79,13 @@
       placeholder="OFF"
       value={draft}
       disabled={!txState.fresh || saving}
+      title={controlTooltip('totEdit')}
       oninput={(event) => updateDraft(event.currentTarget.value)}
     />
     <button
       type="button"
       data-testid="managed-tot-save" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txTimeoutSave.id }}
+      title={controlTooltip('totApply')}
       disabled={!txState.fresh || saving || !dirty}
       onclick={() => { void save(); }}
     >

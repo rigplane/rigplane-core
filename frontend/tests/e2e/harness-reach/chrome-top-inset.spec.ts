@@ -133,13 +133,13 @@ for (const inset of [0, 48]) {
   }
 
   for (const control of [
-    { title: 'Select visible layers', backdrop: '.layer-dropdown-backdrop', panel: '.layer-dropdown' },
+    { name: 'layer list', selector: '.layer-toggle-btn', backdrop: '.layer-dropdown-backdrop', panel: '.layer-dropdown' },
   ]) {
-    test(`${control.title} surfaces clear ${inset}px chrome`, async ({ page }) => {
+    test(`${control.name} surfaces clear ${inset}px chrome`, async ({ page }) => {
       await page.route('**/api/v1/band-plan/layers', (route) => route.fulfill({ json: bandPlanGoldens.layers }));
       await page.route('**/api/v1/band-plan/config', (route) => route.fulfill({ json: bandPlanGoldens.config.US }));
       await open(page, '/fixtures/spectrum-witness.html', inset);
-      await page.getByTitle(control.title, { exact: true }).click();
+      await page.locator(control.selector).click();
       await fits(page.locator(control.backdrop), inset, 800);
       await fits(page.locator(control.panel), inset, 800);
     });
@@ -453,7 +453,8 @@ for (const inset of [0, 48]) {
     await page.setViewportSize({ width: 375, height: 500 });
     await open(page, '/fixtures/mobile-witness.html?fixture=topology-2-main-sub--phone', inset);
     await page.locator('[aria-controls="m-chip-panel-dsp"]').click();
-    const nr = page.getByTitle(/^Reduces steady hiss using the radio itself\./);
+    // The key in the panel row, not the option keys of the dialog it opens.
+    const nr = page.locator('#m-chip-panel-dsp .dsp-btn-wrap').getByTitle(/^Reduces steady hiss using the radio itself\./);
     await nr.dispatchEvent('pointerdown');
     const dialog = page.getByRole('dialog', { name: 'Noise reduction settings', exact: true });
     await expect(dialog).toBeVisible();

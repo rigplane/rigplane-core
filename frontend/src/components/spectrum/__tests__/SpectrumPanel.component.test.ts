@@ -953,6 +953,17 @@ function mountPanel(props: Record<string, unknown> = {}) {
   return target;
 }
 
+/**
+ * The ‹ › arrow keys of the SPAN group, found by the group's visible label
+ * and the glyph — never by tooltip text.
+ */
+function spanArrow(root: HTMLElement, glyph: '◀' | '▶') {
+  const group = Array.from(root.querySelectorAll<HTMLElement>('.step-group'))
+    .find((candidate) => candidate.querySelector('.toolbar-label')?.textContent === 'SPAN')!;
+  return Array.from(group.querySelectorAll<HTMLButtonElement>('button'))
+    .find((key) => key.textContent === glyph)!;
+}
+
 beforeEach(() => {
   localStorage.removeItem('rigplane-auto-floor');
   HTMLCanvasElement.prototype.getContext = vi.fn(panelCanvasContext) as any;
@@ -1420,7 +1431,7 @@ describe('SpectrumPanel component', () => {
       const expected = second === -1 ? 20_000 : 100_000;
       expect(view()).toEqual({ follow: 'vfo', spanHz: expected });
       expect(control.spanHz).toBe(100_000);
-      expect(target.querySelector('[title="Scope span"] .toolbar-value')?.textContent).toBe('±50k');
+      expect(target.querySelector('[title="Change the width of the displayed frequency range"] .toolbar-value')?.textContent).toBe('±50k');
       emitFrame({ startFreq: 14_050_000 - expected / 2, endFreq: 14_050_000 + expected / 2, sequence: 2 });
       expect(control.spanHz).toBe(expected);
     });
@@ -1459,7 +1470,7 @@ describe('SpectrumPanel component', () => {
     emitFrame({ mode: 1, startFreq: 14_000_000, endFreq: 14_150_000 }); await flushWaterfallPaint();
     const control = mockRuntime.scope.spanControl!;
     expect(control.spanHz).toBe(150_000);
-    expect(target.querySelector('[title="Scope span"] .toolbar-value')?.textContent).toBe('±75k');
+    expect(target.querySelector('[title="Change the width of the displayed frequency range"] .toolbar-value')?.textContent).toBe('±75k');
     control.step(-1); flushSync();
     const request = JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
     expect(request.view).toEqual({ follow: 'vfo', spanHz: 100_000 });
@@ -1486,8 +1497,8 @@ describe('SpectrumPanel component', () => {
     control.step(1); flushSync();
     expect(view()).toEqual({ follow: 'vfo', spanHz: 100_000 });
     expect(control.spanHz).toBe(100_000);
-    expect(target.querySelector<HTMLButtonElement>('[title="Increase span"]')!.disabled).toBe(true);
-    expect(target.querySelector('[title="Scope span"] .toolbar-value')?.textContent).toBe('±50k');
+    expect(spanArrow(target, '▶').disabled).toBe(true);
+    expect(target.querySelector('[title="Change the width of the displayed frequency range"] .toolbar-value')?.textContent).toBe('±50k');
   });
 
   // MOR-4451: SPAN applies in Center (0) and SCROLL-C (2); only FIX/SCROLL-F
@@ -1503,7 +1514,7 @@ describe('SpectrumPanel component', () => {
     expect(view()).toEqual({ follow: 'vfo', spanHz: 100_000 });
     control.step(-1); flushSync();
     expect(view()).toEqual({ follow: 'vfo', spanHz: 50_000 });
-    expect(target.querySelector<HTMLButtonElement>('[title="Increase span"]')!.disabled).toBe(false);
+    expect(spanArrow(target, '▶').disabled).toBe(false);
   });
 
   // MOR-4452: at the ±50 kHz preset the server grants the preset's 100 kHz
@@ -1526,7 +1537,7 @@ describe('SpectrumPanel component', () => {
     flushSync();
     await flushWaterfallPaint();
     expect(mockRuntime.scope.spanControl!.spanHz).toBe(100_000);
-    expect(target.querySelector('[title="Scope span"] .toolbar-value')?.textContent).toBe('±50k');
+    expect(target.querySelector('[title="Change the width of the displayed frequency range"] .toolbar-value')?.textContent).toBe('±50k');
     expect(target.querySelector('.span-left')!.textContent).toContain('14.000');
     expect(target.querySelector('.span-right')!.textContent).toContain('14.100');
   });

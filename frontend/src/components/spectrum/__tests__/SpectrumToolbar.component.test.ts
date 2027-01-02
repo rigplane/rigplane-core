@@ -231,6 +231,24 @@ function button(root: HTMLElement, text: string) {
   return buttons(root).find((item) => item.textContent?.trim() === text);
 }
 
+/**
+ * The arrow keys of the STEP/SPAN/SPEED groups, found by the group's
+ * visible label and the glyph — never by tooltip text.
+ */
+function stepGroup(root: HTMLElement, label: string) {
+  return Array.from(root.querySelectorAll<HTMLElement>('.step-group'))
+    .find((group) => group.querySelector('.toolbar-label')?.textContent === label)!;
+}
+
+function groupArrow(root: HTMLElement, label: string, glyph: '◀' | '▶') {
+  return Array.from(stepGroup(root, label).querySelectorAll<HTMLButtonElement>('button'))
+    .find((key) => key.textContent === glyph)!;
+}
+
+function groupMiddle(root: HTMLElement, label: string) {
+  return stepGroup(root, label).querySelector<HTMLButtonElement>('.step-control')!;
+}
+
 function scopeSpies() {
   return Object.entries(binderHarness.scopeControls)
     .filter(([, value]) => typeof value === 'function') as [string, ReturnType<typeof vi.fn>][];
@@ -307,7 +325,7 @@ describe('canonical spectrum authority and binding', () => {
       expect(button(target, label)?.classList.contains('active')).toBe(false);
     }
     // MOR-2658: the unread receiver button is EMPTY (never '—') and inert.
-    const receiver = buttons(target).find((item) => item.title === 'Switch scope receiver')!;
+    const receiver = buttons(target).find((item) => item.title === 'Choose which receiver the scope displays')!;
     expect(receiver.textContent).toBe('');
     expect(receiver.disabled).toBe(true);
     for (const [, spy] of scopeSpies()) expect(spy).not.toHaveBeenCalled();
@@ -336,11 +354,11 @@ describe('scope-control intents', () => {
 
   it('routes span down/up through exactly one clamped intent', () => {
     const target = mountToolbar();
-    buttons(target).find((item) => item.title === 'Decrease span')!.click();
+    groupArrow(target, 'SPAN', '◀').click();
     flushSync();
     expectOnlyScopeCall('onSpanChange', -1);
     clearIntentSpies();
-    buttons(target).find((item) => item.title === 'Increase span')!.click();
+    groupArrow(target, 'SPAN', '▶').click();
     flushSync();
     expectOnlyScopeCall('onSpanChange', 1);
   });
@@ -352,8 +370,7 @@ describe('scope-control intents', () => {
   it.each([1, 3])('shows SPAN disabled in scope mode %i (fixed edges), width still displayed', (mode) => {
     authorityHarness.current = authority({ scopeControls: scopeFacts({ mode: field(mode) }) });
     const target = mountToolbar();
-    const keys = ['Decrease span', 'Scope span', 'Increase span']
-      .map((title) => buttons(target).find((item) => item.title === title)!);
+    const keys = [groupArrow(target, 'SPAN', '◀'), groupMiddle(target, 'SPAN'), groupArrow(target, 'SPAN', '▶')];
     for (const key of keys) expect(key.disabled).toBe(true);
     expect(keys[1]!.textContent).toContain('±50k');
     for (const key of keys) { key.click(); flushSync(); }
@@ -362,11 +379,11 @@ describe('scope-control intents', () => {
 
   it('routes speed down/up through exactly one clamped intent', () => {
     const target = mountToolbar();
-    buttons(target).find((item) => item.title === 'Decrease speed')!.click();
+    groupArrow(target, 'SPEED', '◀').click();
     flushSync();
     expectOnlyScopeCall('onSpeedChange', 2);
     clearIntentSpies();
-    buttons(target).find((item) => item.title === 'Increase speed')!.click();
+    groupArrow(target, 'SPEED', '▶').click();
     flushSync();
     expectOnlyScopeCall('onSpeedChange', 0);
   });
@@ -654,7 +671,7 @@ const failClosedCases: readonly FieldCase[] = [
   { name: 'mode', valid: 0, invalid: 4, find: (root) => button(root, 'CTR') },
   { name: 'edge', valid: 1, invalid: 0, base: { mode: field(1) }, find: (root) => button(root, '1') },
   { name: 'speed', valid: 1, invalid: 3,
-    find: (root) => buttons(root).find((item) => item.title === 'Decrease speed') },
+    find: (root) => groupArrow(root, 'SPEED', '◀') },
   { name: 'hold', valid: false, invalid: 0, find: (root) => button(root, 'HOLD') },
   { name: 'refDb', valid: 0, invalid: 21,
     find: (root) => Array.from(root.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
@@ -662,7 +679,7 @@ const failClosedCases: readonly FieldCase[] = [
       ?.querySelector<HTMLButtonElement>('button') ?? undefined },
   { name: 'dual', valid: false, invalid: 0, find: (root) => button(root, 'DUAL') },
   { name: 'receiver', valid: 0, invalid: 2,
-    find: (root) => buttons(root).find((item) => item.title === 'Switch scope receiver') },
+    find: (root) => buttons(root).find((item) => item.title === 'Choose which receiver the scope displays') },
 ];
 
 describe('fail-closed field handling', () => {
@@ -697,14 +714,13 @@ describe('fail-closed field handling', () => {
     authorityHarness.current = authority({ scopeControls: scopeFacts({ mode: field(0, { known: false }) }) });
     const target = mountToolbar();
     expect(button(target, 'CTR')?.classList.contains('active')).toBe(false);
-    const spanDown = buttons(target).find((item) => item.title === 'Decrease span')!;
+    const spanDown = groupArrow(target, 'SPAN', '◀');
     expect(spanDown).toBeDefined();
     expect(spanDown.disabled).toBe(true);
     expect(target.textContent).toContain('SPAN');
     // MOR-2565 review: the unread-mode SPAN value is EMPTY (reserved width),
     // never the forbidden '—' placeholder.
-    const spanValue = buttons(target).find((item) => item.title === 'Scope span')!
-      .querySelector('.toolbar-value')!;
+    const spanValue = groupMiddle(target, 'SPAN').querySelector('.toolbar-value')!;
     expect(spanValue.textContent).toBe('');
     expect(target.textContent).not.toContain('±25k'); // the read value stays dark
     expect(target.textContent).not.toContain('EDGE');
@@ -718,7 +734,7 @@ describe('fail-closed field handling', () => {
 
 describe('unread speed, REF and receiver (MOR-2658)', () => {
   function speedValue(root: HTMLElement) {
-    return buttons(root).find((item) => item.title === 'Scope sweep speed')!
+    return buttons(root).find((item) => item.title === 'How fast the radio redraws the scope' && item.querySelector('.toolbar-value'))!
       .querySelector('.toolbar-value')!;
   }
 
@@ -775,7 +791,7 @@ describe('unread speed, REF and receiver (MOR-2658)', () => {
   it('renders an unread receiver as an empty button, never a dash', () => {
     authorityHarness.current = authority({ scopeControls: scopeFacts({ receiver: field(0, { known: false }) }) });
     const target = mountToolbar();
-    const receiverButton = buttons(target).find((item) => item.title === 'Switch scope receiver')!;
+    const receiverButton = buttons(target).find((item) => item.title === 'Choose which receiver the scope displays')!;
     expect(receiverButton.textContent).toBe('');
     expect(receiverButton.disabled).toBe(true);
     expect(target.textContent).not.toContain('—');
@@ -785,7 +801,7 @@ describe('unread speed, REF and receiver (MOR-2658)', () => {
     for (const [value, label] of [[0, 'MAIN'], [1, 'SUB']] as const) {
       authorityHarness.current = authority({ scopeControls: scopeFacts({ receiver: field(value) }) });
       const target = mountToolbar();
-      expect(buttons(target).find((item) => item.title === 'Switch scope receiver')!.textContent).toBe(label);
+      expect(buttons(target).find((item) => item.title === 'Choose which receiver the scope displays')!.textContent).toBe(label);
       unmount(components.pop()!);
       target.remove();
     }
@@ -842,7 +858,7 @@ describe('structural and browser-local behavior', () => {
 
   it('keeps tuning, AVG, PEAK, BRT, color and fullscreen browser-local', () => {
     const target = mountToolbar();
-    buttons(target).find((item) => item.title === 'Increase tuning step')!.click();
+    groupArrow(target, 'STEP', '▶').click();
     button(target, 'AVG')!.click();
     button(target, 'PEAK')!.click();
     button(target, 'BANDS')!.click();
@@ -1025,7 +1041,7 @@ describe('auto-step toggle (MOR-1486)', () => {
 
   it('a manual STEP click still disables auto-step (unaffected by the new toggle)', () => {
     const target = mountToolbar();
-    buttons(target).find((item) => item.title === 'Increase tuning step')!.click();
+    groupArrow(target, 'STEP', '▶').click();
     flushSync();
     expect(tuningHarness.adjustTuningStep).toHaveBeenCalledWith('up');
     // adjustTuningStep is the store's own internal responsibility for
@@ -1080,7 +1096,7 @@ describe('hideAutoStepToggle gate (MOR-1486 ruling B)', () => {
   it('does not affect the manual STEP control when hidden', () => {
     const target = mountToolbar({ hideAutoStepToggle: true });
     const stepControl = buttons(target).find(
-      (item) => item.title === 'Click to step up, right-click to step down'
+      (item) => item.title === 'Frequency change per click or key Click to step up, right-click to step down'
     );
     expect(stepControl).toBeDefined();
   });
@@ -1167,8 +1183,8 @@ describe('semantic scope host (MOR-2358)', () => {
     expect(buttons(target).some((item) => item.textContent?.trim().startsWith('VIEW'))).toBe(false);
     expect(target.querySelector('.toolbar-select')).toBeNull();
     expect(target.querySelector('.icon-btn')).not.toBeNull();
-    const step = buttons(target).find((item) => item.title === 'Increase tuning step');
-    expect(step).toBeUndefined(); // STEP moved into the row-tail payload
+    expect(buttons(target).filter((item) => item.textContent?.trim().startsWith('STEP'))).toEqual([]); // STEP moved into the row-tail payload
+    expect(target.querySelector('.step-arrow')).toBeNull();
     expect(sendCommandAlarm).not.toHaveBeenCalled();
   });
 });
@@ -1552,7 +1568,7 @@ describe('corner key name follows the panel state (MOR-5789)', () => {
 it('keeps SPAN inert without a subscription grant', () => {
   runtimeHarness.runtime.scope.spanControl.spanHz = null;
   const target = mountToolbar();
-  expect(buttons(target).find(item => item.title === 'Increase span')!.disabled).toBe(true);
+  expect(groupArrow(target, 'SPAN', '▶').disabled).toBe(true);
   expect(target.textContent).not.toContain('±50k');
 });
 
@@ -1790,7 +1806,7 @@ describe('hosted scope More sections', () => {
       ['tuning', 'Tuning step', 'Frequency change per click or key'],
       ['bands', 'Show', 'Tap to show or hide a layer'],
       ['bands', 'Shortwave broadcast schedule', 'Opens the EiBi station browser'],
-      ['data', 'Live scope data', 'Switch off to stop the data stream and save bandwidth'],
+      ['data', 'Live scope data', "Switch off to stop this panel's request for scope data"],
     ]) {
       const copy = [...menu.section(id).querySelectorAll('.more-copy')].find((node) => node.querySelector('strong')?.textContent === label);
       expect(copy?.querySelector('small')?.textContent, label).toBe(hint);
