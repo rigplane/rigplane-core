@@ -5,17 +5,12 @@
   // paying for SpectrumPanel's full canvas/runtime mount (that coverage
   // lives in SpectrumPanel.component.test.ts).
   //
-  // MOR-1486 ruling B — same idiom for `hideAutoStepToggle`, so layout
-  // tests can assert which layouts gate the AUTO toggle without a full
-  // SpectrumPanel mount.
-  //
   // MOR-2545 PR2 — renders the `scopeStatusIndicator` snippet RadioLayout
   // now passes in (the compact scope-display indicator the real toolbar
   // mounts in its row), so the composed tree keeps proving where the
   // status surface lives.
   let {
     hideScopeControls = false,
-    hideAutoStepToggle = false,
     hideToolbar = false,
     enableAvg = $bindable(true),
     enableSmooth = $bindable(true),
@@ -27,7 +22,7 @@
     scopeDemanded,
     onScopeDemandChange,
   }: {
-    hideScopeControls?: boolean; hideAutoStepToggle?: boolean; hideToolbar?: boolean;
+    hideScopeControls?: boolean; hideToolbar?: boolean;
     enableAvg?: boolean; enableSmooth?: boolean; enablePeakHold?: boolean; showBandPlan?: boolean;
     scopeControls?: Snippet; scopeStatusIndicator?: Snippet;
     // MOR-2442/MOR-4270 — the managed region/demand props, recorded the way
@@ -41,7 +36,6 @@
 <div
   class="spectrum-panel spectrum-panel-stub"
   data-hide-scope-controls={hideScopeControls}
-  data-hide-auto-step-toggle={hideAutoStepToggle}
   data-hide-toolbar={hideToolbar}
   data-enable-avg={enableAvg}
   data-enable-smooth={enableSmooth}

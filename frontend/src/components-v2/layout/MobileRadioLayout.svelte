@@ -831,7 +831,7 @@
       <SemanticRadioSurfaces>
         {#snippet children(instruments: InstrumentComposition)}
           {#key getScopeViewEpoch()}
-          <SpectrumPanel hideAutoStepToggle={true} messageLayer={true}
+          <SpectrumPanel messageLayer={true}
             scopeRegion={instruments.managedScope}
             scopeDemanded={instruments.managedScope?.demanded ?? true}
             onScopeDemandChange={instruments.managedScope?.setDemand} />
@@ -1095,7 +1095,7 @@
         {#if hasSpectrum()}
           <section class="m-spectrum">
             {#key getScopeViewEpoch()}
-            <SpectrumPanel hideAutoStepToggle={true} hideToolbar={true} defaultSplitRatio={0.38}
+            <SpectrumPanel hideToolbar={true} defaultSplitRatio={0.38}
               bind:enableAvg={scopeAvg} bind:enableSmooth={scopeSmooth} bind:enablePeakHold={scopePeakHold} bind:showBandPlan={scopeBandPlan}
               scopeRegion={managedScopeRegion ?? undefined}
               scopeDemanded={managedScopeRegion?.demanded ?? true}

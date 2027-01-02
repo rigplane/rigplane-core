@@ -87,6 +87,7 @@ if (legacyBaseline) {
     .spectrum-with-scales { flex: 0 0 30% !important; border-bottom: 1px solid var(--panel-border) !important; }
     .freq-axis { flex: 0 0 20px !important; border-bottom: 1px solid var(--panel-border) !important; }
     .waterfall-area { flex: 1 1 70% !important; }
+    .auto-step-toggle { display: none !important; }
   `;
   document.head.append(style);
 }
@@ -287,7 +288,6 @@ mount(SpectrumPanel, {
     scopeDemanded: true,
     hideScopeControls: !autoFloorMode && !legacyBaseline,
     hideSourceControls: true,
-    hideAutoStepToggle: true,
   },
 });
 

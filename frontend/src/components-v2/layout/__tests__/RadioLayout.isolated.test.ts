@@ -529,14 +529,15 @@ describe('SpectrumPanel hideScopeControls channel (MOR-1369 S6b-1, MOR-1370 S6b-
   });
 });
 
-// MOR-1486 ruling B (owner, session 19) — the step follows the mode here
-// (`TuningStepDriver`), so this layout must NOT hide the AUTO toggle.
-// MobileRadioLayout still hides it: its own STEP picker is not shared yet.
-describe('SpectrumPanel hideAutoStepToggle channel (MOR-1486 ruling B)', () => {
-  it('never hides the AUTO toggle — the step follows the mode here', () => {
+// MOR-7236 — the `hideAutoStepToggle` channel is gone: the AUTO toggle is
+// always shown (the single `TuningStepDriver` in App.svelte drives
+// mode-follow on every layout), so no layout passes the prop and the panel
+// stub mirroring the real SpectrumPanel carries no such attribute.
+describe('SpectrumPanel hideAutoStepToggle channel removed (MOR-7236)', () => {
+  it('carries no AUTO-toggle gate — the prop no longer exists', () => {
     const t = mountLayout('desktop-v2');
     const stub = t.querySelector('.spectrum-panel-stub');
-    expect(stub?.getAttribute('data-hide-auto-step-toggle')).toBe('false');
+    expect(stub?.hasAttribute('data-hide-auto-step-toggle')).toBe(false);
   });
 
   // Behavioural: the real tuning store is behind the mock, so a mode change

@@ -980,9 +980,10 @@ describe('band-plan credential-free HTTP', () => {
 // browser storage — there was no control that called `setAutoStep(true)`.
 // The 'A' badge was a passive 9px glyph with no click handler. This suite
 // pins the fix: the badge is now a real, keyboard-accessible toggle button
-// (`aria-pressed` + a title in both states) that flips the store, and a
-// manual step change (STEP click) still disables auto-step exactly as
-// before — the toggle only restores the way *back*.
+// (`aria-pressed` + a title in both states) that flips the store.
+// MOR-7259: a manual step change (STEP click) no longer disables auto-step
+// — the store remembers it for the band class and mode family instead — so
+// the toggle switches between mode-follow and one fixed step everywhere.
 describe('auto-step toggle (MOR-1486)', () => {
   // The step toggle is the only AUTO key with this class; the MOR-4605
   // waterfall AUTO floor key beside REF shares the 'AUTO' label.
@@ -1039,15 +1040,14 @@ describe('auto-step toggle (MOR-1486)', () => {
     expect(onTitle).not.toBe(offTitle);
   });
 
-  it('a manual STEP click still disables auto-step (unaffected by the new toggle)', () => {
+  it('a manual STEP click leaves auto-step alone (the store remembers the step)', () => {
     const target = mountToolbar();
     groupArrow(target, 'STEP', '▶').click();
     flushSync();
     expect(tuningHarness.adjustTuningStep).toHaveBeenCalledWith('up');
-    // adjustTuningStep is the store's own internal responsibility for
-    // disabling auto-step (covered by tuning.isolated.test.ts) — the
-    // toolbar itself never calls setAutoStep(false) directly from a step
-    // click, only from the toggle.
+    // The toolbar itself never calls setAutoStep from a step click, only
+    // from the toggle — whether AUTO stays on is the store's own
+    // responsibility (covered by tuning.isolated.test.ts).
     expect(tuningHarness.setAutoStep).not.toHaveBeenCalled();
   });
 
@@ -1058,43 +1058,29 @@ describe('auto-step toggle (MOR-1486)', () => {
   });
 });
 
-// ── AUTO toggle gate: hideAutoStepToggle (MOR-1486 ruling B) ────────────────
+// ── AUTO toggle: always shown (MOR-7259) ────────────────────────────────────
 //
-// The toggle re-enables mode-follow, which only keeps doing anything once
-// the active layout drives `applyModeDefault()` on subsequent mode changes.
-// `MobileRadioLayout` has no such driver (see MOR-1509) and passes
-// `hideAutoStepToggle={true}`; `RadioLayout` owns the driver and omits the
-// prop. This is deliberately a structural prop, not a skin-name check — the
-// toolbar itself has no idea which layout mounted it.
-describe('hideAutoStepToggle gate (MOR-1486 ruling B)', () => {
+// The toggle re-enables mode-follow, which the single `TuningStepDriver`
+// (mounted in App.svelte) keeps doing on every layout — so the
+// `hideAutoStepToggle` gate is gone and the toggle always renders.
+describe('AUTO toggle always shown (MOR-7259)', () => {
   // The step toggle is the only AUTO key with this class; the MOR-4605
   // waterfall AUTO floor key beside REF shares the 'AUTO' label.
   function autoToggle(root: HTMLElement) {
     return root.querySelector<HTMLButtonElement>('.auto-step-toggle') ?? undefined;
   }
 
-  it('shows the toggle by default (prop omitted)', () => {
-    const target = mountToolbar();
-    expect(autoToggle(target)).toBeDefined();
-  });
-
-  it('shows the toggle when hideAutoStepToggle is explicitly false', () => {
-    const target = mountToolbar({ hideAutoStepToggle: false });
-    expect(autoToggle(target)).toBeDefined();
-  });
-
-  it('hides the toggle when hideAutoStepToggle is true, regardless of store state', () => {
+  it('shows the toggle whether AUTO is on or off', () => {
     tuningHarness.state.autoStep = true;
-    const onTarget = mountToolbar({ hideAutoStepToggle: true });
-    expect(autoToggle(onTarget)).toBeUndefined();
+    expect(autoToggle(mountToolbar())).toBeDefined();
 
     tuningHarness.state.autoStep = false;
-    const offTarget = mountToolbar({ hideAutoStepToggle: true });
-    expect(autoToggle(offTarget)).toBeUndefined();
+    expect(autoToggle(mountToolbar())).toBeDefined();
   });
 
-  it('does not affect the manual STEP control when hidden', () => {
-    const target = mountToolbar({ hideAutoStepToggle: true });
+  it('keeps the manual STEP control beside the toggle', () => {
+    const target = mountToolbar();
+    expect(autoToggle(target)).toBeDefined();
     const stepControl = buttons(target).find(
       (item) => item.title === 'Frequency change per click or key Click to step up, right-click to step down'
     );
@@ -1256,14 +1242,6 @@ describe('hosted one row + More screen group (MOR-2545 PR2)', () => {
     expect(TOOLBAR_SOURCE).toMatch(/data-testid="scope-more-layers"/);
     expect(TOOLBAR_SOURCE).toMatch(/data-testid="toolbar-row-step"/);
     expect(TOOLBAR_SOURCE).toMatch(/data-testid="toolbar-quick-keys"/);
-  });
-
-  it('keeps the MOR-1486 AUTO gate inside the screen group', () => {
-    // MOR-2545 PR3: the unhosted step group now lives in the toolbar's
-    // `{:else}` branch, where `hosted` is false by construction — the gate
-    // no longer needs (and no longer carries) the `!hosted` term.
-    expect(TOOLBAR_SOURCE).toMatch(/\{#if !hideAutoStepToggle\}/);
-    expect(TOOLBAR_SOURCE.split('{#if !hideAutoStepToggle}').length - 1).toBe(2);
   });
 
   // PR #3598 report item 7: opening EiBi from the More panel must close the
