@@ -409,4 +409,35 @@ test.describe('MOR-6666 LCD transmit bar stays on screen', () => {
       });
     }
   }
+
+  // MOR-7188: the smallest window the app keeps this layout in. Same
+  // reachability as above — both buttons inside the viewport, hittable at
+  // their centres, no transmit frame — one case for both skins.
+  test('lcd-cockpit and lcd-scope keep Key and Unkey clickable at 640x640', async ({ page }) => {
+    for (const skin of ['lcd-cockpit', 'lcd-scope'] as const) {
+      const viewport = { width: 640, height: 640 };
+      await bootSkinReach(page, { layout: skin, viewport });
+      const bar = page.getByTestId('lcd-tx-bar');
+      await expect(bar, `${skin}: the transmit bar mounts`).toBeVisible();
+      await expect(page.getByTestId('rx-tx-key')).toHaveCount(1);
+      await expect(page.getByTestId('rx-tx-unkey')).toHaveCount(1);
+      for (const testId of ['rx-tx-key', 'rx-tx-unkey'] as const) {
+        const button = bar.getByTestId(testId);
+        await expect(button, `${skin} ${testId} renders in the bar`).toBeVisible();
+        const box = await button.boundingBox();
+        expect(box, `${skin} ${testId} has a box`).not.toBeNull();
+        expect(box!.x, `${skin} ${testId} left`).toBeGreaterThanOrEqual(0);
+        expect(box!.y, `${skin} ${testId} top`).toBeGreaterThanOrEqual(0);
+        expect(box!.x + box!.width, `${skin} ${testId} right`).toBeLessThanOrEqual(viewport.width);
+        expect(box!.y + box!.height, `${skin} ${testId} bottom`).toBeLessThanOrEqual(viewport.height);
+        const hit = await button.evaluate((element) => {
+          const rect = element.getBoundingClientRect();
+          const at = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+          return at === element || (at instanceof Element && element.contains(at));
+        });
+        expect(hit, `${skin}: a click at the ${testId} centre hits it`).toBe(true);
+      }
+      expect(await skinReachCommands(page), `${skin}: nothing was clicked, nothing emitted`).toEqual([]);
+    }
+  });
 });

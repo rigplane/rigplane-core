@@ -466,9 +466,12 @@ describe('the LCD transmit bar (MOR-6666)', () => {
   );
 
   // A radio without transmit keeps the bar's emergency stop: Unkey is never
-  // gated, while the Key button stays absent.
+  // gated, while the Key button stays absent. The fixture derives both halves
+  // from one capability set without 'tx' — the server derives both from one
+  // set too, so a set that still listed 'tx' would not be receive-only.
   it('a radio without transmit keeps Unkey, and only Unkey, in the bar', () => {
-    h.caps = { ...capsFor('1/single'), tx: false } as unknown as Capabilities;
+    const capabilities = capsFor('1/single').capabilities.filter((tag) => tag !== 'tx');
+    h.caps = { ...capsFor('1/single'), capabilities, tx: capabilities.includes('tx') } as unknown as Capabilities;
     const t = render();
     expect(t.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
     expect(t.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);

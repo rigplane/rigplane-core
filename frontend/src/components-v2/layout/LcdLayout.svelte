@@ -264,6 +264,11 @@
     gap: 6px;
   }
 
+  /* MOR-7188 P0: the centre column is the TX bar's scroll container. The
+     glass above shrinks first (its floor is below); the bar below stays
+     pinned to the bottom through flex growth plus `position: sticky`, so
+     Key/Unkey are on screen without scrolling at every size, idle,
+     transmitting and in the release-fault state. */
   .content-center {
     min-height: 0;
     min-width: 0;
@@ -271,6 +276,8 @@
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
+    overflow-y: auto;
+    overflow-x: hidden;
   }
 
   /* Control strip beneath the amber LCD surface (issue #861). Houses the
@@ -302,26 +309,35 @@
 
   /* MOR-6666 — transmit bar: the single Key/Unkey authority, moved out of
      the scrolling right column into the empty lower half of the centre
-     column, in ordinary panel chrome (not amber). Content-sized, about
-     140 px high with its state, fault and blocked lines. */
+     column, in ordinary panel chrome (not amber). MOR-7188 P0: it never
+     shrinks (`flex: 0 0 auto`) and sticks to the column bottom while the
+     glass above shrinks or scrolls; tall fault/MOD notices scroll inside
+     the bar instead of pushing Unkey out. The buttons wrap onto two
+     full-width rows when the column is narrow. */
   .tx-bar {
     flex: 0 0 auto;
     min-height: 0;
+    min-width: 0;
+    max-height: 100%;
+    overflow-y: auto;
+    position: sticky;
+    bottom: 0;
   }
 
-  /* The key stays the bar's dominant control, UNKEY beside it. The surface
-     keeps its own presentation; this only sizes the bar's two buttons. */
+  /* The key stays the bar's dominant control, UNKEY beside it wide and
+     stacked under it narrow. The surface keeps its own presentation; this
+     only sizes the bar's two buttons. */
   .tx-bar :global(.rx-tx-actions) {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
   }
   .tx-bar :global(.rx-tx-key) {
-    flex: 1 1 auto;
+    flex: 2 1 140px;
     min-height: 56px;
     font-size: 1.125rem;
   }
   .tx-bar :global(.rx-tx-unkey) {
-    flex: 0 0 auto;
-    align-self: stretch;
+    flex: 1 1 140px;
+    min-height: 56px;
   }
   .tx-bar :global(.panel-content-inner) {
     padding: 6px 10px 10px;
@@ -339,6 +355,7 @@
   .lcd-slot {
     width: 100%;
     min-height: 0;
+    flex: 1 1 auto;
     display: flex;
     aspect-ratio: 16 / 7.5;
     max-height: 100%;
@@ -346,8 +363,10 @@
 
   .lcd-slot[data-lcd-variant='scope'],
   .lcd-slot[data-lcd-variant='cockpit'] {
-    /* Keep a useful scope below the wrapped frequency and indicator rows. */
-    min-height: 420px;
+    /* MOR-7188 P0: the glass shrinks before the TX bar does — the bar never
+       shrinks, so this floor must give first or Unkey clips out at
+       640 x 640 while transmitting. */
+    min-height: 0;
   }
 
   @container (max-width: 640px) {
