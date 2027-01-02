@@ -70,12 +70,12 @@
     getCwPitchControlFeedback, getKeySpeedControlFeedback, getRfSqlControlFeedback,
     getTxAuxControlFeedback, type TxAuxControlFeedbackField,
     getPendingFrequencyHz, getTuningBurstFrequencyHz,
-    getPendingFilterSelection, getPendingManualNotchWidth, getPendingNarrow, getPendingNbOn, getPendingNotchMode,
-    getPendingNrOn, getPendingPreampLevel,
+    getPendingFilterSelection, getPendingManualNotchWidth, getPendingNarrow, getPendingNotchMode,
+    getPendingPreampLevel, getControlOutcomeView,
     getPendingRepeaterShift, getPendingRepeaterTone, getPendingToneFreq, getPendingRepeaterOffset,
     getRepeaterHandlers,
     getSystemHandlers, getDataModeArmed, getModInputArmed, getFilterShapeArmed,
-    getModeArmed, getAgcArmed, getAttenuatorArmed,
+    getModeArmed, getAttenuatorArmed,
     getFilterShapeControlFeedback,
     deriveMemoryPanelProps, getMemoryHandlers,
     getLocalTuneBlockedReason, getMemoryActionState, requestRadioClear, requestRadioStore,
@@ -1929,8 +1929,6 @@
   // sole selection source inside each host.
   let modeArmed = $derived(getModeArmed());
   let pendingMode = $derived(modeArmed.armed ? modeArmed.value : null);
-  let agcArmed = $derived(getAgcArmed());
-  let pendingAgcMode = $derived(agcArmed.armed ? agcArmed.value : null);
   let attArmed = $derived(getAttenuatorArmed());
   let pendingAtt = $derived(attArmed.armed ? attArmed.value : null);
   // MOR-1689: Filter Shape's own pending target (set_filter_shape), fed to
@@ -1969,8 +1967,14 @@
     controlModel: rfSqlControlModel,
     rfSqlFeedback,
   });
-  let pendingNb = $derived(activeReceiverIndex === null ? null : getPendingNbOn(activeReceiverIndex));
-  let pendingNr = $derived(activeReceiverIndex === null ? null : getPendingNrOn(activeReceiverIndex));
+  // MOR-7250 — the three NB/NR/AGC command outcomes for the ACTIVE
+  // receiver, derived once here and read by every `DspInstrumentHost` copy.
+  // `null` members mean no waiting and no failure (receiver unknown). Notch
+  // stays on its own pending target below.
+  let nbOutcome = $derived(activeReceiverIndex === null ? null : getControlOutcomeView('nb', activeReceiverIndex));
+  let nrOutcome = $derived(activeReceiverIndex === null ? null : getControlOutcomeView('nr', activeReceiverIndex));
+  let agcOutcome = $derived(activeReceiverIndex === null ? null : getControlOutcomeView('agc', activeReceiverIndex));
+  let dspOutcomes = $derived({ nb: nbOutcome, nr: nrOutcome, agc: agcOutcome });
   /** MOR-2640: the NARROW pending target for the ACTIVE receiver — the
    *  same in-flight marker the DSP toggles read, display-only until the
    *  readback confirms. `null` while the active receiver is unobserved. */
@@ -2463,7 +2467,7 @@
   >
   {#snippet children(cwKeyerInstruments)}
   <DspInstrumentHost
-    {...dspFiniteRendererSelection} {view} {agcLabels} {pendingNb} {pendingNr} {pendingNotch} {pendingAgcMode}
+    {...dspFiniteRendererSelection} {view} {agcLabels} outcomes={dspOutcomes} {pendingNotch}
     onToggle={(field, next) => DSP_TOGGLE_INTENT[field](next)}
     onNotchModeChange={dspIntents.onNotchModeChange}
     onAgcModeChange={agcIntents.onAgcModeChange}

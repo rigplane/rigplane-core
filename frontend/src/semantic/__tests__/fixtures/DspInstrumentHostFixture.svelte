@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { FiniteControlAppearance, FiniteRendererContext } from '../../../primitives/control-instruments/control-instrument-renderer.svelte';
-  import DspInstrumentHost from '../../DspInstrumentHost.svelte';
+  import DspInstrumentHost, { type DspControlOutcomes } from '../../DspInstrumentHost.svelte';
   import DspSurface, { type DspLevelField } from '../../DspSurface.svelte';
   import type { DspFiniteChoiceValue, DspFiniteHandles,
     DspNotchMode, DspSettingsPanel, DspToggleField } from '../../dsp-instruments';
@@ -12,10 +12,8 @@
     agcLabels?: Record<string, string>;
     nbLevelMax?: number;
     nbLevelPercent?: boolean;
-    pendingNb?: boolean | null;
-    pendingNr?: boolean | null;
+    outcomes?: DspControlOutcomes | null;
     pendingNotch?: DspNotchMode | null;
-    pendingAgcMode?: number | null;
     settingsPanel?: DspSettingsPanel | null;
     finiteAppearance?: FiniteControlAppearance<DspFiniteChoiceValue>;
     rendererContext?: FiniteRendererContext | null;
@@ -27,8 +25,8 @@
   }
   let {
     view, presentation = 'grouped', agcLabels = {}, nbLevelMax = 255,
-    nbLevelPercent = false, pendingNb = null, pendingNr = null, pendingNotch = null,
-    pendingAgcMode = null, settingsPanel = null,
+    nbLevelPercent = false, outcomes = null, pendingNotch = null,
+    settingsPanel = null,
     finiteAppearance, rendererContext = null,
     onToggle, onLevelChange, onNotchModeChange, onAgcModeChange, onOpenSettings,
   }: Props = $props();
@@ -37,7 +35,7 @@
 </script>
 
 <DspInstrumentHost
-  {view} {agcLabels} {pendingNb} {pendingNr} {pendingNotch} {pendingAgcMode}
+  {view} {agcLabels} {outcomes} {pendingNotch}
   {settingsPanel} {onToggle}
   {onNotchModeChange} {onAgcModeChange} {onOpenSettings} {...selection}
 >

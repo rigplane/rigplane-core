@@ -4,7 +4,7 @@
     from '../../../primitives/control-instruments/control-instrument-renderer.svelte';
   import type { CommandScalarFeedback } from '../../../primitives/scalar/continuous-scalar.svelte';
   import type { NotchWidthChoice } from '../../../lib/types/capabilities';
-  import DspInstrumentHost from '../../DspInstrumentHost.svelte';
+  import DspInstrumentHost, { type DspControlOutcomes } from '../../DspInstrumentHost.svelte';
   import DspScalarHost from '../../DspScalarHost.svelte';
   import DspSurface, { type DspLevelField } from '../../DspSurface.svelte';
   import type { DspFiniteChoiceValue, DspFiniteHandles, DspNotchMode,
@@ -25,8 +25,7 @@
     scalarAppearance?: ScalarAppearance;
     presentationIsCurrent?: () => boolean;
     compactAgcTime?: boolean;
-    pendingNb?: boolean | null;
-    pendingNr?: boolean | null;
+    outcomes?: DspControlOutcomes | null;
     pendingNotch?: DspNotchMode | null;
     pendingNotchWidth?: number | null;
     finiteAppearance?: FiniteControlAppearance<DspFiniteChoiceValue>;
@@ -39,7 +38,7 @@
   let { view, feedback, presentation = 'grouped', scalarPresentation,
     agcLabels = {}, notchWidthChoices, nbLevelMax = 255, nbLevelPercent = false,
     scalarAppearance, presentationIsCurrent, compactAgcTime,
-    pendingNb = null, pendingNr = null, pendingNotch = null, pendingNotchWidth = null,
+    outcomes = null, pendingNotch = null, pendingNotchWidth = null,
     finiteAppearance, rendererContext = null,
     onToggle, onLevelChange, onNotchModeChange, onAgcModeChange }: Props = $props();
   let finiteSelection = $derived(finiteAppearance === undefined
@@ -66,7 +65,7 @@
   }));
 </script>
 
-  <DspInstrumentHost {view} {agcLabels} {pendingNb} {pendingNr} {pendingNotch} {onToggle}
+  <DspInstrumentHost {view} {agcLabels} {outcomes} {pendingNotch} {onToggle}
   {onNotchModeChange} {onAgcModeChange} {...finiteSelection}>
   {#snippet children(finiteHandles: DspFiniteHandles)}
     <DspScalarHost {view} feedback={scalarFeedback} {nbLevelMax} {nbLevelPercent} {notchWidthChoices}
