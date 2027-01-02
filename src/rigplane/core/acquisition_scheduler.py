@@ -1311,11 +1311,6 @@ class AcquisitionScheduler:
             or not request.policy.tx_only
         ) and not self._contradicted_automatic_request(request)
 
-    @property
-    def tx_active(self) -> bool:
-        """The transmit fact last reported to the scheduler."""
-        return self._tx_active
-
     def note_tx_active(self, tx_active: bool) -> None:
         """Update the cached ``tx_active`` gate without driving cadence polling.
 

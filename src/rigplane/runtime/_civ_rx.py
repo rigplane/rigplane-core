@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, cast
 from typing import Literal
 
 from rigplane.core.acquisition_scheduler import (
-    AcquisitionPriority,
     AcquisitionScheduler,
     MeterObservationCoalescer,
     derive_active_receiver_value,
@@ -77,7 +76,6 @@ from rigplane.core.exceptions import (
     TimeoutError,
 )
 from rigplane.core.command_service import (
-    _WRITE_CONFIRMATION_MAX_AGE,
     expected_observations_for_command,
     observable_field_path,
     power_scale_for_radio,
@@ -835,7 +833,9 @@ class _WriteWatch:
     replied: bool = False
     observed: Any = None
     verdict: PhysicalWriteReadbackStatus | None = None
-    asked_again: bool = False
+    #: A bare FA came since the write; and a bare FB, or an echo of the write.
+    refused: bool = False
+    accepted: bool = False
 
 
 @dataclass(slots=True)
@@ -868,12 +868,16 @@ class WriteOutcomes:
     """Proves by readback what NB, NR and AGC writes did (MOR-7239).
 
     It looks at every frame this process sends and every reply, and changes
-    nothing about them. The reads are those others send, above all the
-    read-back after each command; it asks for one more only if that one
-    proved nothing (:meth:`_ask_again`).
+    nothing about them. It sends nothing: the reads are those others send,
+    above all the read-back after each command.
 
     A reply names no question. It is taken as the answer of the oldest one
     owed, so with a lost answer it counts as older than it is, never newer.
+
+    Another value than the wanted one means that the radio did not apply the
+    write if the question was sent ``_WRITE_SETTLE_S`` after it, or if a bare
+    FA and no FB came since. The FA names no command: a late one of another
+    command comes with the FB of this write, and then it proves nothing.
     """
 
     def __init__(self, runtime: "CivRuntime") -> None:
@@ -883,6 +887,8 @@ class WriteOutcomes:
         self._fields: _OutcomeFields = {}
         self._ledgers: dict[_FieldKey, _FieldReplyLedger] = {}
         self._watches: dict[_FieldKey, _WriteWatch] = {}
+        #: What the last write of a field carried, until an FB or its echo.
+        self._echoes: dict[_FieldKey, bytes] = {}
         self.on_result: Callable[[PhysicalWriteReadbackResult], None] | None = None
         self.on_dispatch: Callable[[PhysicalWriteDispatch], None] | None = None
 
@@ -982,6 +988,7 @@ class WriteOutcomes:
             for key in self._keys(frame, write=True):
                 # What is read from now on is this write's doing.
                 self._end(key, "superseded" if correlation else "unverifiable")
+                self._echoes[key] = frame.data
             if correlation is not None and self.on_dispatch is not None:
                 sending.watch = self._watch(frame, correlation)
         elif frame.from_addr == CONTROLLER_ADDR:
@@ -1021,16 +1028,17 @@ class WriteOutcomes:
         """The transport refused the frame before sending it."""
         for key, entry in sending.owed:
             self._ledger(key).discard(entry)
-        if sending.watch is not None:
-            self._forget(sending.watch)
 
-    def note_written(self, sending: _Sending) -> None:
+    def after_send(self, sending: _Sending, written: bool) -> None:
+        """Settle what :meth:`before_send` opened, however the send ended."""
         for key, entry in sending.owed:
             self._ledger(key).note_written(entry)
-
-    def after_send(self, sending: _Sending) -> None:
         watch = sending.watch
-        if watch is None or self.on_dispatch is None:
+        if watch is None:
+            return
+        if not written or self.on_dispatch is None:
+            # The sender's exception ends the command.
+            self._forget(watch)
             return
         correlation = watch.correlation
         assert correlation.source is not None  # ``_watch`` requires it
@@ -1087,27 +1095,48 @@ class WriteOutcomes:
         """Account for one received frame; pass the result to :meth:`settle`."""
         if self._watches and self._shows_new_tuning(frame):
             self._disturb()
-        if frame.to_addr != CONTROLLER_ADDR or not frame.data:
+        if frame.to_addr != CONTROLLER_ADDR:
+            return ()
+        if frame.command in (0xFB, 0xFA):
+            self._note_acknowledgement(frame)
             return ()
         keys = self._keys(frame)
         for key in keys:
+            watch = self._watches.get(key)
+            if watch is not None:
+                watch.replied = True
+            if frame.data and self._echoes.get(key) == frame.data:
+                # Perhaps the radio's confirmation of the write, no answer.
+                del self._echoes[key]
+                if watch is not None:
+                    watch.accepted = True
+                continue
             # A malformed reply is an answer, but it pays and proves nothing.
             paid = self._ledger(key).note_reply(frame) if self._valid(frame) else None
-            watch = self._watches.get(key)
             if watch is None:
                 continue
-            watch.replied = True
             settled = next((late for q, late in watch.questions if q is paid), None)
             value = None if settled is None else self._value(frame, watch.path)
-            if value is not None:
-                watch.observed = value
-                if value == watch.expected:
-                    watch.verdict = "reconciled"
-                elif settled:
-                    watch.verdict = "unverifiable" if watch.disturbed else "mismatched"
-            if watch.verdict is None:
-                self._ask_again(watch)
+            if value is None:
+                continue
+            watch.observed = value
+            if watch.disturbed:
+                # The value may be the one kept for the new mode or frequency.
+                watch.verdict = "unverifiable"
+            elif value == watch.expected:
+                watch.verdict = "reconciled"
+            elif settled or (watch.refused and not watch.accepted):
+                watch.verdict = "mismatched"
         return keys
+
+    def _note_acknowledgement(self, frame: CivFrame) -> None:
+        if frame.sub is not None or frame.data:
+            return
+        if frame.command == 0xFB:
+            self._echoes.clear()
+        for watch in self._watches.values():
+            watch.accepted |= frame.command == 0xFB
+            watch.refused |= frame.command == 0xFA
 
     def settle(self, keys: tuple[_FieldKey, ...]) -> None:
         """Act on :meth:`note_frame` once the frame's value is in the store."""
@@ -1115,37 +1144,6 @@ class WriteOutcomes:
             watch = self._watches.get(key)
             if watch is not None and watch.verdict is not None:
                 self._end(key, watch.verdict)
-
-    def _ask_again(self, watch: _WriteWatch) -> None:
-        """Ask for the one follow-up read of a command.
-
-        The first answer showed another value, or may be an older question's.
-        This method, its one call and ``asked_again`` can be deleted as they
-        are: such commands then end ``unverifiable``.
-        """
-        if watch.asked_again or watch.written_at == float("inf"):
-            return
-        watch.asked_again = True
-
-        def ask() -> None:
-            scheduler = getattr(self._host, "_acquisition_scheduler", None)
-            if (
-                self._watches.get(watch.key) is watch
-                and isinstance(scheduler, AcquisitionScheduler)
-                and not scheduler.tx_active
-            ):
-                # The call of ``RadioPoller._request_post_write_readback``.
-                scheduler.ensure_fresh(
-                    (watch.path,),
-                    max_age=_WRITE_CONFIRMATION_MAX_AGE,
-                    priority=AcquisitionPriority.USER,
-                    reason="post_write_readback",
-                    require_fresh_dispatch=True,
-                )
-
-        # A little later, so that the question counts as sent after the pause.
-        due = watch.written_at + _WRITE_SETTLE_S + 0.01
-        asyncio.get_running_loop().call_later(max(0.0, due - time.monotonic()), ask)
 
     def drop_session(self) -> None:
         """The CI-V session ended: no reading can prove its writes any more.
@@ -1320,9 +1318,11 @@ class CivRuntime:
                 if isinstance(is_current, _LimitedWrite)
                 else None,
             )
+        written = False
         try:
             guard = {"is_current": write_guard} if write_guard is not None else {}
             await transport.send_tracked(pkt, **guard)
+            written = True
         except CommandError:
             self._ptt_reply_ledger.discard(entry)
             with _outcome_errors_logged():
@@ -1331,9 +1331,7 @@ class CivRuntime:
         finally:
             self._ptt_reply_ledger.note_written(entry)
             with _outcome_errors_logged():
-                self.write_outcomes.note_written(sending)
-        with _outcome_errors_logged():
-            self.write_outcomes.after_send(sending)
+                self.write_outcomes.after_send(sending, written)
 
     # ------------------------------------------------------------------
     # Public API (design doc)
