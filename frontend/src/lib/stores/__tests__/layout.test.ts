@@ -45,6 +45,7 @@ describe('layout preference normalization', () => {
   it.each([
     ['lcd', 'lcd-cockpit'],
     ['amber-lcd', 'lcd-cockpit'],
+    ['unified-instrument', 'lcd-cockpit'],
     ['spectrum', 'standard'],
     ['desktop-v2', 'standard'],
     ['auto', 'auto'],
@@ -74,6 +75,28 @@ describe('layout preference normalization', () => {
     const { getLayoutMode } = await loadStore({ [LAYOUT_KEY]: 'amber-lcd' });
 
     expect(getLayoutMode()).toBe('lcd-cockpit');
+  });
+
+  it('migrates a retired layout from the legacy layout key and keeps the saved theme', async () => {
+    const { getLayoutMode, data } = await loadStore({
+      [LAYOUT_KEY]: 'unified-instrument',
+      'rigplane:theme-user-choice': 'nord',
+    });
+
+    expect(getLayoutMode(false)).toBe('lcd-cockpit');
+    expect(JSON.parse(data.get(WORKSPACE_KEY)!)).toMatchObject({
+      layout: 'lcd-cockpit',
+      theme: 'nord',
+    });
+  });
+
+  it('accepts the retired layout through the typed layout-mode setter', async () => {
+    const { getLayoutMode, setLayoutMode, data } = await loadStore();
+
+    setLayoutMode('unified-instrument');
+
+    expect(getLayoutMode(true)).toBe('lcd-cockpit');
+    expect(persistedLayout(data)).toBe('lcd-cockpit');
   });
 
   // MOR-1078 routed `rigplane-skin` to `retire` (dead write path), so adoption
@@ -152,12 +175,12 @@ describe('layout preference normalization', () => {
     expect(getLayoutMode()).toBe('dual-sdr-face');
   });
 
-  // MOR-6575: the three display-only segmentline layouts are hidden in the
+  // MOR-6575: the display-only segmentline layouts are hidden in the
   // shipped build like the dev layouts — but a saved one must NOT read as
   // 'auto': it opens its declared manifest fallback ('lcd-cockpit'), on a
   // one- and a two-receiver radio alike (`getLayoutMode` takes no
   // capabilities). The stored value is untouched.
-  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+  it.each(['peer-split', 'panadapter-first'] as const)(
     'opens the declared fallback for a saved hidden layout %s in the shipped build but keeps it stored',
     async (layout) => {
       const { getLayoutMode } = await loadStore({
@@ -171,7 +194,7 @@ describe('layout preference normalization', () => {
     },
   );
 
-  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+  it.each(['peer-split', 'panadapter-first'] as const)(
     'keeps mounting a saved hidden segmentline layout %s in development',
     async (layout) => {
       const { getLayoutMode } = await loadStore({

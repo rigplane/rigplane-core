@@ -73,7 +73,7 @@ import { TEST_INSTRUMENTS } from '../../components-v2/layout/__tests__/fixtures/
 const mountedSkinIds = vi.hoisted(() => [] as SkinId[]);
 const mountedInstrumentInputs = vi.hoisted(() => [] as unknown[]);
 const mountedLcdVariants = vi.hoisted(() => [] as Array<
-  'cockpit' | 'scope' | 'peer-split' | 'unified-instrument' | 'panadapter-first'
+  'cockpit' | 'scope' | 'peer-split' | 'panadapter-first'
 >);
 const mobileLayoutMounts = vi.hoisted(() => ({ count: 0 }));
 
@@ -86,7 +86,7 @@ vi.mock('../../components-v2/layout/RadioLayout.svelte', () => ({
 
 vi.mock('../../components-v2/layout/LcdLayout.svelte', () => ({
   default: (_anchor: unknown, props: {
-    variant?: 'cockpit' | 'scope' | 'peer-split' | 'unified-instrument' | 'panadapter-first';
+    variant?: 'cockpit' | 'scope' | 'peer-split' | 'panadapter-first';
   }) => {
     if (props.variant) mountedLcdVariants.push(props.variant);
   },
@@ -114,7 +114,7 @@ afterEach(() => {
 
 type EntrypointCoverage =
   | { readonly kind: 'radio-layout' }
-  | { readonly kind: 'lcd-layout'; readonly variant: 'cockpit' | 'scope' | 'peer-split' | 'unified-instrument' | 'panadapter-first' }
+  | { readonly kind: 'lcd-layout'; readonly variant: 'cockpit' | 'scope' | 'peer-split' | 'panadapter-first' }
   | { readonly kind: 'mobile-layout' }
   | { readonly kind: 'covered-elsewhere'; readonly testFile: string; readonly entryComponentFile: string };
 
@@ -134,7 +134,6 @@ const SKIN_ENTRYPOINT_COVERAGE: Readonly<Record<SkinId, EntrypointCoverage>> = {
   },
   mobile: { kind: 'mobile-layout' },
   'peer-split': { kind: 'lcd-layout', variant: 'peer-split' },
-  'unified-instrument': { kind: 'lcd-layout', variant: 'unified-instrument' },
   'panadapter-first': { kind: 'lcd-layout', variant: 'panadapter-first' },
   'dual-sdr-face': {
     kind: 'covered-elsewhere',
@@ -154,7 +153,7 @@ const radioLayoutSkinIds = allSkinIds.filter(
   (id): id is 'desktop-v2' | 'sdr-test' => SKIN_ENTRYPOINT_COVERAGE[id].kind === 'radio-layout',
 );
 
-type LcdLayoutSkinId = 'lcd-cockpit' | 'lcd-scope' | 'peer-split' | 'unified-instrument' | 'panadapter-first';
+type LcdLayoutSkinId = 'lcd-cockpit' | 'lcd-scope' | 'peer-split' | 'panadapter-first';
 const lcdLayoutSkinIds = allSkinIds.filter(
   (id): id is LcdLayoutSkinId => SKIN_ENTRYPOINT_COVERAGE[id].kind === 'lcd-layout',
 );

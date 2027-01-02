@@ -48,8 +48,8 @@ describe('registry sync — the pinned id spaces still match their live owners',
     expect(normalizeWorkspaceLayoutId('dual-receiver-cockpit')).toBe('auto');
   });
 
-  it('the MOR-1042 alias table has exactly the 4 known aliases', () => {
-    expect(Object.keys(LEGACY_LAYOUT_ALIASES).length).toBe(4);
+  it('the MOR-1042 alias table has exactly the 5 known aliases', () => {
+    expect(Object.keys(LEGACY_LAYOUT_ALIASES).length).toBe(5);
   });
 
   it('design-language ids and their density clamps match the live manifests', () => {
@@ -284,7 +284,7 @@ describe('decision 1 — `auto` is first class and resolution is deferred', () =
     }
   });
 
-  it.each(['peer-split', 'unified-instrument', 'panadapter-first'] as const)(
+  it.each(['peer-split', 'panadapter-first'] as const)(
     'bridges production segmentline layout %s to its own manifest id',
     (id) => expect(workspaceLayoutManifestId(id)).toBe(id),
   );
@@ -293,6 +293,18 @@ describe('decision 1 — `auto` is first class and resolution is deferred', () =
     const result = readWorkspace({ ...VALID, layout: 'amber-lcd' });
     expect(result.workspace.layout).toBe('lcd-cockpit');
     expect(result.rejections).toEqual([]);
+  });
+
+  it('loads the retired layout without rejecting or resetting the rest of the workspace', () => {
+    const result = readWorkspace({
+      ...VALID,
+      layout: 'unified-instrument',
+      designLanguageBySkin: { ...VALID.designLanguageBySkin, 'unified-instrument': 'segmentline' },
+    });
+
+    expect(result.outcome).toBe('ok');
+    expect(result.rejections).toEqual([]);
+    expect(result.workspace).toEqual({ ...VALID, layout: 'lcd-cockpit' });
   });
 
   it('falls an unknown layout id back to `auto` with a rejection', () => {

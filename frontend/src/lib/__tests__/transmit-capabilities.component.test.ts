@@ -83,7 +83,7 @@ const desktopControlsCss = readFileSync(
 // Keep this total over the registry's type, including QA layouts and mobile.
 const layouts = {
   'desktop-v2': 'latch', 'sdr-test': 'latch', 'lcd-cockpit': 'latch', 'lcd-scope': 'latch',
-  'peer-split': null, 'unified-instrument': null, 'panadapter-first': null,
+  'peer-split': null, 'panadapter-first': null,
   'dual-receiver-cockpit': 'latch', 'flagship-probe': 'latch', 'dual-sdr-face': null,
   mobile: 'hold',
 } satisfies Record<SkinId, 'latch' | 'hold' | null>;

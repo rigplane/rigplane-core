@@ -83,7 +83,6 @@ export interface PeerSplitDisplayModel {
     readonly tx: DisplayIndicator;
     readonly tune: DisplayIndicator;
     readonly atu: DisplayIndicator;
-    readonly antenna: DisplayValue<number>;
   };
   readonly offsets: {
     readonly rit: DisplayOffset;
@@ -285,7 +284,6 @@ export function projectPeerSplitDisplay(view: RadioViewModel): PeerSplitDisplayM
         : rfState === 'receiving' ? { state: 'inactive' } : { state: 'unknown' },
       tune: atuIndicator(atu, 'tune'),
       atu: atuIndicator(atu, 'atu'),
-      antenna: displayValue(shared?.antenna),
     },
     offsets: {
       rit: offset(shared?.ritActive, shared?.ritOffset),

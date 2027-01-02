@@ -30,13 +30,12 @@ const LAYOUT_ALIASES: Readonly<Record<string, WorkspaceLayoutId>> = LEGACY_LAYOU
 /** Workspace id space → layout-manifest id space. `auto` is resolved by the existing
  *  `skins/registry.ts::resolveSkinId()` (it needs live scope facts this module must not
  *  see), so it maps to null — "defer", not "unknown". */
-const LAYOUT_MANIFEST_ID: Readonly<Record<WorkspaceLayoutId, string | null>> = { auto: null, 'lcd-cockpit': 'lcd-cockpit', 'lcd-scope': 'lcd-scope', standard: 'desktop-v2', 'sdr-test': 'sdr-test', 'peer-split': 'peer-split', 'unified-instrument': 'unified-instrument', 'panadapter-first': 'panadapter-first', 'dual-sdr-face': 'dual-sdr-face' };
+const LAYOUT_MANIFEST_ID: Readonly<Record<WorkspaceLayoutId, string | null>> = { auto: null, 'lcd-cockpit': 'lcd-cockpit', 'lcd-scope': 'lcd-scope', standard: 'desktop-v2', 'sdr-test': 'sdr-test', 'peer-split': 'peer-split', 'panadapter-first': 'panadapter-first', 'dual-sdr-face': 'dual-sdr-face' };
 
 /**
  * Decision 2: frozen by MOR-977 §4.6 for `studioline`/`fieldline`.
- * `segmentline` added — its `peer-split`-only `layoutCompatibility`
- * (`../languages/declarations.ts`) is what keeps it from activating on any
- * currently-shipped v2 skin, not exclusion from this set.
+ * `segmentline` compatibility is declared for Peer Split and Panadapter
+ * in `../languages/declarations.ts`.
  */
 export const WORKSPACE_DESIGN_LANGUAGE_IDS = ['studioline', 'fieldline', 'segmentline'] as const;
 export type WorkspaceDesignLanguageId = (typeof WORKSPACE_DESIGN_LANGUAGE_IDS)[number];
@@ -66,7 +65,6 @@ export const WORKSPACE_SKIN_DESIGN_LANGUAGES: Readonly<
   'dual-receiver-cockpit': { supported: ['studioline'], default: 'studioline' },
   'panadapter-first': { supported: ['segmentline'], default: 'segmentline' },
   'peer-split': { supported: ['segmentline'], default: 'segmentline' },
-  'unified-instrument': { supported: ['segmentline'], default: 'segmentline' },
 };
 export type WorkspaceDesignLanguageSkin = keyof typeof WORKSPACE_SKIN_DESIGN_LANGUAGES;
 export type WorkspaceDesignLanguageBySkin = Readonly<
@@ -202,6 +200,8 @@ function pickDesignLanguageBySkin(value: unknown, out: WorkspaceRejection[]): Wo
     return result;
   }
   for (const [skin, language] of Object.entries(value)) {
+    // Discard the retired skin's language choice without a workspace repair notice.
+    if (skin === 'unified-instrument') continue;
     const declared = WORKSPACE_SKIN_DESIGN_LANGUAGES[skin];
     if (declared === undefined) {
       out.push({ field: `designLanguageBySkin.${skin}`, reason: 'unknown-id' });

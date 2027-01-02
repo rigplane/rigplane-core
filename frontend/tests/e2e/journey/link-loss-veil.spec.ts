@@ -37,7 +37,6 @@ const DESKTOP_LAYOUTS = [
   'lcd-cockpit',
   'lcd-scope',
   'peer-split',
-  'unified-instrument',
   'panadapter-first',
   'dual-sdr-face',
 ] as const;

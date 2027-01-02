@@ -23,7 +23,6 @@
   import type { RadioViewModel } from '../../semantic/radio-view-model';
   import { projectPeerSplitDisplay } from '../../semantic/radio-display-model';
   import CenterstageDisplay from './CenterstageDisplay.svelte';
-  import DominantUnifiedDisplay from './DominantUnifiedDisplay.svelte';
   import LcdDisplayVariant, { type LcdDisplayVariantId } from './LcdDisplayVariant.svelte';
   import type { LcdSpectrumSource } from './lcd-display-contract';
   import PanadapterDisplay from './PanadapterDisplay.svelte';
@@ -55,7 +54,7 @@
    * layout only selects the display's required source.
    */
   const displayFrameSource: LcdSpectrumSource | undefined = $derived(
-    displayVariant === 'dominant' || displayVariant === 'centerstage'
+    displayVariant === 'centerstage'
       ? 'audio-fft'
       : displayVariant === 'panadapter'
         ? 'hardware'
@@ -66,13 +65,11 @@
 {#snippet readonlyDisplay(view: RadioViewModel, scopeStream: ScopeStream | null, audioScopeStream: ScopeStream | null)}
   {@const model = { ...projectPeerSplitDisplay(view), rfPassband: managedScopeRegion?.passband }}
       {#snippet peer()}<PeerSplitDisplay {model} scopeStream={audioScopeStream} />{/snippet}
-      {#snippet dominant()}<DominantUnifiedDisplay {model} {scopeStream} />{/snippet}
       {#snippet centerstage()}<CenterstageDisplay {model} {scopeStream} />{/snippet}
       {#snippet panadapter()}<PanadapterDisplay {model} {scopeStream} {audioScopeStream} />{/snippet}
       <LcdDisplayVariant
         variant={displayVariant}
         {peer}
-        {dominant}
         {centerstage}
         {panadapter}
       />

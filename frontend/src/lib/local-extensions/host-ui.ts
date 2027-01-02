@@ -1,4 +1,4 @@
-import type { CanonicalLayoutMode, LayoutMode } from '../../presentation/layout-mode';
+import { normalizeLayoutMode, type CanonicalLayoutMode, type LayoutMode } from '../../presentation/layout-mode';
 import type { Capabilities } from '$lib/types/capabilities';
 import { LOCAL_SUPERVISOR_META_NAME } from './manifest';
 import { runtime } from '$lib/runtime';
@@ -155,7 +155,6 @@ const skinOptions: Array<{ value: CanonicalLayoutMode; label: string; hintKey: s
   { value: 'lcd-cockpit', label: 'LCD Cockpit', hintKey: 'core.layout.hint.lcd-cockpit' },
   { value: 'lcd-scope', label: 'LCD Scope', hintKey: 'core.layout.hint.lcd-scope' },
   { value: 'peer-split', label: 'LCD Peer Split', hintKey: 'core.layout.hint.peer-split' },
-  { value: 'unified-instrument', label: 'LCD Unified Instrument', hintKey: 'core.layout.hint.unified-instrument' },
   { value: 'panadapter-first', label: 'LCD Panadapter', hintKey: 'core.layout.hint.panadapter-first' },
   { value: 'sdr-test', label: 'SDR Screen (test)', hintKey: 'core.layout.hint.sdr-test' },
   { value: 'dual-sdr-face', label: 'Dual SDR Face', hintKey: 'core.layout.hint.dual-sdr-face' },
@@ -163,15 +162,14 @@ const skinOptions: Array<{ value: CanonicalLayoutMode; label: string; hintKey: s
 
 /**
  * MOR-6667 — the value a selector binds for a layout mode: a saved 'auto'
- * (and the legacy 'lcd' alias) has no entry of its own, so it shows as the
+ * (or a legacy alias) has no entry of its own, so it shows as the
  * entry that opens the same screen. Display-only: the stored value, the
  * `getLayoutMode()` resolution and the extension `setLayout('auto')`
  * acceptance are untouched.
  */
 export function resolveLayoutSelection(mode: LayoutMode): CanonicalLayoutMode {
-  if (mode === 'auto') return 'standard';
-  if (mode === 'lcd') return 'lcd-cockpit';
-  return mode as CanonicalLayoutMode;
+  const canonical = normalizeLayoutMode(mode);
+  return canonical === 'auto' ? 'standard' : canonical;
 }
 
 /**
@@ -223,13 +221,13 @@ function admitsLiveTopology(value: string, capabilities: Capabilities | null): b
  * disabled and it sends no command), so the owner ordered it hidden from
  * the menu with the SAME development filter — no second list, no second
  * hard-coded check elsewhere.
- * MOR-6575 — the three display-only segmentline layouts join the same set:
+ * MOR-6575 — the display-only segmentline layouts join the same set:
  * on a two-receiver radio they show no PTT button, no frequency entry and
  * no VFO choice, so a saved one falls back to its declared manifest
  * fallback (`lcd-cockpit`, in `getLayoutMode`) instead of opening AUTO.
  */
 const HIDDEN_LAYOUT_VALUES: ReadonlySet<CanonicalLayoutMode> = new Set([
-  'sdr-test', 'dual-sdr-face', 'peer-split', 'unified-instrument', 'panadapter-first',
+  'sdr-test', 'dual-sdr-face', 'peer-split', 'panadapter-first',
 ]);
 
 /**

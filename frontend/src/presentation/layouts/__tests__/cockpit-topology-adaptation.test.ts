@@ -16,7 +16,6 @@ import { getLayout, type LayoutManifest } from '../contract';
 import {
   desktopV2Layout, dualReceiverCockpitLayout, flagshipProbeLayout, lcdCockpitLayout,
   lcdScopeLayout, mobileLayout, panadapterFirstLayout, peerSplitLayout, sdrTestLayout,
-  unifiedInstrumentLayout,
 } from '../declarations';
 // Namespace import of the SAME barrel, used ONLY to derive the F8
 // completeness set structurally (MOR-2074) — never to register anything (a
@@ -74,7 +73,7 @@ describe('F8 — every registered layout manifest names a loadable skin', () => 
   // manifest, not just the ones that existed when F8 was written.
   const REAL_LAYOUTS: readonly LayoutManifest[] = [
     sdrTestLayout, dualReceiverCockpitLayout, lcdCockpitLayout, lcdScopeLayout, mobileLayout,
-    desktopV2Layout, peerSplitLayout, unifiedInstrumentLayout, panadapterFirstLayout,
+    desktopV2Layout, peerSplitLayout, panadapterFirstLayout,
     flagshipProbeLayout,
   ];
 

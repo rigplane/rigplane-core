@@ -37,7 +37,6 @@
   import {
     panadapterFirstLayout,
     peerSplitLayout,
-    unifiedInstrumentLayout,
   } from '../../presentation/layouts/segmentline-declarations';
   import { getGroup } from '../../presentation/groups/contract';
 
@@ -49,7 +48,7 @@
     peerSplitDisplay = 'peer',
     showManagedTotControl = true,
   }: {
-    variant?: 'cockpit' | 'scope' | 'peer-split' | 'unified-instrument' | 'panadapter-first';
+    variant?: 'cockpit' | 'scope' | 'peer-split' | 'panadapter-first';
     peerSplitDisplay?: LcdDisplayVariantId;
     showManagedTotControl?: boolean;
   } = $props();
@@ -58,9 +57,8 @@
   // manifest's group reference. Renderer code owns no parallel size table.
   let segmentlineManifest = $derived(
     variant === 'peer-split' ? peerSplitLayout
-      : variant === 'unified-instrument' ? unifiedInstrumentLayout
-        : variant === 'panadapter-first' ? panadapterFirstLayout
-          : undefined,
+      : variant === 'panadapter-first' ? panadapterFirstLayout
+        : undefined,
   );
   let segmentlineGroup = $derived.by(() => {
     const groupId = segmentlineManifest?.zones.find((zone) => zone.group !== undefined)?.group;
@@ -81,9 +79,7 @@
       : undefined,
   );
   let segmentlineDisplay: LcdDisplayVariantId = $derived(
-    variant === 'unified-instrument' ? 'dominant'
-      : variant === 'panadapter-first' ? 'panadapter'
-        : peerSplitDisplay,
+    variant === 'panadapter-first' ? 'panadapter' : peerSplitDisplay,
   );
 
   let radioState = $derived(runtime.state);

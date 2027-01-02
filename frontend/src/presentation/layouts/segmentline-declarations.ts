@@ -1,8 +1,7 @@
 /**
  * MOR-2151 — `peer-split` as a v1 layout manifest (schema, validator and
  * registry: `./contract.ts`, MOR-1066). The externally authored
- * `segmentline` amber-glass family now includes `unified-instrument` and
- * `panadapter-first` as production-selectable directions below.
+ * `segmentline` amber-glass family also includes `panadapter-first`.
  *
  * The FTX-1 has two genuinely different receivers (MAIN: HF, SUB: separate
  * VHF/UHF) — not a VFO A/B swap. `peer-split` is the direction that says
@@ -19,9 +18,8 @@
  *
  * The archived handoff's `peerSplitLayout` draft (never executed by its
  * author) needed three corrections:
- *   1. `fallbackLayoutId` named `unified-instrument`, which was not built
- *      in that slice — retargeted to `lcd-cockpit`, where the
- *      persisted amber preference already routes.
+ *   1. `fallbackLayoutId` points to `lcd-cockpit`, where the persisted
+ *      amber preference already routes.
  *   2. The draft's `dsp-rail`/`front-end-rail`/`offsets`/`band-rail` zone
  *      ids did not match this repo's stable-id convention
  *      (`dsp`/`rf-front-end`/`rit-xit-scan`/`band`) — moot here, since none
@@ -33,7 +31,6 @@ import { registerLayout, type LayoutManifest } from './contract';
 import {
   panadapterFirstGlassGroup,
   peerSplitGlassGroup,
-  unifiedInstrumentGlassGroup,
 } from '../groups/declarations';
 
 /**
@@ -77,26 +74,6 @@ export const peerSplitLayout: LayoutManifest = {
 
 registerLayout(peerSplitLayout);
 
-export const unifiedInstrumentLayout: LayoutManifest = {
-  schemaVersion: 1,
-  id: 'unified-instrument',
-  displayName: 'Unified Instrument',
-  zones: [{
-    id: 'peer-columns',
-    surfaces: ['vfo', 'rxTx'],
-    group: unifiedInstrumentGlassGroup.id,
-  }],
-  compatibleTopologies: ['2/ab_shared', '2/main_sub'],
-  requiredSemanticSurfaces: ['vfo', 'rxTx'],
-  stageSizing: {
-    mode: 'fixed-native',
-    nativeW: unifiedInstrumentGlassGroup.canvas.w,
-    nativeH: unifiedInstrumentGlassGroup.canvas.h,
-    minScale: unifiedInstrumentGlassGroup.scaling.minScale,
-  },
-  fallbackLayoutId: 'peer-split',
-};
-
 export const panadapterFirstLayout: LayoutManifest = {
   schemaVersion: 1,
   id: 'panadapter-first',
@@ -117,5 +94,4 @@ export const panadapterFirstLayout: LayoutManifest = {
   fallbackLayoutId: 'peer-split',
 };
 
-registerLayout(unifiedInstrumentLayout);
 registerLayout(panadapterFirstLayout);
