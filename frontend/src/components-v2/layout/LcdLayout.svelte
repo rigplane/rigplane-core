@@ -322,6 +322,8 @@
     overflow-y: auto;
     position: sticky;
     bottom: 0;
+    /* The layout's own text colour is the dark-theme one. */
+    color: var(--v2-text-primary);
   }
 
   /* The key stays the bar's dominant control, UNKEY beside it wide and
