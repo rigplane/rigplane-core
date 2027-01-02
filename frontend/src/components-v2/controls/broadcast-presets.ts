@@ -1,4 +1,3 @@
-import { isFrequencyTunable } from '../../semantic/band-instruments';
 import type { Capabilities } from '$lib/types/capabilities';
 import { flattenBands } from './band-utils';
 
@@ -55,10 +54,10 @@ type PresetFacts = Pick<Capabilities, 'freqRanges'> & Partial<Pick<Capabilities,
 export function offeredPresets(
   presets: readonly BroadcastPreset[], caps: PresetFacts | null,
 ): BroadcastPreset[] {
-  const ranges = (caps?.freqRanges ?? []).map(({ start, end }) => ({ startHz: start, endHz: end }));
+  const ranges = caps?.freqRanges ?? [];
   const modes = caps?.modes ?? [];
   return presets.filter(({ freq, mode }) =>
-    (ranges.length === 0 || isFrequencyTunable(freq, ranges))
+    (ranges.length === 0 || ranges.some(({ start, end }) => freq >= start && freq <= end))
     && (modes.length === 0 || modes.includes(mode)));
 }
 
