@@ -80,6 +80,7 @@ from ..commands.command_map import CommandMap
 from ..commands.commander import Priority
 from ..core.command_service import (
     CommandService,
+    FrequencyRefusedError,
     expected_observations_for_command,
     observable_field_path,
 )
@@ -994,6 +995,10 @@ class RadioPoller:
             # MOR-3591: a queued write for a receiver that is not selected
             # reaches its issuer with the stable refusal code.
             params["details"] = {"reason": exc.reason_code}
+        elif isinstance(exc, FrequencyRefusedError):
+            # MOR-7214: the radio dropped the write; the operator sees
+            # the existing frequencyRefused notice, no new string.
+            params["details"] = exc.refusal.to_details()
         entry.command_service.fail_command(
             entry.command_id,
             **params,
