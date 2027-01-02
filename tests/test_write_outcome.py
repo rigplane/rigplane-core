@@ -39,6 +39,7 @@ from rigplane.core.command_service import (
     CommandExecutionResult,
     command_intent_from_request,
 )
+from rigplane.core.exceptions import CommandError, CommandRejectedError
 from rigplane.core.radio_protocol import physical_write_outcome_commands
 from rigplane.core.state_pipeline_contracts import (
     CommandIntent,
@@ -50,7 +51,11 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.core.transport import IcomTransport
 from rigplane.radio import IcomRadio
 from rigplane.runtime import _civ_rx
-from rigplane.runtime._poller_types import SetAgc, SetNB, SetNR
+from rigplane.runtime.managed_tx_state import (
+    ManagedTxState,
+    PttDown,
+    reduce_managed_tx,
+)
 from rigplane.testing.timing import VirtualClock
 from rigplane.types import CivFrame, bcd_encode
 from rigplane.web.handlers import ControlHandler
@@ -62,11 +67,6 @@ pytestmark = pytest.mark.timeout(60)
 _NB = 0x22
 _AGC = 0x12
 _TERMINAL = {"failed", "timed_out", "superseded", "reconciled"}
-_COMMANDS: dict[str, Callable[..., Any]] = {
-    "set_nb": SetNB,
-    "set_nr": SetNR,
-    "set_agc": SetAgc,
-}
 
 
 class _Rig:
@@ -90,14 +90,27 @@ class _Rig:
         self.latency = 0.005
         self.apply_after = 0.0
         self.lose_answers = 0
+        #: Answers every question with this payload instead of the value.
+        self.garble: bytes | None = None
+        #: The next write returns to its sender only once this is set.
+        self.drain: asyncio.Event | None = None
         self.sent: list[tuple[float, CivFrame]] = []
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def send_tracked(
         self, data: bytes, *, is_current: Callable[[], bool] | None = None
     ) -> None:
+        if is_current is not None and not is_current():
+            raise CommandError("Tracked write is no longer current")
         frame = parse_civ_frame(bytes(data[CIV_HEADER_SIZE:]))
         self.sent.append((self.clock(), frame))
+        self._answer(frame)
+        drain = self.drain
+        if frame.data and drain is not None:
+            self.drain = None
+            await drain.wait()
+
+    def _answer(self, frame: CivFrame) -> None:
         key = (frame.sub or 0, frame.receiver or 0)
         mode = self.modes.get(key, self.mode)
         if frame.command != 0x16 or mode == "silent":
@@ -107,7 +120,7 @@ class _Rig:
         elif self.lose_answers:
             self.lose_answers -= 1
         else:
-            self.say(frame, bytes([self.values.get(key, 0)]))
+            self.say(frame, self.garble or bytes([self.values.get(key, 0)]))
 
     def _write(self, key: tuple[int, int], mode: str, frame: CivFrame) -> None:
         if mode == "refuse":
@@ -188,6 +201,15 @@ class _Station:
             self.radio,
             self.server.command_queue,
             state_store=self.server.command_state_store,
+            clock=clock,
+        )
+        self.handler = ControlHandler(
+            SimpleNamespace(outbound_progress=0),
+            self.radio,
+            "0.0.0-test",
+            model,
+            server=self.server,
+            clock=clock,
         )
         self.page: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.server._session_queues["s1"] = self.page  # type: ignore[assignment]
@@ -197,6 +219,8 @@ class _Station:
         )
         #: The poll loop stands still, as while another program owns the link.
         self.paused = False
+        #: The queue stands still, as while an external CAT program owns it.
+        self.held = False
         self._clicks = 0
 
     async def work(self) -> None:
@@ -204,8 +228,14 @@ class _Station:
         scheduler = self.radio._acquisition_scheduler
         seen: set[str] = set()
         while True:
-            while (entry := self.server.command_queue.take_entry()) is not None:
-                await self.poller._execute_queued_entry(entry)
+            while (
+                not self.held
+                and (entry := self.server.command_queue.take_entry()) is not None
+            ):
+                try:
+                    await self.poller._execute_queued_entry(entry)
+                except CommandError as exc:
+                    self.poller._mark_queued_command_failed(entry, exc)
                 await asyncio.sleep(0.012)
             for request in () if self.paused else scheduler.dispatchable_requests():
                 if request.id in seen:
@@ -222,15 +252,15 @@ class _Station:
     async def click(self, name: str, receiver: int = 0, **params: Any) -> str:
         self._clicks += 1
         command_id = f"click-{self._clicks}"
-        service, queue = self.server.command_service, self.server.command_queue
+        service, handler = self.server.command_service, self.handler
 
         class _Enqueue:
             async def execute(self, intent: CommandIntent) -> CommandExecutionResult:
-                queue.put(
-                    _COMMANDS[name](**params, receiver=receiver),
+                await handler._enqueue_legacy_command(
+                    name,
+                    dict(intent.params),
                     command_id=intent.id,
                     source=intent.source,
-                    session_id="s1",
                     command_service=service,
                 )
                 return CommandExecutionResult()
@@ -654,9 +684,9 @@ async def test_a_repeated_reply_datagram_is_counted_once(
     )
     entries = []
     for _ in range(2):
-        owed = runtime.write_outcomes.before_send(question, None)
-        runtime.write_outcomes.note_written(owed)
-        entries += [entry for _, entry in owed]
+        sending = runtime.write_outcomes.before_send(question, None)
+        runtime.write_outcomes.note_written(sending)
+        entries += [entry for _, entry in sending.owed]
     reply = wrap_civ_in_udp(
         build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0x16, sub=_NB, data=b"\x01")
     )
@@ -717,6 +747,143 @@ async def test_a_failing_observer_does_not_stop_a_ptt_release(
     )
     assert runtime._ptt_reply_ledger.owed_count == owed - 1
     assert "write outcome: observer failed" in caplog.text
+
+
+async def test_a_queued_question_gives_way_to_a_starting_transmission(
+    station_for: Callable[..., _Station],
+) -> None:
+    """Managed TX is active before the radio's PTT is observed."""
+    station = station_for()
+    radio = station.radio
+    radio._civ_min_interval = 0.2
+    command_id = await station.click("set_nb", on=True)
+    await station.clock.elapse(0.1)
+    assert [frame.data for _, frame in station.rig.sent] == [b"\x01"]
+
+    keyed = reduce_managed_tx(
+        ManagedTxState(), PttDown("page", 1, "1", station.clock(), None)
+    ).state
+    radio._managed_tx_composition = SimpleNamespace(  # type: ignore[assignment]
+        release_required=keyed.release_required
+    )
+    _, state, outcome = await station.outcome(command_id)
+    radio._managed_tx_composition = None
+
+    assert (state, outcome) == ("timed_out", "unverifiable")
+    assert station.rig.questions(_NB) == []
+
+
+async def test_a_lost_answer_never_takes_the_refusal_of_a_ptt_write(
+    station_for: Callable[..., _Station],
+) -> None:
+    station = station_for()
+    station.rig.lose_answers = 1
+    await station.click("set_nb", on=True)
+    await station.clock.elapse(0.1)
+    assert station.rig.questions(_NB)
+
+    press = asyncio.ensure_future(
+        station.radio._send_civ_raw(
+            build_civ_frame(
+                station.radio._radio_addr, CONTROLLER_ADDR, 0x1C, sub=0, data=b"\x01"
+            ),
+            priority=Priority.IMMEDIATE,
+        )
+    )
+    station.rig.bare(0xFA, delay=0.05)
+    await station.clock.elapse(0.1)
+
+    assert press.done()
+    with pytest.raises(CommandRejectedError):
+        await press
+
+
+@pytest.mark.parametrize("model", ["IC-9700", "IC-7110"])
+async def test_a_receiver_that_cannot_be_read_ends_at_once(
+    station_for: Callable[..., _Station], model: str
+) -> None:
+    station = station_for(model)
+    assert "set_nb" in physical_write_outcome_commands(station.radio)
+    observe_selected_receiver(station.radio, 1)
+
+    after, state, outcome = await station.outcome(
+        await station.click("set_nb", receiver=1, on=True)
+    )
+
+    assert (state, outcome, after < 0.5) == ("timed_out", "unverifiable", True)
+    assert station.told("notification") == []
+
+
+async def test_a_write_that_overtakes_the_drain_ends_the_first_proof(
+    station_for: Callable[..., _Station],
+) -> None:
+    """Bytes leave in send order, whenever the transport returns."""
+    station = station_for()
+    station.rig.mode = "refuse"
+    drain = station.rig.drain = asyncio.Event()
+    command_id = await station.click("set_nb", on=True)
+    await station.clock.elapse(0.1)
+    await station.radio.send_civ_transaction(0x16, sub=_NB, data=b"\x01", expect="none")
+    assert station.ended(command_id) == []
+    drain.set()
+
+    after, state, outcome = await station.outcome(command_id)
+
+    assert (state, outcome, after < 0.5) == ("timed_out", "unverifiable", True)
+
+
+@pytest.mark.parametrize(("held", "expected"), [(9.0, "reconciled"), (11.0, "failed")])
+async def test_a_command_the_page_gave_up_on_never_reaches_the_radio(
+    station_for: Callable[..., _Station], held: float, expected: str
+) -> None:
+    station = station_for()
+    station.held = True
+    command_id = await station.click("set_nb", on=True)
+    await station.clock.elapse(held)
+    station.held = False
+
+    _, state, _ = await station.outcome(command_id)
+
+    assert state == expected
+    writes = [frame for _, frame in station.rig.sent if frame.data]
+    assert len(writes) == (expected == "reconciled")
+
+
+@pytest.mark.parametrize(
+    ("name", "params", "garble"),
+    [
+        ("set_nb", {"on": True}, b"\x02"),
+        ("set_nb", {"on": True}, b"\x01\x00"),
+        ("set_agc", {"mode": 3}, b"\x09"),
+    ],
+)
+async def test_a_malformed_reply_proves_nothing(
+    station_for: Callable[..., _Station],
+    name: str,
+    params: dict[str, Any],
+    garble: bytes,
+) -> None:
+    station = station_for()
+    station.rig.garble = garble
+
+    _, state, outcome = await station.outcome(await station.click(name, **params))
+
+    assert (state, outcome) == ("timed_out", "unverifiable")
+
+
+def test_only_its_own_echo_pays_a_write() -> None:
+    clock = VirtualClock(100.0)
+    ledger = FieldReplyLedger(clock=clock, answer_window=2.0)
+    write = ledger.owe(b"\x01")
+    ledger.note_written(write)
+
+    def reply(data: bytes) -> CivFrame:
+        return parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, 0xA4, 0x16, sub=_NB, data=data)
+        )
+
+    assert ledger.note_reply(reply(b"\x00")) is None
+    assert ledger.note_reply(reply(b"\x01")) is write
 
 
 @pytest.mark.parametrize("state", ["failed", "timed_out"])
@@ -795,7 +962,7 @@ def test_a_reply_pays_a_question_before_the_write() -> None:
     reply = parse_civ_frame(
         build_civ_frame(CONTROLLER_ADDR, 0xA4, 0x16, sub=_NB, data=b"\x01")
     )
-    write, question = ledger.owe(write=True), ledger.owe(write=False)
+    write, question = ledger.owe(b"\x01"), ledger.owe()
     ledger.note_written(write)
     ledger.note_written(question)
 

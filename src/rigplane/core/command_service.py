@@ -155,11 +155,7 @@ class WriteOutcome:
     """
 
     ENDINGS: ClassVar[Mapping[str, tuple[Literal["failed", "timed_out"], str, str]]] = {
-        "mismatched": (
-            "failed",
-            "not_applied",
-            "the radio did not apply the setting",
-        ),
+        "mismatched": ("failed", "not_applied", "the radio did not apply the setting"),
         "rejected": ("failed", "refused", "the radio refused the setting"),
         "timed_out": ("timed_out", "no_answer", "the radio did not answer"),
         "unverifiable": (
@@ -296,7 +292,8 @@ class CommandService:
         self._overlays: list[PendingOverlay] = []
         self._readback_expectations: list[PendingOverlay] = []
         self._physical_writes: dict[
-            tuple[CommandSource, str | None, str], asyncio.TimerHandle
+            tuple[CommandSource, str | None, str],
+            tuple[asyncio.TimerHandle, PhysicalWriteDispatch],
         ] = {}
 
     async def execute(
@@ -308,11 +305,15 @@ class CommandService:
         """Execute an intent through the injected backend executor."""
 
         start = len(self._events)
+        key = (intent.source, _session_id(intent), intent.id)
+        if (earlier := self._physical_writes.pop(key, None)) is not None:
+            # The issuer reused the id: an older write must not end this command.
+            earlier[0].cancel()
+            earlier[1].close()
         self.emit_lifecycle(intent, "accepted")
         self._record_intent_overlay(intent)
         self.emit_lifecycle(intent, "queued")
         sent_event = self.emit_lifecycle(intent, "sent")
-        key = (intent.source, _session_id(intent), intent.id)
         provider_generation = self._state_store.provider_generation
 
         try:
@@ -556,27 +557,26 @@ class CommandService:
             source=dispatch.source,
             session_id=dispatch.session_id,
         )
-        if (
-            event is None
-            or event.state not in _DISPATCHABLE_LIFECYCLE_STATES
-            or event.target is None
-            or observable_field_path(event.target) != dispatch.path
-        ):
+        if event is None or event.state not in _DISPATCHABLE_LIFECYCLE_STATES:
             dispatch.close()
             return
-        key = (dispatch.source, dispatch.session_id, dispatch.command_id)
-        self._physical_writes[key] = asyncio.get_running_loop().call_later(
+        timer = asyncio.get_running_loop().call_later(
             _PHYSICAL_WRITE_CAP_SECONDS,
             lambda: self.settle_physical_write(dispatch.close()),
         )
+        key = (dispatch.source, dispatch.session_id, dispatch.command_id)
+        self._physical_writes[key] = (timer, dispatch)
+        if event.target is None or observable_field_path(event.target) != dispatch.path:
+            # The provider reads another receiver's field than the command set.
+            self.settle_physical_write(replace(dispatch.close(), status="unverifiable"))
 
     def settle_physical_write(self, result: PhysicalWriteReadbackResult) -> None:
         """End a tracked write's command by the provider's evidence."""
         source, session_id = result.source, result.session_id
-        timer = self._physical_writes.pop((source, session_id, result.command_id), None)
-        if timer is None:
+        write = self._physical_writes.pop((source, session_id, result.command_id), None)
+        if write is None:
             return
-        timer.cancel()
+        write[0].cancel()
         ending = WriteOutcome.ENDINGS.get(result.status)
         details: dict[str, Any]
         state: Literal["failed", "timed_out", "superseded", "reconciled"]
@@ -593,13 +593,7 @@ class CommandService:
         elif ending is not None:
             state, outcome, message = ending
             details = {"outcome": outcome}
-            logger.info(
-                "command service: %s on %s: asked for %r, the radio shows %r",
-                outcome,
-                result.path,
-                result.expected_value,
-                result.observed_value,
-            )
+            logger.info("command service: %s: %r", outcome, result)
         else:
             state, message = "failed", "provider generation invalidated"
             details = {"outcome": COMMAND_OUTCOME_INVALIDATED}

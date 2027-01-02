@@ -8,7 +8,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict
 
 from ..._bounded_queue import BoundedQueue
@@ -411,6 +411,7 @@ class _CommandMetadataQueue:
     session_id: str | None
     command_service: CommandService
     recall_queued: asyncio.Event | None = None
+    limits: dict[str, float] = field(default_factory=dict)
 
     def put(self, command: Any) -> None:
         try:
@@ -420,6 +421,7 @@ class _CommandMetadataQueue:
                 source=self.source,
                 session_id=self.session_id,
                 command_service=self.command_service,
+                **self.limits,
             )
         except TypeError:
             self.queue.put(command)
@@ -2966,6 +2968,12 @@ class ControlHandler:
             else str(params["session_id"]),
             command_service=command_service,
             recall_queued=recall_queued,
+            # The page waits 15 s for an outcome: 10 to go out, 5 to be proved.
+            limits=(
+                {"expires_at_monotonic": self._clock() + 10.0}
+                if name in physical_write_outcome_commands(radio)
+                else {}
+            ),
         )
 
         # Dispatch to group handlers

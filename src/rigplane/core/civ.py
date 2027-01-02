@@ -57,6 +57,8 @@ def is_directed_ptt_reply(frame: CivFrame, radio_addr: int) -> bool:
 class OwedReplyEntry:
     dispatched_at: float | None = None
     answered_by: CivFrame | None = None
+    #: What a write carried; empty for a question.
+    payload: bytes = b""
 
 
 class PttReplyLedger:
@@ -175,11 +177,11 @@ class FieldReplyLedger(PttReplyLedger):
             or now <= entry.dispatched_at + self._lifetime
         )
 
-    def owe(self, *, write: bool) -> OwedReplyEntry:
-        """Count a question or a write that is about to be sent."""
+    def owe(self, payload: bytes = b"") -> OwedReplyEntry:
+        """Count a question, or a write with its payload, about to be sent."""
         self._expire(self._clock())
-        entry = OwedReplyEntry()
-        (self._writes if write else self._owed).append(entry)
+        entry = OwedReplyEntry(payload=payload)
+        (self._writes if payload else self._owed).append(entry)
         return entry
 
     def discard(self, entry: OwedReplyEntry | None) -> None:
@@ -198,7 +200,7 @@ class FieldReplyLedger(PttReplyLedger):
 
     def note_reply(self, frame: CivFrame) -> OwedReplyEntry | None:
         self._expire(self._clock())
-        if self._owed or not self._writes:
+        if self._owed or not self._writes or self._writes[0].payload != frame.data:
             return super().note_reply(frame)
         # Nothing was asked: some radios answer a write with its own frame.
         entry = self._writes.popleft()
@@ -501,6 +503,23 @@ class CivRequestTracker:
     def note_ack_unclaimed(self) -> None:
         """Record that a write's ACK/NAK can still arrive with no waiter."""
         self._ack_unclaimed_at = time.monotonic()
+
+    @property
+    def ptt_write_pending(self) -> bool:
+        """Whether a PTT write still waits for its FB/FA."""
+        return any(
+            w.write_identity is not None and w.write_identity.command == 0x1C
+            for w in self._ack_waiters
+        )
+
+    def drop_read_sinks(self, reads: set[tuple[int, int | None]]) -> None:
+        """Stop waiting for these fire-and-forget reads, (command, sub) each."""
+        self._ack_waiters = [
+            w
+            for w in self._ack_waiters
+            if w.response_key is None
+            or (w.response_key.command, w.response_key.sub) not in reads
+        ]
 
     def sole_ack_owner(
         self, frame: CivFrame, *, unclaimed_for: float
