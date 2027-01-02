@@ -119,6 +119,7 @@ async def _keyed(tmp_path: Path, confirmation: str) -> AsyncIterator[SimpleNames
         await second.until(_ON)
         yield SimpleNamespace(
             sim=stack.sim,
+            radio=stack.radio,
             authority=stack.composition.authority,
             first=first,
             second=second,
@@ -177,6 +178,14 @@ async def test_both_programs_are_told_that_the_radio_kept_transmitting(
     async with _keyed(tmp_path, confirmation) as tci:
         silence = _ptt_answers(tci.sim, monkeypatch)
         silence(answers_late)
+        if answers_late:
+            # With the PTT reads silent only the OFF's ACK can confirm the
+            # release, and Core takes it only if no ACK was ambiguous shortly
+            # before (MOR-2860). Background polling makes that a matter of
+            # timing, which is not what this row is about (MOR-7190).
+            tracker = tci.radio._civ_request_tracker  # noqa: SLF001
+            monkeypatch.setattr(tracker, "note_ack_unclaimed", lambda: None)
+            monkeypatch.setattr(tracker, "_ack_unclaimed_at", None)
         tci.sim.ignored_civ_commands.add((0x1C, 0x00))
 
         assert await tci.first.send(_OFF) == _OFF
