@@ -763,10 +763,16 @@ export const confirmCommand = (id: string, epoch: number, eventEpoch: number): v
 export function applyCommandReconciliation(
   event: { readonly commandId: string; readonly originalEpoch: number; readonly eventEpoch: number }, currentEpoch: number,
 ): void {
-  if (event.eventEpoch !== currentEpoch) return;
-  if (getCommandLifecycle(event.commandId, event.originalEpoch)?.advertised !== true) return;
+  const command = getCommandLifecycle(event.commandId, event.originalEpoch);
+  if (event.eventEpoch !== currentEpoch || command?.advertised !== true) return;
+  // It can overtake the command's own acknowledgement.
+  if (command.status === 'pending') command.status = 'acknowledged';
   confirmCommand(event.commandId, event.originalEpoch, event.eventEpoch);
 }
+/** A reported command belongs to one session and one radio; nothing later reports on it. */
+export const isReportedCommandOutdated = (command: CommandLifecycle, currentEpoch: number): boolean =>
+  command.advertised === true && (command.originalEpoch !== currentEpoch
+    || providerGeneration(command.providerGeneration) !== providerGeneration(getRadioState()?.providerGeneration));
 export function applyCommandLifecycleProjection(event: CommandLifecycleProjection, currentEpoch: number): void {
   if (event.eventEpoch !== currentEpoch) return;
   const command = getCommandLifecycle(event.commandId, event.originalEpoch);
