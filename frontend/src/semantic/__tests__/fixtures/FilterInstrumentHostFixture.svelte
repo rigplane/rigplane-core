@@ -11,6 +11,7 @@
     presentation?: 'grouped' | 'independent' | 'standard' | 'repeated';
     renderSurface?: boolean;
     pendingFilter?: number | null;
+    pendingFilterShape?: number | null;
     pendingMode?: string | null;
     pendingDataMode?: number | null;
     pendingModInput?: number | null;
@@ -34,7 +35,7 @@
   }
   let {
     view, presentation = 'grouped', renderSurface = false,
-    pendingFilter = null, pendingMode = null, pendingDataMode = null, pendingModInput = null, filterWidthFeedback,
+    pendingFilter = null, pendingFilterShape = null, pendingMode = null, pendingDataMode = null, pendingModInput = null, filterWidthFeedback,
     ifShiftFeedback, pbtInnerFeedback, pbtOuterFeedback,
     finiteAppearance, rendererContext = null, onModeChange, onFilterChange,
     onDataModeChange, onModInputChange, onFilterWidthChange, onFilterShapeChange,
@@ -50,7 +51,7 @@
   <div data-slot="data-mode">{@render handles.dataMode()}</div>
 {/snippet}
 
-<FilterInstrumentHost {view} {pendingFilter} {pendingMode} {pendingDataMode} {pendingModInput} {onModeChange} {onFilterChange}
+<FilterInstrumentHost {view} {pendingFilter} {pendingFilterShape} {pendingMode} {pendingDataMode} {pendingModInput} {onModeChange} {onFilterChange}
   {onFilterShapeChange} {onDataModeChange} {onModInputChange} {...selection}>
   {#snippet children(handles: FilterInstrumentHandles)}
     {#if renderSurface && view !== null}

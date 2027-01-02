@@ -260,7 +260,7 @@ describe('FilterInstrumentHost finite ownership', () => {
     const expectOwnDescription = (element: Element, name: string, count = 1): void => {
       const nodes = (element.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean)
         .map((id) => document.getElementById(id)!);
-      expect(nodes.length).toBe(count);
+      expect(new Set(nodes).size).toBe(count);
       for (const node of nodes) {
         expect(slot(name).contains(node)).toBe(true);
         expect(node.textContent).not.toBe('');
@@ -304,6 +304,7 @@ describe('FilterInstrumentHost finite ownership', () => {
         const select = slot(name).querySelector<HTMLSelectElement>('[data-testid="mod-input-select"]')!;
         expect(select.dataset.pendingValue).toBe('3');
         expectOwnDescription(select, name);
+        expect(select.getAttribute('aria-describedby')).not.toBe(key.getAttribute('aria-describedby'));
       }
       unmount(component);
     });

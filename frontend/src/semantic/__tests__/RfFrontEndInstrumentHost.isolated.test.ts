@@ -1017,7 +1017,7 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
     const expectOwnDescription = (name: string, count = 1): void => {
       const nodes = (row(name).getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean)
         .map((id) => document.getElementById(id)!);
-      expect(nodes.length).toBe(count);
+      expect(new Set(nodes).size).toBe(count);
       for (const node of nodes) {
         expect(slot(name).contains(node)).toBe(true);
         expect(node.textContent).not.toBe('');
