@@ -1325,6 +1325,12 @@ async def execute_command_queue_entry(
             reply.remove_done_callback(reply_cancel_callback)
 
 
+# One setting for the whole radio: ``receiver`` is the value itself (the scope
+# selector) or only an admission check (the NB menu items), so the newest
+# command wins whatever receiver it names.
+_RADIO_WIDE_COMMANDS = (SwitchScopeReceiver, SetNbDepth, SetNbWidth)
+
+
 @dataclass(slots=True)
 class _CommandQueueSegment:
     kind: Literal["coalesced", "ordered", "tuning"]
@@ -1522,7 +1528,7 @@ class CommandQueue:
             previous = segment.dedup.pop(cmd.receiver, None)
             segment.dedup[cmd.receiver] = entry
             if previous is not None:
-                self._supersede_replaced_entry(previous)
+                self._supersede_replaced_entry(previous, entry)
         elif isinstance(cmd, (PttOn, PttOff)):
             ptt_segment: _CommandQueueSegment | None = None
             for pending in reversed(self._segments):
@@ -1533,7 +1539,9 @@ class CommandQueue:
         else:
             if isinstance(cmd, CommandIntent):
                 key = (cmd.name, cmd.target)
-            elif "receiver" in getattr(type(cmd), "__dataclass_fields__", {}):
+            elif not isinstance(cmd, _RADIO_WIDE_COMMANDS) and "receiver" in getattr(
+                type(cmd), "__dataclass_fields__", {}
+            ):
                 # One entry per receiver: a SUB write no longer drops the
                 # MAIN one queued ahead of it (MOR-2026).
                 key = (type(cmd), getattr(cmd, "receiver"))
@@ -1544,11 +1552,13 @@ class CommandQueue:
             previous = segment.dedup.get(key)
             segment.dedup[key] = entry
             if previous is not None:
-                self._supersede_replaced_entry(previous)
+                self._supersede_replaced_entry(previous, entry)
         self._notify.set()
 
     @staticmethod
-    def _supersede_replaced_entry(entry: CommandQueueEntry) -> None:
+    def _supersede_replaced_entry(
+        entry: CommandQueueEntry, replacement: CommandQueueEntry
+    ) -> None:
         """End a still-queued write a newer tuning request just replaced.
 
         The replaced command was already acknowledged at enqueue time, so the
@@ -1559,6 +1569,14 @@ class CommandQueue:
         """
         service = entry.command_service
         if service is None or entry.command_id is None:
+            return
+        if (entry.command_id, entry.source, entry.session_id) == (
+            replacement.command_id,
+            replacement.source,
+            replacement.session_id,
+        ):
+            # The issuer reused the id: its lifecycle now belongs to the
+            # replacement, and ending it would end the new command.
             return
         service.supersede_command(
             entry.command_id,

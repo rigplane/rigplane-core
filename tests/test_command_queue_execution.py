@@ -24,7 +24,10 @@ from rigplane.runtime._poller_types import (
     SetFreq,
     SetMode,
     SetNB,
+    SetNbDepth,
+    SetNbWidth,
     SetPower,
+    SwitchScopeReceiver,
 )
 from rigplane.testing.timing import await_until
 
@@ -654,6 +657,53 @@ def test_replaced_same_receiver_write_ends_superseded_in_own_scope() -> None:
     assert superseded.source == "websocket"
     assert (superseded.details or {}).get("session_id") == "ws-a"
     assert {event.command_id for event in events} == {"nb-main-on"}
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "last"),
+    [
+        (SwitchScopeReceiver(0), SwitchScopeReceiver(1), SwitchScopeReceiver(0)),
+        (SetNbDepth(1, 0), SetNbDepth(2, 1), SetNbDepth(3, 0)),
+        (SetNbWidth(1, 0), SetNbWidth(2, 1), SetNbWidth(3, 0)),
+    ],
+    ids=["scope-receiver", "nb-depth", "nb-width"],
+)
+def test_radio_wide_command_keeps_only_the_newest(
+    first: Command, second: Command, last: Command
+) -> None:
+    queue = CommandQueue()
+    for command in (first, second, last):
+        queue.put(command)
+    assert queue.drain() == [last]
+
+
+async def test_reused_command_id_does_not_end_the_new_command() -> None:
+    queue = CommandQueue()
+
+    class QueueExecutor:
+        async def execute(self, intent: CommandIntent) -> CommandExecutionResult:
+            queue.put(
+                SetNB(bool(intent.params["on"]), receiver=0),
+                command_id=intent.id,
+                source=intent.source,
+                session_id="ws-a",
+                command_service=service,
+            )
+            return CommandExecutionResult()
+
+    service = CommandService(executor=QueueExecutor(), state_store=StateStore())
+    for on in (True, False):
+        await service.execute(
+            CommandIntent(
+                id="same-id",
+                name="set_nb",
+                params={"session_id": "ws-a", "on": on, "receiver": 0},
+                source="websocket",
+            )
+        )
+    assert queue.drain() == [SetNB(False, receiver=0)]
+    assert service.lifecycle_events()[-1].state == "acknowledged"
+    assert "superseded" not in {event.state for event in service.lifecycle_events()}
 
 
 def test_replaced_command_intent_ends_superseded() -> None:
