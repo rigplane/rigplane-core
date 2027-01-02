@@ -372,16 +372,16 @@ describe('the A and B keys can be placed in any hosted layout', () => {
       expect(target.querySelector('[data-vfo-selected-slot="true"]')?.getAttribute('data-vfo-slot'), name).toBe('A');
       // The named VFO: the mark it already has is no confirmation.
       const named = offers('A');
-      expect(named, name).toHaveLength(copies);
       for (const node of named) press(node);
       expect(commands(), name).toEqual([['set_vfo', { vfo: 'A' }]]);
+      expect(named, name).toHaveLength(copies);
       vi.advanceTimersByTime(2500);
       flushSync();
       // The other one: its mark ends the wait.
       const other = offers('B');
-      expect(other, name).toHaveLength(copies);
       for (const node of other) press(node);
       expect(commands(), name).toEqual([['set_vfo', { vfo: 'A' }], ['set_vfo', { vfo: 'B' }]]);
+      expect(other, name).toHaveLength(copies);
       h.state = frequencyRows('B');
       publish();
       expect(offers('A'), name).toHaveLength(copies);
