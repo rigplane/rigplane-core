@@ -309,7 +309,6 @@ function countViewReads(
     pointer: (token, candidate) => lease.pointer(token, candidate),
     endPointer: (token) => lease.endPointer(token),
     cancelPointer: (token) => lease.cancelPointer(token),
-    beginNative: () => lease.beginNative(),
     nativeInput: (candidate) => lease.nativeInput(candidate),
     nativeChange: () => lease.nativeChange(),
     wheel: (event) => lease.wheel(event),

@@ -2019,50 +2019,6 @@ describe('on-release dispatch (MOR-1691)', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  describe('a native gesture belongs to the receiver and session it started on (MOR-7265)', () => {
-    const SUB = { control: 'filter-width', receiver: 1, slot: 'main' } as const;
-
-    it.each([
-      ['receiver', feedback('idle', { scope: SUB })],
-      ['session', feedback('idle', { sessionEpoch: 8 })],
-      ['provider', feedback('idle', { providerGeneration: 4 })],
-    ])('sends nothing of the drag after the %s changed, and the next press works', (_name, next) => {
-      const { scalar, request, update } = commandSetup(nativeRangeContinuousScalarPolicy);
-      const lease = scalar.attachRenderer();
-      lease.beginNative();
-      lease.nativeInput(2_600);
-      update({ feedback: next });
-      lease.nativeInput(2_800);
-      lease.nativeChange();
-      expect(request.mock.calls).toEqual([[2_600]]);
-
-      lease.beginNative();
-      lease.nativeInput(3_000);
-      expect(request.mock.calls).toEqual([[2_600], [3_000]]);
-    });
-
-    it('commits nothing on release when the receiver changed in an on-release drag', () => {
-      const { scalar, request, update } = commandSetup(nativeRangeCommitOnReleaseContinuousScalarPolicy);
-      const lease = scalar.attachRenderer();
-      lease.beginNative();
-      lease.nativeInput(2_600);
-      update({ feedback: feedback('idle', { scope: SUB }) });
-      lease.nativeInput(2_800);
-      lease.nativeChange();
-      expect(request).not.toHaveBeenCalled();
-    });
-
-    it('a press that changed nothing does not block a later press on another receiver', () => {
-      const { scalar, request, update } = commandSetup(nativeRangeContinuousScalarPolicy);
-      const lease = scalar.attachRenderer();
-      lease.beginNative();
-      update({ feedback: feedback('idle', { scope: SUB }) });
-      lease.beginNative();
-      lease.nativeInput(2_500);
-      expect(request).toHaveBeenCalledExactlyOnceWith(2_500);
-    });
-  });
-
   it('keeps the keyboard caller debounce unchanged under an on-release pointer', () => {
     vi.useFakeTimers();
     const { scalar, request } = readingSetup(onReleaseBipolar(), {

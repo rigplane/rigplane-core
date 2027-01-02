@@ -1256,6 +1256,12 @@ function isFilterWidthUnavailableInMode(state: ServerState | null, receiver: Rec
   return Boolean(getFieldStatus(state, `${prefix}.filterWidth`)?.unavailableMode);
 }
 
+/** Whom a delayed filter write is for: a write that waited is dropped when this has changed. */
+function filterWriteTarget(receiver: Receiver | null): string | null {
+  return receiver === null ? null
+    : `${receiver}:${getRadioState()?.providerGeneration}:${runtime.controlSession.epoch}`;
+}
+
 export function makeFilterHandlers() {
   return {
     onFilterChange: (filter: number) => {
@@ -1283,11 +1289,12 @@ export function makeFilterHandlers() {
       return (width: number) => {
         const receiver = knownActiveReceiver();
         if (receiver === null) return;
+        const target = filterWriteTarget(receiver);
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = null;
-          // The width was chosen for `receiver`; after a receiver change it is nobody's (MOR-7265).
-          if (knownActiveReceiver() !== receiver
+          // The width was chosen for this receiver of this radio, not for the next one (MOR-7265).
+          if (filterWriteTarget(knownActiveReceiver()) !== target
             || isFilterWidthUnavailableInMode(getRadioState(), receiver)) return;
           const quantized = quantizeFilterWidthToRule(width, activeFilterRule(receiver));
           dispatchRadioIntent({ name: 'set_filter_width', params: { width: quantized, receiver } });
@@ -1391,18 +1398,19 @@ export function makeFilterHandlers() {
     // — the same "any direct-entry path into the width command" the ticket
     // calls out. Quantized against the receiver's resolved rule at fire time
     // (not the rule captured when the drag started), like `currentActive`
-    // below. The receiver is the one the width was chosen for: after a
-    // receiver change nothing is sent (MOR-7265).
+    // below. The receiver is the one the width was chosen for: after a change
+    // of receiver, session or radio nothing is sent (MOR-7265).
     onFilterPresetChange: (() => {
       let timer: ReturnType<typeof setTimeout> | null = null;
       return (filter: number, width: number) => {
         const receiver = knownActiveReceiver('filter');
         const activeFilter = receiver === null ? null : getActiveReceiver()?.filter;
         if (receiver === null || !Number.isSafeInteger(activeFilter)) return;
+        const target = filterWriteTarget(receiver);
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = null;
-          if (knownActiveReceiver('filter') !== receiver) return;
+          if (filterWriteTarget(knownActiveReceiver('filter')) !== target) return;
           const currentActive = getActiveReceiver()?.filter;
           if (!Number.isSafeInteger(currentActive)
             || isFilterWidthUnavailableInMode(getRadioState(), receiver)) return;

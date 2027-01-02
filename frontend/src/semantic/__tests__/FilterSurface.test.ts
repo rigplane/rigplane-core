@@ -1057,34 +1057,111 @@ describe('full Filter Width scalar feedback', () => {
     } finally { void surface.dispose(); }
   });
 
-  it('stops a width drag when the receiver changes under the held thumb (MOR-7265)', () => {
-    const request = vi.fn();
-    const state = new SvelteMap<string, Readonly<CommandScalarFeedback>>([['feedback', widthFeedback()]]);
-    const surface = render(base(), { onFilterWidthChange: request }, {
-      get filterWidthFeedback() { return state.get('feedback')!; },
-    });
-    try {
+  describe('a width gesture belongs to the receiver and session it started on (MOR-7265)', () => {
+    const SUB = widthFeedback('idle', { confirmed: 2100, scope: { control: 'filter-width', receiver: 1 } });
+    function setup() {
+      const request = vi.fn<(width: number) => void>();
+      const state = new SvelteMap<string, Readonly<CommandScalarFeedback>>([['feedback', widthFeedback()]]);
+      const surface = render(base(), { onFilterWidthChange: request }, {
+        get filterWidthFeedback() { return state.get('feedback')!; },
+      });
       const input = surface.input('filter-width')!;
-      const drag = (value: string) => {
-        input.value = value;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        flushSync();
+      const fire = (event: Event) => { input.dispatchEvent(event); flushSync(); };
+      return {
+        request, input,
+        show: (next: Readonly<CommandScalarFeedback>) => flushSync(() => state.set('feedback', next)),
+        press: () => fire(new Event('pointerdown', { bubbles: true })),
+        click: () => fire(new Event('click', { bubbles: true })),
+        key: (type: 'keydown' | 'keyup', key: string, repeat = false) =>
+          fire(new KeyboardEvent(type, { key, repeat, bubbles: true })),
+        move: (value: number) => { input.value = String(value); fire(new Event('input', { bubbles: true })); },
+        change: () => fire(new Event('change', { bubbles: true })),
+        dispose: () => surface.dispose(),
       };
-      input.dispatchEvent(new Event('pointerdown', { bubbles: true }));
-      drag('3000');
-      flushSync(() => state.set('feedback', widthFeedback('idle', {
-        confirmed: 2100, scope: { control: 'filter-width', receiver: 1 },
-      })));
-      drag('2800');
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-      expect(request.mock.calls).toEqual([[3000]]);
+    }
 
-      input.dispatchEvent(new Event('pointerdown', { bubbles: true }));
-      flushSync(() => state.set('feedback', widthFeedback()));
-      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-      drag('2500');
-      expect(request.mock.calls).toEqual([[3000], [2500]]);
-    } finally { void surface.dispose(); }
+    it.each([
+      ['receiver', SUB],
+      ['session', widthFeedback('idle', { confirmed: 2100, sessionEpoch: 8 })],
+      ['radio', widthFeedback('idle', { confirmed: 2100, providerGeneration: 9 })],
+    ])('sends nothing of a drag after the %s changed, shows the real width, and the next drag works', (_what, next) => {
+      const s = setup();
+      try {
+        s.press();
+        s.move(3000);
+        s.show(next);
+        s.move(2800);
+        expect(s.input.value).toBe('2100');
+        s.change();
+        expect(s.request.mock.calls).toEqual([[3000]]);
+        s.press();
+        s.move(2500);
+        expect(s.request.mock.calls).toEqual([[3000], [2500]]);
+      } finally { void s.dispose(); }
+    });
+
+    it('does not revive a drag when the first receiver comes back', () => {
+      const s = setup();
+      try {
+        s.press();
+        s.show(SUB);
+        s.show(widthFeedback());
+        s.move(2800);
+        expect(s.request).not.toHaveBeenCalled();
+      } finally { void s.dispose(); }
+    });
+
+    it('stops a held arrow key at the change and takes the next key press', () => {
+      const s = setup();
+      try {
+        s.key('keydown', 'ArrowRight');
+        s.move(2450);
+        s.change();
+        s.show(SUB);
+        s.key('keydown', 'ArrowRight', true);
+        s.move(2150);
+        s.change();
+        expect(s.request.mock.calls).toEqual([[2450]]);
+        s.key('keyup', 'ArrowRight');
+        s.key('keydown', 'ArrowRight');
+        s.move(2150);
+        expect(s.request.mock.calls).toEqual([[2450], [2150]]);
+      } finally { void s.dispose(); }
+    });
+
+    it('a shortcut pressed in a drag does not hand the drag to the new receiver', () => {
+      const s = setup();
+      try {
+        s.press();
+        s.show(SUB);
+        s.key('keydown', 'v');
+        s.key('keyup', 'v');
+        s.move(2800);
+        expect(s.request).not.toHaveBeenCalled();
+      } finally { void s.dispose(); }
+    });
+
+    it('a press that moved nothing leaves the control free for input without a press', () => {
+      const s = setup();
+      try {
+        s.press();
+        s.click();
+        s.show(SUB);
+        s.move(2500);
+        expect(s.request).toHaveBeenCalledExactlyOnceWith(2500);
+      } finally { void s.dispose(); }
+    });
+
+    it('a drag goes on while the same receiver reports new widths', () => {
+      const s = setup();
+      try {
+        s.press();
+        s.move(3000);
+        s.show(widthFeedback('idle', { confirmed: 2950 }));
+        s.move(2800);
+        expect(s.request.mock.calls).toEqual([[3000], [2800]]);
+      } finally { void s.dispose(); }
+    });
   });
 
   it('disposes the owner so detached input callbacks cannot dispatch', () => {
