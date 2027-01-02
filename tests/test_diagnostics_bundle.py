@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import zipfile
 from pathlib import Path
+from unittest import mock
 from typing import Any
 
 import pytest
@@ -15,10 +18,17 @@ from rigplane.diagnostics import (
     register,
 )
 from rigplane.diagnostics import _discovery
+from rigplane.diagnostics import bundle as _bundle_module
+from rigplane.diagnostics import redaction as _redaction_module
 from rigplane.diagnostics._manifest import (
     SCHEMA_VERSION_V1,
     SCHEMA_VERSION_V2,
 )
+from rigplane.diagnostics.contributors.logs import LogsContributor
+from test_diagnostics_redaction import _filler_line, _whole_text_scrub
+
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 
 @pytest.fixture(autouse=True)
@@ -365,3 +375,237 @@ def test_app_name_is_locked_to_schema(tmp_path: Path) -> None:
         "rigplane-bundle-v2",
         "rigplane",
     )
+
+
+# ---------------------------------------------------------------------------
+# MOR-7232: the bundle must not stall the radio (one bounded scrub pass)
+# ---------------------------------------------------------------------------
+#
+# Piecewise scrubbing is byte-identical to the whole-text level-2 scrub
+# ``redact_tokens(redact_credentials(text))``; at zip time every member is
+# scrubbed again except ones byte-identical to bytes already scrubbed (matched
+# by content digest, never by mtime/size). All secrets in fixtures are
+# obviously fake; documentation IPs (TEST-NET) stand in for public ones.
+
+
+def _contribute_log(log_bytes: bytes, tmp_path: Path) -> Path:
+    """Run the line-pass log contribution; return the staged log path."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "rigplane.log").write_bytes(log_bytes)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    LogsContributor().contribute(_make_ctx(log_dir=log_dir), out_dir)
+    return out_dir / "rigplane.log"
+
+
+class _JsonSecretsContributor:
+    name = "jsonsecrets"
+
+    def contribute(self, ctx: BundleContext, output_dir: Path) -> None:
+        # Not JSON yet: "\\q" is a bad escape. The first scrub replaces it, which
+        # makes the text valid JSON; only the scrub at zip time sees the key.
+        (output_dir / "data.json").write_text(
+            '{"password":"FAKE123","note":"password=bad\\q "}',
+            encoding="utf-8",
+        )
+
+
+def test_json_member_secrets_absent_from_zip(tmp_path: Path) -> None:
+    """A member the first scrub turned into JSON is scrubbed again at zip time."""
+    register(_JsonSecretsContributor)
+    out = tmp_path / "report.zip"
+    build_bundle(_make_ctx(), out)
+
+    with zipfile.ZipFile(out) as zf:
+        member = zf.read("jsonsecrets/data.json")
+
+    assert b"FAKE123" not in member
+    assert b"bad" not in member
+
+
+_BENIGN_NOTES = "status: all systems nominal\n"
+_SECRET_NOTES = "password = FAKETEST-REPL-01\n"
+
+
+class _EarlyContributor:
+    name = "early"
+
+    def contribute(self, ctx: BundleContext, output_dir: Path) -> None:
+        (output_dir / "notes.txt").write_text(_BENIGN_NOTES, encoding="utf-8")
+
+
+class _LateContributor:
+    name = "late"
+
+    def contribute(self, ctx: BundleContext, output_dir: Path) -> None:
+        # Replace the earlier member with secret bytes of equal length and
+        # restore the mtime: under an mtime/size skip this would reach the zip
+        # unscrubbed, but the content digest no longer matches.
+        target = output_dir.parent / "early" / "notes.txt"
+        before = target.stat()
+        target.write_bytes(_SECRET_NOTES.encode("utf-8"))
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+def test_replaced_member_is_scrubbed_despite_restored_mtime(tmp_path: Path) -> None:
+    """Equal length plus restored mtime must not skip the zip-time scrub."""
+    assert len(_SECRET_NOTES.encode("utf-8")) == len(_BENIGN_NOTES.encode("utf-8"))
+    register(_EarlyContributor)
+    register(_LateContributor)
+    out = tmp_path / "report.zip"
+    build_bundle(_make_ctx(), out)
+
+    with zipfile.ZipFile(out) as zf:
+        member = zf.read("early/notes.txt")
+
+    assert b"FAKETEST-REPL-01" not in member
+    assert b"<REDACTED>" in member
+
+
+class _BenignContributor:
+    name = "benign"
+
+    def contribute(self, ctx: BundleContext, output_dir: Path) -> None:
+        (output_dir / "notes.txt").write_text(_BENIGN_NOTES, encoding="utf-8")
+
+
+def test_unchanged_member_is_not_rescrubbed_in_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A member the first scrub left byte-identical is zipped as-is."""
+    calls: list[bytes] = []
+    real_scrub = _bundle_module._scrub_member_data
+
+    def _recording_scrub(data: bytes, pacer: object = None) -> bytes:
+        calls.append(data)
+        return real_scrub(data, pacer)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_bundle_module, "_scrub_member_data", _recording_scrub)
+    register(_BenignContributor)
+    build_bundle(_make_ctx(), tmp_path / "report.zip")
+
+    # Once after the contributor ran; the zip pass must not scrub it again.
+    assert calls.count(_BENIGN_NOTES.encode("utf-8")) == 1
+
+
+class _BinaryContributor:
+    name = "binary"
+
+    def contribute(self, ctx: BundleContext, output_dir: Path) -> None:
+        (output_dir / "nul.bin").write_bytes(b"abc\x00def\x01\x02")
+        (output_dir / "raw.bin").write_bytes(b"\xff\xfe\x00raw")
+
+
+def test_binary_members_pass_through_byte_identical(tmp_path: Path) -> None:
+    """NUL bytes and undecodable bytes are preserved, never scrubbed."""
+    register(_BinaryContributor)
+    out = tmp_path / "report.zip"
+    build_bundle(_make_ctx(), out)
+
+    with zipfile.ZipFile(out) as zf:
+        assert zf.read("binary/nul.bin") == b"abc\x00def\x01\x02"
+        assert zf.read("binary/raw.bin") == b"\xff\xfe\x00raw"
+
+
+def test_bundle_paces_both_scrub_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A large log yields the GIL in the contributor pass and the bundle scrub."""
+    pauses: list[float] = []
+    monkeypatch.setattr(
+        _redaction_module, "sleep", lambda seconds: pauses.append(seconds)
+    )
+    slept_on: set[int] = set()
+    real_tick = _redaction_module.YieldPacer.tick
+
+    def _spy_tick(self: object) -> None:
+        before = len(pauses)
+        real_tick(self)  # type: ignore[arg-type]
+        if len(pauses) > before:
+            slept_on.add(id(self))
+
+    monkeypatch.setattr(_redaction_module.YieldPacer, "tick", _spy_tick)
+    sizes: list[int] = []
+    real_piece = _redaction_module._scrub_piece
+
+    def _recording_piece(text: str) -> str:
+        sizes.append(len(text))
+        return real_piece(text)
+
+    monkeypatch.setattr(_redaction_module, "_scrub_piece", _recording_piece)
+
+    register(LogsContributor)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    log = (
+        "-----BEGIN CERTIFICATE-----\n"
+        + "".join(f"cert-body-line-{i}\n" for i in range(50))
+        + "-----END CERTIFICATE-----\n"
+        + "".join(_filler_line(i) for i in range(60000))
+    )
+    assert len(log.encode("utf-8")) > 2 * 1024 * 1024
+    (log_dir / "rigplane.log").write_text(log, encoding="utf-8")
+    build_bundle(_make_ctx(log_dir=log_dir), tmp_path / "report.zip")
+
+    assert pauses
+    assert all(p == _redaction_module.SCRUB_YIELD_PAUSE_S for p in pauses)
+    # The line-pass pacer and the bundle-scrub pacer both yielded.
+    assert len(slept_on) >= 2
+    # No scrub call sees more than one piece of short lines.
+    assert sizes
+    assert max(sizes) <= _redaction_module._SCRUB_LINES_PER_PIECE * 100
+
+
+_FUZZ_CHUNKS = [
+    b"2026-05-03T12:00:00Z id=1 radio=IC-7300 ok\n",
+    b"2026-05-03T12:00:01Z id=2 radio=IC-7300 ok\n",
+    b"login password =\n",
+    b"FAKETEST-PW-FUZZ-48213\n",
+    b"password = FAKETEST-PW-FUZZ-SAME\n",
+    b"Authorization: Bearer\n",
+    b"FAKETEST-Bearer-FUZZ-9xYz\n",
+    b"api_key =\n",
+    b"FAKETEST-FUZZ-0123456789abcdef0123\n",
+    b"token =\n",
+    b"\n",
+    b"\n\n",
+    b"token:   \n",
+    b"aws_secret_access_key =\n",
+    b"FAKEAWSKEY-FUZZ-1234\n",
+    b"set password\n",
+    b"=\n",
+    b"-----BEGIN PRIVATE KEY-----\n",
+    b"FAKEPEM-BODY-FUZZ\n",
+    b"-----END PRIVATE KEY-----\n",
+    b"-----BEGIN CERTIFICATE-----\n",
+    b"cert-body-fuzz\n",
+    b"-----END CERTIFICATE-----\n",
+    b"code_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n",
+    b"/Users/fakeuser/work 203.0.113.7\n",
+    b"trailing spaces   \n",
+    b"mixed\r\npassword = FAKETEST-PW-FUZZ-CRLF\r\n",
+    b"B" * 300 + b"\n",
+    b"line without final newline",
+]
+
+
+@given(
+    payload=st.lists(st.sampled_from(_FUZZ_CHUNKS), min_size=1, max_size=40).map(
+        b"".join
+    )
+)
+@settings(max_examples=100, deadline=None)
+def test_log_scrub_matches_whole_text_fuzz(payload: bytes) -> None:
+    # Fresh dir per example: the function-scoped tmp_path fixture trips the
+    # hypothesis health check, so it is not used here.
+    # Short pieces put a border next to almost every chunk.
+    with (
+        tempfile.TemporaryDirectory() as work_name,
+        mock.patch.object(_redaction_module, "_SCRUB_LINES_PER_PIECE", 3),
+    ):
+        work = Path(work_name)
+        staged = _contribute_log(payload, work)
+        assert _bundle_module._redacted_bytes(staged) == _whole_text_scrub(
+            staged.read_text(encoding="utf-8")
+        ).encode("utf-8")

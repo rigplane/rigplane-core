@@ -157,12 +157,13 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
     expect(select.value).toBe('5000');
     expect(select.selectedOptions[0].textContent).toBe('5 kHz');
     expect([...select.options].map((option) => option.textContent)).toEqual([
-      '10 Hz', '50 Hz', '100 Hz', '250 Hz', '500 Hz', '1 kHz', '5 kHz', '10 kHz', '25 kHz', '100 kHz',
+      '10 Hz', '50 Hz', '100 Hz', '250 Hz', '500 Hz', '1 kHz', '5 kHz', '9 kHz',
+      '10 kHz', '12.5 kHz', '25 kHz', '100 kHz',
     ]);
     expect(byId<HTMLInputElement>('spectrum-pref-auto-step').checked).toBe(false);
   });
 
-  it('choosing a step here writes the shared store, turns the automatic step off and saves both', async () => {
+  it('choosing a step here writes the shared store, keeps the automatic step on and saves both', async () => {
     const stores = await open((stores) => stores.tuning.setAutoStep(true));
     const automatic = byId<HTMLInputElement>('spectrum-pref-auto-step');
     expect(automatic.checked).toBe(true);
@@ -170,14 +171,14 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
     change(byId<HTMLSelectElement>('spectrum-pref-step'), '500');
 
     expect(stores.tuning.getTuningStep()).toBe(500);
-    expect(stores.tuning.isAutoStep()).toBe(false);
-    expect(automatic.checked).toBe(false);
+    expect(stores.tuning.isAutoStep()).toBe(true);
+    expect(automatic.checked).toBe(true);
     expect(localStorage.getItem(STORAGE.step)).toBe('500');
-    expect(localStorage.getItem(STORAGE.auto)).toBe('false');
+    expect(localStorage.getItem(STORAGE.auto)).toBe('true');
   });
 
   it('the automatic step switch is the same store call the More menu makes', async () => {
-    const stores = await open((stores) => stores.tuning.setTuningStep(100));
+    const stores = await open((stores) => stores.tuning.setAutoStep(false));
     const automatic = byId<HTMLInputElement>('spectrum-pref-auto-step');
     expect(automatic.checked).toBe(false);
 

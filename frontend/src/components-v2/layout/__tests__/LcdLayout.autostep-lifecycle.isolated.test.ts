@@ -1,35 +1,13 @@
 /**
- * MOR-1486 — amber-lcd mode-follow, restored (owner ruling, session 19).
+ * MOR-7236 — layouts never drive the tuning step.
  *
- * An earlier round of this PR removed `LcdLayout.svelte`'s
- * `applyModeDefault(activeMode)` `$effect` on the premise that amber-lcd
- * (both `cockpit` and `scope` variants) has "no tuning-STEP control
- * anywhere". That premise was false: neither `AmberCockpit.svelte` nor
- * `AmberScope.svelte` render a visible STEP readout or an AUTO indicator —
- * that part is true — but the shared tuning-step store is actively WRITTEN
- * and READ on this skin regardless. The global ArrowUp/Down keyboard
- * binding (`keyboard-map.ts`'s `step-up`/`step-down`, routed through the
- * `KeyboardHandler` this layout mounts) calls `adjustTuningStep()`,
- * ArrowLeft/Right tuning (`panel-commands.ts`'s `tune` case, ~line 1389)
- * reads `getTuningStep()` for the increment, and MediaSession volume-key
- * tuning (`lib/media/media-session.ts`) reads it too. Freezing mode-follow
- * here while every other consumption path keeps working would silently
- * change arrow-tuning granularity across mode changes with no operator
- * feedback — worse than the missing on-screen indicator this ticket set
- * out to fix. The owner restored the `$effect` and accepted the indicator
- * gap as a tracked, separate concern (see the PR body).
- *
- * The previous version of this suite asserted `applyModeDefault` was NEVER
- * called, driving "mode changes" by reassigning `rt.state` after mount and
- * calling `flushSync()`. That was vacuous: `runtime.state` in the mock
- * below is a plain JS getter over a module-level variable, not a Svelte
- * reactive source, so mutating `rt.state` post-mount never actually
- * re-triggers `$derived`/`$effect` — the assertions passed regardless of
- * whether the effect existed at all. This version uses the discriminating
- * pattern instead: mount a FRESH component per mode, with `rt.state` set
- * BEFORE mount, so each case exercises a genuine one-time read of a
- * different value at initialization and the assertions can actually fail.
+ * The per-layout `applyModeDefault(activeMode)` `$effect` (covered here for
+ * amber-lcd since MOR-1486) is replaced by the single `TuningStepDriver`
+ * mounted in App.svelte. Mounting the LCD layout with a known mode leaves
+ * the shared step exactly as the operator left it and sends nothing: mode
+ * changes with no driver in the tree cannot move the step.
  */
+
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 
@@ -46,9 +24,6 @@ vi.mock('$lib/stores/layout.svelte', () => ({
   cycleLayoutMode: vi.fn(),
   setLayoutMode: vi.fn(),
 }));
-
-const tuningHarness = vi.hoisted(() => ({ applyModeDefault: vi.fn() }));
-vi.mock('$lib/stores/tuning.svelte', () => ({ applyModeDefault: tuningHarness.applyModeDefault }));
 
 vi.mock('$lib/stores/lcd-display-mode.svelte', () => ({
   getLcdDisplayMode: vi.fn(() => 'clean'),
@@ -152,18 +127,18 @@ vi.stubGlobal('ResizeObserver', class {
   disconnect() {}
 });
 
+vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true } as Response)));
+
 import LcdLayout from '../LcdLayout.svelte';
+import { getTuningStep, setTuningStep } from '$lib/stores/tuning.svelte';
 
 let components: ReturnType<typeof mount>[] = [];
 
 /**
  * Mounts a FRESH LcdLayout instance. `rt.state` must be set before calling
- * this — the discriminating pattern the verifier prescribed. Unlike
- * reassigning `rt.state` on an already-mounted instance (which the old,
- * vacuous version of this suite did), a fresh mount forces a genuine
- * initial read of the current `rt.state` value through `$derived`, so
- * different inputs across separate mounts produce genuinely different,
- * assertable behavior.
+ * this — a fresh mount forces a genuine initial read of the current
+ * `rt.state` value through `$derived`, so different inputs across separate
+ * mounts produce genuinely different, assertable behavior.
  */
 function mountFresh(variant: 'cockpit' | 'scope' = 'cockpit') {
   const t = document.createElement('div');
@@ -178,7 +153,8 @@ beforeEach(() => {
   txHarness.reset();
   components = [];
   rt.state = null;
-  tuningHarness.applyModeDefault.mockClear();
+  localStorage.clear();
+  (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mockClear();
 });
 
 afterEach(() => {
@@ -187,37 +163,53 @@ afterEach(() => {
   rt.state = null;
 });
 
-describe('LcdLayout mode-follow, restored (MOR-1486 ruling A)', () => {
-  it('calls applyModeDefault with the MAIN mode on initial mount (cockpit)', () => {
+describe('LcdLayout never drives the tuning step (MOR-7236)', () => {
+  it('mounting with a known MAIN mode leaves the shared step untouched and sends nothing', () => {
+    setTuningStep(5_000);
+    (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mockClear();
     rt.state = { active: 'MAIN', main: { mode: 'USB' }, sub: null };
     mountFresh('cockpit');
-    expect(tuningHarness.applyModeDefault).toHaveBeenCalledWith('USB');
+    expect(getTuningStep()).toBe(5_000);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
-  it('calls applyModeDefault with a different MAIN mode on a fresh mount — proving the effect actually reads current state, not a stale capture', () => {
+  it('mounting with a different MAIN mode on a fresh mount still leaves the step alone', () => {
+    setTuningStep(5_000);
+    (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mockClear();
     rt.state = { active: 'MAIN', main: { mode: 'CW' }, sub: null };
     mountFresh('cockpit');
-    expect(tuningHarness.applyModeDefault).toHaveBeenCalledWith('CW');
-    expect(tuningHarness.applyModeDefault).not.toHaveBeenCalledWith('USB');
+    expect(getTuningStep()).toBe(5_000);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
-  it('calls applyModeDefault with the SUB mode when SUB is the active receiver (scope variant)', () => {
+  it('mounting with SUB active leaves the step alone (scope variant)', () => {
+    setTuningStep(5_000);
+    (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mockClear();
     rt.state = { active: 'SUB', main: { mode: 'USB' }, sub: { mode: 'RTTY' } };
     mountFresh('scope');
-    expect(tuningHarness.applyModeDefault).toHaveBeenCalledWith('RTTY');
-    expect(tuningHarness.applyModeDefault).not.toHaveBeenCalledWith('USB');
+    expect(getTuningStep()).toBe(5_000);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
-  it('does not call applyModeDefault when there is no known active mode yet', () => {
+  it('mounting with no known mode leaves the step alone', () => {
+    setTuningStep(5_000);
+    (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mockClear();
     rt.state = { active: 'MAIN', main: {}, sub: null };
     mountFresh('cockpit');
-    expect(tuningHarness.applyModeDefault).not.toHaveBeenCalled();
+    expect(getTuningStep()).toBe(5_000);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
-  it('does not call applyModeDefault when runtime state is entirely unset', () => {
-    rt.state = null;
-    mountFresh('cockpit');
-    expect(tuningHarness.applyModeDefault).not.toHaveBeenCalled();
+  it.each(['cockpit', 'scope'] as const)('a mode change after mount leaves the step alone (%s)', (variant) => {
+    setTuningStep(5_000);
+    (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mockClear();
+    rt.state = { active: 'MAIN', main: { mode: 'USB' }, sub: null };
+    mountFresh(variant);
+    expect(getTuningStep()).toBe(5_000);
+    rt.state = { active: 'MAIN', main: { mode: 'CW' }, sub: null };
+    flushSync();
+    expect(getTuningStep()).toBe(5_000);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
   it('still renders .lcd-layout for both variants without throwing', () => {

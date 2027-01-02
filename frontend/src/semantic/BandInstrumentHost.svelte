@@ -14,6 +14,7 @@
     type FrequencyEntryRendererProps,
   } from '../primitives/frequency/frequency-entry-renderer.svelte';
   import BandFrequencyEntry from './BandFrequencyEntry.svelte';
+  import InstrumentPlacement from './InstrumentPlacement.svelte';
   import {
     defaultPermitLabel, defaultPermitPrefix, defaultPermitStatus,
     formatTuneRanges, interpretFrequencyEntry, mhz, PERMIT_STATUS_TEXTS,
@@ -209,24 +210,28 @@
 {#snippet bandChoice(compact = false)}
   {#if band?.bandChoices.length}
     {#if compact}
-      <div role="group" aria-label="Band select" data-testid="band-choices-compact">
-        {#each band.bandChoices as choice, index (choice.name)}
-          {@const permit = defaultPermitLabel(choice)}
-          {@const descriptionId = `band-choice-compact-permit-${index}`}
-          <HardwareButton
-            active={bandChoiceBehavior.isSelected(choice.name)}
-            disabled={!bandChoiceBehavior.available}
-            indicator="edge-left"
-            color="cyan"
-            title={permit}
-            describedBy={descriptionId}
-            onclick={() => bandChoiceBehavior.invoke(choice.name)}
-          >{choice.name}</HardwareButton>
-          <span id={descriptionId} class="visually-hidden" data-default-permit={choice.defaultHzTxPermit.status}>
-            {permit}
-          </span>
-        {/each}
-      </div>
+      <InstrumentPlacement>
+        {#snippet children(placementId)}
+          <div role="group" aria-label="Band select" data-testid="band-choices-compact">
+            {#each band.bandChoices as choice, index (choice.name)}
+              {@const permit = defaultPermitLabel(choice)}
+              {@const descriptionId = `${placementId}-permit-${index}`}
+              <HardwareButton
+                active={bandChoiceBehavior.isSelected(choice.name)}
+                disabled={!bandChoiceBehavior.available}
+                indicator="edge-left"
+                color="cyan"
+                title={permit}
+                describedBy={descriptionId}
+                onclick={() => bandChoiceBehavior.invoke(choice.name)}
+              >{choice.name}</HardwareButton>
+              <span id={descriptionId} class="visually-hidden" data-default-permit={choice.defaultHzTxPermit.status}>
+                {permit}
+              </span>
+            {/each}
+          </div>
+        {/snippet}
+      </InstrumentPlacement>
     {:else if finiteAppearance}{@render externalChoice()}{:else}
       <div
         class="band-row" role="group" aria-label="Band select" data-testid="band-choices"

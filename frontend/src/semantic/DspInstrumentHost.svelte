@@ -5,6 +5,7 @@
   import { ControlButton, HardwareButton } from '$lib/Button';
   import { t } from '$lib/i18n';
   import { disabledFieldReasonText } from './disabled-reason';
+  import InstrumentPlacement from './InstrumentPlacement.svelte';
   import { buildAgcOptions } from '../components-v2/panels/agc-utils';
   import {
     bindChoiceInstrument, bindToggleInstrument, usable as fieldUsable,
@@ -45,7 +46,6 @@
 
   let dsp = $derived(view?.dsp);
   let agcOptions = $derived(dsp ? buildAgcOptions([...dsp.agcModes], agcLabels) : []);
-  const pendingId = $props.id();
   const pendingOf = (field: DspToggleField): boolean | null =>
     field === 'nrActive' ? pendingNr : pendingNb;
   const usable = (field: DspToggleField): boolean => fieldUsable(dsp?.[field]);
@@ -106,49 +106,51 @@
     context: rendererContext ?? null, title: disabledFieldReasonText(dsp?.notchMode), field: notchToggleField('auto'), label: 'A-NOTCH',
     invoke: (next) => onNotchModeChange?.(next ? 'auto' : 'off'),
   }));
-  let holdTimer: ReturnType<typeof setTimeout> | null = null;
-  let heldPanel: DspSettingsPanel | null = null;
   const toggleSettings = (panel: DspSettingsPanel): void =>
     onOpenSettings?.(settingsPanel === panel ? null : panel);
-  function startSettingsHold(panel: DspSettingsPanel): void {
-    if (holdTimer !== null) clearTimeout(holdTimer);
-    heldPanel = null;
-    holdTimer = setTimeout(() => {
-      holdTimer = null; heldPanel = panel; toggleSettings(panel);
-    }, 500);
-  }
-  function endSettingsHold(): void {
-    if (holdTimer !== null) clearTimeout(holdTimer);
-    holdTimer = null;
-  }
   function compactToggle(field: DspToggleField): void {
-    if (heldPanel !== null) { heldPanel = null; return; }
     const behavior = field === 'nrActive' ? nrBehavior : nbBehavior;
     behavior.invoke();
   }
-  function suppressHeldClick(event: MouseEvent): void {
-    if (heldPanel === null) return;
-    event.preventDefault(); event.stopPropagation(); heldPanel = null;
-  }
+  // Each rendered copy owns its timer and its held mark, so a hold on one copy
+  // swallows only that copy's click.
   function settingsHold(node: HTMLElement, panel: DspSettingsPanel) {
-    const pointerDown = () => startSettingsHold(panel);
-    const keyDown = (event: KeyboardEvent) => {
-      if (event.key === ' ' && !event.repeat && holdTimer === null) startSettingsHold(panel);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let held = false;
+    const start = (): void => {
+      held = false;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null; held = true; toggleSettings(panel);
+      }, 500);
     };
-    const keyUp = (event: KeyboardEvent) => { if (event.key === ' ') endSettingsHold(); };
+    const end = (): void => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    };
+    const pointerDown = () => start();
+    const keyDown = (event: KeyboardEvent) => {
+      if (event.key === ' ' && !event.repeat && timer === null) start();
+    };
+    const keyUp = (event: KeyboardEvent) => { if (event.key === ' ') end(); };
+    const suppressHeldClick = (event: MouseEvent): void => {
+      if (!held) return;
+      event.preventDefault(); event.stopPropagation(); held = false;
+    };
     node.addEventListener('pointerdown', pointerDown);
-    node.addEventListener('pointerup', endSettingsHold);
-    node.addEventListener('pointercancel', endSettingsHold);
-    node.addEventListener('pointerleave', endSettingsHold);
+    node.addEventListener('pointerup', end);
+    node.addEventListener('pointercancel', end);
+    node.addEventListener('pointerleave', end);
     node.addEventListener('keydown', keyDown);
     node.addEventListener('keyup', keyUp);
     node.addEventListener('click', suppressHeldClick, { capture: true });
     return {
       destroy() {
+        end();
         node.removeEventListener('pointerdown', pointerDown);
-        node.removeEventListener('pointerup', endSettingsHold);
-        node.removeEventListener('pointercancel', endSettingsHold);
-        node.removeEventListener('pointerleave', endSettingsHold);
+        node.removeEventListener('pointerup', end);
+        node.removeEventListener('pointercancel', end);
+        node.removeEventListener('pointerleave', end);
         node.removeEventListener('keydown', keyDown);
         node.removeEventListener('keyup', keyUp);
         node.removeEventListener('click', suppressHeldClick, { capture: true });
@@ -156,7 +158,6 @@
     };
   }
   function compactNotch(mode: 'manual' | 'auto'): void {
-    if (heldPanel !== null) { heldPanel = null; return; }
     notchBehavior.invoke(notchBehavior.isSelected(mode) ? 'off' : mode);
   }
   const agcSeat = createChoiceRendererSeat<DspFiniteChoiceValue>(() => ({
@@ -168,7 +169,6 @@
     invoke: (mode) => onAgcModeChange?.(mode as number),
   }));
   onDestroy(() => {
-    endSettingsHold();
     nrSeat.destroy(); nbSeat.destroy(); notchSeat.destroy(); manualNotchSeat.destroy();
     autoNotchSeat.destroy(); agcSeat.destroy();
   });
@@ -177,79 +177,87 @@
 {#snippet toggle(field: DspToggleField, label: string)}
   {@const current = dsp?.[field]}
   {#if current?.availability.structural}
-    {@const pending = pendingOf(field)}
-    {@const behavior = field === 'nrActive' ? nrBehavior : nbBehavior}
-    {@const id = `${pendingId}-${field}`}
-    {@const reasonText = disabledFieldReasonText(current)}
-    {@const reasonId = `${id}-reason`}
-    {#if finiteAppearance}
-      {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
-        seat={field === 'nrActive' ? nrSeat : nbSeat} renderer={finiteAppearance.toggle}
-      />{/key}{/key}
-    {:else}
-      <!-- MOR-2527 owner rule (round 2): a toggle is a KEY, not a
-           `NAME: value` row — the same doctrine as
-           `RfFrontEndInstrumentHost`'s toggle keys and this file's own
-           compact/notch keys. The label only, lit by `aria-pressed`; an
-           unread reading draws the unlit label with no `: ?`/`: on`/
-           `: off` text at all. -->
-      <button
-        type="button" class="dsp-toggle" data-testid={`dsp-${field}`} data-field={field}
-        data-disabled-reason={usable(field) ? undefined : 'field-not-observed'}
-        title={controlTooltip(field === 'nrActive' ? 'noiseReduction' : 'noiseBlanker', disabledFieldReasonText(current))}
-        aria-pressed={behavior.confirmed}
-        data-pending-status={pending !== null ? 'pending' : 'confirmed'}
-        aria-describedby={[pending !== null ? id : '', reasonText ? reasonId : ''].filter(Boolean).join(' ') || undefined}
-        disabled={!behavior.available} onclick={() => behavior.invoke()}
-      >{label}</button>
-      {#if reasonText}<span id={reasonId} class="sr-only">{reasonText}</span>{/if}
-      {#if pending !== null}<span {id} class="sr-only">{t('core.dsp.pendingAnnouncement')}</span>{/if}
-    {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const pending = pendingOf(field)}
+        {@const behavior = field === 'nrActive' ? nrBehavior : nbBehavior}
+        {@const id = `${placementId}-${field}`}
+        {@const reasonText = disabledFieldReasonText(current)}
+        {@const reasonId = `${id}-reason`}
+        {#if finiteAppearance}
+          {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
+            seat={field === 'nrActive' ? nrSeat : nbSeat} renderer={finiteAppearance.toggle}
+          />{/key}{/key}
+        {:else}
+          <!-- MOR-2527 owner rule (round 2): a toggle is a KEY, not a
+               `NAME: value` row — the same doctrine as
+               `RfFrontEndInstrumentHost`'s toggle keys and this file's own
+               compact/notch keys. The label only, lit by `aria-pressed`; an
+               unread reading draws the unlit label with no `: ?`/`: on`/
+               `: off` text at all. -->
+          <button
+            type="button" class="dsp-toggle" data-testid={`dsp-${field}`} data-field={field}
+            data-disabled-reason={usable(field) ? undefined : 'field-not-observed'}
+            title={controlTooltip(field === 'nrActive' ? 'noiseReduction' : 'noiseBlanker', disabledFieldReasonText(current))}
+            aria-pressed={behavior.confirmed}
+            data-pending-status={pending !== null ? 'pending' : 'confirmed'}
+            aria-describedby={[pending !== null ? id : '', reasonText ? reasonId : ''].filter(Boolean).join(' ') || undefined}
+            disabled={!behavior.available} onclick={() => behavior.invoke()}
+          >{label}</button>
+          {#if reasonText}<span id={reasonId} class="sr-only">{reasonText}</span>{/if}
+          {#if pending !== null}<span {id} class="sr-only">{t('core.dsp.pendingAnnouncement')}</span>{/if}
+        {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 {#snippet compactDspButton(kind: 'nb' | 'nr' | 'notch', label: string)}
   {@const field = kind === 'nb' ? 'nbActive' : 'nrActive'}
   {@const current = kind === 'notch' ? dsp?.notchMode : dsp?.[field]}
   {#if current?.availability.structural}
-    {@const available = kind === 'notch' ? notchBehavior.available
-      : (kind === 'nr' ? nrBehavior.available : nbBehavior.available)}
-    {@const behavior = kind === 'nr' ? nrBehavior : nbBehavior}
-    <!-- MOR-2907 F7: the pressed state comes from the same shared honest
-         forms `toggle()` and `notchToggle()` below already use — never a
-         re-derived reading comparison. Unread means no `aria-pressed`. -->
-    {@const pressed = kind === 'notch'
-      ? (notchBehavior.selected === undefined ? undefined : notchBehavior.isSelected('manual'))
-      : behavior.confirmed}
-    <!-- MOR-2907 F3: the pending marker `toggle()`/`notchMode()` render,
-         dropped by the compact keys before — display-only, the confirmed
-         reading stays the sole pressed state. -->
-    {@const pending = kind === 'notch' ? notchTogglePending('manual') : pendingOf(field) !== null}
-    {@const id = `${pendingId}-compact-${kind}`}
-    <div class="compact-dsp-button" role="group" aria-label={`${label} control`}
-      data-expanded={settingsPanel === kind}
-      use:settingsHold={kind}>
-      {#if finiteAppearance}
-        {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
-          seat={kind === 'notch' ? manualNotchSeat : (kind === 'nr' ? nrSeat : nbSeat)}
-          renderer={finiteAppearance.toggle}
-        />{/key}{/key}
-      {:else}
-        <button type="button" class="dsp-toggle" data-testid={`dsp-compact-${kind}`}
-          aria-pressed={pressed} disabled={!available}
-          data-pending-status={pending ? 'pending' : 'confirmed'}
-          aria-describedby={pending ? id : undefined}
-          title={controlTooltip(kind === 'nb' ? 'noiseBlanker' : kind === 'nr' ? 'noiseReduction' : 'manualNotch', disabledFieldReasonText(current) ?? controlTooltip('holdForSettings'))}
-          onclick={() => kind === 'notch' ? compactNotch('manual') : compactToggle(field)}>{label}</button>
-        {#if pending}<span {id} class="sr-only">{t('core.dsp.pendingAnnouncement')}</span>{/if}
-      {/if}
-      <span class="dsp-settings-chevron">
-        <HardwareButton compact={true} indicator="edge-left" active={settingsPanel === kind}
-          color="cyan" title={controlTooltip('dspSettings')}
-          ariaLabel={`${label} settings`} ariaExpanded={settingsPanel === kind}
-          ariaControls={`dsp-${kind}-settings`}
-          onclick={() => toggleSettings(kind)}>{settingsPanel === kind ? '▴' : '▾'}</HardwareButton>
-      </span>
-    </div>
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const available = kind === 'notch' ? notchBehavior.available
+          : (kind === 'nr' ? nrBehavior.available : nbBehavior.available)}
+        {@const behavior = kind === 'nr' ? nrBehavior : nbBehavior}
+        <!-- MOR-2907 F7: the pressed state comes from the same shared honest
+             forms `toggle()` and `notchToggle()` below already use — never a
+             re-derived reading comparison. Unread means no `aria-pressed`. -->
+        {@const pressed = kind === 'notch'
+          ? (notchBehavior.selected === undefined ? undefined : notchBehavior.isSelected('manual'))
+          : behavior.confirmed}
+        <!-- MOR-2907 F3: the pending marker `toggle()`/`notchMode()` render,
+             dropped by the compact keys before — display-only, the confirmed
+             reading stays the sole pressed state. -->
+        {@const pending = kind === 'notch' ? notchTogglePending('manual') : pendingOf(field) !== null}
+        {@const id = `${placementId}-compact-${kind}`}
+        <div class="compact-dsp-button" role="group" aria-label={`${label} control`}
+          data-expanded={settingsPanel === kind}
+          use:settingsHold={kind}>
+          {#if finiteAppearance}
+            {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
+              seat={kind === 'notch' ? manualNotchSeat : (kind === 'nr' ? nrSeat : nbSeat)}
+              renderer={finiteAppearance.toggle}
+            />{/key}{/key}
+          {:else}
+            <button type="button" class="dsp-toggle" data-testid={`dsp-compact-${kind}`}
+              aria-pressed={pressed} disabled={!available}
+              data-pending-status={pending ? 'pending' : 'confirmed'}
+              aria-describedby={pending ? id : undefined}
+              title={controlTooltip(kind === 'nb' ? 'noiseBlanker' : kind === 'nr' ? 'noiseReduction' : 'manualNotch', disabledFieldReasonText(current) ?? controlTooltip('holdForSettings'))}
+              onclick={() => kind === 'notch' ? compactNotch('manual') : compactToggle(field)}>{label}</button>
+            {#if pending}<span {id} class="sr-only">{t('core.dsp.pendingAnnouncement')}</span>{/if}
+          {/if}
+          <span class="dsp-settings-chevron">
+            <HardwareButton compact={true} indicator="edge-left" active={settingsPanel === kind}
+              color="cyan" title={controlTooltip('dspSettings')}
+              ariaLabel={`${label} settings`} ariaExpanded={settingsPanel === kind}
+              ariaControls={`dsp-${kind}-settings`}
+              onclick={() => toggleSettings(kind)}>{settingsPanel === kind ? '▴' : '▾'}</HardwareButton>
+          </span>
+        </div>
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 {#snippet compactNb()}{@render compactDspButton('nb', 'NB')}{/snippet}
@@ -258,22 +266,26 @@
 {#snippet compactRnn()}<RnnControl />{/snippet}
 {#snippet compactAutoNotch()}
   {#if dsp?.notchMode.availability.structural}
-    {@const pending = notchTogglePending('auto')}
-    {@const id = `${pendingId}-compact-autoNotch`}
-    {#if finiteAppearance}
-      {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
-        seat={autoNotchSeat} renderer={finiteAppearance.toggle}
-      />{/key}{/key}
-    {:else}
-      <button type="button" class="dsp-toggle" data-testid="dsp-compact-autoNotch"
-        title={controlTooltip('autoNotch', disabledFieldReasonText(dsp.notchMode))}
-        aria-pressed={notchBehavior.selected === undefined ? undefined : notchBehavior.isSelected('auto')}
-        disabled={!notchBehavior.available}
-        data-pending-status={pending ? 'pending' : 'confirmed'}
-        aria-describedby={pending ? id : undefined}
-        onclick={() => compactNotch('auto')}>A-NOTCH</button>
-      {#if pending}<span {id} class="sr-only">{t('core.dsp.pendingAnnouncement')}</span>{/if}
-    {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const pending = notchTogglePending('auto')}
+        {@const id = `${placementId}-compact-autoNotch`}
+        {#if finiteAppearance}
+          {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
+            seat={autoNotchSeat} renderer={finiteAppearance.toggle}
+          />{/key}{/key}
+        {:else}
+          <button type="button" class="dsp-toggle" data-testid="dsp-compact-autoNotch"
+            title={controlTooltip('autoNotch', disabledFieldReasonText(dsp.notchMode))}
+            aria-pressed={notchBehavior.selected === undefined ? undefined : notchBehavior.isSelected('auto')}
+            disabled={!notchBehavior.available}
+            data-pending-status={pending ? 'pending' : 'confirmed'}
+            aria-describedby={pending ? id : undefined}
+            onclick={() => compactNotch('auto')}>A-NOTCH</button>
+          {#if pending}<span {id} class="sr-only">{t('core.dsp.pendingAnnouncement')}</span>{/if}
+        {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 {#snippet notchToggle(mode: 'manual' | 'auto', label: string)}
@@ -299,36 +311,40 @@
 {#snippet nbActive()}{@render toggle('nbActive', DSP_TOGGLES[1][1])}{/snippet}
 {#snippet notchMode()}
   {#if dsp?.notchMode.availability.structural}
-    {@const notchPendingId = `${pendingId}-notchMode`}
-    {#if finiteAppearance}
-      {#key rendererContext}{#key finiteAppearance.choice}<ControlInstrumentRendererHost
-        seat={notchSeat} renderer={finiteAppearance.choice}
-      />{/key}{/key}
-    {:else}
-      <div class="dsp-row" data-testid="dsp-notchMode"
-        data-disabled-reason={notchBehavior.available ? undefined : 'field-not-observed'}
-        data-notch-status={pendingNotch !== null ? 'pending' : 'confirmed'}
-        aria-describedby={pendingNotch !== null ? notchPendingId : undefined}>
-        {#each DSP_NOTCH_MODES as mode (mode)}
-          <button type="button" class="dsp-choice" data-testid={`dsp-notchMode-${mode}`}
-            title={controlTooltip('notchMode', disabledFieldReasonText(dsp.notchMode))}
-            aria-pressed={notchBehavior.selected === undefined ? undefined : notchBehavior.isSelected(mode)}
-            data-pending={pendingNotch === mode}
-            disabled={!notchBehavior.available} onclick={() => notchBehavior.invoke(mode)}>{mode}</button>
-        {/each}
-        {#if pendingNotch !== null}<span id={notchPendingId} class="sr-only">{t('core.dsp.notch.pendingAnnouncement')}</span>{/if}
-      </div>
-    {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const notchPendingId = `${placementId}-notchMode`}
+        {#if finiteAppearance}
+          {#key rendererContext}{#key finiteAppearance.choice}<ControlInstrumentRendererHost
+            seat={notchSeat} renderer={finiteAppearance.choice}
+          />{/key}{/key}
+        {:else}
+          <div class="dsp-row" data-testid="dsp-notchMode"
+            data-disabled-reason={notchBehavior.available ? undefined : 'field-not-observed'}
+            data-notch-status={pendingNotch !== null ? 'pending' : 'confirmed'}
+            aria-describedby={pendingNotch !== null ? notchPendingId : undefined}>
+            {#each DSP_NOTCH_MODES as mode (mode)}
+              <button type="button" class="dsp-choice" data-testid={`dsp-notchMode-${mode}`}
+                title={controlTooltip('notchMode', disabledFieldReasonText(dsp.notchMode))}
+                aria-pressed={notchBehavior.selected === undefined ? undefined : notchBehavior.isSelected(mode)}
+                data-pending={pendingNotch === mode}
+                disabled={!notchBehavior.available} onclick={() => notchBehavior.invoke(mode)}>{mode}</button>
+            {/each}
+            {#if pendingNotch !== null}<span id={notchPendingId} class="sr-only">{t('core.dsp.notch.pendingAnnouncement')}</span>{/if}
+          </div>
+        {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
-{#snippet agcKeys()}
+{#snippet agcKeys(placementId: string)}
   {#each agcOptions as option (option.value)}
     {@const isAuto = option.value === dsp?.agcMode.autoMode}
     <!-- MOR-2907 F3: the AGC key's own armed fact (set_agc), same seat and
          vocabulary `standardDataMode`'s keys use — display-only; the
          confirmed reading below stays the sole selection source. -->
     {@const isArmed = pendingAgcMode === option.value}
-    {@const armedId = `${pendingId}-agcMode-${option.value}`}
+    {@const armedId = `${placementId}-agcMode-${option.value}`}
     <div class="agc-key">
       <ControlButton surface="hardware" indicatorStyle="edge-left" indicatorColor="cyan"
         active={agcBehavior.isSelected(option.value)} disabled={!agcBehavior.available}
@@ -350,27 +366,31 @@
 {/snippet}
 {#snippet agcMode(rfFrontEndRow = false)}
   {#if dsp?.agcMode.availability.structural}
-    {#if finiteAppearance}
-      {#key rendererContext}{#key finiteAppearance.choice}<ControlInstrumentRendererHost
-        seat={agcSeat} renderer={finiteAppearance.choice}
-      />{/key}{/key}
-    {:else if rfFrontEndRow}
-      <div class="rf-front-end-row" role="radiogroup" aria-label="AGC"
-        data-testid="dsp-agcMode"
-        style={`--agc-columns: ${Math.min(3, agcOptions.length)}`}
-        data-disabled-reason={agcBehavior.available ? undefined : 'field-not-observed'}>
-        <span class="rf-front-end-row-label">AGC</span>
-        <div class="dsp-agc-grid">
-          {@render agcKeys()}
-        </div>
-      </div>
-    {:else}
-      <div class="dsp-agc-grid" role="radiogroup" aria-label="AGC" data-testid="dsp-agcMode"
-        style={`--agc-columns: ${Math.min(3, agcOptions.length)}`}
-        data-disabled-reason={agcBehavior.available ? undefined : 'field-not-observed'}>
-        {@render agcKeys()}
-      </div>
-    {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {#if finiteAppearance}
+          {#key rendererContext}{#key finiteAppearance.choice}<ControlInstrumentRendererHost
+            seat={agcSeat} renderer={finiteAppearance.choice}
+          />{/key}{/key}
+        {:else if rfFrontEndRow}
+          <div class="rf-front-end-row" role="radiogroup" aria-label="AGC"
+            data-testid="dsp-agcMode"
+            style={`--agc-columns: ${Math.min(3, agcOptions.length)}`}
+            data-disabled-reason={agcBehavior.available ? undefined : 'field-not-observed'}>
+            <span class="rf-front-end-row-label">AGC</span>
+            <div class="dsp-agc-grid">
+              {@render agcKeys(placementId)}
+            </div>
+          </div>
+        {:else}
+          <div class="dsp-agc-grid" role="radiogroup" aria-label="AGC" data-testid="dsp-agcMode"
+            style={`--agc-columns: ${Math.min(3, agcOptions.length)}`}
+            data-disabled-reason={agcBehavior.available ? undefined : 'field-not-observed'}>
+            {@render agcKeys(placementId)}
+          </div>
+        {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 

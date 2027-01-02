@@ -96,7 +96,8 @@
   );
 
   function chooseStep(value: string): void {
-    // A manual step turns the automatic one off, exactly as the More menu's stepper does.
+    // A manual step is remembered for the band class and mode family; it no
+    // longer turns the automatic step off (MOR-7236).
     setTuningStep(Number(value));
   }
 
