@@ -2069,7 +2069,7 @@ describe('bridge hardware keys (MOR-2509 package C)', () => {
     for (const path of [
       'src/semantic/VfoOperationGroup.svelte',
       'src/components-v2/vfo/ActiveReceiverToggle.svelte',
-      'src/semantic/VfoSurface.svelte',
+      'src/semantic/VfoSelectKeys.svelte',
     ]) {
       const source = readFileSync(path, 'utf8');
       expect(source, path).toContain('<HardwareButton');
