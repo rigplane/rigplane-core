@@ -127,17 +127,12 @@ _AWS_KEY = re.compile(
 )
 # Raw activation codes (per license-authority-v0)
 _ACTIVATION_CODE = re.compile(r"\bcode_[A-Z0-9]{26}\b")
-# PEM private key blocks. The header and footer are defined once; the block
-# pattern is built from them so the open-block hold (below) and the redactor
-# can never drift apart.
-_PRIVATE_KEY_BEGIN = (
+# PEM private key blocks
+_PRIVATE_KEY_BLOCK = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |PGP |DSA |ENCRYPTED )?PRIVATE KEY-----"
+    r"[\s\S]*?"
+    r"-----END (?:RSA |EC |OPENSSH |PGP |DSA |ENCRYPTED )?PRIVATE KEY-----",
 )
-_PRIVATE_KEY_END = (
-    r"-----END (?:RSA |EC |OPENSSH |PGP |DSA |ENCRYPTED )?PRIVATE KEY-----"
-)
-_PRIVATE_KEY_BLOCK = re.compile(_PRIVATE_KEY_BEGIN + r"[\s\S]*?" + _PRIVATE_KEY_END)
-_PRIVATE_KEY_BEGIN_RE = re.compile(_PRIVATE_KEY_BEGIN)
 _ENCODED_CONFIG_VALUE = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
 
 
@@ -238,83 +233,34 @@ def redact_diagnostic_text(text: str, pacer: YieldPacer | None = None) -> str:
 
 
 # --- Bounded piecewise scrub (non-JSON text) --------------------------
-#
-# The level-2 scrub (``tokens(credentials(.))``) applied in bounded line
-# pieces, so no regex ever sees a whole multi-MiB member. Pieces split only
-# at points where no whole-text match can cross (see :func:`_safe_flush_end`
-# and the open-block hold), so the joined result is byte-identical to
-# scrubbing the whole text at once — except the >200-character encoded-value
-# rule, which is checked on the whole text up front and never per piece.
+
+# A piece ends only after a newline whose line, rstripped, cannot continue
+# into a later-line match: every cross-line gap in the patterns sits after
+# a trigger word or after '=' / ':', so ending elsewhere holds nothing
+# open. No left boundary on the trigger pattern on purpose — holding back
+# too much only lengthens a piece, never misses a secret. A new pattern
+# with another cross-line gap must extend the rule below.
 
 # A scrub piece holds at most this many lines; no regex ever sees more
 # (single unsplittable lines and correctness-bound extensions excepted).
-_SCRUB_LINES_PER_PIECE = 200
-# How far back from the pending end to look for a cross-line secret opener.
-_TAIL_SCAN_CHARS = 1024
+# Size tuned with a real Core process and a CAT client (MOR-7232).
+_SCRUB_LINES_PER_PIECE = 50
 
-# Triggers whose whole-text match can span a line boundary (their gap admits
-# newlines): password/Bearer/token/aws families. The match can only cross a
-# flush point placed right after trigger + separator + trailing whitespace,
-# so a piece ending that way is held back, never split.
-_TRAILING_OPENER_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:passw(?:ord|d)?|pwd|bearer|token|api[_-]?key|apikey"
-    r"|aws_(?:access_key_id|secret_access_key))\s*[=:]?\s*$",
+# A line that may continue into a match on a later line: blank, ending with
+# '=' / ':', or ending with a trigger word whose gap admits newlines.
+_HOLD_AFTER_LINE_RE = re.compile(
+    r"(?:passw(?:ord|d)?|pwd|bearer|token|api[_-]?key"
+    r"|aws_access_key_id|aws_secret_access_key)$",
     re.IGNORECASE,
 )
 
-# Substrings gating the open-block rescan: a group can only close a held
-# private-key block when it mentions a PEM end next to a private-key marker.
-_PEM_END_MARKER = "-----END"
-_PEM_KEY_MARKER = "PRIVATE KEY-----"
 
-
-def _split_lines_keepends(text: str) -> list[str]:
-    """Split on ``\\n`` exactly like text-mode file iteration (post-universal-newlines)."""
-    parts = text.split("\n")
-    lines = [part + "\n" for part in parts[:-1]]
-    if parts[-1]:
-        lines.append(parts[-1])
-    return lines
-
-
-def _find_open_pem_begin(pending: str) -> int | None:
-    """Offset of an unclosed real private-key header in ``pending``, else None.
-
-    Only a header matching the exact alternatives of :data:`_PRIVATE_KEY_BLOCK`
-    holds the rest back — a ``-----BEGIN CERTIFICATE-----`` in a log never
-    does. A closed block is skipped; an unterminated header holds everything
-    from the header on.
-    """
-    search_from = 0
-    while True:
-        header = _PRIVATE_KEY_BEGIN_RE.search(pending, search_from)
-        if header is None:
-            return None
-        block = _PRIVATE_KEY_BLOCK.match(pending, header.start())
-        if block is None:
-            return header.start()
-        search_from = block.end()
-
-
-def _safe_flush_end(pending: str) -> int:
-    """Split offset: ``pending[:n]`` may be scrubbed now, ``pending[n:]`` is held.
-
-    Only splits where no whole-text match can cross: never inside an open PEM
-    block (handled by the caller), and never right after a cross-line secret
-    opener (``password =`` + ``\\n`` + value still to come).
-    """
-    if not pending:
-        return 0
-    window_start = max(0, len(pending) - _TAIL_SCAN_CHARS)
-    tail = pending[window_start:]
-    found = _TRAILING_OPENER_RE.search(tail)
-    if found is None:
-        if window_start > 0 and not tail.strip():
-            return 0  # all-whitespace tail: cannot see past it, hold everything
-        return len(pending)
-    if window_start > 0 and found.start() == 0:
-        return 0  # trigger possibly cut by the window edge: hold everything
-    return window_start + found.start()
+def _may_cut_after(last_line: str) -> bool:
+    """Whether a piece ending with ``last_line`` (no trailing newline) is safe to cut."""
+    stripped = last_line.rstrip()
+    if not stripped or stripped.endswith(("=", ":")):
+        return False
+    return _HOLD_AFTER_LINE_RE.search(stripped) is None
 
 
 def _scrub_piece(text: str) -> str:
@@ -333,30 +279,25 @@ def redact_nonjson_pieces(text: str, pacer: YieldPacer | None = None) -> str:
         return ""
     if len(text) > 200 and _ENCODED_CONFIG_VALUE.fullmatch(text):
         return "<REDACTED>"
+    if "PRIVATE KEY-----" in text:
+        # The block pattern spans arbitrary lines, so no local cut is safe.
+        return redact_tokens(redact_credentials(text))
     if pacer is None:
         pacer = YieldPacer()
+    lines = text.split("\n")
     out: list[str] = []
-    pending = ""
-    open_begin: int | None = None
-    lines = _split_lines_keepends(text)
-    for group_start in range(0, len(lines), _SCRUB_LINES_PER_PIECE):
-        group_text = "".join(lines[group_start : group_start + _SCRUB_LINES_PER_PIECE])
-        pending += group_text
-        if open_begin is None:
-            if _PEM_KEY_MARKER in group_text:
-                open_begin = _find_open_pem_begin(pending)
-        elif _PEM_END_MARKER in group_text and _PEM_KEY_MARKER in group_text:
-            open_begin = _find_open_pem_begin(pending)
-        cut = open_begin if open_begin is not None else _safe_flush_end(pending)
-        if cut > 0:
-            out.append(_scrub_piece(pending[:cut]))
-            pacer.tick()
-            pending = pending[cut:]
-            if open_begin is not None:
-                open_begin -= cut
-    if pending:
-        out.append(_scrub_piece(pending))
+    start = 0
+    total = len(lines)
+    while start < total:
+        end = min(start + _SCRUB_LINES_PER_PIECE, total)
+        while end < total and not _may_cut_after(lines[end - 1]):
+            end += 1
+        piece = "\n".join(lines[start:end])
+        if end < total:
+            piece += "\n"
+        out.append(_scrub_piece(piece))
         pacer.tick()
+        start = end
     return "".join(out)
 
 
@@ -419,6 +360,7 @@ def redact_hostnames(text: str) -> str:
 # --- Yield pacing ---------------------------------------------------
 # Scrubbing runs in a worker thread of the radio process; a long regex holds
 # the GIL and stalls the asyncio loop, so scrub work yields the GIL regularly.
+# Budgets tuned with a real Core process and a CAT client (MOR-7232).
 SCRUB_WORK_BUDGET_S = 0.005  # hand the GIL back after about this much work
 SCRUB_YIELD_PAUSE_S = 0.001  # this long; sleep(0) would not hand the GIL over
 

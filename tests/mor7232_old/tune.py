@@ -7,6 +7,8 @@ def apply(how: str) -> None:
     import rigplane.diagnostics.contributors.logs as logs
     import rigplane.diagnostics.redaction as redaction
 
+    if how == "new":
+        return
     if how != "old":
         lines, work, pause = how.split(":")
         redaction._SCRUB_LINES_PER_PIECE = int(lines)
