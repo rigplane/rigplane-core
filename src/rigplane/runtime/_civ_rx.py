@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from dataclasses import replace as _replace_dataclass
 from functools import partial
 from .managed_tx_composition import release_managed_tx_before_retirement
@@ -19,6 +20,7 @@ from rigplane.core.acquisition_scheduler import (
     MeterObservationCoalescer,
     derive_active_receiver_value,
 )
+from rigplane.core.capabilities import CAP_AGC, CAP_NB, CAP_NR
 from rigplane.core.civ import (
     CivEvent,
     CivEventType,
@@ -64,7 +66,7 @@ from rigplane.commands import (
     parse_scope_vbw_response,
 )
 from rigplane.commands.scope import _span_index_for_hz
-from rigplane.commands._frame import unwrap_receiver_prefix
+from rigplane.commands._frame import decode_wire_tuple, unwrap_receiver_prefix
 from rigplane.commands.cw import stop_cw
 from rigplane.core.exceptions import (
     CommandError,
@@ -73,7 +75,16 @@ from rigplane.core.exceptions import (
     StaleBeforeWireError,
     TimeoutError,
 )
-from rigplane.core.command_service import power_scale_for_radio
+from rigplane.core.command_service import (
+    expected_observations_for_command,
+    observable_field_path,
+    power_scale_for_radio,
+)
+from rigplane.core.radio_protocol import (
+    PhysicalWriteDispatch,
+    PhysicalWriteReadbackResult,
+    PhysicalWriteReadbackStatus,
+)
 from rigplane.core.transport import IcomTransport
 from rigplane.core.radio_owned_modes import (
     ModeWriteCorrelation,
@@ -104,6 +115,7 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.core.state_diagnostics import StateDiagnosticsRecorder, UNKNOWN_STATUS
 from rigplane.core.state_store import FreshnessState
+from rigplane.profiles import RadioProfile
 from rigplane.profiles.control_domain import decode_legacy_control
 from rigplane.scope import ScopeFrame
 from rigplane.core.types import (
@@ -120,10 +132,14 @@ from rigplane.runtime.callable_support import (
     _vfo_readback_for_transport,
     main_has_own_read,
 )
-from rigplane.runtime.commanded_memory import CommandedMemoryWatch
+from rigplane.runtime.commanded_memory import (
+    _TRANSCEIVE_COMMANDS,
+    CommandedMemoryWatch,
+)
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime import radio_reconnect
 from rigplane.runtime._state_queries import (
+    acquisition_profile_for_transport,
     acquisition_query_resolver_for_profile,
     read_identity_for_query,
     tx_target_max_age,
@@ -764,6 +780,451 @@ class _PttReadContext:
         return self.is_current is None or self.is_current()
 
 
+#: How long after a write its field may still read the old value (MOR-7239).
+_WRITE_SETTLE_S = 0.5
+#: The writes whose outcome a later reading proves, by capability tag. Write
+#: and read share their CI-V command, so the tag also names the getter.
+_OUTCOME_COMMANDS = {"set_nb": CAP_NB, "set_nr": CAP_NR, "set_agc": CAP_AGC}
+
+#: Writes that may bring another stored NB, NR or AGC value with them, as
+#: (CI-V command, sub-command). Icom keeps AGC per mode, and NB and NR may
+#: differ per VFO, band or memory channel.
+_CONTEXT_COMMANDS: frozenset[tuple[int, int | None]] = frozenset(
+    (
+        # Frequency, mode, VFO or receiver select and exchange.
+        *((command, None) for command in (0x05, 0x06, 0x07, 0x25, 0x26)),
+        # Memory select, write, recall and clear; scan.
+        *((command, None) for command in (0x08, 0x09, 0x0A, 0x0B, 0x0E)),
+        # Filter shape, dual watch, main/sub tracking.
+        *((0x16, sub) for sub in (0x56, 0x59, 0x5E)),
+        # Memory contents, band stack, filter width, data mode.
+        *((0x1A, sub) for sub in (0x00, 0x01, 0x03, 0x06)),
+    )
+)
+#: Directed replies that show the same context, and the fields they carry.
+_CONTEXT_REPLIES = frozenset(
+    ((0x03, None), (0x04, None), (0x07, None), (0x1A, 0x06), (0x25, None), (0x26, None))
+)
+_CONTEXT_FIELDS = ("freq_hz", "mode", "data_mode", "active", "dual_watch")
+
+#: CI-V command, sub-command, receiver.
+_FieldKey = tuple[int, int | None, int]
+#: (CI-V command, sub-command) -> command, readable path per receiver, values.
+_OutcomeFields = dict[
+    tuple[int, int | None], tuple[str, dict[int, FieldPath], tuple[int, ...]]
+]
+
+
+@dataclass(slots=True)
+class _WriteWatch:
+    """One command's write, until a reading proves what the radio did."""
+
+    key: _FieldKey
+    correlation: ModeWriteCorrelation
+    path: FieldPath
+    expected: Any
+    #: When the transport had written it; never while it is still writing.
+    written_at: float = float("inf")
+    #: The questions sent after it, each with whether the radio had had
+    #: ``_WRITE_SETTLE_S`` by then.
+    questions: list[tuple[OwedReplyEntry, bool]] = field(default_factory=list)
+    #: The field may have changed for another reason than this write.
+    disturbed: bool = False
+    replied: bool = False
+    observed: Any = None
+    verdict: PhysicalWriteReadbackStatus | None = None
+    #: The place of the write in the wire order of the request tracker.
+    order: int = 0
+    #: A bare FA came for the write; and a bare FB, or an echo of the write.
+    refused: bool = False
+    accepted: bool = False
+
+
+@dataclass(slots=True)
+class _Sending:
+    """What one outgoing frame opened before it went to the transport."""
+
+    owed: list[tuple[_FieldKey, OwedReplyEntry]] = field(default_factory=list)
+    watch: _WriteWatch | None = None
+
+
+class _FieldReplyLedger(PttReplyLedger):
+    """The same count of owed answers, for the questions about one field."""
+
+    def note_dispatch(self, frame: CivFrame) -> OwedReplyEntry:
+        self._expire(self._clock())
+        self._owed.append(entry := OwedReplyEntry())
+        return entry
+
+
+@contextmanager
+def _outcome_errors_logged() -> Iterator[None]:
+    """Keep a failing outcome observer away from the frame it observes."""
+    try:
+        yield
+    except Exception:
+        logger.warning("write outcome: observer failed", exc_info=True)
+
+
+class WriteOutcomes:
+    """Proves by readback what NB, NR and AGC writes did (MOR-7239).
+
+    It looks at every frame this process sends and every reply, and changes
+    nothing about them. It sends nothing: the reads are those others send,
+    above all the read-back after each command.
+
+    A reply names no question. It is taken as the answer of the oldest one
+    owed, so with a lost answer it counts as older than it is, never newer.
+
+    Another value than the wanted one means that the radio did not apply the
+    write if the question was sent ``_WRITE_SETTLE_S`` after it, or if a bare
+    FA and no FB came for it. The FA names no command. It is the write's only
+    if nothing sent before the write still waits for an answer.
+    """
+
+    def __init__(self, runtime: "CivRuntime") -> None:
+        self._runtime = runtime
+        self._host = runtime._host
+        self._profile: object | None = None
+        self._fields: _OutcomeFields = {}
+        self._ledgers: dict[_FieldKey, _FieldReplyLedger] = {}
+        self._watches: dict[_FieldKey, _WriteWatch] = {}
+        #: What the writes of a field carried, each until an FB or its echo.
+        self._echoes: dict[_FieldKey, list[bytes]] = {}
+        self.on_result: Callable[[PhysicalWriteReadbackResult], None] | None = None
+        self.on_dispatch: Callable[[PhysicalWriteDispatch], None] | None = None
+
+    @property
+    def commands(self) -> frozenset[str]:
+        """The commands whose field this radio reads back on this link."""
+        return frozenset(field[0] for field in self._declared().values())
+
+    def _declared(self) -> _OutcomeFields:
+        profile = getattr(self._host, "_profile", None)
+        if profile is not self._profile:
+            self._profile = profile
+            self._fields = {}
+            if isinstance(profile, RadioProfile):
+                # Every frame passes here, a PTT release too.
+                with _outcome_errors_logged():
+                    self._fields = self._resolve(profile)
+        return self._fields
+
+    def _resolve(self, profile: RadioProfile) -> _OutcomeFields:
+        transport = control_transport_of(self._host)
+        acquisition = acquisition_profile_for_transport(profile, transport)
+        wire = profile.command_map
+        if acquisition is None or wire is None:
+            return {}
+        tags = profile.capabilities_for_transport(transport, profile.capabilities)
+        gaps = profile.transport_capability_gaps
+        unapplied = gaps.unapplied_writes_for_transport(transport)
+        fields: _OutcomeFields = {}
+        for command, tag in _OUTCOME_COMMANDS.items():
+            getter = f"get_{tag}"
+            values: tuple[int, ...] = (0, 1)
+            if tag == CAP_AGC:
+                values = profile.agc_readback_modes or profile.agc_modes or ()
+            if (
+                tag not in tags
+                or command in unapplied
+                or not (wire.has(command) and wire.has(getter))
+                or wire.get(command) != wire.get(getter)
+            ):
+                continue
+            paths: dict[int, FieldPath] = {}
+            for receiver in range(profile.receiver_count):
+                for target in expected_observations_for_command(
+                    command, {"receiver": receiver}
+                ):
+                    path = observable_field_path(target)
+                    capability = acquisition.capability_for(path)
+                    if capability.can_poll or capability.command_response_observable:
+                        paths[receiver] = path
+            number, sub, _ = decode_wire_tuple(wire.get(command))
+            if paths and values:
+                fields[number, sub] = (command, paths, values)
+        return fields
+
+    def _keys(self, frame: CivFrame, *, write: bool = False) -> tuple[_FieldKey, ...]:
+        """The fields a frame is about.
+
+        Where two receivers are readable, a frame naming none may have
+        written either, but asks and answers for neither.
+        """
+        field = self._declared().get((frame.command, frame.sub))
+        if field is None:
+            return ()
+        receivers = tuple(field[1])
+        if frame.receiver is not None:
+            receivers = tuple(r for r in receivers if r == frame.receiver)
+        elif len(receivers) > 1 and not write:
+            return ()
+        return tuple((frame.command, frame.sub, receiver) for receiver in receivers)
+
+    def _ledger(self, key: _FieldKey) -> _FieldReplyLedger:
+        ledger = self._ledgers.get(key)
+        if ledger is None:
+            ledger = self._ledgers[key] = _FieldReplyLedger(
+                clock=time.monotonic, answer_window=self._host._civ_get_timeout
+            )
+        return ledger
+
+    def _valid(self, frame: CivFrame) -> bool:
+        """Whether the frame carries exactly one value its field may have."""
+        field = self._declared().get((frame.command, frame.sub))
+        return field is not None and len(frame.data) == 1 and frame.data[0] in field[2]
+
+    # -- sends -------------------------------------------------------------
+
+    def before_send(
+        self, frame: CivFrame, correlation: ModeWriteCorrelation | None
+    ) -> _Sending:
+        """Account for a frame first: its answer may beat the serial drain."""
+        sending = _Sending()
+        if frame.to_addr != self._host._radio_addr:
+            return sending
+        if self._watches and self._changes_context(frame):
+            self._disturb()
+        if frame.data:
+            for key in self._keys(frame, write=True):
+                # What is read from now on is this write's doing.
+                self._end(key, "superseded" if correlation else "unverifiable")
+                self._echoes.setdefault(key, []).append(frame.data)
+            if correlation is not None and self.on_dispatch is not None:
+                sending.watch = self._watch(frame, correlation)
+        elif frame.from_addr == CONTROLLER_ADDR:
+            settled_at = time.monotonic() - _WRITE_SETTLE_S
+            for key in self._keys(frame):
+                entry = self._ledger(key).note_dispatch(frame)
+                sending.owed.append((key, entry))
+                watch = self._watches.get(key)
+                if watch is not None:
+                    watch.questions.append((entry, settled_at >= watch.written_at))
+        return sending
+
+    def _watch(
+        self, frame: CivFrame, correlation: ModeWriteCorrelation
+    ) -> _WriteWatch | None:
+        declared = self._declared().get((frame.command, frame.sub))
+        if declared is None or correlation.source is None:
+            return None
+        paths = declared[1]
+        keys = self._keys(frame, write=True)
+        key = keys[0] if len(keys) == 1 else (frame.command, frame.sub, -1)
+        watch = _WriteWatch(
+            key=key,
+            correlation=correlation,
+            path=paths.get(key[2]) or next(iter(paths.values())),
+            # A write carries its value exactly as the reply does.
+            expected=self._value(frame) if self._valid(frame) else None,
+            order=self._host._civ_request_tracker.last_sent_order,
+        )
+        if key in keys and watch.expected is not None:
+            self._watches[key] = watch
+        else:
+            # No reading of this link can prove it.
+            watch.verdict = "unverifiable"
+        return watch
+
+    def discard(self, sending: _Sending) -> None:
+        """The transport refused the frame before sending it."""
+        for key, entry in sending.owed:
+            self._ledger(key).discard(entry)
+        sending.owed.clear()
+
+    def after_send(self, sending: _Sending, written: bool) -> None:
+        """Settle what :meth:`before_send` opened, however the send ended."""
+        for key, entry in sending.owed:
+            self._ledger(key).note_written(entry)
+        watch = sending.watch
+        if watch is None:
+            return
+        if not written or self.on_dispatch is None:
+            # The sender's exception ends the command.
+            self._forget(watch)
+            return
+        correlation = watch.correlation
+        assert correlation.source is not None  # ``_watch`` requires it
+        watch.written_at = time.monotonic()
+        self.on_dispatch(
+            PhysicalWriteDispatch(
+                command_id=correlation.command_id,
+                source=correlation.source,
+                session_id=correlation.session_id,
+                path=watch.path,
+                close=lambda: self._close(watch),
+            )
+        )
+        if watch.verdict is not None:
+            # Decided while the transport was still writing, or before.
+            self._publish(watch, watch.verdict)
+
+    def _changes_context(self, frame: CivFrame) -> bool:
+        return (frame.command, frame.sub) in _CONTEXT_COMMANDS and (
+            # Memory to VFO acts without data too.
+            frame.command == 0x0A or not self._runtime._civ_expects_response(frame)
+        )
+
+    def _disturb(self) -> None:
+        for watch in self._watches.values():
+            watch.disturbed = True
+
+    # -- replies -----------------------------------------------------------
+
+    def _shows_new_tuning(self, frame: CivFrame) -> bool:
+        """Whether the radio reports a tuning or selection the store lacks.
+
+        Called before the frame's own value reaches the store. With no value
+        there to compare with, the tuning counts as new.
+        """
+        if frame.from_addr != self._host._radio_addr or not frame.data:
+            return False
+        if frame.command in _TRANSCEIVE_COMMANDS:
+            return True
+        if (frame.command, frame.sub) not in _CONTEXT_REPLIES:
+            return False
+        for item in self._decoded(frame):
+            if item.path.name not in _CONTEXT_FIELDS:
+                continue
+            try:
+                known = self._host._state_store.field(item.path)
+            except KeyError:
+                return True
+            if known.value != item.value:
+                return True
+        return False
+
+    def note_frame(self, frame: CivFrame) -> tuple[_FieldKey, ...]:
+        """Account for one received frame; pass the result to :meth:`settle`."""
+        if self._watches and self._shows_new_tuning(frame):
+            self._disturb()
+        if frame.to_addr != CONTROLLER_ADDR:
+            return ()
+        if frame.command in (0xFB, 0xFA):
+            self._note_acknowledgement(frame)
+            return ()
+        keys = self._keys(frame)
+        for key in keys:
+            watch = self._watches.get(key)
+            if watch is not None:
+                watch.replied = True
+            if frame.data in (echoes := self._echoes.get(key, [])):
+                # Perhaps the radio's confirmation of a write, no answer.
+                echoes.remove(frame.data)
+                if watch is not None:
+                    watch.accepted = True
+                continue
+            # A malformed reply is an answer, but it pays and proves nothing.
+            paid = self._ledger(key).note_reply(frame) if self._valid(frame) else None
+            if watch is None:
+                continue
+            settled = next((late for q, late in watch.questions if q is paid), None)
+            value = None if settled is None else self._value(frame, watch.path)
+            if value is None:
+                continue
+            watch.observed = value
+            if watch.disturbed:
+                # The value may be the one kept for the new mode or frequency.
+                watch.verdict = "unverifiable"
+            elif value == watch.expected:
+                watch.verdict = "reconciled"
+            elif settled or (watch.refused and not watch.accepted):
+                watch.verdict = "mismatched"
+        return keys
+
+    def _note_acknowledgement(self, frame: CivFrame) -> None:
+        if frame.sub is not None or frame.data:
+            return
+        if frame.command == 0xFB:
+            self._echoes.clear()
+        owner = self._host._civ_request_tracker.oldest_owed_order
+        for watch in self._watches.values():
+            watch.accepted |= frame.command == 0xFB
+            if frame.command == 0xFA and owner == watch.order:
+                watch.refused = True
+                if echoes := self._echoes.get(watch.key):
+                    echoes.pop()  # The last write sent; refused, it has no echo.
+
+    def settle(self, keys: tuple[_FieldKey, ...]) -> None:
+        """Act on :meth:`note_frame` once the frame's value is in the store."""
+        for key in keys:
+            watch = self._watches.get(key)
+            if watch is not None and watch.verdict is not None:
+                self._end(key, watch.verdict)
+
+    def drop_session(self) -> None:
+        """The CI-V session ended: no reading can prove its writes any more.
+
+        What it owed stays counted: an answer of it may still arrive.
+        """
+        for key in tuple(self._watches):
+            self._end(key, "provider_lost")
+        self._echoes.clear()
+
+    def _decoded(self, frame: CivFrame) -> tuple[Observation, ...]:
+        try:
+            return self._runtime._observations_from_frame(frame)
+        except (ValueError, IndexError, KeyError, AttributeError, TypeError):
+            return ()
+
+    def _value(self, frame: CivFrame, path: FieldPath | None = None) -> Any:
+        return next(
+            (
+                item.value
+                for item in self._decoded(frame)
+                if path is None or _field_paths_match(path, item.path)
+            ),
+            None,
+        )
+
+    # -- ends --------------------------------------------------------------
+
+    def _forget(self, watch: _WriteWatch) -> None:
+        if self._watches.get(watch.key) is watch:
+            del self._watches[watch.key]
+
+    def _close(self, watch: _WriteWatch) -> PhysicalWriteReadbackResult:
+        self._forget(watch)
+        # No answer: a question sent after the write had its whole answer
+        # window before the cap, and no directed reply of the field came at all.
+        asked_by = time.monotonic() - self._host._civ_get_timeout
+        silent = not watch.replied and any(
+            question.dispatched_at is not None and question.dispatched_at <= asked_by
+            for question, _ in watch.questions
+        )
+        return self._result(watch, "timed_out" if silent else "unverifiable")
+
+    def _end(self, key: _FieldKey, status: PhysicalWriteReadbackStatus) -> None:
+        watch = self._watches.get(key)
+        if watch is None:
+            return
+        self._forget(watch)
+        watch.verdict = status
+        if watch.written_at != float("inf"):
+            self._publish(watch, status)
+
+    def _publish(self, watch: _WriteWatch, status: PhysicalWriteReadbackStatus) -> None:
+        if self.on_result is not None:
+            with _outcome_errors_logged():
+                self.on_result(self._result(watch, status))
+
+    def _result(
+        self, watch: _WriteWatch, status: PhysicalWriteReadbackStatus
+    ) -> PhysicalWriteReadbackResult:
+        assert watch.correlation.source is not None
+        return PhysicalWriteReadbackResult(
+            status=status,
+            command_id=watch.correlation.command_id,
+            source=watch.correlation.source,
+            session_id=watch.correlation.session_id,
+            path=watch.path,
+            expected_value=watch.expected,
+            observed_value=watch.observed,
+            provider_generation=self._host._state_store.provider_generation,
+        )
+
+
 class CivRuntime:
     """Composed CI-V runtime; holds logic moved from _CivRxMixin (Phase 3).
 
@@ -820,6 +1281,7 @@ class CivRuntime:
         self._poisoned_managed_tx_generations: set[int] = set()
         self._managed_tx_sends: dict[int, set[asyncio.Task[None]]] = {}
         self._managed_tx_retirements: dict[int, asyncio.Task[None]] = {}
+        self.write_outcomes = WriteOutcomes(self)
 
     @property
     def _ptt_reply_ledger(self) -> PttReplyLedger:
@@ -857,14 +1319,28 @@ class CivRuntime:
         watch = self._commanded_memory()
         if watch is not None:
             watch.note_sent(frame)
+        sending = _Sending()
+        with _outcome_errors_logged():
+            sending = self.write_outcomes.before_send(
+                frame,
+                is_current.correlation
+                if isinstance(is_current, _LimitedWrite)
+                else None,
+            )
+        written = False
         try:
             guard = {"is_current": write_guard} if write_guard is not None else {}
             await transport.send_tracked(pkt, **guard)
+            written = True
         except CommandError:
             self._ptt_reply_ledger.discard(entry)
+            with _outcome_errors_logged():
+                self.write_outcomes.discard(sending)
             raise
         finally:
             self._ptt_reply_ledger.note_written(entry)
+            with _outcome_errors_logged():
+                self.write_outcomes.after_send(sending, written)
 
     # ------------------------------------------------------------------
     # Public API (design doc)
@@ -1281,6 +1757,8 @@ class CivRuntime:
                 reason,
                 dropped,
             )
+        with _outcome_errors_logged():
+            self.write_outcomes.drop_session()
         self._host._state_store.begin_provider_generation()
         session = getattr(self._host, "_control_scope_session", None)
         if isinstance(session, ScopeSession):
@@ -2419,6 +2897,9 @@ class CivRuntime:
         self._host._civ_request_tracker.expire_ack_sinks(
             answer_window=self._host._civ_get_timeout
         )
+        outcome_keys: tuple[_FieldKey, ...] = ()
+        with _outcome_errors_logged():
+            outcome_keys = self.write_outcomes.note_frame(frame)
         transport = self._host._civ_transport
         if not is_ack_or_nak and self._host._civ_request_tracker.resolve_write_echo(
             frame,
@@ -2437,6 +2918,8 @@ class CivRuntime:
                 store_provider_generation=store_provider_generation,
                 record_response=record_response,
             )
+            with _outcome_errors_logged():
+                self.write_outcomes.settle(outcome_keys)
             if (
                 counts_as_reply
                 and self._host.last_valid_frame_monotonic == previous_frame_stamp
@@ -2479,6 +2962,8 @@ class CivRuntime:
             claimed = self._claim_civ_data_transaction(event)
         if event.type is CivEventType.NAK:
             self._record_refused_reads()
+        with _outcome_errors_logged():
+            self.write_outcomes.settle(outcome_keys)
         if event.type is CivEventType.RESPONSE and not isinstance(
             claimed.owner if claimed is not None else None, _AuthoritativePttRead
         ):

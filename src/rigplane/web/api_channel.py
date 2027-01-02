@@ -1586,6 +1586,7 @@ def _golden_control_hello_document() -> GoldenTextDocument:
             connected=True,
             radio_ready=True,
             capabilities={"audio", "cw", "scope", "tx"},
+            command_outcomes={"set_agc", "set_nb", "set_nr"},
         )
     )
     return GoldenTextDocument(
