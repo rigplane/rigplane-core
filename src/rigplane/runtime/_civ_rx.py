@@ -8,8 +8,9 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
+from functools import partial
 from .managed_tx_composition import release_managed_tx_before_retirement
-from .managed_tx_effect_lane import holds_after_write, note_written
+from .managed_tx_effect_lane import WriteCheck, holds_after_write, note_written
 from typing import TYPE_CHECKING, Any, cast
 from typing import Literal
 
@@ -74,6 +75,10 @@ from rigplane.core.exceptions import (
 )
 from rigplane.core.command_service import power_scale_for_radio
 from rigplane.core.transport import IcomTransport
+from rigplane.core.radio_owned_modes import (
+    ModeWriteCorrelation,
+    mode_write_correlation,
+)
 from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.serial_health import SerialLinkHealth, SerialResponse
 from rigplane.core.tx_safety import ProviderPttObservation, RadioTx
@@ -733,6 +738,17 @@ _CIV_DATA_WATCHDOG_RETRY = 0.1  # retry interval (wfview: 100ms via startCivData
 # recovery. A port that has gone completely silent gives up much sooner.
 _OPENCLOSE_DEADLINE = 60.0
 _SILENT_OPENCLOSE_DEADLINE = 5.0
+
+
+@dataclass(slots=True, kw_only=True)
+class _LimitedWrite(WriteCheck):
+    """The check of a queued command's write, which has to leave by a limit."""
+
+    correlation: ModeWriteCorrelation
+    expires_at: float
+
+    def expired(self) -> bool:
+        return time.monotonic() >= self.expires_at
 
 
 class _PttNotQuiescent(CommandError):
@@ -1512,8 +1528,14 @@ class CivRuntime:
         wait_dispatch: bool = True,
         is_current: Callable[[], bool] | None = None,
     ) -> "CivFrame | None":
-        """Enqueue a CI-V command and wait for its response (public API)."""
-        return await self._send_civ_raw(
+        """Enqueue a CI-V command and wait for its response (public API).
+
+        A write of a queued command with a limit must leave before it
+        (MOR-7267): a busy commander or a reconnect can hold it longer than
+        the queue did. Any other frame is sent as it is.
+        """
+        send = partial(
+            self._send_civ_raw,
             civ_frame,
             priority=priority,
             key=key,
@@ -1522,8 +1544,34 @@ class CivRuntime:
             timeout=timeout,
             reply_timeout=reply_timeout,
             wait_dispatch=wait_dispatch,
-            is_current=is_current,
         )
+        correlation = mode_write_correlation.get()
+        if (
+            correlation is None
+            or correlation.expires_at is None
+            or self._civ_expects_response(parse_civ_frame(civ_frame))
+        ):
+            return await send(is_current=is_current)
+
+        def holds() -> bool:
+            return is_current is None or is_current()
+
+        write = _LimitedWrite(
+            ready=lambda: not write.expired() and holds(),
+            holds=holds,
+            correlation=correlation,
+            expires_at=correlation.expires_at,
+        )
+        # Tasks that a reconnect starts from here must not inherit the limit.
+        scope = mode_write_correlation.set(None)
+        try:
+            return await send(is_current=write)
+        except StaleBeforeWireError as exc:
+            if not write.expired():
+                raise
+            raise CommandError("queued command expired before dispatch") from exc
+        finally:
+            mode_write_correlation.reset(scope)
 
     async def _send_civ_frame_now(
         self,
@@ -5512,6 +5560,8 @@ class CivRuntime:
                 # below so a cancel or a stale attempt still paces the next
                 # send from this one.
                 self._host._last_civ_send_monotonic = time.monotonic()
+                if isinstance(is_current, _LimitedWrite):
+                    still = is_current.holds
                 check_current()
             except (Exception, asyncio.CancelledError) as exc:
                 if ack_sink_token is not None:
