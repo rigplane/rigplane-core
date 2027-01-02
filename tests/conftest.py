@@ -17,15 +17,19 @@ pytest_plugins = [
     "pytester",
 ]
 
+import contextlib  # noqa: E402
+import functools  # noqa: E402
+import socket  # noqa: E402
 import struct  # noqa: E402
 from collections.abc import AsyncGenerator, Iterator  # noqa: E402
 from functools import partialmethod  # noqa: E402
 from pathlib import Path  # noqa: E402
+from typing import Any  # noqa: E402
 
 import pytest  # noqa: E402
 
 from rigplane.radio import IcomRadio  # noqa: TID251, E402
-from rigplane.core.transport import PING_PERIOD  # noqa: E402
+from rigplane.core.transport import PING_PERIOD, IcomTransport  # noqa: E402
 from rigplane.types import HEADER_SIZE, PacketType  # noqa: E402
 from rigplane.runtime.scope_session import ScopeSession  # noqa: TID251, E402
 
@@ -271,6 +275,33 @@ def observed_rx_dispatch_premise(monkeypatch: pytest.MonkeyPatch) -> None:
         "_current_rf_state",
         lambda self, snapshot=None: RfState.RX,
     )
+
+
+@pytest.fixture(autouse=True)
+def _reserved_civ_socket_starts_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop datagrams that reached a client's reserved port before it connected.
+
+    All xdist workers share one loopback, and a port the kernel hands out again
+    can still be addressed by another test's peer. One such numbered packet
+    anchors the client's ordered ingress, and every reply from this test's
+    radio then counts as old (MOR-7220).
+    """
+    original = IcomTransport.connect
+
+    @functools.wraps(original)
+    async def connect(self: IcomTransport, host: str, port: int, **kwargs: Any) -> None:
+        sock = kwargs.get("sock")
+        # The exact type: a mock socket would answer ``recv`` for ever.
+        if type(sock) is socket.socket:
+            # Connect first, so nothing foreign can be queued after the drain.
+            sock.connect((host, port))
+            sock.setblocking(False)
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    sock.recv(65535)
+        await original(self, host, port, **kwargs)
+
+    monkeypatch.setattr(IcomTransport, "connect", connect)
 
 
 @pytest.fixture(autouse=True)
