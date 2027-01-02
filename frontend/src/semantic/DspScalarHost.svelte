@@ -16,6 +16,7 @@
   import { rawToPercentDisplay } from '../primitives/scalar/value-control-core';
   import { NOTCH_WIDTH_LABELS, formatAgcTime } from '../components-v2/panels/dsp-panel-logic';
   import { disabledFieldReasonText } from './disabled-reason';
+  import InstrumentPlacement from './InstrumentPlacement.svelte';
   import { finiteValue, valueText } from '../primitives/reading-text';
   import type { NotchWidthChoice } from '../lib/types/capabilities';
   import type { RadioViewModel } from './radio-view-model';
@@ -42,7 +43,6 @@
 
   let { view, feedback, nbLevelMax = 255, nbLevelPercent = false, notchWidthChoices,
     pendingNotchWidth = null, onLevelChange, scalarAppearance, presentationIsCurrent, children }: Props = $props();
-  const pendingId = $props.id();
   let dsp = $derived(view?.dsp);
 
   const TOOLTIPS = {
@@ -219,39 +219,43 @@
 
 {#snippet widthChoices(presentation?: Readonly<DspScalarPresentation>)}
   {#if dsp?.manualNotchWidth.availability.structural}
-    {@const explicit = presentation !== undefined}
-    {@const label = LABELS.manualNotchWidth}
-    {@const current = feedback.manualNotchWidth}
-    {@const reason = disabledReason('manualNotchWidth')}
-    {@const currentStatus = status('manualNotchWidth')}
-    {@const widthPendingId = `${pendingId}-notchWidth`}
-    <div class="dsp-scalar" class:dsp-scalar--presented={explicit}
-      role="radiogroup" aria-label={label}
-      data-testid="dsp-manualNotchWidth" data-scalar-field="manualNotchWidth"
-      data-notch-width-status={pendingNotchWidth !== null ? 'pending' : 'confirmed'}
-      aria-describedby={pendingNotchWidth !== null ? widthPendingId : undefined}
-      data-feedback-control={current.scope.control} data-feedback-receiver={current.scope.receiver}
-      data-disabled-reason={reason === undefined ? undefined : 'field-not-observed'}
-      aria-busy={current.busy} title={controlTooltip('notchWidth', reason)}>
-      <span class="dsp-scalar-name" class:sr-only={explicit}
-        aria-hidden={explicit ? 'true' : undefined}>{label}</span>
-      {#each notchWidthChoices ?? [] as choice (choice.value)}
-        <button type="button" class="dsp-choice"
-          data-testid={`dsp-manualNotchWidth-${choice.value}`}
-          role="radio"
-          aria-checked={widthChoiceBehavior.selected === undefined
-            ? undefined : widthChoiceBehavior.isSelected(choice.value)}
-          data-pending={pendingNotchWidth === choice.value}
-          disabled={!widthChoiceBehavior.available}
-          title={controlTooltip('notchWidth', reason)}
-          onclick={() => widthChoiceBehavior.invoke(choice.value)}>{choice.label}</button>
-      {/each}
-      {#if pendingNotchWidth !== null}<span id={widthPendingId} class="sr-only">{t('core.dsp.notch.pendingAnnouncement')}</span>{/if}
-      {#if currentStatus !== ''}
-        <span data-command-status class:command-pending={current.busy}
-          class:sr-only={explicit || current.phase === 'unavailable'}>{currentStatus}</span>
-      {/if}
-    </div>
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const explicit = presentation !== undefined}
+        {@const label = LABELS.manualNotchWidth}
+        {@const current = feedback.manualNotchWidth}
+        {@const reason = disabledReason('manualNotchWidth')}
+        {@const currentStatus = status('manualNotchWidth')}
+        {@const widthPendingId = `${placementId}-notchWidth`}
+        <div class="dsp-scalar" class:dsp-scalar--presented={explicit}
+          role="radiogroup" aria-label={label}
+          data-testid="dsp-manualNotchWidth" data-scalar-field="manualNotchWidth"
+          data-notch-width-status={pendingNotchWidth !== null ? 'pending' : 'confirmed'}
+          aria-describedby={pendingNotchWidth !== null ? widthPendingId : undefined}
+          data-feedback-control={current.scope.control} data-feedback-receiver={current.scope.receiver}
+          data-disabled-reason={reason === undefined ? undefined : 'field-not-observed'}
+          aria-busy={current.busy} title={controlTooltip('notchWidth', reason)}>
+          <span class="dsp-scalar-name" class:sr-only={explicit}
+            aria-hidden={explicit ? 'true' : undefined}>{label}</span>
+          {#each notchWidthChoices ?? [] as choice (choice.value)}
+            <button type="button" class="dsp-choice"
+              data-testid={`dsp-manualNotchWidth-${choice.value}`}
+              role="radio"
+              aria-checked={widthChoiceBehavior.selected === undefined
+                ? undefined : widthChoiceBehavior.isSelected(choice.value)}
+              data-pending={pendingNotchWidth === choice.value}
+              disabled={!widthChoiceBehavior.available}
+              title={controlTooltip('notchWidth', reason)}
+              onclick={() => widthChoiceBehavior.invoke(choice.value)}>{choice.label}</button>
+          {/each}
+          {#if pendingNotchWidth !== null}<span id={widthPendingId} class="sr-only">{t('core.dsp.notch.pendingAnnouncement')}</span>{/if}
+          {#if currentStatus !== ''}
+            <span data-command-status class:command-pending={current.busy}
+              class:sr-only={explicit || current.phase === 'unavailable'}>{currentStatus}</span>
+          {/if}
+        </div>
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 
