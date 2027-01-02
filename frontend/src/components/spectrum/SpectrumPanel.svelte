@@ -2517,7 +2517,7 @@
           options={waterfallOptions}
           trace={traceStatus === 'recording' ? trace : null}
           waiting={scopeWaiting}
-          onFreqClick={audioFft || scopeGestureBlocked ? undefined : handlePictureTune}
+          onFreqClick={audioFft || scopeGestureBlocked || !pictureIsCurrent ? undefined : handlePictureTune}
           onRegisterClear={(fn) => { waterfallClear = fn; }}
           onRegisterSnapshot={(fn) => { waterfallSnapshot = fn; }}
           onRegisterPush={(fn) => {

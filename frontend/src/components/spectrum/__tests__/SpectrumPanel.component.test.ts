@@ -6187,6 +6187,29 @@ describe('MOR-7233 stale-picture click-to-tune guard', () => {
     expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_063_000, 0);
   });
 
+  it('keeps the painted picture current when its own grant arrives late', () => {
+    const { spectrum, waterfall } = currentFrameSetup();
+    const stream = scopeControllerHarness.stream('hardware');
+    const sub = stream.subscription!;
+    stream.handleMessage({ type: 'granted', sourceId: sub.sourceId, receiver: sub.receiver,
+      view: { startHz: 14_000_000, endHz: 14_100_000 },
+      coverage: { startHz: 14_000_000, endHz: 14_100_000 }, width: 475, fps: 20 });
+    flushSync();
+    clickSpectrum(spectrum, 70, 104);
+    tapWaterfall(waterfall, 71, 100);
+    expect(handlerHarness.vfo.onFreqChange.mock.calls).toEqual([[14_052_000, 0], [14_050_000, 0]]);
+  });
+
+  it('does not count a refused waterfall tap as the first half of a double tap', () => {
+    const { waterfall } = currentFrameSetup();
+    scopeControllerHarness.stream('hardware').setFreshness('stale');
+    flushSync();
+    tapWaterfall(waterfall, 72, 100);
+    emitFrame({ sequence: 2 });
+    tapWaterfall(waterfall, 73, 100);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_050_000, 0);
+  });
+
   it('tunes the current frame exactly once with frequency and receiver', () => {
     const { spectrum, waterfall } = currentFrameSetup();
     clickSpectrum(spectrum, 67, 104);
