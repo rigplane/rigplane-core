@@ -99,11 +99,15 @@ def blocking_action(
     return action
 
 
-def poison_lane(actuator: FakeActuator, poisoned: list[int]) -> ManagedTxEffectLane:
+def poison_lane(
+    actuator: FakeActuator,
+    poisoned: list[int],
+    clock: Callable[[], float] | None = None,
+) -> ManagedTxEffectLane:
     async def poison(generation: int) -> None:
         poisoned.append(generation)
 
-    return ManagedTxEffectLane(actuator, poison_generation=poison)
+    return ManagedTxEffectLane(actuator, clock=clock, poison_generation=poison)
 
 
 @pytest.mark.asyncio
@@ -225,17 +229,27 @@ async def test_expired_before_entry_is_rejected_without_provider_call() -> None:
     assert actuator.calls == []
 
 
-@pytest.mark.asyncio
-async def test_started_timeout_is_uncertain_and_poisons_generation_once() -> None:
+@pytest.mark.timeout(20)
+async def test_started_timeout_is_uncertain_and_poisons_generation_once(
+    virtual_clock: VirtualClock,
+) -> None:
     actuator = FakeActuator()
     started, release, ignored_cancel = asyncio.Event(), asyncio.Event(), asyncio.Event()
     poisoned: list[int] = []
     actuator.actions[ActuationOperation.PTT_ON] = blocking_action(
         started, release, resist_cancellation=True, cancelled=ignored_cancel
     )
-    lane = poison_lane(actuator, poisoned)
-    settled = await settle(lane, effect(), 0.01)
-    assert started.is_set() and settled.result is ActuationResult.UNCERTAIN
+    lane = poison_lane(actuator, poisoned, clock=virtual_clock)
+    # Virtual deadline (MOR-7212): on the real clock a loop late by more than
+    # 10 ms expired the key before dispatch, so it never started.
+    task = asyncio.create_task(
+        lane.settle(effect(), deadline_monotonic=virtual_clock() + 0.01)
+    )
+    await virtual_clock.elapse(0)
+    assert started.is_set()
+    await virtual_clock.elapse(0.01)
+    settled = await task
+    assert settled.result is ActuationResult.UNCERTAIN
     assert settled.error == "attempt deadline expired"
     assert not settled.superseded
     await asyncio.wait_for(ignored_cancel.wait(), 0.2)
@@ -701,7 +715,10 @@ async def test_live_claim_currency_blocks_resistant_write(edge: str) -> None:
             await asyncio.wait_for(lane._isolation[1], 1)
 
 
-async def test_timed_out_claim_has_no_currency_during_isolation() -> None:
+@pytest.mark.timeout(20)
+async def test_timed_out_claim_has_no_currency_during_isolation(
+    virtual_clock: VirtualClock,
+) -> None:
     actuator = FakeActuator()
     isolating, release = asyncio.Event(), asyncio.Event()
     claims = []
@@ -716,11 +733,16 @@ async def test_timed_out_claim_has_no_currency_during_isolation() -> None:
         await release.wait()
 
     actuator.actions[ActuationOperation.PTT_ON] = uncertain
-    lane = ManagedTxEffectLane(actuator, poison_generation=isolate)
-    task = asyncio.create_task(settle(lane, effect(), 0.01))
+    lane = ManagedTxEffectLane(actuator, clock=virtual_clock, poison_generation=isolate)
+    task = asyncio.create_task(
+        lane.settle(effect(), deadline_monotonic=virtual_clock() + 0.01)
+    )
     try:
-        await asyncio.wait_for(isolating.wait(), 1)
+        # Virtual deadline, as above (MOR-7212).
+        await virtual_clock.elapse(0)
         assert len(claims) == 1
+        await virtual_clock.elapse(0.01)
+        assert isolating.is_set()
         assert not lane._claims
         guard = actuator.guards[0]
         assert callable(guard), "lane did not supply a live claim predicate"
