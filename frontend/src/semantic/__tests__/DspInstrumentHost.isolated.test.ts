@@ -531,7 +531,7 @@ describe('DspInstrumentHost finite ownership', () => {
       } });
       flushSync();
       expect(target.querySelector('[data-testid="dsp-nbActive"]')!.getAttribute('data-outcome')).toBe('idle');
-      expect(target.querySelector('[data-testid="dsp-nrActive"]')!.dataset.pendingStatus).toBe('confirmed');
+      expect(target.querySelector<HTMLElement>('[data-testid="dsp-nrActive"]')!.dataset.pendingStatus).toBe('confirmed');
       expect(target.querySelector('[data-testid="dsp-agcMode-1"]')!.getAttribute('data-outcome')).toBe('idle');
       expect(target.querySelector('.sr-only')).toBeNull();
       unmount(component);
