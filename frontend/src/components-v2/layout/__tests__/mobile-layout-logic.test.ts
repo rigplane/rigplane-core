@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import type { Capabilities, MeterCalPoint } from '$lib/types/capabilities';
 import { clearCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
 import {
-  formatSValue, formatDbm, formatPower,
+  formatStep, formatSValue, formatDbm, formatPower,
 } from '../mobile-layout-logic';
 import {
   calibratedToSUnit, calibratedToDbm, formatDbm as canonicalFormatDbm,
@@ -59,11 +59,20 @@ afterEach(() => {
   clearCapabilities();
 });
 
-// MOR-7236: the per-mode step presets and the phone-local `formatStep`
-// are gone — the phone reads the shared tuning-step store
-// (`$lib/stores/tuning.svelte`), so its picker and tune buttons show one
-// value with the spectrum toolbar. Step tables now live in the store and
-// are pinned by `tuning.isolated.test.ts`.
+describe('formatStep', () => {
+  it('formats Hz for values below 1000', () => {
+    expect(formatStep(100)).toBe('100 Hz');
+    expect(formatStep(50)).toBe('50 Hz');
+    expect(formatStep(10)).toBe('10 Hz');
+  });
+
+  it('formats kHz for values >= 1000', () => {
+    expect(formatStep(1000)).toBe('1 kHz');
+    expect(formatStep(5000)).toBe('5 kHz');
+    expect(formatStep(10000)).toBe('10 kHz');
+    expect(formatStep(12500)).toBe('12.5 kHz');
+  });
+});
 
 describe('formatSValue (calibrated radio)', () => {
   it('returns S9 for a calibrated 0 dB-rel-S9 reading', () => {

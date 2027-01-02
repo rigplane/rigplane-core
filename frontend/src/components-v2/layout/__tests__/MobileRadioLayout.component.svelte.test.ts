@@ -874,8 +874,8 @@ describe('MobileRadioLayout shares the tuning step (MOR-7259)', () => {
     flushSync();
     const options = [...t.querySelectorAll<HTMLElement>('.m-step-option')];
     expect(options).toHaveLength(12);
-    expect(options.map((option) => option.textContent!.trim())).toContain('9kHz');
-    expect(options.map((option) => option.textContent!.trim())).toContain('12.5kHz');
+    expect(options.map((option) => option.textContent!.trim())).toContain('9 kHz');
+    expect(options.map((option) => option.textContent!.trim())).toContain('12.5 kHz');
   });
 
   it('a picker choice drives the tune buttons: one shared store value', async () => {
@@ -884,14 +884,14 @@ describe('MobileRadioLayout shares the tuning step (MOR-7259)', () => {
     (radio as unknown as { current: { active?: 'MAIN' | 'SUB' } | null }).current = { active: 'SUB' };
     const t = mountMobile();
     const opener = t.querySelector<HTMLButtonElement>('.m-tune-step')!;
-    expect(opener.textContent!.trim()).toBe('5kHz');
+    expect(opener.textContent!.trim()).toBe('5 kHz');
     setTuningStep(10_000);
     flushSync();
-    expect(opener.textContent!.trim()).toBe('10kHz');
+    expect(opener.textContent!.trim()).toBe('10 kHz');
     opener.click();
     flushSync();
     const options = [...t.querySelectorAll<HTMLButtonElement>('.m-step-option')];
-    options.find((option) => option.textContent!.trim() === '9kHz')!.click();
+    options.find((option) => option.textContent!.trim() === '9 kHz')!.click();
     flushSync();
     expect(getTuningStep()).toBe(9_000);
     const callsBefore = radioIntentSpy.mock.calls.length;

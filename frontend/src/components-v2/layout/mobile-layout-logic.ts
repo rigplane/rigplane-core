@@ -2,6 +2,11 @@
 
 import { calibratedToSUnit, calibratedToDbm, formatDbm as formatDbmText } from '../meters/smeter-scale';
 
+export function formatStep(hz: number): string {
+  if (hz >= 1000) return `${hz / 1000} kHz`;
+  return `${hz} Hz`;
+}
+
 // ── S-meter formatting ──
 // Thin delegates to the shared calibration-aware helpers (MOR-1451): the
 // mobile readouts follow the same profile-declared curve as every other

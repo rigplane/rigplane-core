@@ -60,8 +60,8 @@
     vfoLayoutStyleVars,
   } from './vfo-layout-tokens';
   import { getTxPermit } from '$lib/utils/tx-permit';
-  import { formatSValue, formatDbm, formatPower } from './mobile-layout-logic';
-  import { TUNING_STEPS, formatStep, getTuningStep, setTuningStep } from '$lib/stores/tuning.svelte';
+  import { formatStep, formatSValue, formatDbm, formatPower } from './mobile-layout-logic';
+  import { TUNING_STEPS, getTuningStep, setTuningStep } from '$lib/stores/tuning.svelte';
   import { isSmeterCalibrated } from '../meters/smeter-scale';
   import { openMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
   // MOR-1409 A13a: reads come from the A11/A12-hardened canonical projections
