@@ -148,9 +148,10 @@ _AUDIO_CUT_S = 3.0
 _POST_SILENCE_FRAMES = 85
 
 
-# The time limit of row 5c: long enough for the 1 s release verdict to fall
-# well inside its first half.
-_KEPT_KEY_TOT_S = 8.0
+# The time limit of row 5c: long enough for an unconfirmed first OFF, its retry
+# and the 1 s release verdict (3 + 1 + 3 + 1 s) to fit before the limit less the
+# tolerance below (MOR-7246).
+_KEPT_KEY_TOT_S = 12.0
 
 # How long the held session survives the cut in row 3: seconds, not the
 # recorded ~85 s hold, so the row waits out the simulator's own session
@@ -1142,11 +1143,21 @@ async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) ->
                 timeout=_KEPT_KEY_TOT_S,
                 description="half of the time limit",
             )
+            # The verdict is about 1 s behind a confirmed OFF. A first try
+            # that got no confirmation is retried, so wait for the verdict, but
+            # not past the point where the time limit itself may send OFF
+            # (MOR-7246).
+            latest = keyed_at + _KEPT_KEY_TOT_S - _KEPT_KEY_DEADLINE_TOL_S
+            while (record := (await authority.snapshot()).last_release) is None or (
+                record.verdict is not ReleaseVerdict.STILL_TRANSMITTING
+            ):
+                assert time.monotonic() < latest, f"{cell_id}: verdict {record}"
+                await asyncio.sleep(0.1)
+            # A verdict that arrives late must not pass: the limit's own OFF
+            # could then be ignored too and read as the pinned defect.
+            assert time.monotonic() < latest, f"{cell_id}: late verdict {record}"
         finally:
             sim.ignored_civ_commands.discard((0x1C, 0x00))
-        record = (await authority.snapshot()).last_release
-        assert record is not None
-        assert record.verdict is ReleaseVerdict.STILL_TRANSMITTING, record
         assert sim.ptt_on, f"{cell_id}: the radio left transmit before the limit"
         try:
             await _wait_ptt(sim, False, _KEPT_KEY_TOT_S / 2 + _LEASE_BUDGET_S)
