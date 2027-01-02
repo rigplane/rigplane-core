@@ -81,7 +81,9 @@
     getLocalTuneBlockedReason, getMemoryActionState, requestRadioClear, requestRadioStore,
   } from '$lib/runtime/adapters/panel-adapters';
   import { publishMemoryNames } from '$lib/runtime/memory-names.svelte';
-  import { rfPowerScale, singleReadoutAbSelection, toRitXitProps, tuningSourceView } from '$lib/runtime/props/panel-props';
+  import {
+    rfPowerScale, singleReadoutAbSelection, toRitXitProps, tuningSourceView, vfoSlotSelectable,
+  } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import {
     compositionSurfaces, useSurfacePlan, zoneShowsSurface,
@@ -2554,6 +2556,7 @@
               indicatorReceiver={receiverId}
               suppressIdentitySelectors={stripBy === 'slot'}
               abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
+              slotSelectable={vfoSlotSelectable(runtime.caps)}
               frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
               {receiverInstruments}
               continuitySession={meterContinuitySession}
@@ -2608,6 +2611,7 @@
         {operationControls}
         onSelectVfo={selectVfo}
         abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
+        slotSelectable={vfoSlotSelectable(runtime.caps)}
         onTuneFrequency={tuneFrequency}
         frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
         onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}

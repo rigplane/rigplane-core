@@ -315,6 +315,10 @@ export interface Capabilities {
   vfoScheme: VfoScheme;
   /** Provider identity semantics; absent on older compatible servers. */
   vfoReadback?: VfoReadback;
+  /** MOR-7262: whether the radio can be told to use VFO A or VFO B. Absent on
+   *  older servers: `vfoSlotSelectable` then decides as before. Not the
+   *  `vfoSelect` reading of the radio state. */
+  vfoSelect?: boolean;
   /** Which side `vfo_equalize` overwrites (MOR-6159). Absent when the radio
    *  has no such copy and on older servers; an unknown value means the
    *  direction is not known. Only the hover text reads it. */
@@ -888,6 +892,9 @@ export function validateCapabilities(value: unknown): Capabilities {
     if (!readbacks.includes(raw.vfoReadback as VfoReadback)) {
       invalid('$.vfoReadback', readbacks.join(' | '));
     }
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'vfoSelect')) {
+    requireBoolean(raw.vfoSelect, '$.vfoSelect');
   }
   if (Object.prototype.hasOwnProperty.call(raw, 'frontPanelVfoChangeUnreported')) {
     requireBoolean(
