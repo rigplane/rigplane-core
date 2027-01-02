@@ -25,8 +25,8 @@ from rigplane.runtime._poller_types import (
     SetMode,
     SetNB,
     SetNbDepth,
-    SetNbWidth,
     SetPower,
+    SetPreamp,
     SwitchScopeReceiver,
 )
 from rigplane.testing.timing import await_until
@@ -664,17 +664,28 @@ def test_replaced_same_receiver_write_ends_superseded_in_own_scope() -> None:
     [
         (SwitchScopeReceiver(0), SwitchScopeReceiver(1), SwitchScopeReceiver(0)),
         (SetNbDepth(1, 0), SetNbDepth(2, 1), SetNbDepth(3, 0)),
-        (SetNbWidth(1, 0), SetNbWidth(2, 1), SetNbWidth(3, 0)),
+        (SetPreamp(1, 0), SetPreamp(2, 1), SetPreamp(0, 0)),
     ],
-    ids=["scope-receiver", "nb-depth", "nb-width"],
+    ids=["scope-receiver", "nb-depth", "preamp"],
 )
-def test_radio_wide_command_keeps_only_the_newest(
+def test_newest_command_runs_last_when_receivers_can_share_the_setting(
     first: Command, second: Command, last: Command
 ) -> None:
     queue = CommandQueue()
     for command in (first, second, last):
         queue.put(command)
-    assert queue.drain() == [last]
+    assert queue.drain() == [second, last]
+
+
+def test_a_replaced_intent_keeps_its_position_among_other_intents() -> None:
+    def intent(name: str, command_id: str) -> CommandIntent:
+        return CommandIntent(id=command_id, name=name, params={}, source="websocket")
+
+    first, other, last = intent("a", "1"), intent("b", "2"), intent("a", "3")
+    queue = CommandQueue()
+    for command in (first, other, last):
+        queue.put(command)
+    assert queue.drain() == [last, other]
 
 
 async def test_reused_command_id_does_not_end_the_new_command() -> None:

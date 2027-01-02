@@ -1325,12 +1325,6 @@ async def execute_command_queue_entry(
             reply.remove_done_callback(reply_cancel_callback)
 
 
-# One setting for the whole radio: ``receiver`` is the value itself (the scope
-# selector) or only an admission check (the NB menu items), so the newest
-# command wins whatever receiver it names.
-_RADIO_WIDE_COMMANDS = (SwitchScopeReceiver, SetNbDepth, SetNbWidth)
-
-
 @dataclass(slots=True)
 class _CommandQueueSegment:
     kind: Literal["coalesced", "ordered", "tuning"]
@@ -1537,20 +1531,27 @@ class CommandQueue:
                 ptt_segment = pending
             (ptt_segment or self._coalesced_tail()).ptt.append(entry)
         else:
+            queued = self._coalesced_tail().dedup
+            shared = False
             if isinstance(cmd, CommandIntent):
                 key = (cmd.name, cmd.target)
-            elif not isinstance(cmd, _RADIO_WIDE_COMMANDS) and "receiver" in getattr(
-                type(cmd), "__dataclass_fields__", {}
-            ):
+            elif "receiver" in getattr(type(cmd), "__dataclass_fields__", {}):
                 # One entry per receiver: a SUB write no longer drops the
                 # MAIN one queued ahead of it (MOR-2026).
                 key = (type(cmd), getattr(cmd, "receiver"))
+                shared = any(
+                    other != key and type(waiting.command) is type(cmd)
+                    for other, waiting in queued.items()
+                )
             else:
                 key = type(cmd)
-            segment = self._coalesced_tail()
-            # Plain assignment keeps the replaced entry's queue position.
-            previous = segment.dedup.get(key)
-            segment.dedup[key] = entry
+            previous = queued.get(key)
+            if shared:
+                # Both receivers can share one setting on the radio (the scope
+                # selector, the FTX-1 preamp), so the newest command goes last.
+                queued.pop(key, None)
+            # Otherwise plain assignment keeps the replaced entry's position.
+            queued[key] = entry
             if previous is not None:
                 self._supersede_replaced_entry(previous, entry)
         self._notify.set()
