@@ -825,6 +825,9 @@ async def managed_split(request, virtual_clock: VirtualClock):
     refs = {}
 
     def configure(radio):
+        # MOR-7209: no poller feeds this peer, so a host stall longer than the
+        # freshness window would make the link stale and the gate hold reads.
+        radio._civ_ready_idle_timeout = 3600.0
         controller = Safety().authority()
         radio._controller_authority = controller
         queue.bind_controller(controller)
