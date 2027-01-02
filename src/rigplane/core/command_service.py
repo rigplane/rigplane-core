@@ -42,7 +42,11 @@ from rigplane.core.state_pipeline_contracts import (
 from rigplane.core.state_store import StateStore
 
 if TYPE_CHECKING:
-    from rigplane.core.radio_protocol import StateModelService
+    from rigplane.core.radio_protocol import (
+        PhysicalWriteDispatch,
+        PhysicalWriteReadbackResult,
+        StateModelService,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +68,7 @@ __all__ = [
     "CommandServiceResult",
     "PendingOverlay",
     "PowerWriteQuantum",
+    "WriteOutcome",
     "admitted_level_for_intent",
     "command_intent_from_request",
     "command_response_observation",
@@ -77,6 +82,8 @@ _UNSET = object()
 _MAX_ACTIVE_COMMANDS = 128
 _MAX_READBACK_EXPECTATIONS = 128
 _READBACK_EXPECTATION_GRACE_SECONDS = 2.0
+#: How long a write that reached the wire may wait for its proof (MOR-7239).
+_PHYSICAL_WRITE_CAP_SECONDS = 5.0
 # ACK stays dispatchable for late queue callbacks. Its active bookkeeping uses
 # the existing overlay/readback windows, without implying terminal success.
 _DISPATCHABLE_LIFECYCLE_STATES = ("accepted", "queued", "sent", "acknowledged")
@@ -137,6 +144,50 @@ class FrequencyRefusal:
         if type(requested) is not int or type(kept) is not int:
             return None
         return cls(requested_hz=requested, kept_hz=kept)
+
+
+@dataclass(frozen=True, slots=True)
+class WriteOutcome:
+    """What a dispatched NB, NR or AGC write came to, other than success.
+
+    MOR-7239. ``ENDINGS`` names, per provider status, the lifecycle state,
+    the ``details["outcome"]`` literal and the English reason.
+    """
+
+    ENDINGS: ClassVar[Mapping[str, tuple[Literal["failed", "timed_out"], str, str]]] = {
+        "mismatched": ("failed", "not_applied", "the radio did not apply the setting"),
+        "rejected": ("failed", "refused", "the radio refused the setting"),
+        "timed_out": ("timed_out", "no_answer", "the radio did not answer"),
+        "unverifiable": (
+            "timed_out",
+            "unverifiable",
+            "the setting could not be verified",
+        ),
+    }
+    CONTROLS: ClassVar[tuple[str, ...]] = ("nb", "nr", "agc")
+
+    outcome: str
+    control: str
+    receiver: int
+
+    @classmethod
+    def from_event(cls, event: CommandLifecycleEvent) -> WriteOutcome | None:
+        """The outcome *event* reports, or ``None`` when it reports none."""
+        details, target = event.details or {}, event.target
+        named = details.get("outcome")
+        if (
+            set(details) != {"session_id", "outcome"}
+            or type(named) is not str
+            or target is None
+        ):
+            return None
+        receiver_id = observable_field_path(target).receiver_id
+        for state, outcome, _ in cls.ENDINGS.values():
+            for control in cls.CONTROLS:
+                if (state, outcome, control) == (event.state, named, target.name):
+                    if receiver_id in ("main", "sub"):
+                        return cls(outcome, control, int(receiver_id == "sub"))
+        return None
 
 
 class CommandExecutionInvalidatedError(RuntimeError):
@@ -210,6 +261,7 @@ class CommandService:
         "_events",
         "_executor",
         "_overlays",
+        "_physical_writes",
         "_readback_expectations",
         "_state_model_service",
         "_state_store",
@@ -239,6 +291,10 @@ class CommandService:
         self._subscribers: list[LifecycleSubscriber] = []
         self._overlays: list[PendingOverlay] = []
         self._readback_expectations: list[PendingOverlay] = []
+        self._physical_writes: dict[
+            tuple[CommandSource, str | None, str],
+            tuple[asyncio.TimerHandle, PhysicalWriteDispatch],
+        ] = {}
 
     async def execute(
         self,
@@ -249,11 +305,15 @@ class CommandService:
         """Execute an intent through the injected backend executor."""
 
         start = len(self._events)
+        key = (intent.source, _session_id(intent), intent.id)
+        if (earlier := self._physical_writes.pop(key, None)) is not None:
+            # The issuer reused the id: an older write must not end this command.
+            earlier[0].cancel()
+            earlier[1].close()
         self.emit_lifecycle(intent, "accepted")
         self._record_intent_overlay(intent)
         self.emit_lifecycle(intent, "queued")
         sent_event = self.emit_lifecycle(intent, "sent")
-        key = (intent.source, _session_id(intent), intent.id)
         provider_generation = self._state_store.provider_generation
 
         try:
@@ -486,10 +546,70 @@ class CommandService:
             details=details,
         )
 
+    def track_physical_write(self, dispatch: PhysicalWriteDispatch) -> None:
+        """Wait for what a write that reached the wire did (MOR-7239).
+
+        The provider settles it through :meth:`settle_physical_write`; at the
+        cap this service takes whatever the provider has proved by then.
+        """
+        event = self._last_event(
+            dispatch.command_id,
+            source=dispatch.source,
+            session_id=dispatch.session_id,
+        )
+        if event is None or event.state not in _DISPATCHABLE_LIFECYCLE_STATES:
+            dispatch.close()
+            return
+        timer = asyncio.get_running_loop().call_later(
+            _PHYSICAL_WRITE_CAP_SECONDS,
+            lambda: self.settle_physical_write(dispatch.close()),
+        )
+        key = (dispatch.source, dispatch.session_id, dispatch.command_id)
+        self._physical_writes[key] = (timer, dispatch)
+        if event.target is None or observable_field_path(event.target) != dispatch.path:
+            # The provider reads another receiver's field than the command set.
+            self.settle_physical_write(replace(dispatch.close(), status="unverifiable"))
+
+    def settle_physical_write(self, result: PhysicalWriteReadbackResult) -> None:
+        """End a tracked write's command by the provider's evidence."""
+        source, session_id = result.source, result.session_id
+        write = self._physical_writes.pop((source, session_id, result.command_id), None)
+        if write is None:
+            return
+        write[0].cancel()
+        ending = WriteOutcome.ENDINGS.get(result.status)
+        details: dict[str, Any]
+        state: Literal["failed", "timed_out", "superseded", "reconciled"]
+        message: str | None = None
+        if result.status == "reconciled":
+            snapshot = self._state_store.snapshot()
+            state, message = "reconciled", "confirmed by matching observation"
+            details = {
+                "revision": snapshot.state_revision,
+                "observationSeq": snapshot.observation_seq,
+            }
+        elif result.status == "superseded":
+            state, details = "superseded", {}
+        elif ending is not None:
+            state, outcome, message = ending
+            details = {"outcome": outcome}
+            logger.info("command service: %s: %r", outcome, result)
+        else:
+            state, message = "failed", "provider generation invalidated"
+            details = {"outcome": COMMAND_OUTCOME_INVALIDATED}
+        self._end_command(
+            result.command_id,
+            state,
+            message=message,
+            source=source,
+            session_id=session_id,
+            details=details,
+        )
+
     def _end_command(
         self,
         command_id: str,
-        state: Literal["failed", "timed_out", "superseded"],
+        state: Literal["failed", "timed_out", "superseded", "reconciled"],
         *,
         message: str | None = None,
         source: CommandSource | None = None,

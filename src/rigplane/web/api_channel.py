@@ -342,7 +342,8 @@ def _typed_dict_payload_contract(
                 annotation.__name__ if isinstance(annotation, type) else str(annotation)
             )
             wire_type = _WIRE_FIELD_TYPES[key]
-        rows.append((name, wire_type, True, (notes or {}).get(name, "")))
+        required = name in getattr(producer, "__required_keys__")
+        rows.append((name, wire_type, required, (notes or {}).get(name, "")))
     return ApiWirePayload(1, carried_by, tuple(rows))
 
 
@@ -447,6 +448,9 @@ def _api_channel_payload_contracts() -> dict[str, ApiWirePayload]:
                 "connected": "backend radio link state",
                 "radio_ready": "backend radio readiness (CI-V healthy)",
                 "capabilities": "sorted capability tags the active radio projects",
+                "commandOutcomes": (
+                    "sorted commands that end with what the radio did; none when absent"
+                ),
             },
         ),
     }
