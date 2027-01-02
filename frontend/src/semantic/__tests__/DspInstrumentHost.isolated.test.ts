@@ -548,7 +548,7 @@ describe('DspInstrumentHost finite ownership', () => {
       unmount(component);
     });
 
-    it('the kit seats keep only requested for queued and pending', () => {
+    it('an external NR key keeps its confirmed state, one press and no failure text in every phase', () => {
       for (const phase of PHASES) {
         const onToggle = vi.fn();
         const component = mount(DspInstrumentHostFixture, { target, props: {

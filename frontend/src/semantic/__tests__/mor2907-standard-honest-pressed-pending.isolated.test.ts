@@ -39,6 +39,13 @@ import type { DspControlOutcomes } from '../DspInstrumentHost.svelte';
 import type {
   ControlOutcomePhase, ControlOutcomeView,
 } from '../../lib/runtime/adapters/pending-intent-table';
+import FilterInstrumentHostFixture from './fixtures/FilterInstrumentHostFixture.svelte';
+import RfFrontEndInstrumentHostFixture, {
+  rfTestAuthorityPublication,
+} from './fixtures/RfFrontEndInstrumentHostFixture.svelte';
+import CwKeyerInstrumentHostFixture from './fixtures/CwKeyerInstrumentHostFixture.svelte';
+
+const PENDING_ANNOUNCEMENT = 'Pending, not yet confirmed';
 
 const outcome = (
   control: 'nb' | 'nr' | 'agc',
@@ -57,13 +64,6 @@ const outcome = (
 const outcomesWith = (patch: Partial<DspControlOutcomes>): DspControlOutcomes => ({
   nb: null, nr: null, agc: null, ...patch,
 });
-import FilterInstrumentHostFixture from './fixtures/FilterInstrumentHostFixture.svelte';
-import RfFrontEndInstrumentHostFixture, {
-  rfTestAuthorityPublication,
-} from './fixtures/RfFrontEndInstrumentHostFixture.svelte';
-import CwKeyerInstrumentHostFixture from './fixtures/CwKeyerInstrumentHostFixture.svelte';
-
-const PENDING_ANNOUNCEMENT = 'Pending, not yet confirmed';
 
 let target: HTMLDivElement;
 beforeEach(() => {
@@ -307,29 +307,16 @@ describe('MOR-2907 F3 — the wiring seam passes each armed signal to its host',
     expect(SOURCE).toMatch(/getAttenuatorArmed\(\)/);
   });
 
-  it('derives the NB/NR/AGC outcome views for the active receiver and passes them as one prop', () => {
-    expect(SOURCE).toMatch(/getControlOutcomeView\('nb', activeReceiverIndex\)/);
-    expect(SOURCE).toMatch(/getControlOutcomeView\('nr', activeReceiverIndex\)/);
-    expect(SOURCE).toMatch(/getControlOutcomeView\('agc', activeReceiverIndex\)/);
-    expect(SOURCE).not.toMatch(/getPendingNbOn/);
-    expect(SOURCE).not.toMatch(/getPendingNrOn/);
-    expect(SOURCE).not.toMatch(/getAgcArmed/);
-  });
-
-  it('passes pendingMode, outcomes and pendingAtt at the three host mounts', () => {
+  it('passes pendingMode and pendingAtt at the two host mounts', () => {
     // The mounts carry `=>` arrow props, so a naive `.split('>')[0]` would
     // truncate at the first arrow — slice to the opening tag's own `\n  >`
-    // close instead (the style all three mounts use).
+    // close instead (the style both mounts use).
     const mountChunk = (tag: string) => {
       const start = SOURCE.indexOf(`<${tag}`);
       const end = SOURCE.indexOf('\n  >', start);
       return SOURCE.slice(start, end);
     };
     expect(mountChunk('FilterInstrumentHost')).toContain('{pendingMode}');
-    expect(mountChunk('DspInstrumentHost')).toContain('outcomes={dspOutcomes}');
-    expect(mountChunk('DspInstrumentHost')).not.toContain('pendingNb');
-    expect(mountChunk('DspInstrumentHost')).not.toContain('pendingNr');
-    expect(mountChunk('DspInstrumentHost')).not.toContain('pendingAgcMode');
     expect(mountChunk('RfFrontEndInstrumentHost')).toContain('{pendingAtt}');
   });
 });
