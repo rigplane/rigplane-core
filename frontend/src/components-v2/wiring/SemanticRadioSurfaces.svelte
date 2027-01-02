@@ -57,6 +57,7 @@
   import { EMPTY_SCOPE_PASSBAND_DISPLAY, projectScopePassbandDisplay } from '$lib/runtime/adapters/scope-passband-display';
   import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
+  import { notifyOperator } from '$lib/runtime/commands/radio-intents';
   import {
     EMPTY_PBT_PRESENTATION, projectPbtPresentation, type PbtField,
     type PbtPresentationEvidence, type PbtPresentationState,
@@ -429,6 +430,7 @@
     sessionEpoch: number;
     topologyId: string;
     trigger: HTMLElement;
+    typedDigit?: string;
   }>;
   let frequencyEntryCapture = $state<FrequencyEntryCapture | null>(null);
   let frequencyEntryLifecycle = $state<{ id: string; epoch: number } | null>(null);
@@ -460,38 +462,66 @@
       && activeSlot === capture.expectedActiveSlot;
   }
 
-  function openFrequencyEntry(target: VfoSelection, trigger: HTMLElement): void {
+  /** MOR-7237: why the dialog cannot open; the operator always hears it. */
+  type FrequencyEntryRefusal =
+    | 'core.toast.commandNotSentReconnecting'
+    | 'core.disabledReason.missing'
+    | 'core.band.entry.reason.receiverUnconfirmed'
+    | 'core.vfo.ops.identityUnknownReason';
+  function refuseFrequencyEntry(reason: FrequencyEntryRefusal): void {
+    // An empty code: the notice shows this already localized text as it is.
+    notifyOperator('warning', t(reason), '');
+  }
+
+  function openFrequencyEntry(target: VfoSelection, trigger: HTMLElement, typedDigit?: string): void {
     const state = runtime.state, caps = runtime.caps, session = runtime.controlSession;
     const stateGeneration = state?.providerGeneration;
     const model = toRadioViewModel(state, caps);
     if (state == null || caps == null || session.state !== 'connected'
       || !Number.isSafeInteger(stateGeneration)
       || stateGeneration !== caps.providerGeneration
-      || model === null) return;
+      || model === null) return refuseFrequencyEntry('core.toast.commandNotSentReconnecting');
+    // Without the band group the dialog has no field to type into.
+    if (!frequencyEntrySupported || model.band === undefined) {
+      return refuseFrequencyEntry('core.disabledReason.missing');
+    }
+    // The entry field stays disabled while the active receiver is unknown.
+    if (model.activeReceiver.status !== 'known') {
+      return refuseFrequencyEntry('core.band.entry.reason.receiverUnconfirmed');
+    }
     const candidateExists = model.vfos.some((candidate) => candidate.receiver === target.receiver
       && slotIdentity(candidate.slot) === slotIdentity(target.slot));
-    if (!candidateExists) return;
+    if (!candidateExists || target.slot.kind === 'unknown') {
+      return refuseFrequencyEntry('core.vfo.ops.identityUnknownReason');
+    }
     let expectedActiveSlot: FrequencyEntryCapture['expectedActiveSlot'];
     if (target.slot.kind === 'relative') {
       if (target.receiver !== 'MAIN' || !directFrequencyEntrySupported
-        || caps.vfoReadback !== 'selected_unselected') return;
+        || caps.vfoReadback !== 'selected_unselected') {
+        return refuseFrequencyEntry('core.disabledReason.missing');
+      }
       expectedActiveSlot = 'selected';
     } else if (target.slot.kind === 'slotted') {
-      if (target.receiver !== 'MAIN' || !directFrequencyEntrySupported) return;
+      if (target.receiver !== 'MAIN' || !directFrequencyEntrySupported) {
+        return refuseFrequencyEntry('core.disabledReason.missing');
+      }
       const activeSlot = state.main?.activeSlot;
       const slotStatus = getFieldStatus(state, 'main.activeSlot');
       if (slotStatus?.observed !== true || slotStatus.freshness !== 'fresh'
         || slotStatus.availability !== 'available'
-        || (activeSlot !== 'A' && activeSlot !== 'B')) return;
+        || (activeSlot !== 'A' && activeSlot !== 'B')) {
+        return refuseFrequencyEntry('core.vfo.ops.identityUnknownReason');
+      }
       expectedActiveSlot = activeSlot;
-    } else if (target.slot.kind !== 'unslotted'
-      || (caps.vfoScheme !== 'main_sub' && caps.vfoScheme !== 'single')) return;
+    } else if (caps.vfoScheme !== 'main_sub' && caps.vfoScheme !== 'single') {
+      return refuseFrequencyEntry('core.disabledReason.missing');
+    }
     frequencyEntryLifecycle = null;
     const capture = Object.freeze<FrequencyEntryCapture>({
       target: Object.freeze({ receiver: target.receiver, slot: Object.freeze({ ...target.slot }) }),
       expectedActiveSlot,
       providerGeneration: stateGeneration as number, sessionEpoch: session.epoch,
-      topologyId: model.topologyId, trigger,
+      topologyId: model.topologyId, trigger, typedDigit,
     });
     frequencyEntryCapture = capture;
   }
@@ -2437,6 +2467,7 @@
         : frequencyEntryCapture.target.slot.kind === 'relative'
           ? ` ${frequencyEntryCapture.target.slot.role} VFO` : ''}` : ''}
     returnFocus={frequencyEntryCapture?.trigger}
+    initialText={frequencyEntryCapture?.typedDigit}
     status={frequencyEntryStatus}
     onclose={() => {
       bandInstruments.cancelFrequencyEntry();
@@ -2550,6 +2581,7 @@
               onSelectVfo={selectVfo}
               onTuneFrequency={tuneFrequency}
               onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
+              onFrequencyDigit={openFrequencyEntry}
               disabled={!operational}
               indicatorReceiver={receiverId}
               suppressIdentitySelectors={stripBy === 'slot'}
@@ -2611,6 +2643,7 @@
         onTuneFrequency={tuneFrequency}
         frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
         onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
+        onFrequencyDigit={openFrequencyEntry}
         {hasDualReceiver}
         {receiverInstruments}
         continuitySession={meterContinuitySession}
