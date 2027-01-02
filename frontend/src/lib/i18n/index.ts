@@ -102,6 +102,20 @@ export function tPlural(
   return resolvePlural(baseKey, count, locale, params);
 }
 
+const OUTCOME_TEXT_KEYS: ReadonlyMap<unknown, string> = new Map([
+  ['not_applied', 'core.toast.commandNotApplied'],
+  ['refused', 'core.toast.commandRefused'],
+  ['no_answer', 'core.toast.commandNoAnswer'],
+]);
+const OUTCOME_CONTROL_NAMES: ReadonlyMap<unknown, string> = new Map([
+  ['nb', 'NB'], ['nr', 'NR'], ['agc', 'AGC'],
+]);
+
+/** Text for a command outcome the operator must see, or `null`. Takes `{control}`. */
+export function commandOutcomeTextKey(outcome: unknown): string | null {
+  return OUTCOME_TEXT_KEYS.get(outcome) ?? null;
+}
+
 /**
  * Resolve a server-supplied reason code to a localized toast/dialog
  * message. The wire contract is:
@@ -126,6 +140,11 @@ export function messageFromReasonCode(
   // tunnel arbitrary catalog keys.
   if (!/^[a-zA-Z][a-zA-Z0-9]*$/.test(code)) {
     return t('core.toast.unknown', params);
+  }
+  if (code === 'commandExecutionFailed') {
+    const outcomeKey = commandOutcomeTextKey(params?.outcome);
+    const control = OUTCOME_CONTROL_NAMES.get(params?.control);
+    if (outcomeKey !== null && control !== undefined) return t(outcomeKey, { control });
   }
   const key = `core.toast.${code}`;
   const locale = getLocale();

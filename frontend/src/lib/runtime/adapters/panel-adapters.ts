@@ -74,12 +74,14 @@ import type { Capabilities } from '$lib/types/capabilities';
 import { isFieldAvailable } from '$lib/state/field-status';
 import {
   activeReceiverOrNull,
-  agcArmed, attenuatorArmed, autoNotchArmed, dataModeArmed, filterArmed, filterShapeArmed,
+  agcArmed, attenuatorArmed, autoNotchArmed, controlOutcomeView, dataModeArmed, filterArmed, filterShapeArmed,
   manualNotchArmed, modeArmed, modInputArmed, preampArmed,
   pendingFilterSelection, pendingFrequencyHz, pendingManualNotchWidth, pendingNbOn,
   pendingNarrow, pendingNotchMode, pendingNrOn, pendingPreampLevel,
   pendingRepeaterShift, pendingRepeaterTone, pendingRepeaterOffset, pendingToneFreq,
   type ArmedFact,
+  type ControlOutcomeControl,
+  type ControlOutcomeView,
   type SupersededPredicate,
 } from './pending-intent-table';
 import {
@@ -630,6 +632,15 @@ export function getPendingNrOn(receiver: 0 | 1): boolean | null {
   return pendingNrOn(getCommandLifecycles(), readRuntimeState, Date.now(), lifecycleSuperseded, receiver);
 }
 
+/** What the radio did with the last NB/NR/AGC command; `null` when the receiver is unknown. */
+export function getControlOutcomeView(
+  control: ControlOutcomeControl, receiver: 0 | 1 | null,
+): ControlOutcomeView | null {
+  return controlOutcomeView(
+    getCommandLifecycles(), readRuntimeState, Date.now(), lifecycleSuperseded, control, receiver,
+  );
+}
+
 /** Freshest unconfirmed `set_narrow` target for `receiver`, or `null`
  *  (MOR-2640). Same single-strand boolean shape as `getPendingNbOn`/
  *  `getPendingNrOn` above — the same decision table, so confirmation,
@@ -695,6 +706,7 @@ export function getPendingToneFreq(receiver: 0 | 1): number | null {
 
 // ── Generic armed/pending signal (MOR-1519) ──
 export type { ArmedFact } from './pending-intent-table';
+export type { ControlOutcomeControl, ControlOutcomePhase, ControlOutcomeView } from './pending-intent-table';
 
 /**
  * MODE buttons' armed fact (MOR-1519, first consumer of the generic signal
