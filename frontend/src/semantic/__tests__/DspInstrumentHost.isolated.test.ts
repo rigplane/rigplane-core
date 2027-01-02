@@ -7,7 +7,7 @@ import { createFiniteRendererContext } from '../../primitives/control-instrument
 import FiniteControlRendererFixture, {
   resetRetainedInvocations, retainedInvocations,
 } from '../../primitives/control-instruments/__tests__/support/FiniteControlRendererFixture.svelte';
-import type { DspFiniteChoiceValue } from '../dsp-instruments';
+import type { DspFiniteChoiceValue, DspNotchMode } from '../dsp-instruments';
 import type { DspViewModel, RadioViewModel } from '../radio-view-model';
 import { topologyFixtures, withDsp } from '../fixtures/topologies';
 import DspInstrumentHostFixture from './fixtures/DspInstrumentHostFixture.svelte';
@@ -133,6 +133,197 @@ describe('DspInstrumentHost finite ownership', () => {
     nr.click();
     expect(onToggle).not.toHaveBeenCalled();
     unmount(component);
+  });
+
+  // MOR-7248: a layout may render the same handle snippet more than
+  // once. Each placement owns its ids (see `InstrumentPlacement`), and the
+  // press-and-hold swallow is scoped to the pressed placement.
+  describe('repeated placements', () => {
+    const slot = (name: string): HTMLElement =>
+      target.querySelector<HTMLElement>(`[data-slot="${name}"]`)!;
+    const slotButton = (name: string, testid: string): HTMLButtonElement =>
+      slot(name).querySelector<HTMLButtonElement>(`[data-testid="${testid}"]`)!;
+    const expectUniqueIds = (): void => {
+      const ids = [...target.querySelectorAll('[id]')].map((node) => node.id);
+      expect(new Set(ids).size).toBe(ids.length);
+    };
+    const describedTargets = (button: Element): HTMLElement[] =>
+      (button.getAttribute('aria-describedby') ?? '').split(' ').filter(Boolean)
+        .map((id) => document.getElementById(id)!);
+
+    it('gives two waiting NR copies distinct ids that resolve inside their own placement', () => {
+      const props = proxy({
+        view: base(), presentation: 'repeated' as const, pendingNr: true as boolean | null,
+      });
+      const component = mount(DspInstrumentHostFixture, { target, props });
+      flushSync();
+      expectUniqueIds();
+      for (const name of ['nr-a', 'nr-b']) {
+        const root = slot(name);
+        const button = slotButton(name, 'dsp-nrActive');
+        expect(button.dataset.pendingStatus).toBe('pending');
+        const nodes = describedTargets(button);
+        expect(nodes.length).toBeGreaterThan(0);
+        for (const node of nodes) {
+          expect(root.contains(node)).toBe(true);
+          expect(node.textContent).not.toBe('');
+        }
+      }
+      unmount(component);
+    });
+
+    it('moves a normal and a compact NR through waiting to confirmed together, with one callback per click', () => {
+      const onToggle = vi.fn();
+      const props = proxy({
+        view: base(), presentation: 'repeated' as const,
+        pendingNr: true as boolean | null, onToggle,
+      });
+      const component = mount(DspInstrumentHostFixture, { target, props });
+      flushSync();
+      const normal = slotButton('nr-a', 'dsp-nrActive');
+      const compact = slotButton('nr-compact-a', 'dsp-compact-nr');
+      expect(normal.dataset.pendingStatus).toBe('pending');
+      expect(compact.dataset.pendingStatus).toBe('pending');
+      props.pendingNr = null;
+      flushSync();
+      for (const button of [normal, compact]) {
+        expect(button.dataset.pendingStatus).toBe('confirmed');
+        expect(button.getAttribute('aria-pressed')).toBe('true');
+      }
+      normal.click();
+      expect(onToggle).toHaveBeenCalledExactlyOnceWith('nrActive', false);
+      unmount(component);
+    });
+
+    it('disables both unavailable NR copies with their own reason text', () => {
+      const onToggle = vi.fn();
+      const view = base();
+      const message = 'The provider refused this receiver NR state.';
+      view.dsp!.nrActive = { reading: { status: 'unknown' },
+        availability: { structural: true, operational: false, message } };
+      const props = proxy({ view, presentation: 'repeated' as const, onToggle });
+      const component = mount(DspInstrumentHostFixture, { target, props });
+      flushSync();
+      expectUniqueIds();
+      const reasonIds = new Set<string>();
+      for (const name of ['nr-a', 'nr-b']) {
+        const root = slot(name);
+        const button = slotButton(name, 'dsp-nrActive');
+        expect(button.disabled).toBe(true);
+        const nodes = describedTargets(button);
+        expect(nodes.length).toBeGreaterThan(0);
+        for (const node of nodes) {
+          expect(root.contains(node)).toBe(true);
+          expect(node.textContent).toBe(message);
+          reasonIds.add(node.id);
+        }
+        button.click();
+      }
+      // Same reason, two distinct nodes — one per placement.
+      expect(reasonIds.size).toBe(2);
+      expect(onToggle).not.toHaveBeenCalled();
+      unmount(component);
+    });
+
+    it('returns both copies to the confirmed reading when pending clears without confirmation', () => {
+      const props = proxy({
+        view: base(), presentation: 'repeated' as const, pendingNr: true as boolean | null,
+      });
+      const component = mount(DspInstrumentHostFixture, { target, props });
+      flushSync();
+      const buttons = [slotButton('nr-a', 'dsp-nrActive'), slotButton('nr-b', 'dsp-nrActive')];
+      expect(buttons.map((button) => button.dataset.pendingStatus)).toEqual(['pending', 'pending']);
+      props.pendingNr = null;
+      flushSync();
+      for (const button of buttons) {
+        expect(button.dataset.pendingStatus).toBe('confirmed');
+        expect(button.getAttribute('aria-pressed')).toBe('true');
+        expect(button.hasAttribute('aria-describedby')).toBe(false);
+      }
+      unmount(component);
+    });
+
+    it('keeps focus on the clicked copy through pending and confirmed', () => {
+      const onToggle = vi.fn();
+      const props = proxy({
+        view: base(), presentation: 'repeated' as const,
+        pendingNr: null as boolean | null, onToggle,
+      });
+      const component = mount(DspInstrumentHostFixture, { target, props });
+      flushSync();
+      const first = slotButton('nr-a', 'dsp-nrActive');
+      const second = slotButton('nr-b', 'dsp-nrActive');
+      first.focus();
+      first.click();
+      expect(onToggle).toHaveBeenCalledTimes(1);
+      props.pendingNr = true;
+      flushSync();
+      expect(document.activeElement).toBe(first);
+      props.pendingNr = null;
+      flushSync();
+      expect(document.activeElement).toBe(first);
+      expect(document.activeElement).not.toBe(second);
+      unmount(component);
+    });
+
+    it('does not let a hold on one copy swallow the click on another', () => {
+      vi.useFakeTimers();
+      try {
+        const onToggle = vi.fn();
+        const onOpenSettings = vi.fn();
+        const props = proxy({
+          view: base(), presentation: 'repeated' as const, onToggle, onOpenSettings,
+        });
+        const component = mount(DspInstrumentHostFixture, { target, props });
+        flushSync();
+        const first = slotButton('nr-compact-a', 'dsp-compact-nr');
+        const second = slotButton('nr-compact-b', 'dsp-compact-nr');
+        first.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        expect(onOpenSettings).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(500);
+        expect(onOpenSettings).toHaveBeenCalledExactlyOnceWith('nr');
+        second.click();
+        expect(onToggle).toHaveBeenCalledExactlyOnceWith('nrActive', false);
+        // A fresh hold on the first copy still swallows its own completing click.
+        first.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        vi.advanceTimersByTime(500);
+        expect(onOpenSettings).toHaveBeenCalledTimes(2);
+        first.click();
+        expect(onToggle).toHaveBeenCalledTimes(1);
+        unmount(component);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('shares no id between repeated NB, notch and AGC copies', () => {
+      const props = proxy({
+        view: base(), presentation: 'repeated' as const,
+        pendingNb: true as boolean | null,
+        pendingNotch: 'auto' as DspNotchMode | null,
+        pendingAgcMode: 1 as number | null,
+      });
+      const component = mount(DspInstrumentHostFixture, { target, props });
+      flushSync();
+      expectUniqueIds();
+      for (const name of ['nb-a', 'nb-b']) {
+        expect(slotButton(name, 'dsp-nbActive').dataset.pendingStatus).toBe('pending');
+      }
+      for (const name of ['notch-a', 'notch-b']) {
+        const group = slot(name).querySelector('[data-testid="dsp-notchMode"]')!;
+        expect(group.getAttribute('data-notch-status')).toBe('pending');
+        for (const node of describedTargets(group)) {
+          expect(slot(name).contains(node)).toBe(true);
+        }
+      }
+      for (const name of ['agc-a', 'agc-b']) {
+        const key = slot(name).querySelector('[data-testid="dsp-agcMode-1"]')!;
+        expect(key.getAttribute('data-armed')).toBe('true');
+        const describedBy = key.getAttribute('aria-describedby')!;
+        expect(slot(name).contains(document.getElementById(describedBy))).toBe(true);
+      }
+      unmount(component);
+    });
   });
 
   it('does not select an offered choice for out-of-list or unknown truth', () => {

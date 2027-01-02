@@ -13,8 +13,6 @@
   const tuningTitle = (field: TxAuxField<unknown>): string | undefined =>
     field.reading.status === 'known' && field.reading.value === 'tuning'
       ? 'ATU: tuning' : undefined;
-
-  let sequence = 0;
 </script>
 
 <script lang="ts">
@@ -36,6 +34,7 @@
   import {
     TX_AUX_TOGGLES, type TxAuxFiniteHandles, type TxAuxToggleField,
   } from './tx-aux-finite';
+  import InstrumentPlacement from './InstrumentPlacement.svelte';
 
   interface ExistingProps {
     view: RadioViewModel | null;
@@ -58,9 +57,9 @@
       ? TRANSMIT_CAPABILITIES.vox.id : TRANSMIT_CAPABILITIES.txSettings.id;
   let tuneBlocked = $derived(view === null ? [] : keyBlockedReasons(view, tx));
 
-  const blockedId = `tx-aux-blocked-${++sequence}`;
-  const reasonIdPrefix = `tx-aux-reason-${sequence}`;
-  const tuneAtuReasonId = `${reasonIdPrefix}-tune-atu`;
+  // Reason/announcement ids are per rendered placement (see
+  // `InstrumentPlacement`): each handle snippet below derives its own from
+  // the placement id it receives, so a repeated handle never repeats an id.
 
   function sourceField(field: TxAuxToggleField): TxAuxField<boolean | AtuStatus> | undefined {
     return txAux?.[field];
@@ -124,36 +123,40 @@
     tuneSeat.destroy();
   });
 
-  const reasonIdOf = (field: TxAuxToggleField): string | undefined => {
+  const reasonIdOf = (field: TxAuxToggleField, placementId: string): string | undefined => {
     const source = sourceField(field);
-    return source && reasonTextOf(source) !== undefined ? `${reasonIdPrefix}-${field}` : undefined;
+    return source && reasonTextOf(source) !== undefined ? `${placementId}-${field}` : undefined;
   };
 </script>
 
 {#snippet toggleControl(field: TxAuxToggleField, label: string)}
   {@const source = sourceField(field)}
   {#if source?.availability.structural}
-    {@const behavior = toggleBehaviors[field]}
-    {#if finiteAppearance}
-      {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
-        seat={toggleSeats[field]} renderer={finiteAppearance.toggle}
-        capability={capabilityOf(field)}
-      />{/key}{/key}
-    {:else}
-      <button
-        type="button" class="tx-aux-toggle v2-control-button v2-control-button--compact"
-        data-testid={`tx-aux-${field}`} data-field={field}
-        {...{ [CAPABILITY_ATTRIBUTE]: capabilityOf(field) }}
-        data-surface="hardware" data-indicator-style="dot" data-indicator-color="cyan"
-        data-active={behavior.confirmed} data-disabled-reason={reasonOf(source)}
-        title={controlTooltip(field === 'atu' ? 'tuner' : field, reasonTextOf(source) ?? tuningTitle(source))} aria-label={label}
-        aria-describedby={reasonIdOf(field)} aria-pressed={behavior.confirmed}
-        disabled={!behavior.available} onclick={() => behavior.invoke()}
-      >{label}</button>
-      {#if reasonTextOf(source) !== undefined}
-        <span id={reasonIdOf(field)} class="sr-only">{reasonTextOf(source)}</span>
-      {/if}
-    {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const behavior = toggleBehaviors[field]}
+        {#if finiteAppearance}
+          {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
+            seat={toggleSeats[field]} renderer={finiteAppearance.toggle}
+            capability={capabilityOf(field)}
+          />{/key}{/key}
+        {:else}
+          <button
+            type="button" class="tx-aux-toggle v2-control-button v2-control-button--compact"
+            data-testid={`tx-aux-${field}`} data-field={field}
+            {...{ [CAPABILITY_ATTRIBUTE]: capabilityOf(field) }}
+            data-surface="hardware" data-indicator-style="dot" data-indicator-color="cyan"
+            data-active={behavior.confirmed} data-disabled-reason={reasonOf(source)}
+            title={controlTooltip(field === 'atu' ? 'tuner' : field, reasonTextOf(source) ?? tuningTitle(source))} aria-label={label}
+            aria-describedby={reasonIdOf(field, placementId)} aria-pressed={behavior.confirmed}
+            disabled={!behavior.available} onclick={() => behavior.invoke()}
+          >{label}</button>
+          {#if reasonTextOf(source) !== undefined}
+            <span id={reasonIdOf(field, placementId)} class="sr-only">{reasonTextOf(source)}</span>
+          {/if}
+        {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 
@@ -163,30 +166,36 @@
 {#snippet monitor()}{@render toggleControl('monitor', 'MON')}{/snippet}
 {#snippet atuTune()}
   {#if txAux?.atu.availability.structural}
-    {@const atuReason = reasonTextOf(txAux.atu)}
-    {@const tuneReason = tuneInput().title}
-    {@const tuneDescribedBy = atuReason !== undefined
-      ? tuneAtuReasonId : tuneBlocked.length > 0 ? blockedId : undefined}
-    {#if finiteAppearance}
-      {#key rendererContext}{#key finiteAppearance.action}<ControlInstrumentRendererHost
-        seat={tuneSeat} renderer={finiteAppearance.action}
-        capability={TRANSMIT_CAPABILITIES.tune.id}
-      />{/key}{/key}
-    {:else}
-      <button
-        type="button" class="tx-aux-tune v2-control-button v2-control-button--compact"
-        data-surface="hardware" data-testid="tx-aux-atu-tune"
-        {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.tune.id }}
-        title={controlTooltip('atuTune', tuneReason)} aria-describedby={tuneDescribedBy}
-        disabled={!tuneBehavior.available} onclick={() => tuneBehavior.invoke()}
-      >TUNE</button>
-      {#if atuReason !== undefined}
-        <span id={tuneAtuReasonId} class="sr-only">{atuReason}</span>
-      {/if}
-    {/if}
-    {#if tuneBlocked.length > 0}
-      <span id={blockedId} class="sr-only">{tuneBlocked.map((code) => blockedLabel(code)).join('; ')}</span>
-    {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const tuneAtuReasonId = `${placementId}-tune-atu`}
+        {@const blockedId = `${placementId}-blocked`}
+        {@const atuReason = reasonTextOf(txAux.atu)}
+        {@const tuneReason = tuneInput().title}
+        {@const tuneDescribedBy = atuReason !== undefined
+          ? tuneAtuReasonId : tuneBlocked.length > 0 ? blockedId : undefined}
+        {#if finiteAppearance}
+          {#key rendererContext}{#key finiteAppearance.action}<ControlInstrumentRendererHost
+            seat={tuneSeat} renderer={finiteAppearance.action}
+            capability={TRANSMIT_CAPABILITIES.tune.id}
+          />{/key}{/key}
+        {:else}
+          <button
+            type="button" class="tx-aux-tune v2-control-button v2-control-button--compact"
+            data-surface="hardware" data-testid="tx-aux-atu-tune"
+            {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.tune.id }}
+            title={controlTooltip('atuTune', tuneReason)} aria-describedby={tuneDescribedBy}
+            disabled={!tuneBehavior.available} onclick={() => tuneBehavior.invoke()}
+          >TUNE</button>
+          {#if atuReason !== undefined}
+            <span id={tuneAtuReasonId} class="sr-only">{atuReason}</span>
+          {/if}
+        {/if}
+        {#if tuneBlocked.length > 0}
+          <span id={blockedId} class="sr-only">{tuneBlocked.map((code) => blockedLabel(code)).join('; ')}</span>
+        {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 
