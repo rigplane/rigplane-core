@@ -130,10 +130,13 @@ export interface ContinuousScalarRendererLease {
   pointer(token: number, candidate: number): void;
   endPointer(token: number): void;
   cancelPointer(token: number): void;
+  /** Pointer or key press on a native range: what it changes belongs to the receiver and session
+   * of this moment. A press that changes nothing fires no `change`, so the next press replaces it. */
+  beginNative(): void;
   nativeInput(candidate: number): void;
   /** MOR-1691: the native range's `change` commit — under an `'on-release'`
    * dispatch mode this is what hands the held gesture candidate to
-   * `request`; under any other mode it is inert. */
+   * `request`. It also ends the gesture of `beginNative`. */
   nativeChange(): void;
   wheel(event: ScalarStepInput): void;
   key(event: ScalarKeyInput): boolean;
@@ -575,6 +578,7 @@ export function createContinuousScalar(
   let rendererSequence = 0;
   let gestureSequence = 0;
   let activeGesture: { renderer: number; token: number } | null = null;
+  let nativeGesture: AuthorityIdentity | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let wheelTimer: ReturnType<typeof setTimeout> | null = null;
   let invalidationGeneration = 0;
@@ -889,11 +893,17 @@ export function createContinuousScalar(
         current();
         if (activeGesture?.renderer === renderer && activeGesture.token === token) clearTransient();
       },
+      beginNative(): void {
+        if (rendererIsCurrent(renderer, isCurrent)) nativeGesture = authorityOf(current());
+      },
       nativeInput(candidate: number): void {
+        // The browser keeps a drag alive across a receiver change; its rest is not for the new receiver.
+        if (nativeGesture !== null && !sameAuthority(nativeGesture, authorityOf(current()))) return;
         applyCandidate(renderer, isCurrent, 'native-input', candidate);
       },
       nativeChange(): void {
         if (!rendererIsCurrent(renderer, isCurrent)) return;
+        nativeGesture = null;
         current();
         commitRelease('native-input');
       },
@@ -980,6 +990,7 @@ function inactiveRendererLease(
     pointer: () => {},
     endPointer: () => {},
     cancelPointer: () => {},
+    beginNative: () => {},
     nativeInput: () => {},
     nativeChange: () => {},
     wheel: () => {},

@@ -1057,6 +1057,36 @@ describe('full Filter Width scalar feedback', () => {
     } finally { void surface.dispose(); }
   });
 
+  it('stops a width drag when the receiver changes under the held thumb (MOR-7265)', () => {
+    const request = vi.fn();
+    const state = new SvelteMap<string, Readonly<CommandScalarFeedback>>([['feedback', widthFeedback()]]);
+    const surface = render(base(), { onFilterWidthChange: request }, {
+      get filterWidthFeedback() { return state.get('feedback')!; },
+    });
+    try {
+      const input = surface.input('filter-width')!;
+      const drag = (value: string) => {
+        input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        flushSync();
+      };
+      input.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      drag('3000');
+      flushSync(() => state.set('feedback', widthFeedback('idle', {
+        confirmed: 2100, scope: { control: 'filter-width', receiver: 1 },
+      })));
+      drag('2800');
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(request.mock.calls).toEqual([[3000]]);
+
+      input.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      flushSync(() => state.set('feedback', widthFeedback()));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      drag('2500');
+      expect(request.mock.calls).toEqual([[3000], [2500]]);
+    } finally { void surface.dispose(); }
+  });
+
   it('disposes the owner so detached input callbacks cannot dispatch', () => {
     const request = vi.fn();
     const surface = render(base(), { onFilterWidthChange: request }, {
@@ -1116,6 +1146,33 @@ describe('passband scalar feedback (MOR-1687 part 1)', () => {
       // long-tail ticket owns that row's number).
       expect(s.output(`filter-${field}`)!.textContent).toBe(field === 'ifShift' ? '0' : '600');
     }, {}, { [feedbackKey]: passbandFeedback(control, PENDING) } as PendingProps);
+  });
+
+  it.each(ROWS)('%s: commits nothing when the receiver changes under the held thumb (MOR-7265)', (field, handler, control, feedbackKey) => {
+    const request = vi.fn();
+    const state = new SvelteMap<string, Readonly<CommandScalarFeedback>>([['feedback', passbandFeedback(control)]]);
+    const surface = render(base(), { [handler]: request }, {
+      get [feedbackKey]() { return state.get('feedback')!; },
+    } as PendingProps);
+    try {
+      const input = () => surface.input(`filter-${field}`)!;
+      const fire = (type: string, value?: string) => {
+        if (value !== undefined) input().value = value;
+        input().dispatchEvent(new Event(type, { bubbles: true }));
+        flushSync();
+      };
+      fire('pointerdown');
+      fire('input', '300');
+      flushSync(() => state.set('feedback', passbandFeedback(control, { scope: { control, receiver: 1 } })));
+      fire('input', '600');
+      fire('change');
+      expect(request).not.toHaveBeenCalled();
+
+      fire('pointerdown');
+      fire('input', '600');
+      fire('change');
+      expect(request).toHaveBeenCalledExactlyOnceWith(600);
+    } finally { void surface.dispose(); }
   });
 
   it.each(ROWS)('%s: announces a submitted command politely with the control name and target', (field, _handler, control, feedbackKey) => {

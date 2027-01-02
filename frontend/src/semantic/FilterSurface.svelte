@@ -199,6 +199,10 @@
     return config.slots.find((slot) => slot.filter === selected)?.factoryWidthHz ?? null;
   }
 
+  function activeReceiverKey(): string {
+    return view.activeReceiver.status === 'known' ? view.activeReceiver.receiver : 'unknown';
+  }
+
   function filterWidthInput(): Readonly<ContinuousScalarInput> {
     const field = modeFilter?.filterWidth;
     const domain = {
@@ -225,7 +229,7 @@
       evidence: 'reading',
       reading: field?.reading.status === 'known'
         ? { status: 'known', value: field.reading.value } : { status: 'unknown' },
-      ownerKey: 'filter-width-legacy', domain, enabled, request,
+      ownerKey: `filter-width:${activeReceiverKey()}`, domain, enabled, request,
     };
   }
   const filterWidthScalar = createContinuousScalar(
@@ -502,7 +506,7 @@
       evidence: 'reading',
       reading: enabled && value !== null && Number.isFinite(value)
         ? { status: 'known', value } : { status: 'unknown' },
-      ownerKey: `filter-passband-${field}`, domain, enabled, request,
+      ownerKey: `filter-passband-${field}:${activeReceiverKey()}`, domain, enabled, request,
     };
   }
 
@@ -686,7 +690,10 @@
               aria-valuenow={filterWidthView.canonical ?? undefined}
               aria-valuetext={filterWidthView.canonical === null
                 ? undefined : formatExactWidth(filterWidthView.canonical)}
+              onpointerdown={() => filterWidthLease?.beginNative()}
+              onkeydown={() => filterWidthLease?.beginNative()}
               oninput={(event) => filterWidthLease?.nativeInput(event.currentTarget.valueAsNumber)}
+              onchange={() => filterWidthLease?.nativeChange()}
             />
           {/if}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -728,6 +735,8 @@
             disabled={!row.view.editable}
             data-command-phase={row.view.phase ?? undefined}
             aria-busy={row.view.busy}
+            onpointerdown={() => row.lease?.beginNative()}
+            onkeydown={() => row.lease?.beginNative()}
             oninput={(event) => row.lease?.nativeInput(event.currentTarget.valueAsNumber)}
             onchange={() => row.lease?.nativeChange()}
           />

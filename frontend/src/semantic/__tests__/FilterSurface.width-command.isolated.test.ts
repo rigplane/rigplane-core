@@ -142,4 +142,38 @@ describe('MOR-2529 native range input with unread filter selection', () => {
       'set_filter_width', { width: 3200, receiver: 0 }, expect.any(String),
     );
   });
+
+  it('drops a width still waiting to be sent when the receiver changes (MOR-7265)', () => {
+    h.state = { ...h.state!, sub: structuredClone(h.state!.main!) };
+    const { onFilterWidthChange } = makeFilterHandlers();
+    onFilterWidthChange(3200);
+    h.state = { ...h.state!, active: 'SUB' };
+    vi.advanceTimersByTime(200);
+    expect(h.sendCommand).not.toHaveBeenCalled();
+
+    onFilterWidthChange(3200);
+    vi.advanceTimersByTime(200);
+    expect(h.sendCommand).toHaveBeenCalledExactlyOnceWith(
+      'set_filter_width', { width: 3200, receiver: 1 }, expect.any(String),
+    );
+  });
+
+  it('drops a preset width still waiting to be sent when the receiver changes (MOR-7265)', () => {
+    const observed = { ...h.state!.main!, filter: 1 };
+    const fieldStatus = { ...h.state!.fieldStatus };
+    fieldStatus['main.filter'] = fieldStatus['main.mode']!;
+    fieldStatus['sub.filter'] = fieldStatus['main.mode']!;
+    h.state = { ...h.state!, main: observed, sub: structuredClone(observed), fieldStatus };
+    const { onFilterPresetChange } = makeFilterHandlers();
+    onFilterPresetChange(1, 3200);
+    h.state = { ...h.state!, active: 'SUB' };
+    vi.advanceTimersByTime(200);
+    expect(h.sendCommand).not.toHaveBeenCalled();
+
+    onFilterPresetChange(1, 3200);
+    vi.advanceTimersByTime(200);
+    expect(h.sendCommand).toHaveBeenCalledExactlyOnceWith(
+      'set_filter_width', { width: 3200, receiver: 1 }, expect.any(String),
+    );
+  });
 });
