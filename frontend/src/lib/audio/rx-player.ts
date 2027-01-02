@@ -218,6 +218,7 @@ export class RxPlayer {
   // previous schedule() call and the longest stall since it was last reset.
   private _lastScheduleAt: number | null = null;
   private _stallSec = 0;
+  private _stallAt = 0;
   // Scheduled-but-not-yet-ended buffer sources (MOR-3965). Entries remove
   // themselves on 'ended'; stop() clears the list with the context.
   private _scheduledSrcs: ScheduledSource[] = [];
@@ -824,7 +825,14 @@ export class RxPlayer {
     this._lastScheduleAt = now;
     if (previous === null) return;
     const gap = now - previous;
-    if (gap >= STALL_MIN_SEC) this._stallSec = Math.max(this._stallSec, Math.min(gap, STALL_MAX_SEC));
+    if (gap >= STALL_MIN_SEC) {
+      this._stallSec = Math.max(this._stallSec, Math.min(gap, STALL_MAX_SEC));
+      this._stallAt = now;
+    } else if (this._stallSec > 0 && now - this._stallAt > 2) {
+      // PROBE (MOR-7117, never merge): back to the normal delay 2 s after the last stall.
+      this._stallSec = 0;
+      this._trimToBounds(this._ceilingSec);
+    }
   }
 
   private schedule(buf: AudioBuffer): void {
