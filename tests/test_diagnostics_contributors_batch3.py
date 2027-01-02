@@ -389,3 +389,31 @@ def test_errors_redacts_paths_in_tracebacks(tmp_path: Path) -> None:
     # Each traceback_line should contain <USER> token after redaction.
     tb_lines = payload["items"][0]["traceback_lines"]
     assert any("<USER>" in line for line in tb_lines)
+
+
+# ------------------------------------------------- logs: MOR-7232 error isolation
+
+
+def test_logs_read_error_leaves_no_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OSError while reading one log never leaves an unredacted copy."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    src = log_dir / "rigplane.log"
+    src.write_bytes(b"password = FAKETEST-PW-B3-ERR\n")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    real_open = Path.open
+
+    def _failing_open(self: Path, *args: object, **kwargs: object) -> object:
+        if self == src:
+            raise OSError("simulated read failure")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", _failing_open)
+    LogsContributor().contribute(_make_ctx(log_dir=log_dir), out_dir)
+
+    assert not (out_dir / "rigplane.log").exists()
+    assert list(out_dir.iterdir()) == []

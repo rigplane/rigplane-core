@@ -18,7 +18,6 @@
   import { getWsConnected, hasEverConnected } from '$lib/stores/connection.svelte';
   import { deriveVfoEqualizeTooltip } from '$lib/runtime/adapters/vfo-adapter';
   import { deriveLinkFault } from '$lib/runtime/adapters/link-fault';
-  import { applyModeDefault } from '$lib/stores/tuning.svelte';
   import { getKeyboardConfig, getScopeSource, hasAnyScope, hasSpectrum } from '$lib/stores/capabilities.svelte';
   import { getScopeViewEpoch } from '$lib/stores/scope-hold.svelte';
   import type { SkinId } from '../../skins/registry';
@@ -481,12 +480,7 @@
   // microphone controls; the dialog closes itself before calling.
   setContext<OpenTxAudioSettings>(TX_AUDIO_SETTINGS_CONTEXT, () => { void requestOpen('tx-levels-link', 'tx-audio'); });
 
-  $effect(() => {
-    if (activeMode) {
-      applyModeDefault(activeMode);
-    }
-  });
-
+  // Step driving lives in TuningStepDriver (App.svelte); layouts never drive it.
   $effect(() => {
     if (!isLandscape) {
       landscapeSpectrumDismissed = false;

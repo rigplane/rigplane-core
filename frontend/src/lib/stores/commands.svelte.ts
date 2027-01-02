@@ -3,10 +3,15 @@ import type { ServerState } from '../types/state';
 import type { RadioIntentName } from '../runtime/commands/radio-intents';
 
 export type CommandLifecycleStatus = 'pending' | 'acknowledged' | 'confirmed' | 'failed' | 'cancelled' | 'timed-out';
+/** Terminal read-back outcome, kept on the record; silent values end the wait with no phase. */
+export type CommandLifecycleOutcome = 'not_applied' | 'refused' | 'no_answer' | 'unverifiable';
 export interface CommandLifecycle {
   id: string; name: string; params: Readonly<Record<string, unknown>>;
   originalEpoch: number; eventEpoch?: number; createdAt: number; updatedAt: number;
   timeoutMs: number; status: CommandLifecycleStatus; error?: string; errorCode?: string;
+  outcome?: CommandLifecycleOutcome;
+  /** True when the server advertised a read-back outcome for this command. */
+  advertised?: boolean;
   /** Actual provider at submission; absent/null legacy records fail closed. */
   providerGeneration?: number | null;
   /**
@@ -44,7 +49,7 @@ export interface CommandLifecycle {
 }
 export interface BeginCommandInput {
   id: string; name: string; params: Readonly<Record<string, unknown>>;
-  originalEpoch: number; timeoutMs?: number;
+  originalEpoch: number; timeoutMs?: number; advertised?: boolean;
 }
 export interface CommandLifecycleHold {
   readonly commandId: string; readonly originalEpoch: number; readonly eventEpoch: number;
@@ -54,6 +59,7 @@ export interface CommandLifecycleProjection {
   readonly commandId: string; readonly originalEpoch: number; readonly eventEpoch: number;
   readonly kind: 'held' | 'superseded' | 'timed-out' | 'failed';
   readonly reason?: string; readonly expiresAt?: number; readonly error?: string;
+  readonly outcome?: CommandLifecycleOutcome;
 }
 
 export interface ControlFeedbackScope {
@@ -589,6 +595,8 @@ function retainTerminalOutcome(command: CommandLifecycle): void {
     timers.delete(key(command.id, command.originalEpoch));
   }, OUTCOME_RETENTION_MS));
 }
+/** Wait for a command whose outcome the server reports: longer than the server's 3 s hold plus its 5 s cap. */
+const ADVERTISED_GUARD_MS = 15_000;
 /**
  * Both submission and post-ack confirmation use this bounded, per-record
  * deadline. A delivery acknowledgement restarts it instead of leaving the
@@ -596,13 +604,14 @@ function retainTerminalOutcome(command: CommandLifecycle): void {
  */
 function startLiveDeadline(command: CommandLifecycle): void {
   clearRecordTimer(command);
+  const delay = command.advertised === true ? ADVERTISED_GUARD_MS : command.timeoutMs;
   timers.set(key(command.id, command.originalEpoch), setTimeout(() => {
     const current = getCommandLifecycle(command.id, command.originalEpoch);
     if (!current || (current.status !== 'pending' && current.status !== 'acknowledged')) return;
     clearCommandHold(current);
     current.status = 'timed-out'; current.updatedAt = Date.now();
     retainTerminalOutcome(current);
-  }, command.timeoutMs));
+  }, delay));
 }
 function reserveRecordSlot(): void {
   if (commands.length < MAX_RETAINED_COMMANDS) return;
@@ -702,6 +711,7 @@ export function beginCommand(input: BeginCommandInput): CommandLifecycle {
     createdAt: now,
     updatedAt: now,
     status: 'pending',
+    ...(input.advertised === true ? { advertised: true as const } : {}),
   };
   for (const existing of commands) if (existing.originalEpoch === command.originalEpoch
     && existing.name === command.name && commandScopeKey(existing) === commandScopeKey(command)) {
@@ -749,6 +759,20 @@ export const failCommand = (id: string, epoch: number, eventEpoch: number, error
 /** Downstream observation adapters may call this only after qualifying radio truth. */
 export const confirmCommand = (id: string, epoch: number, eventEpoch: number): void =>
   transition(id, epoch, 'confirmed', eventEpoch);
+/** The server matched the command with its own later observation; only a command it reports on ends here. */
+export function applyCommandReconciliation(
+  event: { readonly commandId: string; readonly originalEpoch: number; readonly eventEpoch: number }, currentEpoch: number,
+): void {
+  const command = getCommandLifecycle(event.commandId, event.originalEpoch);
+  if (event.eventEpoch !== currentEpoch || command?.advertised !== true) return;
+  // It can overtake the command's own acknowledgement.
+  if (command.status === 'pending') command.status = 'acknowledged';
+  confirmCommand(event.commandId, event.originalEpoch, event.eventEpoch);
+}
+/** A reported command belongs to one session and one radio; nothing later reports on it. */
+export const isReportedCommandOutdated = (command: CommandLifecycle, currentEpoch: number): boolean =>
+  command.advertised === true && (command.originalEpoch !== currentEpoch
+    || providerGeneration(command.providerGeneration) !== providerGeneration(getRadioState()?.providerGeneration));
 export function applyCommandLifecycleProjection(event: CommandLifecycleProjection, currentEpoch: number): void {
   if (event.eventEpoch !== currentEpoch) return;
   const command = getCommandLifecycle(event.commandId, event.originalEpoch);
@@ -765,6 +789,8 @@ export function applyCommandLifecycleProjection(event: CommandLifecycleProjectio
     if (existing && existing.expiresAt === held.expiresAt && existing.eventEpoch === held.eventEpoch) return;
     command.hold = held;
     command.updatedAt = Date.now();
+    // `expiresAt` is the server's monotonic clock, so the page restarts its own wait.
+    if (command.advertised === true) startLiveDeadline(command);
     return;
   }
   clearCommandHold(command); clearRecordTimer(command);
@@ -775,6 +801,7 @@ export function applyCommandLifecycleProjection(event: CommandLifecycleProjectio
   } else {
     if (command.terminalOutcome !== undefined) delete command.terminalOutcome;
     command.status = event.kind;
+    if (event.outcome !== undefined) command.outcome = event.outcome;
   }
   retainTerminalOutcome(command);
 }

@@ -10,7 +10,8 @@
  * `panel-adapters.ts`; these are their pure bodies.
  */
 
-import type { CommandLifecycle } from '$lib/stores/commands.svelte';
+import type { CommandLifecycle, CommandLifecycleOutcome } from '$lib/stores/commands.svelte';
+import { commandOutcomeTextKey } from '$lib/i18n';
 import type { ServerState } from '$lib/types/state';
 import { modInputCommand, modInputStateKey, type ModInputStateKey } from '$lib/radio/mod-input';
 
@@ -51,6 +52,27 @@ function confirmedReceiverState(
  * threshold.
  */
 const ACK_CONFIRM_GRACE_MS = 3_000;
+
+/** Freshest record of `intentName` for `receiver` that no newer command replaced. */
+function freshestCommand(
+  commands: readonly CommandLifecycle[], superseded: SupersededPredicate,
+  intentName: string, paramKey: string, receiver: 0 | 1 | null,
+): CommandLifecycle | null {
+  let latest: CommandLifecycle | null = null;
+  for (const command of commands) {
+    if (command.name !== intentName) continue;
+    if (receiver !== null && command.params.receiver !== receiver) continue;
+    // Supersession is durable for the older record even after the newer
+    // terminal record's bounded presentation retention expires. Never let a
+    // superseded lifecycle become the newest selectable pending command.
+    // Identity-less legacy/test-double records have no supersession key.
+    if (command.id !== undefined && command.originalEpoch !== undefined
+      && superseded(command)) continue;
+    if (command.params[paramKey] === undefined) continue;
+    if (!latest || command.createdAt >= latest.createdAt) latest = command;
+  }
+  return latest;
+}
 
 /**
  * Shared by `getPendingFrequencyHz` (leg 1) and the four discrete
@@ -94,36 +116,17 @@ export function latestPendingParam(
   confirmedField: keyof ServerState['main'] | ModInputStateKey,
   retainFrequencyObservation?: (receiver: number, frequency: number) => boolean,
 ): unknown {
-  let latest: {
-    createdAt: number; value: unknown; status: string;
-    updatedAt: number; ackObservationSeq: number | undefined;
-    ackFieldObservationTimes: Readonly<Record<string, number>> | undefined;
-  } | null = null;
-  for (const command of commands) {
-    if (command.name !== intentName) continue;
-    if (receiver !== null && command.params.receiver !== receiver) continue;
-    // Supersession is durable for the older record even after the newer
-    // terminal record's bounded presentation retention expires. Never let a
-    // superseded lifecycle become the newest selectable pending command.
-    // Identity-less legacy/test-double records have no supersession key.
-    if (command.id !== undefined && command.originalEpoch !== undefined
-      && superseded(command)) continue;
-    const value = command.params[paramKey];
-    if (value === undefined) continue;
-    if (!latest || command.createdAt >= latest.createdAt) {
-      latest = {
-        createdAt: command.createdAt, value, status: command.status,
-        updatedAt: command.updatedAt, ackObservationSeq: command.ackObservationSeq,
-        ackFieldObservationTimes: command.ackFieldObservationTimes,
-      };
-    }
-  }
+  const latest = freshestCommand(commands, superseded, intentName, paramKey, receiver);
   // Select chronologically first, then inspect liveness. A newer terminal
   // same-key record is a barrier: filtering terminal records during the scan
   // would let an older superseded pending record resurface after the newer
   // command fails, times out, confirms, or is cancelled.
   if (!latest || (latest.status !== 'pending' && latest.status !== 'acknowledged')) return undefined;
-  if (latest.status !== 'acknowledged') return latest.value;
+  const value = latest.params[paramKey];
+  if (latest.status !== 'acknowledged') return value;
+  // The server reports this command's outcome, so only its terminal event or
+  // the store's own guard ends the wait: no observation, no grace.
+  if (latest.advertised === true) return value;
 
   // Grace backstop: bounds the no-answer case (NAK, or nothing at all).
   if (nowMs - latest.updatedAt > ACK_CONFIRM_GRACE_MS) return undefined;
@@ -134,23 +137,23 @@ export function latestPendingParam(
   const observedAt = readState()?.fieldStatus?.[fieldPath]?.lastObservedMonotonic;
   if (typeof boundary === 'number' && Number.isFinite(boundary)
     && typeof observedAt === 'number' && Number.isFinite(observedAt)) {
-    if (observedAt <= boundary) return latest.value;
+    if (observedAt <= boundary) return value;
     const frequency = receiver === null ? null : confirmedReceiverState(readState(), receiver)?.freqHz;
     return intentName === 'set_freq' && receiver !== null && typeof frequency === 'number'
-      && frequency !== latest.value && retainFrequencyObservation?.(receiver, frequency)
-      ? latest.value : undefined;
+      && frequency !== value && retainFrequencyObservation?.(receiver, frequency)
+      ? value : undefined;
   }
 
   const ackObservationSeq = latest.ackObservationSeq;
   const currentObservationSeq = readState()?.observationSeq;
   if (ackObservationSeq !== undefined && currentObservationSeq !== undefined
     && currentObservationSeq <= ackObservationSeq) {
-    return latest.value;
+    return value;
   }
   const confirmed = receiver === null
     ? readState()?.[confirmedField as ModInputStateKey]
     : confirmedReceiverState(readState(), receiver)?.[confirmedField as keyof ServerState['main']];
-  return confirmed === latest.value ? undefined : latest.value;
+  return confirmed === value ? undefined : value;
 }
 
 export function pendingFrequencyHz(
@@ -480,4 +483,64 @@ export function manualNotchArmed(
   const receiver = activeReceiverOrNull(state);
   if (receiver === null) return { armed: false, value: null };
   return armedFact<boolean>(commands, state, nowMs, superseded, 'set_manual_notch', 'on', receiver, 'manualNotch');
+}
+
+/**
+ * What the radio did with an NB, NR or AGC command (MOR-7247).
+ *
+ * Uses the same freshest-command selection as the pending accessors above.
+ * A failure phase lasts as long as the command store keeps the record, or
+ * until the next command on the same control and receiver.
+ *
+ * `projectControlFeedback` does not fit: it covers commands whose success the
+ * page itself reads from the state, and has no separate phases for a refusal,
+ * a value that was not applied and a missing answer.
+ */
+export type ControlOutcomeControl = 'nb' | 'nr' | 'agc';
+export type ControlOutcomePhase = 'idle' | 'queued' | 'pending' | 'refused' | 'not-applied' | 'no-answer';
+export interface ControlOutcomeView {
+  readonly control: ControlOutcomeControl;
+  readonly receiver: 0 | 1;
+  readonly phase: ControlOutcomePhase;
+  /** The wanted value: on/off for NB and NR, the mode for AGC. Never the confirmed one. */
+  readonly requested: boolean | number | null;
+  /** Operator text, set in the three failure phases; its `{control}` names the control. */
+  readonly textKey: string | null;
+  readonly commandId: string | null;
+}
+
+const CONTROL_OUTCOME_INTENTS = {
+  nb: { name: 'set_nb', param: 'on' },
+  nr: { name: 'set_nr', param: 'on' },
+  agc: { name: 'set_agc', param: 'mode' },
+} as const;
+
+const CONTROL_OUTCOME_PHASE: Partial<Record<CommandLifecycleOutcome, ControlOutcomePhase>> = {
+  not_applied: 'not-applied', refused: 'refused', no_answer: 'no-answer',
+};
+
+export function controlOutcomeView(
+  commands: readonly CommandLifecycle[], readState: ReadServerState,
+  nowMs: number, superseded: SupersededPredicate,
+  control: ControlOutcomeControl, receiver: 0 | 1 | null,
+): ControlOutcomeView | null {
+  if (receiver === null) return null;
+  const { name, param } = CONTROL_OUTCOME_INTENTS[control];
+  const idle: ControlOutcomeView = {
+    control, receiver, phase: 'idle', requested: null, textKey: null, commandId: null,
+  };
+  const latest = freshestCommand(commands, superseded, name, param, receiver);
+  if (!latest) return idle;
+  const requested = latest.params[param] as boolean | number;
+  if (latest.status === 'pending' || latest.status === 'acknowledged') {
+    const waiting = latestPendingParam(
+      commands, readState, nowMs, superseded, name, param, receiver, control) !== undefined;
+    return waiting
+      ? { ...idle, phase: latest.hold ? 'queued' : 'pending', requested, commandId: latest.id }
+      : idle;
+  }
+  const phase = latest.outcome === undefined ? undefined : CONTROL_OUTCOME_PHASE[latest.outcome];
+  return phase === undefined
+    ? idle
+    : { ...idle, phase, requested, textKey: commandOutcomeTextKey(latest.outcome), commandId: latest.id };
 }

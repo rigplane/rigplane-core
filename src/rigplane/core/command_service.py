@@ -24,6 +24,7 @@ from rigplane.core.command_dispatch import (
     bind_command_intent,
     command_descriptor,
 )
+from rigplane.core.exceptions import CommandError
 from rigplane.core.exceptions import TimeoutError as RigplaneTimeoutError
 from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import (
@@ -61,6 +62,7 @@ _WRITE_CONFIRMATION_MAX_AGE = 1e-9
 __all__ = [
     "COMMAND_OUTCOME_INVALIDATED",
     "FrequencyRefusal",
+    "FrequencyRefusedError",
     "CommandExecutionInvalidatedError",
     "CommandExecutionResult",
     "CommandExecutor",
@@ -188,6 +190,20 @@ class WriteOutcome:
                     if receiver_id in ("main", "sub"):
                         return cls(outcome, control, int(receiver_id == "sub"))
         return None
+
+
+class FrequencyRefusedError(CommandError):
+    """A tuning command the radio did not keep (MOR-7214).
+
+    The written register does not hold the requested frequency, so the
+    selection did not move and writing anything back would be pointless.
+    Carries the MOR-6250 refusal for the translated notice. A plain
+    ``CommandError`` on purpose: CAT reply codes must not change.
+    """
+
+    def __init__(self, refusal: FrequencyRefusal) -> None:
+        super().__init__(str(refusal))
+        self.refusal = refusal
 
 
 class CommandExecutionInvalidatedError(RuntimeError):

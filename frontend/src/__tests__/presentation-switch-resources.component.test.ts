@@ -211,6 +211,8 @@ import PresentationResourceStub from './PresentationResourceStub.svelte';
 import { fetchCapabilities } from '$lib/transport/http-client';
 import { connect, getChannel, sendRaw } from '$lib/transport/ws-client';
 import { audioManager } from '$lib/audio/audio-manager';
+import { radio } from '$lib/stores/radio.svelte';
+import { getTuningStep, setAutoStep, setTuningStep } from '$lib/stores/tuning.svelte';
 import { presentationResources, runtime } from '../lib/runtime/frontend-runtime';
 
 /**
@@ -508,6 +510,24 @@ describe('MOR-1086 — resource identity across a presentation switch', () => {
     expect(presentationResources.snapshot('rx-audio')).toMatchObject({
       demand: 1, health: 'streaming',
     });
+  });
+
+  it('follows the radio with one tuning step that no presentation switch moves (MOR-7236)', async () => {
+    // No mode is known yet, so neither call can pick the CW step by itself.
+    setAutoStep(true);
+    setTuningStep(1_000);
+    radio.current = { active: 'MAIN', main: { mode: 'CW', freqHz: 14_020_000 }, sub: null } as never;
+    try {
+      await mountApp();
+      expect(getTuningStep()).toBe(100);
+      setTuningStep(500);
+      for (const id of ['lcd-cockpit', 'mobile', 'desktop-v2'] as const) {
+        await switchTo(id);
+        expect(getTuningStep()).toBe(500);
+      }
+    } finally {
+      radio.current = null;
+    }
   });
 
   // MUTATION KILLED: releasing the App swap bridge before the commit (or

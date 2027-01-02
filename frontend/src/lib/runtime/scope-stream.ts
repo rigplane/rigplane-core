@@ -217,6 +217,9 @@ export class ScopeStream {
     for (const request of this.subscriptionsValue) {
       this.recordFollowRequest(request);
       const old = previous.find(prior => prior.sourceId === request.sourceId && prior.receiver === request.receiver) ?? null;
+      // Shown again after a pause: the pixels from before it are history until a new frame arrives.
+      if (old?.maxFps === 0 && request.maxFps > 0 && this.geometryValue !== null
+        && scopeMatchesSubscription(this.geometryValue, request)) this.setFreshness('stale');
       if (JSON.stringify(old) !== JSON.stringify(request)) {
         if (revision !== undefined) this.attemptedFacts.set(`${request.sourceId}:${request.receiver}`, revision);
         this.publishSubscription?.(request, old);
@@ -229,13 +232,24 @@ export class ScopeStream {
     return this.subscriptionsValue.find(request => scopeMatchesSubscription(facts, request)) ?? null;
   }
 
+  private showsGrantedPicture(granted: ScopeGranted): boolean {
+    const shown = this.geometryValue;
+    return shown !== null && shown.hasPixels && shown.freshness === 'fresh'
+      && shown.sourceId === granted.sourceId && shown.receiver === granted.receiver && shown.width === granted.width
+      && shown.view.startHz === granted.view.startHz && shown.view.endHz === granted.view.endHz;
+  }
+
   handleMessage(message: unknown): void {
     if (this.disposed) return;
     const granted = parseScopeGranted(message);
     if (granted && (this.subscriptionKey === null || this.matchingSubscription(granted))) {
       this.grantedStore.set(granted); this.errorStore.set(null);
       const selected = this.slotFilter === null || this.slotFilter === `${granted.sourceId}:${granted.receiver === null ? '*' : granted.receiver}`;
-      if (selected && this.matchingSubscription(granted)?.maxFps !== 0) this.publishGeometry(scopeGrantedGeometry(granted, this.context));
+      // Grants and pixels can travel on separate channels, so the grant of the
+      // picture already on screen can arrive after it. That picture stays current.
+      if (selected && this.matchingSubscription(granted)?.maxFps !== 0 && !this.showsGrantedPicture(granted)) {
+        this.publishGeometry(scopeGrantedGeometry(granted, this.context));
+      }
     } else if (message && typeof message === 'object' && 'type' in message && message.type === 'error'
       && 'message' in message && typeof message.message === 'string') {
       // A rejected update leaves the server's previous subscription running.

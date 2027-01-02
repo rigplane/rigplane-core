@@ -45,6 +45,7 @@
   import SemanticRadioSurfaces, {
     type ExternalPresentation as ExternalPresentationInput,
   } from './components-v2/wiring/SemanticRadioSurfaces.svelte';
+  import TuningStepDriver from './components-v2/wiring/TuningStepDriver.svelte';
   import { getSelectedPresentationId } from './component-kits/activation';
   import {
     getPresentationRecord, loadSkin, resolveSkinId,
@@ -434,6 +435,7 @@
        overlay finds the layout's status bar itself — a layout without one
        keeps the full-screen overlay. -->
   <AppGlobalHost showTxIndication={committedLayoutId !== 'desktop-v2'} {isMobile} />
+  <TuningStepDriver />
   <LocalExtensionsHost />
 {/if}
 
