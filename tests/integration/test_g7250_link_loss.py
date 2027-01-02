@@ -1142,11 +1142,19 @@ async def test_lan_time_limit_still_ends_a_key_the_radio_kept(tmp_path: Path) ->
                 timeout=_KEPT_KEY_TOT_S,
                 description="half of the time limit",
             )
+            # The verdict is about 1 s behind a confirmed OFF. A first try
+            # that got no confirmation is retried, so wait for the verdict, but
+            # not past the point where the time limit itself may send OFF
+            # (MOR-7246).
+            while (record := (await authority.snapshot()).last_release) is None or (
+                record.verdict is not ReleaseVerdict.STILL_TRANSMITTING
+            ):
+                assert time.monotonic() < (
+                    keyed_at + _KEPT_KEY_TOT_S - _KEPT_KEY_DEADLINE_TOL_S
+                ), f"{cell_id}: verdict {record}"
+                await asyncio.sleep(0.1)
         finally:
             sim.ignored_civ_commands.discard((0x1C, 0x00))
-        record = (await authority.snapshot()).last_release
-        assert record is not None
-        assert record.verdict is ReleaseVerdict.STILL_TRANSMITTING, record
         assert sim.ptt_on, f"{cell_id}: the radio left transmit before the limit"
         try:
             await _wait_ptt(sim, False, _KEPT_KEY_TOT_S / 2 + _LEASE_BUDGET_S)
