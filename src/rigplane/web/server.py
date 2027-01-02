@@ -8004,7 +8004,11 @@ class WebServer:
             command_id=step.command_id,
             source=step.source,
             command_service=step.command_service,
-            expires_at_monotonic=step.expires_at_monotonic,
+            **(
+                {}
+                if step.expires_at_monotonic is None
+                else {"expires_at_monotonic": step.expires_at_monotonic}
+            ),
         )
         try:
             await asyncio.wait_for(future, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
