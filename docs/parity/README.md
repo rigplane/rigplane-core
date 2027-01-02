@@ -1,8 +1,8 @@
-# IC-7610 Parity Matrix
+# IC-7610 Parity
 
-`ic7610_command_matrix.json` is the maintained source of truth for wfview parity work on IC-7610 command coverage.
+Command coverage for IC-7610 parity work is tracked per family in [test_mapping.md](test_mapping.md).
 
-**Test mapping:** [test_mapping.md](test_mapping.md) maps each parity family and reliability scenario to test files and representative test cases. Use it when extending the matrix or adding regression tests.
+**Test mapping:** [test_mapping.md](test_mapping.md) maps each parity family and reliability scenario to test files and representative test cases. Use it when adding regression tests.
 
 Status rules:
 - `implemented`: maintained support exists through a user-facing library/runtime surface or through an internal primitive that exposed features directly depend on.
@@ -21,11 +21,8 @@ Family mapping:
 - `advanced_scope` -> `#137`
 
 Update workflow:
-1. Edit only the affected command entries in `ic7610_command_matrix.json`.
-2. Update family counts and total counts in the same file.
-3. Update the parity summary line in `docs/PROJECT.md`.
-4. Run `PYTHONPATH=src pytest -q tests/test_ic7610_parity_matrix.py`.
-5. Run the explicit parity smoke profile:
+1. Update the parity summary line in `docs/PROJECT.md`.
+2. Run the explicit parity smoke profile:
    `PYTHONPATH=src pytest -q tests/integration -m "integration and ic7610_parity"`.
 
 Explicit parity smoke profile:
