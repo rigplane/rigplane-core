@@ -734,6 +734,8 @@
             ondblclick={resetWidthRow}
           >Width</span>
           {#if !fixedWidth && widthWritable}
+            {@const gesture = rangeGesture('width', () => filterWidthLease,
+              () => filterWidthView.displayed ?? numberOf(modeFilter?.filterWidth, 0))}
             <input
               type="range"
               {...feedbackIntegratedRange}
@@ -747,8 +749,12 @@
               aria-valuenow={filterWidthView.canonical ?? undefined}
               aria-valuetext={filterWidthView.canonical === null
                 ? undefined : formatExactWidth(filterWidthView.canonical)}
-              {...rangeGesture('width', () => filterWidthLease,
-                () => filterWidthView.displayed ?? numberOf(modeFilter?.filterWidth, 0))}
+              onpointerdown={gesture.onpointerdown}
+              onkeydown={gesture.onkeydown}
+              oninput={gesture.oninput}
+              onchange={gesture.onchange}
+              onclick={gesture.onclick}
+              onkeyup={gesture.onkeyup}
             />
           {/if}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -780,6 +786,8 @@
              pending target in Hz (MOR-1691: the thumb shows the operator's
              requested value until readback confirms or terminates). -->
         {@const pendingTarget = row.view.busy && row.view.target !== null ? row.view.target : null}
+        {@const gesture = rangeGesture(field, () => row.lease,
+          () => row.view.draft ?? pendingTarget ?? numberOf(filterPassband?.[field], min))}
           {#key display?.state}
           <input
             id={`${pendingFilterId}-${field}-input`} type="range" {min} {max} {step}
@@ -790,8 +798,12 @@
             disabled={!row.view.editable}
             data-command-phase={row.view.phase ?? undefined}
             aria-busy={row.view.busy}
-            {...rangeGesture(field, () => row.lease,
-              () => row.view.draft ?? pendingTarget ?? numberOf(filterPassband?.[field], min))}
+            onpointerdown={gesture.onpointerdown}
+            onkeydown={gesture.onkeydown}
+            oninput={gesture.oninput}
+            onchange={gesture.onchange}
+            onclick={gesture.onclick}
+            onkeyup={gesture.onkeyup}
           />
           {/key}
       {/snippet}
