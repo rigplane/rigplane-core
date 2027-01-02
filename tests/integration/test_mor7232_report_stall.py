@@ -60,10 +60,13 @@ def _free_port() -> int:
 @pytest.mark.parametrize(
     ("log_mib", "paced", "rivals", "switch"),
     [
-        (5, "0", 0, "0.005"),
-        (5, "0", 0, "0.0156"),
-        (5, "0", 2, "0.0156"),
-        (5, "0", 2, "0.0156"),
+        (0, "200:0.005:0.001", 2, "0.0156"),
+        (5, "200:0.005:0.001", 2, "0.0156"),
+        (5, "50:0.005:0.001", 2, "0.0156"),
+        (5, "50:0.002:0.001", 2, "0.0156"),
+        (5, "50:0.003:0.003", 2, "0.0156"),
+        (5, "50:0.005:0.001", 0, "0.0156"),
+        (5, "50:0.003:0.003", 0, "0.0156"),
     ],
 )
 async def test_ptt_while_the_report_is_built(
@@ -88,8 +91,11 @@ async def test_ptt_while_the_report_is_built(
     core = await asyncio.create_subprocess_exec(
         sys.executable, "-c",
         "import runpy, sys; sys.setswitchinterval(float(sys.argv.pop(1))); "
+        "import rigplane.diagnostics.redaction as r; n, w, p = sys.argv.pop(1).split(':'); "
+        "r._SCRUB_LINES_PER_PIECE = int(n); r.SCRUB_WORK_BUDGET_S = float(w); "
+        "r.SCRUB_YIELD_PAUSE_S = float(p); "
         "runpy.run_module('rigplane', run_name='__main__', alter_sys=True)",
-        switch,
+        switch, paced,
         "--backend", "serial", "--model", "IC-7300",
         "--serial-port", endpoint.device, "--serial-baud", "115200",
         "web", "--listen", "127.0.0.1", "--port", str(web),

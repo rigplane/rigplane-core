@@ -15,10 +15,24 @@ from rigplane.diagnostics import (
     register,
 )
 from rigplane.diagnostics import _discovery
+from rigplane.diagnostics import bundle as _bundle_module
+from rigplane.diagnostics import redaction as _redaction_module
 from rigplane.diagnostics._manifest import (
     SCHEMA_VERSION_V1,
     SCHEMA_VERSION_V2,
 )
+from rigplane.diagnostics.contributors import logs as _logs_module
+from rigplane.diagnostics.contributors.logs import LogsContributor
+from rigplane.diagnostics.redaction import (
+    redact_credentials,
+    redact_diagnostic_text,
+    redact_ips,
+    redact_paths,
+    redact_tokens,
+)
+
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 
 @pytest.fixture(autouse=True)
@@ -365,3 +379,478 @@ def test_app_name_is_locked_to_schema(tmp_path: Path) -> None:
         "rigplane-bundle-v2",
         "rigplane",
     )
+
+
+# ---------------------------------------------------------------------------
+# MOR-7232: the bundle must not stall the radio (one bounded scrub pass)
+# ---------------------------------------------------------------------------
+#
+# The oracle below is a frozen copy of the pre-MOR-7232 pipeline: a text-mode
+# line pass for logs, then the shared whole-text scrub applied twice (once
+# after each contributor, once while zipping). All secrets in fixtures are
+# obviously fake; documentation IPs (TEST-NET) stand in for public ones.
+
+
+def _oracle_redact_line(line: str) -> str:
+    """Frozen copy of the old per-line log scrub."""
+    return redact_credentials(redact_ips(redact_paths(line)))
+
+
+def _oracle_redacted_bytes(data: bytes) -> bytes:
+    """Frozen copy of the old shared whole-text scrub."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    if "\x00" in text:
+        return data
+    return redact_diagnostic_text(text).encode("utf-8")
+
+
+def _oracle_log_member_bytes(src_bytes: bytes, work_dir: Path) -> bytes:
+    """Frozen copy of the old log pipeline: line pass, then two whole passes."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    src = work_dir / "oracle-src.log"
+    mid = work_dir / "oracle-mid.log"
+    src.write_bytes(src_bytes)
+    with src.open("r", encoding="utf-8", errors="replace") as fin:
+        with mid.open("w", encoding="utf-8") as fout:
+            for line in fin:
+                fout.write(_oracle_redact_line(line))
+    return _oracle_redacted_bytes(_oracle_redacted_bytes(mid.read_bytes()))
+
+
+def _oracle_generic_member_bytes(raw: bytes) -> bytes:
+    """Frozen copy of the old pipeline for non-log members: two whole passes."""
+    return _oracle_redacted_bytes(_oracle_redacted_bytes(raw))
+
+
+def _bundle_log_member(log_bytes: bytes, tmp_path: Path) -> bytes:
+    """Build a bundle with only the logs contributor and return the member."""
+    register(LogsContributor)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "rigplane.log").write_bytes(log_bytes)
+    out = tmp_path / "report.zip"
+    build_bundle(_make_ctx(log_dir=log_dir), out)
+    with zipfile.ZipFile(out) as zf:
+        return zf.read("logs/rigplane.log")
+
+
+def _filler_line(i: int) -> str:
+    """An ordinary log line: no trigger words, survives scrubbing unchanged."""
+    return f"2026-05-03T12:00:{i % 60:02d}Z id={i} radio=IC-7300 ok\n"
+
+
+def _log_with_secret(secret: list[str], at_line: int, total: int) -> bytes:
+    lines = [_filler_line(i) for i in range(total)]
+    lines[at_line:at_line] = secret
+    return "".join(lines).encode("utf-8")
+
+
+_PIECE = _redaction_module._SCRUB_LINES_PER_PIECE
+
+
+@pytest.mark.parametrize(
+    ("name", "secret", "at_line"),
+    [
+        ("password-split", ["login password =\n", "FAKETEST-PW-48213\n"], _PIECE - 1),
+        (
+            "bearer-split",
+            ["Authorization: Bearer\n", "FAKETEST-Bearer-9xYzQwEr\n"],
+            _PIECE - 1,
+        ),
+        ("token-split", ["api_key =\n", "F" * 32 + "-FAKE\n"], _PIECE - 1),
+        (
+            "aws-split",
+            ["aws_secret_access_key =\n", "FAKEAWSKEY-1234567890abcdef\n"],
+            _PIECE - 1,
+        ),
+        (
+            "pem-straddling",
+            [
+                "-----BEGIN PRIVATE KEY-----\n",
+                "FAKEPEM-BODY-12345\n",
+                "-----END PRIVATE KEY-----\n",
+            ],
+            _PIECE - 2,
+        ),
+        (
+            "pem-at-piece-start",
+            [
+                "-----BEGIN PRIVATE KEY-----\n",
+                "FAKEPEM-BODY-67890\n",
+                "-----END PRIVATE KEY-----\n",
+            ],
+            _PIECE,
+        ),
+        (
+            "pem-unterminated",
+            ["-----BEGIN PRIVATE KEY-----\n", "FAKEPEM-BODY-NOEND-12345\n"],
+            _PIECE - 1,
+        ),
+        (
+            "token-blank-gap",
+            ["token =\n", "\n", "\n", "\n", "\n", "G" * 32 + "-FAKE\n"],
+            _PIECE - 1,
+        ),
+        (
+            "password-key-sep-value-split",
+            ["set password\n", "=\n", "FAKETEST-PW-WEIRD\n"],
+            _PIECE - 2,
+        ),
+        (
+            "activation-at-boundary",
+            ["license code_ABCDEFGHIJKLMNOPQRSTUVWXYZ done\n"],
+            _PIECE - 1,
+        ),
+        (
+            "lowercase-bearer-token",
+            ["Bearer " + "H" * 40 + "-FAKE\n"],
+            _PIECE - 1,
+        ),
+        (
+            "mixed-line",
+            ["/Users/fakeuser/work password = FAKETEST-PW-MIX 203.0.113.7\n"],
+            _PIECE - 1,
+        ),
+    ],
+)
+def test_log_member_matches_oracle_straddling(
+    tmp_path: Path, name: str, secret: list[str], at_line: int
+) -> None:
+    """Secrets straddling a piece boundary scrub exactly like the old pipeline."""
+    del name
+    log_bytes = _log_with_secret(secret, at_line, _PIECE + 10)
+    assert _bundle_log_member(log_bytes, tmp_path) == _oracle_log_member_bytes(
+        log_bytes, tmp_path / "oracle"
+    )
+
+
+def test_log_long_line_matches_oracle(tmp_path: Path) -> None:
+    """A single unsplittable very long line with a secret matches the oracle."""
+    log_bytes = _log_with_secret(
+        ["x" * 30000 + " password = FAKETEST-PW-LONG " + "y" * 30000 + "\n"],
+        _PIECE - 1,
+        _PIECE + 2,
+    )
+    assert _bundle_log_member(log_bytes, tmp_path) == _oracle_log_member_bytes(
+        log_bytes, tmp_path / "oracle"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "log_bytes"),
+    [
+        ("crlf", b"a=1\r\npassword = FAKETEST-PW-CRLF\r\nok\r\n"),
+        ("crlf-split", b"a=1\r\ntoken =\r\n" + b"F" * 32 + b"\r\nok\r\n"),
+        ("lone-cr", b"a=1\rpassword = FAKETEST-PW-CR\r\nok\r\n"),
+        ("nul", b"abc\x00def password = FAKETEST-PW-NUL\n"),
+        ("invalid-utf8", b"start \xff\xfe middle password = FAKETEST-PW-BIN\nend\n"),
+        ("no-final-newline", b"a=1\npassword = FAKETEST-PW-NONL"),
+        ("empty", b""),
+        ("tiny", b"password =\nFAKETEST-PW-TINY\n"),
+        ("long-encoded-line", b"a=1\n" + b"A" * 250 + b"\n"),
+        ("whole-file-long-encoded", b"B" * 250),
+        ("single-line-json", b'{"password": "FAKEJSONPW-1", "freq_hz": 14250000}\n'),
+        (
+            "pretty-json",
+            b'{\n  "token": "FAKEJSONTOKEN-2",\n  "nested": {"secret": "x"}\n}\n',
+        ),
+    ],
+)
+def test_log_member_matches_oracle_special(
+    tmp_path: Path, name: str, log_bytes: bytes
+) -> None:
+    """CRLF, NUL, binary, JSON, unterminated and degenerate logs match the oracle."""
+    del name
+    assert _bundle_log_member(log_bytes, tmp_path) == _oracle_log_member_bytes(
+        log_bytes, tmp_path / "oracle"
+    )
+
+
+def test_log_many_secrets_match_oracle(tmp_path: Path) -> None:
+    """Several shapes in one file, at two different piece boundaries."""
+    secret: list[str] = [
+        "login password =\n",
+        "FAKETEST-PW-MULTI-1\n",
+        "-----BEGIN PRIVATE KEY-----\n",
+        "FAKEPEM-BODY-MULTI\n",
+        "-----END PRIVATE KEY-----\n",
+        "token =\n",
+        "J" * 32 + "\n",
+        "code_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n",
+        "Bearer FAKETEST-Bearer-MULTI-9xYz\n",
+    ]
+    lines = [_filler_line(i) for i in range(2 * _PIECE + 10)]
+    lines[_PIECE - 1 : _PIECE - 1] = secret[:2]
+    lines[2 * _PIECE - 3 : 2 * _PIECE - 3] = secret[2:]
+    log_bytes = "".join(lines).encode("utf-8")
+    assert _bundle_log_member(log_bytes, tmp_path) == _oracle_log_member_bytes(
+        log_bytes, tmp_path / "oracle"
+    )
+
+
+class _JsonContributor:
+    name = "json3"
+
+    def contribute(self, ctx: BundleContext, output_dir: Path) -> None:
+        (output_dir / "data.json").write_text(
+            '{\n  "password": "FAKEJSONPW-3",\n  "nested": {"token": "x"},\n  "ok": 1\n}\n',
+            encoding="utf-8",
+        )
+
+
+class _TextContributor:
+    name = "text3"
+
+    def contribute(self, ctx: BundleContext, output_dir: Path) -> None:
+        (output_dir / "notes.txt").write_text(
+            "note password =\nFAKETEST-TP-1\nBearer FAKETEST-TP-Bearer\n",
+            encoding="utf-8",
+        )
+
+
+def test_generic_members_match_oracle(tmp_path: Path) -> None:
+    """Non-log members keep byte-identical output although zipped only once."""
+    register(_JsonContributor)
+    register(_TextContributor)
+    out = tmp_path / "report.zip"
+    build_bundle(_make_ctx(), out)
+
+    with zipfile.ZipFile(out) as zf:
+        zipped_json = zf.read("json3/data.json")
+        zipped_text = zf.read("text3/notes.txt")
+
+    assert zipped_json == _oracle_generic_member_bytes(
+        b'{\n  "password": "FAKEJSONPW-3",\n  "nested": {"token": "x"},\n  "ok": 1\n}\n'
+    )
+    assert zipped_text == _oracle_generic_member_bytes(
+        b"note password =\nFAKETEST-TP-1\nBearer FAKETEST-TP-Bearer\n"
+    )
+    assert b"FAKETEST-TP-1" not in zipped_text
+    assert b"FAKEJSONPW-3" not in zipped_json
+
+
+# No scrub call may see a whole large file for an ordinary multi-MiB log:
+# the contributor line pass runs per line and the bundle scrub runs in
+# bounded pieces; the zip pass skips unchanged members instead of rescanning.
+_MAX_SCRUB_ARG_BYTES = 65536
+
+
+def _record_scrub_sizes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record the input size of every per-line and per-piece scrub call."""
+    sizes: list[int] = []
+    real_piece = _redaction_module._scrub_piece
+    real_line = _logs_module.redact_credentials
+
+    def _recording_piece(text: str) -> str:
+        sizes.append(len(text))
+        return real_piece(text)
+
+    def _recording_line(text: str) -> str:
+        sizes.append(len(text))
+        return real_line(text)
+
+    monkeypatch.setattr(_redaction_module, "_scrub_piece", _recording_piece)
+    monkeypatch.setattr(_logs_module, "redact_credentials", _recording_line)
+    return sizes
+
+
+def test_large_log_never_sees_whole_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sizes = _record_scrub_sizes(monkeypatch)
+    log_bytes = "".join(_filler_line(i) for i in range(50000)).encode("utf-8")
+    assert len(log_bytes) > 2 * 1024 * 1024
+    member = _bundle_log_member(log_bytes, tmp_path)
+    assert sizes
+    assert max(sizes) <= _MAX_SCRUB_ARG_BYTES
+    # Ordinary filler lines are inert: the passes leave them byte-identical.
+    assert member == log_bytes
+
+
+def test_large_log_with_early_certificate_stays_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CERTIFICATE block never holds the rest: no call sees the whole file."""
+    sizes = _record_scrub_sizes(monkeypatch)
+    cert = (
+        "-----BEGIN CERTIFICATE-----\n"
+        + "".join(f"cert-body-line-{i}\n" for i in range(50))
+        + "-----END CERTIFICATE-----\n"
+    )
+    log_bytes = (cert + "".join(_filler_line(i) for i in range(50000))).encode()
+    assert len(log_bytes) > 2 * 1024 * 1024
+    member = _bundle_log_member(log_bytes, tmp_path)
+    assert sizes
+    assert max(sizes) <= _MAX_SCRUB_ARG_BYTES
+    assert member == _oracle_log_member_bytes(log_bytes, tmp_path / "oracle")
+
+
+def test_piece_encoded_run_is_not_redacted_as_whole_value(tmp_path: Path) -> None:
+    """A piece that is one long encoded run must not trigger the encoded rule.
+
+    The unterminated private-key header cuts the first piece right after the
+    run; the whole member is not one encoded run, so the run must survive —
+    exactly like the whole-text scrub.
+    """
+    run = "A" * 250
+    text = run + "-----BEGIN PRIVATE KEY-----\nFAKEPEM-NOEND\ntail line\n"
+    raw = text.encode("utf-8")
+    member_file = tmp_path / "member.txt"
+    member_file.write_bytes(raw)
+    member = _bundle_module._redacted_bytes(member_file)
+    assert member == redact_tokens(redact_credentials(text)).encode("utf-8")
+    assert run.encode("utf-8") in member
+
+
+def test_bundle_scrubs_each_member_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+    real_redacted_bytes = _bundle_module._redacted_bytes
+
+    def _recording_redacted_bytes(path: Path, pacer: object = None) -> bytes:
+        seen.append(path.name)
+        return real_redacted_bytes(path, pacer)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_bundle_module, "_redacted_bytes", _recording_redacted_bytes)
+    register(LogsContributor)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "rigplane.log").write_text("a=1\n", encoding="utf-8")
+    out = tmp_path / "report.zip"
+    build_bundle(_make_ctx(log_dir=log_dir), out)
+
+    # The contributor loop scrubs the log once; the zip pass skips it unchanged.
+    assert seen.count("rigplane.log") == 1
+    # The manifest is written after the loop, so it still goes through scrub.
+    assert seen.count("manifest.json") == 1
+
+
+class _LeakyThirdParty:
+    name = "thirdparty"
+
+    def contribute(self, ctx: BundleContext, output_dir: Path) -> None:
+        (output_dir / "notes.txt").write_text(
+            "password = FAKETEST-TP-2\nBearer FAKETEST-TP-TOKEN-9xYzQwEr\n",
+            encoding="utf-8",
+        )
+
+
+def test_runtime_contributor_file_scrubbed_in_zip(tmp_path: Path) -> None:
+    register(_LeakyThirdParty)
+    out = tmp_path / "report.zip"
+    build_bundle(_make_ctx(), out)
+
+    with zipfile.ZipFile(out) as zf:
+        names = zf.namelist()
+        assert "thirdparty/notes.txt" in names
+        member = zf.read("thirdparty/notes.txt")
+        manifest = _read_manifest(out)
+
+    assert b"FAKETEST-TP-2" not in member
+    assert b"FAKETEST-TP-TOKEN-9xYzQwEr" not in member
+    assert b"<REDACTED>" in member
+    entry = next(c for c in manifest["contributors"] if c["name"] == "thirdparty")
+    assert entry["size_bytes"] == len(member)
+
+
+class _PrescrubbedClaimant:
+    name = "claimedprescrubbed"
+
+    # Ignored: the bundle scrubs every member through its own scrub, so a
+    # contributor cannot switch scrubbing off (by accident or by subclassing).
+    outputs_prescrubbed = True
+
+    def contribute(self, ctx: BundleContext, output_dir: Path) -> None:
+        (output_dir / "notes.txt").write_text(
+            "password = FAKETEST-TP-PRESCRUBBED\\n",
+            encoding="utf-8",
+        )
+
+
+def test_prescrubbed_claimant_still_scrubbed(tmp_path: Path) -> None:
+    register(_PrescrubbedClaimant)
+    out = tmp_path / "report.zip"
+    build_bundle(_make_ctx(), out)
+
+    with zipfile.ZipFile(out) as zf:
+        member = zf.read("claimedprescrubbed/notes.txt")
+
+    assert b"FAKETEST-TP-PRESCRUBBED" not in member
+    assert b"<REDACTED>" in member
+
+
+def test_worker_yields_while_scrubbing_large_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr(
+        _redaction_module, "sleep", lambda seconds: pauses.append(seconds)
+    )
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "rigplane.log").write_bytes(
+        "".join(_filler_line(i) for i in range(20000)).encode("utf-8")
+    )
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    LogsContributor().contribute(_make_ctx(log_dir=log_dir), out_dir)
+
+    assert pauses
+    assert all(p == _redaction_module.SCRUB_YIELD_PAUSE_S for p in pauses)
+
+
+_FUZZ_CHUNKS = [
+    b"2026-05-03T12:00:00Z id=1 radio=IC-7300 ok\n",
+    b"2026-05-03T12:00:01Z id=2 radio=IC-7300 ok\n",
+    b"login password =\n",
+    b"FAKETEST-PW-FUZZ-48213\n",
+    b"password = FAKETEST-PW-FUZZ-SAME\n",
+    b"Authorization: Bearer\n",
+    b"FAKETEST-Bearer-FUZZ-9xYz\n",
+    b"api_key =\n",
+    b"FAKETEST-FUZZ-0123456789abcdef0123\n",
+    b"token =\n",
+    b"\n",
+    b"\n\n",
+    b"aws_secret_access_key =\n",
+    b"FAKEAWSKEY-FUZZ-1234\n",
+    b"-----BEGIN PRIVATE KEY-----\n",
+    b"FAKEPEM-BODY-FUZZ\n",
+    b"-----END PRIVATE KEY-----\n",
+    b"-----BEGIN PRIVATE KEY-----\n",
+    b"code_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n",
+    b"/Users/fakeuser/work 203.0.113.7\n",
+    b'{"password": "FAKEJSONPW-FUZZ"}\n',
+    b"line without newline end",
+    b"trailing spaces   \n",
+    b"\r\n",
+    b"mixed\r\npassword = FAKETEST-PW-FUZZ-CRLF\r\n",
+    b"\x00",
+    b"\xff\xfe",
+    b"A" * 3000 + b"\n",
+    b"set password\n",
+    b"=\n",
+]
+
+
+@given(
+    payload=st.lists(st.sampled_from(_FUZZ_CHUNKS), min_size=1, max_size=40).map(
+        b"".join
+    )
+)
+@settings(max_examples=100, deadline=None)
+def test_log_scrub_matches_oracle_fuzz(tmp_path: Path, payload: bytes) -> None:
+    work = tmp_path / "fz"
+    work.mkdir()
+    log_dir = work / "logs"
+    log_dir.mkdir()
+    (log_dir / "rigplane.log").write_bytes(payload)
+    out_dir = work / "out"
+    out_dir.mkdir()
+    LogsContributor().contribute(_make_ctx(log_dir=log_dir), out_dir)
+    member = _bundle_module._redacted_bytes(out_dir / "rigplane.log")
+    assert member == _oracle_log_member_bytes(payload, work / "oracle")

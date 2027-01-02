@@ -6,6 +6,9 @@ import pytest
 
 from rigplane.diagnostics.redaction import (
     REDACTORS,
+    _PRIVATE_KEY_BEGIN,
+    _PRIVATE_KEY_BLOCK,
+    _PRIVATE_KEY_END,
     redact_credentials,
     redact_hostnames,
     redact_ips,
@@ -308,3 +311,19 @@ def test_realistic_log_line_no_false_positive() -> None:
     out = redact_credentials(out)
     out = redact_tokens(out)
     assert out == raw
+
+
+# --- Private-key header/footer (MOR-7232) ---------------------------
+
+
+def test_private_key_block_built_from_header_and_footer() -> None:
+    """The block pattern is header + gap + footer, so the hold cannot drift."""
+    assert (
+        _PRIVATE_KEY_BEGIN + r"[\s\S]*?" + _PRIVATE_KEY_END
+        == _PRIVATE_KEY_BLOCK.pattern
+    )
+    assert _PRIVATE_KEY_BLOCK.pattern == (
+        r"-----BEGIN (?:RSA |EC |OPENSSH |PGP |DSA |ENCRYPTED )?PRIVATE KEY-----"
+        r"[\s\S]*?"
+        r"-----END (?:RSA |EC |OPENSSH |PGP |DSA |ENCRYPTED )?PRIVATE KEY-----"
+    )
