@@ -83,7 +83,8 @@
   } from '$lib/runtime/adapters/panel-adapters';
   import { publishMemoryNames } from '$lib/runtime/memory-names.svelte';
   import {
-    rfPowerScale, singleReadoutAbSelection, toRitXitProps, tuningSourceView, vfoSlotSelectable,
+    hasVfoKeyPair, rfPowerScale, singleReadoutAbSelection, singleReadoutLetter, toRitXitProps, tuningSourceView,
+    vfoSlotSelectable,
   } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import {
@@ -160,6 +161,8 @@
   } from '../../semantic/vfo-operation-projection';
   import { faultMessage, isCompletedCutFault, isNotTransmittingNotice, isUnknownTxStateNotice, keyBlockedReasons } from '../../semantic/rx-tx-surface';
   import VfoSurface, { type VfoSelection } from '../../semantic/VfoSurface.svelte';
+  import VfoSelectKeys from '../../semantic/VfoSelectKeys.svelte';
+  import { createVfoSelectionWait, selectedVfoLetter } from '../../semantic/vfo-selection.svelte';
   import SemanticControlPanel from '../layout/SemanticControlPanel.svelte';
   import ModInputTxWarning from '../panels/ModInputTxWarning.svelte';
   import CwKeyerSurface, { type CwLevelField } from '../../semantic/CwKeyerSurface.svelte';
@@ -2114,6 +2117,12 @@
     tuneFrequency(active.receiver, frequencyHz, 'jump');
   }
 
+  // MOR-7263: one wait for every A/B key on the page. Another connection or
+  // another radio owes no answer to an earlier press.
+  const vfoSelection = createVfoSelectionWait((receiver) =>
+    selectedVfoLetter(view, receiver) ?? singleReadoutLetter(runtime.state, runtime.caps, receiver), () =>
+    `${controlSession.epoch}:${runtime.caps?.providerGeneration}:${runtime.caps?.model}`, (receiver) =>
+    getFieldStatus(runtime.state, `${receiver === 'SUB' ? 'sub' : 'main'}.activeSlot`)?.lastObservedMonotonic ?? null);
   function selectVfo(target: VfoSelection): void {
     vfo.onVfoSelect(target.receiver, target.slot.kind === 'slotted' ? target.slot.id : null);
   }
@@ -2558,6 +2567,7 @@
               suppressIdentitySelectors={stripBy === 'slot'}
               abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
               slotSelectable={vfoSlotSelectable(runtime.caps)}
+              {vfoSelection}
               frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
               {receiverInstruments}
               continuitySession={meterContinuitySession}
@@ -2613,6 +2623,7 @@
         onSelectVfo={selectVfo}
         abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
         slotSelectable={vfoSlotSelectable(runtime.caps)}
+        {vfoSelection}
         onTuneFrequency={tuneFrequency}
         frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
         onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
@@ -2957,6 +2968,22 @@
   {#snippet bandSurface(controlLayout?: BandControlLayout)}
     {#if view?.band}
       <BandSurface {view} handles={bandInstruments} {controlLayout} />
+    {/if}
+  {/snippet}
+
+  <!-- MOR-7263: the A and B keys of the receiver that has a VFO pair. They
+       choose the VFO in use, never the active receiver or the TX target. -->
+  {#snippet mainVfoSelect()}
+    {#if view}
+      <VfoSelectKeys
+        selected={vfoSelection.selected('MAIN')}
+        disabled={!isOperationalStrip(view, 'MAIN')}
+        waiting={vfoSelection.waiting('MAIN')}
+        linkReason={runtime.caps?.frontPanelVfoChangeUnreported === true
+          ? t('core.vfo.link.vfoChangeUnreported') : undefined}
+        onSelect={(id) => vfoSelection.request('MAIN', id, () =>
+          selectVfo({ receiver: 'MAIN', slot: { kind: 'slotted', id } }))}
+      />
     {/if}
   {/snippet}
 
@@ -3347,6 +3374,7 @@
       band: hostedBand,
       bandInstruments,
       bandTabs,
+      vfoSelect: hasVfoKeyPair(runtime.caps) ? { MAIN: mainVfoSelect } : {},
       antenna: hostedAntenna,
       antennaInstruments,
       antennaLayout,

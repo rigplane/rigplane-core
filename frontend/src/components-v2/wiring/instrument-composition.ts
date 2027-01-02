@@ -14,6 +14,7 @@ import type { DspFiniteHandles, DspFiniteLayout } from '../../semantic/dsp-instr
 import type { DspScalarLayout } from '../../semantic/dsp-scalars';
 import type { DspSurfacePart } from '../../semantic/DspSurface.svelte';
 import type { VfoOperationHandles } from '../../semantic/VfoOperationSeatHost.svelte';
+import type { ReceiverId } from '../../semantic/radio-view-model';
 import type { FilterFiniteLayout } from '../../semantic/filter-instruments';
 import type { BandControlLayout, BandInstrumentHandles } from '../../semantic/band-instruments';
 import type { CwKeyerInstrumentHandles } from '../../semantic/CwKeyerInstrumentHost.svelte';
@@ -86,6 +87,8 @@ export interface InstrumentComposition {
   readonly bandInstruments?: BandInstrumentHandles;
   /** The HAM / Broadcast tabs with their band keys; may be placed more than once. */
   readonly bandTabs?: Snippet;
+  /** The VFO A and B keys, for each receiver that has a pair to choose from. */
+  readonly vfoSelect?: Readonly<Partial<Record<ReceiverId, Snippet>>>;
   readonly antenna: Snippet<[
     allowBare?: boolean, controlLayout?: Snippet, chrome?: PanelChrome,
   ]>;

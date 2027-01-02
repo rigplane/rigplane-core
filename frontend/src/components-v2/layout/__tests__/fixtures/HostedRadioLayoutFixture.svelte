@@ -103,12 +103,14 @@
 
   let {
     skinId = 'desktop-v2', rxAudioLayout = 'production', rfFrontEndLayout = 'production',
-    bandPlaces,
+    bandPlaces, vfoPlaces,
   }: {
     skinId?: SkinId; rxAudioLayout?: 'production' | 'grouped' | 'independent';
     rfFrontEndLayout?: 'production' | 'grouped' | 'independent';
     /** MOR-7260: places one copy of the band tabs under each name. */
     bandPlaces?: readonly string[];
+    /** MOR-7263: places one copy of the A/B keys under each name, beside the Standard VFO. */
+    vfoPlaces?: readonly string[];
   } = $props();
 </script>
 
@@ -117,6 +119,11 @@
     {#if bandPlaces}
       {#each bandPlaces as place (place)}
         <div data-band-place={place}>{@render instruments.bandTabs?.()}</div>
+      {/each}
+    {:else if vfoPlaces}
+      {@render instruments.vfo('standard')}
+      {#each vfoPlaces as place (place)}
+        <div data-vfo-place={place}>{@render instruments.vfoSelect?.MAIN?.()}</div>
       {/each}
     {:else if rfFrontEndLayout === 'grouped'}
       {@render instruments.rfFrontEnd()}
