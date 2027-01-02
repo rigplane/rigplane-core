@@ -127,9 +127,11 @@ class ReplayResponder:
     that request's reply; only a radio frame byte-identical to a pending
     request escapes that attribution — it is the LAN CI-V echo, skipped by
     ``__post_init__`` as neither reply nor unsolicited. A bare ACK/NAK
-    belongs to the request echoed last; on a transport without an echo and
-    with several requests outstanding its owner is not recoverable, and it
-    is given to the most recent one.
+    is given to the request echoed last: a guess that holds while no packet
+    was lost, since a recording that lost one request's answer and the next
+    one's echo reads the same as a normal one. On a transport without an
+    echo and with several requests outstanding the owner is not recoverable,
+    and it is given to the most recent one.
     """
 
     recording: Recording
