@@ -16,6 +16,7 @@ import { setCommandNotSentSink } from '$lib/stores/command-not-sent';
 import type { Capabilities, FilterModeConfig } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { ScopeSpanControl } from '$lib/runtime/scope-controller.svelte';
+import type { ControlSessionSnapshot } from '$lib/runtime/frontend-runtime';
 import { FTX1_CAPABILITIES } from '../../adapters/__tests__/fixtures/ftx1-profile';
 import { FIXTURE_NARROW_CAPABILITIES } from '../../adapters/__tests__/fixtures/fixture-narrow-profile';
 import { resolveFilterModeConfig } from '../../props/panel-props';
@@ -100,6 +101,7 @@ vi.mock('$lib/stores/capabilities.svelte', () => ({
 vi.mock('$lib/runtime/frontend-runtime', () => ({
   runtime: {
     scope: { spanControl: { spanHz: 100000, step: h.spanStep } satisfies ScopeSpanControl },
+    controlSession: { state: 'connected', epoch: 1 } satisfies ControlSessionSnapshot,
     get rxEnabled() { return h.rxEnabled; },
     get audio() { return { volume: h.volume }; },
     setMuted: h.setMuted,

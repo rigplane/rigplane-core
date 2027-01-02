@@ -1256,6 +1256,12 @@ function isFilterWidthUnavailableInMode(state: ServerState | null, receiver: Rec
   return Boolean(getFieldStatus(state, `${prefix}.filterWidth`)?.unavailableMode);
 }
 
+/** Whom a delayed filter write is for: a write that waited is dropped when this has changed. */
+function filterWriteTarget(receiver: Receiver | null): string | null {
+  return receiver === null ? null
+    : `${receiver}:${getRadioState()?.providerGeneration}:${runtime.controlSession.epoch}`;
+}
+
 export function makeFilterHandlers() {
   return {
     onFilterChange: (filter: number) => {
@@ -1281,12 +1287,15 @@ export function makeFilterHandlers() {
     onFilterWidthChange: (() => {
       let timer: ReturnType<typeof setTimeout> | null = null;
       return (width: number) => {
-        if (knownActiveReceiver() === null) return;
+        const receiver = knownActiveReceiver();
+        if (receiver === null) return;
+        const target = filterWriteTarget(receiver);
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = null;
-          const receiver = knownActiveReceiver();
-          if (receiver === null || isFilterWidthUnavailableInMode(getRadioState(), receiver)) return;
+          // The width was chosen for this receiver of this radio, not for the next one (MOR-7265).
+          if (filterWriteTarget(knownActiveReceiver()) !== target
+            || isFilterWidthUnavailableInMode(getRadioState(), receiver)) return;
           const quantized = quantizeFilterWidthToRule(width, activeFilterRule(receiver));
           dispatchRadioIntent({ name: 'set_filter_width', params: { width: quantized, receiver } });
         }, 200);
@@ -1387,29 +1396,31 @@ export function makeFilterHandlers() {
     // MOR-1518: `width` is a direct-entry value from the filter-settings
     // modal's per-preset slider (`FilterPanel.svelte`'s `handlePresetChange`)
     // — the same "any direct-entry path into the width command" the ticket
-    // calls out. Quantized against the CURRENT receiver's resolved rule at
-    // fire time (not the rule captured when the drag started), matching
-    // `currentReceiver`/`currentActive` already being re-read fresh below.
+    // calls out. Quantized against the receiver's resolved rule at fire time
+    // (not the rule captured when the drag started), like `currentActive`
+    // below. The receiver is the one the width was chosen for: after a change
+    // of receiver, session or radio nothing is sent (MOR-7265).
     onFilterPresetChange: (() => {
       let timer: ReturnType<typeof setTimeout> | null = null;
       return (filter: number, width: number) => {
         const receiver = knownActiveReceiver('filter');
         const activeFilter = receiver === null ? null : getActiveReceiver()?.filter;
         if (receiver === null || !Number.isSafeInteger(activeFilter)) return;
+        const target = filterWriteTarget(receiver);
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = null;
-          const currentReceiver = knownActiveReceiver('filter');
-          const currentActive = currentReceiver === null ? null : getActiveReceiver()?.filter;
-          if (currentReceiver === null || !Number.isSafeInteger(currentActive)
-            || isFilterWidthUnavailableInMode(getRadioState(), currentReceiver)) return;
-          const quantized = quantizeFilterWidthToRule(width, activeFilterRule(currentReceiver));
+          if (filterWriteTarget(knownActiveReceiver('filter')) !== target) return;
+          const currentActive = getActiveReceiver()?.filter;
+          if (!Number.isSafeInteger(currentActive)
+            || isFilterWidthUnavailableInMode(getRadioState(), receiver)) return;
+          const quantized = quantizeFilterWidthToRule(width, activeFilterRule(receiver));
           if (filter !== currentActive) {
-            dispatchRadioIntent({ name: 'set_filter', params: { filter, receiver: currentReceiver } });
+            dispatchRadioIntent({ name: 'set_filter', params: { filter, receiver } });
           }
-          dispatchRadioIntent({ name: 'set_filter_width', params: { width: quantized, receiver: currentReceiver } });
+          dispatchRadioIntent({ name: 'set_filter_width', params: { width: quantized, receiver } });
           if (filter !== currentActive) {
-            dispatchRadioIntent({ name: 'set_filter', params: { filter: currentActive as number, receiver: currentReceiver } });
+            dispatchRadioIntent({ name: 'set_filter', params: { filter: currentActive as number, receiver } });
           }
         }, 200);
       };
