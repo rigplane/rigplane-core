@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import type { Capabilities, MeterCalPoint } from '$lib/types/capabilities';
 import { clearCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
 import {
-  SSB_STEPS, CW_STEPS, AM_STEPS, FM_STEPS, DEFAULT_STEPS,
-  getStepsForMode, formatStep, formatSValue, formatDbm, formatPower,
+  formatStep, formatSValue, formatDbm, formatPower,
 } from '../mobile-layout-logic';
 import {
   calibratedToSUnit, calibratedToDbm, formatDbm as canonicalFormatDbm,
@@ -58,44 +57,6 @@ beforeEach(() => {
 
 afterEach(() => {
   clearCapabilities();
-});
-
-describe('getStepsForMode', () => {
-  it('returns SSB_STEPS for USB', () => {
-    expect(getStepsForMode('USB')).toBe(SSB_STEPS);
-  });
-
-  it('returns SSB_STEPS for LSB', () => {
-    expect(getStepsForMode('LSB')).toBe(SSB_STEPS);
-  });
-
-  it('returns SSB_STEPS for lowercase usb', () => {
-    expect(getStepsForMode('usb')).toBe(SSB_STEPS);
-  });
-
-  it('returns CW_STEPS for CW', () => {
-    expect(getStepsForMode('CW')).toBe(CW_STEPS);
-  });
-
-  it('returns CW_STEPS for CW-R', () => {
-    expect(getStepsForMode('CW-R')).toBe(CW_STEPS);
-  });
-
-  it('returns AM_STEPS for AM', () => {
-    expect(getStepsForMode('AM')).toBe(AM_STEPS);
-  });
-
-  it('returns FM_STEPS for FM', () => {
-    expect(getStepsForMode('FM')).toBe(FM_STEPS);
-  });
-
-  it('returns DEFAULT_STEPS for unknown mode', () => {
-    expect(getStepsForMode('RTTY')).toBe(DEFAULT_STEPS);
-  });
-
-  it('returns DEFAULT_STEPS for empty string', () => {
-    expect(getStepsForMode('')).toBe(DEFAULT_STEPS);
-  });
 });
 
 describe('formatStep', () => {

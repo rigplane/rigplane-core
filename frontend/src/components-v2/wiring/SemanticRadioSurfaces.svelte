@@ -45,6 +45,7 @@
   import { getScopeSource, hasCapability } from '$lib/stores/capabilities.svelte';
   import { isLiveRadioAvailable } from '$lib/stores/connection.svelte';
   import { MemoryBookController } from '$lib/runtime/memory-list.svelte';
+  import BandSelector from '../controls/BandSelector.svelte';
   import MemoryOpenButton from '../controls/MemoryOpenButton.svelte';
   import {
     closeMemoryWindow, isMemoryWindowOpen,
@@ -3038,6 +3039,14 @@
     {/if}
   {/snippet}
 
+  <!-- MOR-7260: each placement is its own copy; the open tab is per copy. -->
+  {#snippet bandTabs()}
+    <BandSelector
+      semanticHamBands={bandInstruments.bandChoice}
+      receiverKnown={view?.activeReceiver.status === 'known'}
+    />
+  {/snippet}
+
   <!--
     MOR-1308 (vocabulary slice 8B). Same reasoning as `rxAudioSurface` above:
     the second semantic surface carrying interactive controls the DUAL
@@ -3416,6 +3425,7 @@
       dsp: hostedDsp,
       band: hostedBand,
       bandInstruments,
+      bandTabs,
       antenna: hostedAntenna,
       antennaInstruments,
       antennaLayout,

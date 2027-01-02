@@ -84,6 +84,8 @@ export interface InstrumentComposition {
     allowBare?: boolean, controlLayout?: BandControlLayout, chrome?: PanelChrome,
   ]>;
   readonly bandInstruments?: BandInstrumentHandles;
+  /** The HAM / Broadcast tabs with their band keys; may be placed more than once. */
+  readonly bandTabs?: Snippet;
   readonly antenna: Snippet<[
     allowBare?: boolean, controlLayout?: Snippet, chrome?: PanelChrome,
   ]>;

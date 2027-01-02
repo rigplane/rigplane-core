@@ -57,8 +57,9 @@ trees are metadata-only and these entries must match the base blobs:
 `classify-quick-paths.py` also selects `frontend` for changes under `src/rigplane/runtime/`, `contracts/`, `rigs/`, and
 `src/rigplane/core/` files whose name contains `state`, because the frontend consumes the payloads they produce, and
 emits a `web` output for non-documentation changes under `frontend/`, which `quick.yml` consumes to run
-`tests/web` and `tests/test_web_*.py` when `core` is not selected. `base-gate-policy-v1.js: classifyPullFiles` mirrors
-the earlier rules only; it does not implement these two additions.
+`tests/web`, `tests/test_web_*.py` and every `test_*.py` under `tests/` that names `frontend`, when `core` is not
+selected. `base-gate-policy-v1.js: classifyPullFiles` mirrors the earlier rules only; it does not implement these two
+additions.
 
 The trusted base classifier predicts whether substantive `quick` must run. Workflow-level success with that job skipped
 is unknown/failure. The legacy run has six job groups: `classify`, the build-tier halves `quick-frontend` and `quick-python`,
