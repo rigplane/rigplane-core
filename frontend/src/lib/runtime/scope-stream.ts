@@ -68,6 +68,8 @@ export class ScopeStream {
   private slotFilter: string | null = null;
   private accepted = 0;
   private geometryAccepted = 0;
+  /** Last frame receipt when the current subscriptions were requested. */
+  private requestedAfter = 0;
   private disposed = false;
   private extensionWarningLogged = false;
 
@@ -190,6 +192,7 @@ export class ScopeStream {
       return false;
     }
     this.retryNeeded = false;
+    this.requestedAfter = this.geometryAccepted;
     const previous = this.subscriptionsValue;
     // A grant acknowledges the preceding intent until the changed request
     // receives its own response; keep its pixels, but retire that acknowledgment.
@@ -231,7 +234,7 @@ export class ScopeStream {
 
   private showsGrantedPicture(granted: ScopeGranted): boolean {
     const shown = this.geometryValue;
-    return shown !== null && shown.hasPixels && shown.freshness === 'fresh'
+    return shown !== null && shown.hasPixels && shown.freshness === 'fresh' && this.geometryAccepted > this.requestedAfter
       && shown.sourceId === granted.sourceId && shown.receiver === granted.receiver && shown.width === granted.width
       && shown.view.startHz === granted.view.startHz && shown.view.endHz === granted.view.endHz;
   }

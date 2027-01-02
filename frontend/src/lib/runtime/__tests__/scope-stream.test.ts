@@ -241,3 +241,24 @@ it('exposes selected cached pixel presence through grants, health ticks and pixe
   stream.reset(); expect(stream.lastFrameHasPixels).toBe(false);
   stream.dispose();
 });
+
+it('keeps a painted picture current at its own late grant, never at the grant of a new request', () => {
+  const input = source(); const stream = new ScopeStream(input.port, context, 'borrowed');
+  input.emit();
+  const { view, coverage, width } = get(stream.geometry)!;
+  const request = { sourceId: 'scope-1', receiver: 0, view, width, maxFps: 20, requestSeq: 0 };
+  const grant = { type: 'granted', sourceId: 'scope-1', receiver: 0, view, coverage, width, fps: 20 };
+  stream.setSubscription(request);
+  input.emit();
+  stream.handleMessage(grant);
+  expect(get(stream.geometry)).toMatchObject({ hasPixels: true, freshness: 'fresh' });
+
+  // Hidden and shown again with the same bounds: the old pixels answer no new request.
+  stream.setSubscription({ ...request, maxFps: 0 });
+  stream.setSubscription(request);
+  stream.handleMessage(grant);
+  expect(get(stream.geometry)?.hasPixels).toBe(false);
+  input.emit();
+  expect(get(stream.geometry)).toMatchObject({ hasPixels: true, freshness: 'fresh' });
+  stream.dispose();
+});
