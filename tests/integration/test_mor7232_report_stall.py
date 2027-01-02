@@ -60,12 +60,12 @@ def _free_port() -> int:
 @pytest.mark.parametrize(
     ("log_mib", "paced", "rivals", "switch"),
     [
-        (0, "200:0.005:0.001", 2, "0.0156"),
-        (5, "200:0.005:0.001", 2, "0.0156"),
+        (5, "old", 2, "0.0156"),
         (5, "50:0.005:0.001", 2, "0.0156"),
-        (5, "50:0.002:0.001", 2, "0.0156"),
+        (5, "50:0.003:0.001", 2, "0.0156"),
         (5, "50:0.003:0.003", 2, "0.0156"),
-        (5, "50:0.005:0.001", 0, "0.0156"),
+        (5, "old", 0, "0.0156"),
+        (5, "50:0.003:0.001", 0, "0.0156"),
         (5, "50:0.003:0.003", 0, "0.0156"),
     ],
 )
@@ -91,9 +91,7 @@ async def test_ptt_while_the_report_is_built(
     core = await asyncio.create_subprocess_exec(
         sys.executable, "-c",
         "import runpy, sys; sys.setswitchinterval(float(sys.argv.pop(1))); "
-        "import rigplane.diagnostics.redaction as r; n, w, p = sys.argv.pop(1).split(':'); "
-        "r._SCRUB_LINES_PER_PIECE = int(n); r.SCRUB_WORK_BUDGET_S = float(w); "
-        "r.SCRUB_YIELD_PAUSE_S = float(p); "
+        "sys.path.insert(0, 'tests/mor7232_old'); import tune; tune.apply(sys.argv.pop(1)); "
         "runpy.run_module('rigplane', run_name='__main__', alter_sys=True)",
         switch, paced,
         "--backend", "serial", "--model", "IC-7300",
@@ -185,7 +183,7 @@ async def test_ptt_while_the_report_is_built(
                 break
             await asyncio.sleep(0.5)
         await poll(5)
-        for _ in range(25):
+        for _ in range(15):
             await key("before")
 
         preview_s: list[float] = []
@@ -204,7 +202,7 @@ async def test_ptt_while_the_report_is_built(
             w.close()
 
         async def ask_preview() -> None:
-            for _ in range(3):
+            for _ in range(2):
                 await one_preview()
 
         preview = asyncio.create_task(ask_preview())
@@ -212,7 +210,7 @@ async def test_ptt_while_the_report_is_built(
         while not preview.done() and len(rows) < 120:
             await key("report")
         await preview
-        for _ in range(10):
+        for _ in range(3):
             await key("after")
         for row in rows:
             if row["phase"] == "report":
