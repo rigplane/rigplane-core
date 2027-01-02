@@ -126,10 +126,12 @@ class ReplayResponder:
     subcommand, when present) with an in-flight request is attributed as
     that request's reply; only a radio frame byte-identical to a pending
     request escapes that attribution — it is the LAN CI-V echo, skipped by
-    ``__post_init__`` as neither reply nor unsolicited. With several
-    requests outstanding at once an ACK's true owner is not recoverable —
-    attribution picks the most recent, harmless while ACK frames are
-    byte-identical.
+    ``__post_init__`` as neither reply nor unsolicited. A bare ACK/NAK
+    is given to the request echoed last: a guess that holds while no packet
+    was lost, since a recording that lost one request's answer and the next
+    one's echo reads the same as a normal one. On a transport without an
+    echo and with several requests outstanding the owner is not recoverable,
+    and it is given to the most recent one.
     """
 
     recording: Recording
@@ -139,6 +141,7 @@ class ReplayResponder:
 
     def __post_init__(self) -> None:
         pending: list[bytes] = []  # client frames awaiting a reply, in order
+        echoed: bytes | None = None  # the request the radio echoed last
         for _t, direction, frame in self.recording.civ_frames():
             if direction == "c2r":
                 pending.append(frame)
@@ -147,21 +150,28 @@ class ReplayResponder:
                 # LAN CI-V echo: the radio sends every request back
                 # byte-identical before its reply — neither reply nor
                 # unsolicited, and the request stays pending.
+                echoed = frame
                 continue
-            match = self._match(pending, frame)
+            match = self._match(pending, frame, echoed)
             if match is not None:
                 pending.remove(match)
+                if match == echoed:
+                    echoed = None  # an echo counts for one send only
                 self.answers[request_key(match)] = frame
             else:
                 self._unsolicited.append((_t, frame))
 
     @staticmethod
-    def _match(pending: list[bytes], reply: bytes) -> bytes | None:
+    def _match(
+        pending: list[bytes], reply: bytes, echoed: bytes | None
+    ) -> bytes | None:
         if not pending:
             return None
         if reply[4] in (_CIV_ACK, _CIV_NAK):
-            # ACK/NAK echoes no command; pair with the most recent request.
-            return pending[-1]
+            # ACK/NAK names no command. The radio answers right after its
+            # echo, so the last echoed request owns it, even when the client
+            # has already sent the next one; with no echo, the most recent.
+            return echoed if echoed in pending else pending[-1]
         reply_sub = request_key(reply)[1]
         for req in pending:
             cmd, sub, _ = request_key(req)
