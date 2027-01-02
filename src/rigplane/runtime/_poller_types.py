@@ -1329,7 +1329,10 @@ async def execute_command_queue_entry(
 class _CommandQueueSegment:
     kind: Literal["coalesced", "ordered", "tuning"]
     ptt: list[CommandQueueEntry] = field(default_factory=list)
-    dedup: dict[int | type | tuple[str, FieldPath | None], CommandQueueEntry] = field(
+    dedup: dict[
+        int | type | tuple[type, int] | tuple[str, FieldPath | None],
+        CommandQueueEntry,
+    ] = field(
         default_factory=dict,
     )
     ordered: list[CommandQueueEntry] = field(default_factory=list)
@@ -1519,7 +1522,7 @@ class CommandQueue:
             previous = segment.dedup.pop(cmd.receiver, None)
             segment.dedup[cmd.receiver] = entry
             if previous is not None:
-                self._supersede_replaced_entry(previous)
+                self._supersede_replaced_entry(previous, entry)
         elif isinstance(cmd, (PttOn, PttOff)):
             ptt_segment: _CommandQueueSegment | None = None
             for pending in reversed(self._segments):
@@ -1528,14 +1531,35 @@ class CommandQueue:
                 ptt_segment = pending
             (ptt_segment or self._coalesced_tail()).ptt.append(entry)
         else:
-            key = (
-                (cmd.name, cmd.target) if isinstance(cmd, CommandIntent) else type(cmd)
-            )
-            self._coalesced_tail().dedup[key] = entry
+            queued = self._coalesced_tail().dedup
+            shared = False
+            if isinstance(cmd, CommandIntent):
+                key = (cmd.name, cmd.target)
+            elif "receiver" in getattr(type(cmd), "__dataclass_fields__", {}):
+                # One entry per receiver: a SUB write no longer drops the
+                # MAIN one queued ahead of it (MOR-2026).
+                key = (type(cmd), getattr(cmd, "receiver"))
+                shared = any(
+                    other != key and type(waiting.command) is type(cmd)
+                    for other, waiting in queued.items()
+                )
+            else:
+                key = type(cmd)
+            previous = queued.get(key)
+            if shared:
+                # Both receivers can share one setting on the radio (the scope
+                # selector, the FTX-1 preamp), so the newest command goes last.
+                queued.pop(key, None)
+            # Otherwise plain assignment keeps the replaced entry's position.
+            queued[key] = entry
+            if previous is not None:
+                self._supersede_replaced_entry(previous, entry)
         self._notify.set()
 
     @staticmethod
-    def _supersede_replaced_entry(entry: CommandQueueEntry) -> None:
+    def _supersede_replaced_entry(
+        entry: CommandQueueEntry, replacement: CommandQueueEntry
+    ) -> None:
         """End a still-queued write a newer tuning request just replaced.
 
         The replaced command was already acknowledged at enqueue time, so the
@@ -1546,6 +1570,14 @@ class CommandQueue:
         """
         service = entry.command_service
         if service is None or entry.command_id is None:
+            return
+        if (entry.command_id, entry.source, entry.session_id) == (
+            replacement.command_id,
+            replacement.source,
+            replacement.session_id,
+        ):
+            # The issuer reused the id: its lifecycle now belongs to the
+            # replacement, and ending it would end the new command.
             return
         service.supersede_command(
             entry.command_id,
