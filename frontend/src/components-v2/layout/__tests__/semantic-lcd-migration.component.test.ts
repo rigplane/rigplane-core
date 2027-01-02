@@ -43,6 +43,9 @@ const h = vi.hoisted(() => {
     acquired: [] as [string, string][],
     released: [] as unknown[],
     leases: [] as unknown[],
+    /** PTT style the fake runtime reports; the latch default matches
+     *  production unless a test opts into the momentary hold. */
+    pttStyle: 'latch' as 'latch' | 'momentary',
   };
   return {
     ...box,
@@ -97,6 +100,7 @@ const h = vi.hoisted(() => {
         return {
           get state() { subscribe(); return h.state; },
           get caps() { subscribe(); return h.caps; },
+          get pttStyle() { subscribe(); return h.pttStyle; },
           subscribeControlAuthority(handler: (typeof h.authoritySubscribers extends Set<infer T> ? T : never)) {
             h.authoritySubscribers.add(handler);
             handler({
@@ -293,6 +297,7 @@ beforeEach(() => {
   h.acquired = [];
   h.released = [];
   h.leases = [];
+  h.pttStyle = 'latch';
   h.scope.registerPresentationDriver.mockClear();
   h.scope.stream.mockClear();
   vi.mocked(hasCapability).mockReturnValue(false);
@@ -470,13 +475,46 @@ describe('the LCD transmit bar (MOR-6666)', () => {
   // from one capability set without 'tx' — the server derives both from one
   // set too, so a set that still listed 'tx' would not be receive-only.
   it('a radio without transmit keeps Unkey, and only Unkey, in the bar', () => {
-    const capabilities = capsFor('1/single').capabilities.filter((tag) => tag !== 'tx');
-    h.caps = { ...capsFor('1/single'), capabilities, tx: capabilities.includes('tx') } as unknown as Capabilities;
+    const full = capsFor('1/single');
+    const capabilities = full.capabilities.filter((tag) => tag !== 'tx');
+    h.caps = { ...full, capabilities, tx: capabilities.includes('tx') } satisfies Capabilities;
     const t = render();
     expect(t.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
     expect(t.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);
     const bar = t.querySelector('[data-testid="lcd-tx-bar"]')!;
     expect(bar.querySelector('[data-testid="rx-tx-unkey"]')).not.toBeNull();
+  });
+
+  // MUTATION KILLED: the deferred bar body dropping the TX-adjacent notices —
+  // a failed key would then leave the bar silent while the stop stays buried
+  // in the scrolling column the bar was built to replace.
+  it('shows the failed-TX recovery note exactly once, inside the bar', () => {
+    txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const t = render();
+    const notes = t.querySelectorAll('[data-testid="tx-fault-recovery"]');
+    expect(notes).toHaveLength(1);
+    const bar = t.querySelector('[data-testid="lcd-tx-bar"]')!;
+    expect(bar.contains(notes[0])).toBe(true);
+  });
+
+  // MUTATION KILLED: tearing the layout down while a momentary hold is down
+  // and never releasing it — the radio would stay keyed after its control
+  // is gone. The hold outlives its button, so the detach must end it as an
+  // automatic (operator-did-not-ask) release.
+  it('unmounting while a momentary key is held releases it', () => {
+    h.pttStyle = 'momentary';
+    const t = render();
+    const key = t.querySelector<HTMLButtonElement>('[data-testid="rx-tx-key"]')!;
+    expect(key.getAttribute('aria-label')).toBe('Hold to talk');
+    key.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1 }));
+    flushSync();
+    expect(txHarness.trace()).toEqual([{ transport: 'ws', operation: 'ptt_on' }]);
+    unmount(mounted.pop()!);
+    flushSync();
+    expect(txHarness.trace()).toEqual([
+      { transport: 'ws', operation: 'ptt_on' },
+      { transport: 'ws', operation: 'ptt_off' },
+    ]);
   });
 });
 

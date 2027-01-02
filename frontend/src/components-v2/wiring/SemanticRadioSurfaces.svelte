@@ -3459,8 +3459,10 @@
       unresolved plan renders exactly the sequence this path renders today, and
       a per-zone reorder lands here. On a layout whose zones hold one surface
       each that flattening is what ORDERS the zones; on one whose single zone
-      mounts both (LCD `control-column`, mobile `portrait-deck`) it is what
-      reorders within it.
+      mounts both (mobile `portrait-deck`) it is what reorders within it.
+      LCD's `control-column` still declares both surfaces, but with
+      `deferRxTx` the rxTx half renders in the shell's transmit bar, not here
+      (MOR-6666) — a saved zone order cannot move it back.
 
       This branch has no desktop columns, so mount order is the tab order.
       MOR-1082: an explicit plan is the order — `singleOrder` already flattens

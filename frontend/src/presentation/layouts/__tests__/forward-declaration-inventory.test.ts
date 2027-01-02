@@ -114,10 +114,13 @@ const sharedShellMounts = (manifest: LayoutManifest): boolean => {
 };
 
 // MOR-6666: LcdLayout mounts the host bare and renders the deferred rx-tx body
-// in its own transmit bar, so the proof needs both halves.
+// in its own transmit bar, so the proof needs both halves — plus the
+// producer half: the deferred body must render the one `rxTxSurface`, or the
+// bar would mount an empty shell while claiming the TX authority.
 const lcdMountsSurfacesAndTransmitBar =
   /<SemanticRadioSurfaces\s+deferRxTx\s+bind:deferredRxTx\s*\/>/.test(lcdLayoutSource)
-  && /\{@render deferredRxTx\(\)\}/.test(lcdLayoutSource);
+  && /\{@render deferredRxTx\(\)\}/.test(lcdLayoutSource)
+  && /\{#snippet deferredRxTxBody\(\)\}[\s\S]*?\{@render rxTxSurface\(\)\}[\s\S]*?\{\/snippet\}/.test(semanticHostSource);
 
 /**
  * Per-manifest DOM-backing proof, read off the ACTUAL skin source — never a

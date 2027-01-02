@@ -24,9 +24,12 @@ const LCD_NATIVE_STAGE = {
 
 /**
  * Both variants mount the same single semantic zone — `LcdLayout`'s right-
- * hand control column, where `SemanticRadioSurfaces` now owns the VFO facts
- * and the RX/TX action. The amber glass itself declares no zone: it stays
- * legacy presentation for this slice and is redesigned by MOR-1162.
+ * hand control column, where `SemanticRadioSurfaces` still owns the VFO
+ * facts. The RX/TX action is declared here but renders in the centre-column
+ * transmit bar (`deferRxTx` in `LcdLayout`), moved not copied, so a saved
+ * workspace order cannot move it back. The amber glass itself declares no
+ * zone: it stays legacy presentation for this slice and is redesigned by
+ * MOR-1162.
  *
  * `control-column` is CHROME, not the instrument stage: MOR-1162 is what
  * declares the glass. It sits outside `stageSizing` below (MOR-1160/1247) —

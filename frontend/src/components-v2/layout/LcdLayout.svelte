@@ -150,7 +150,7 @@
       <LeftSidebar hideTxPanel />
     </div>
 
-    <main class="content-center">
+    <main class="content-center" class:has-tx-bar={!segmentlineStage}>
       <div
         class="lcd-slot"
         data-lcd-variant={variant}
@@ -264,11 +264,13 @@
     gap: 6px;
   }
 
-  /* MOR-7188 P0: the centre column is the TX bar's scroll container. The
-     glass above shrinks first (its floor is below); the bar below stays
-     pinned to the bottom through flex growth plus `position: sticky`, so
-     Key/Unkey are on screen without scrolling at every size, idle,
-     transmitting and in the release-fault state. */
+  /* MOR-7188 P0: when the TX bar mounts (`has-tx-bar`, cockpit/scope only)
+     the centre column is the bar's scroll container. The glass above shrinks
+     first (its floor is below); the bar below stays pinned to the bottom
+     through flex growth plus `position: sticky`, so Key/Unkey are on screen
+     without scrolling at every size, idle, transmitting and in the
+     release-fault state. The segmentline variants carry no `has-tx-bar`, so
+     their column computes exactly as before. */
   .content-center {
     min-height: 0;
     min-width: 0;
@@ -276,6 +278,8 @@
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
+  }
+  .content-center.has-tx-bar {
     overflow-y: auto;
     overflow-x: hidden;
   }
@@ -336,10 +340,15 @@
     flex: 2 1 140px;
     min-height: 56px;
     font-size: 1.125rem;
+    /* MOR-7188: the shared control-button chrome sets `white-space: nowrap`
+       with hidden overflow, which clips "Key transmitter" at 640 x 640. The
+       bar's labels wrap instead. */
+    white-space: normal;
   }
   .tx-bar :global(.rx-tx-unkey) {
     flex: 1 1 140px;
     min-height: 56px;
+    white-space: normal;
   }
   .tx-bar :global(.panel-content-inner) {
     padding: 6px 10px 10px;
@@ -357,17 +366,28 @@
   .lcd-slot {
     width: 100%;
     min-height: 0;
-    flex: 1 1 auto;
     display: flex;
     aspect-ratio: 16 / 7.5;
     max-height: 100%;
   }
 
+  /* MOR-7188 P0, bar-mounted only (`has-tx-bar`): the glass grows to fill
+     the column and shrinks before the TX bar does — the bar never shrinks,
+     so the glass floor below must give first or Unkey clips out at
+     640 x 640 while transmitting. The segmentline variants keep the
+     historic 420px glass floor. */
+  .content-center.has-tx-bar .lcd-slot {
+    flex: 1 1 auto;
+  }
+
   .lcd-slot[data-lcd-variant='scope'],
   .lcd-slot[data-lcd-variant='cockpit'] {
-    /* MOR-7188 P0: the glass shrinks before the TX bar does — the bar never
-       shrinks, so this floor must give first or Unkey clips out at
-       640 x 640 while transmitting. */
+    /* Keep a useful scope below the wrapped frequency and indicator rows. */
+    min-height: 420px;
+  }
+
+  .content-center.has-tx-bar .lcd-slot[data-lcd-variant='scope'],
+  .content-center.has-tx-bar .lcd-slot[data-lcd-variant='cockpit'] {
     min-height: 0;
   }
 
