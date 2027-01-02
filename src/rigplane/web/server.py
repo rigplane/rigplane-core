@@ -7998,17 +7998,16 @@ class WebServer:
                 return dict(service_result.executor_result.details or {})
             return step.result
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        limit: dict[str, Any] = {}
+        if step.expires_at_monotonic is not None:
+            limit["expires_at_monotonic"] = step.expires_at_monotonic
         self._command_queue.put_ordered(
             step.command,
             future=future,
             command_id=step.command_id,
             source=step.source,
             command_service=step.command_service,
-            **(
-                {}
-                if step.expires_at_monotonic is None
-                else {"expires_at_monotonic": step.expires_at_monotonic}
-            ),
+            **limit,
         )
         try:
             await asyncio.wait_for(future, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
