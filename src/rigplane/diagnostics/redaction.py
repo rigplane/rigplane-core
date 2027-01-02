@@ -11,6 +11,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+from time import monotonic, sleep
 from typing import Any
 
 # --- Paths ----------------------------------------------------------
@@ -274,6 +275,32 @@ def redact_hostnames(text: str) -> str:
     if not text:
         return ""
     return _HOSTNAME.sub("<HOSTNAME>", text)
+
+
+# --- Yield pacing ---------------------------------------------------
+# Scrubbing runs in a worker thread of the radio process; a long regex holds
+# the GIL and stalls the asyncio loop, so scrub work yields the GIL regularly.
+SCRUB_WORK_BUDGET_S = 0.005  # hand the GIL back after about this much work
+SCRUB_YIELD_PAUSE_S = 0.001  # this long; sleep(0) would not hand the GIL over
+
+
+class YieldPacer:
+    """Yield the interpreter after bursts of scrub work.
+
+    Call :meth:`tick` between small portions of work (pieces, files). Once
+    more than ``SCRUB_WORK_BUDGET_S`` has elapsed since the previous yield,
+    it sleeps ``SCRUB_YIELD_PAUSE_S`` (which releases the GIL, unlike a
+    zero sleep) and restarts the budget.
+    """
+
+    def __init__(self) -> None:
+        self._slice_start = monotonic()
+
+    def tick(self) -> None:
+        now = monotonic()
+        if now - self._slice_start >= SCRUB_WORK_BUDGET_S:
+            sleep(SCRUB_YIELD_PAUSE_S)
+            self._slice_start = monotonic()
 
 
 # --- Catalogue ------------------------------------------------------

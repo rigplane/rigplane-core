@@ -25,6 +25,7 @@ from rigplane.diagnostics.contributors import (
     LogsContributor,
     StateContributor,
 )
+from test_diagnostics_bundle import _oracle_log_member_bytes
 
 
 @pytest.fixture(autouse=True)
@@ -389,3 +390,85 @@ def test_errors_redacts_paths_in_tracebacks(tmp_path: Path) -> None:
     # Each traceback_line should contain <USER> token after redaction.
     tb_lines = payload["items"][0]["traceback_lines"]
     assert any("<USER>" in line for line in tb_lines)
+
+
+# ------------------------------------------------- logs: MOR-7232 one pass
+
+
+def _contribute_log(log_bytes: bytes, tmp_path: Path) -> Path:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "rigplane.log").write_bytes(log_bytes)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    LogsContributor().contribute(_make_ctx(log_dir=log_dir), out_dir)
+    return out_dir / "rigplane.log"
+
+
+def test_logs_single_pass_matches_oracle_text(tmp_path: Path) -> None:
+    """Cross-line secrets at the contributor level scrub exactly like before."""
+    log_bytes = (
+        b"2026-05-03 boot: cwd=/Users/fakeuser/work\n"
+        b"connect: host=203.0.113.7 password =\n"
+        b"FAKETEST-PW-B3-1\n"
+        b"token: " + b"K" * 32 + b"\n"
+        b"-----BEGIN PRIVATE KEY-----\n"
+        b"FAKEPEM-BODY-B3\n"
+        b"-----END PRIVATE KEY-----\n"
+    )
+    assert _contribute_log(log_bytes, tmp_path).read_bytes() == (
+        _oracle_log_member_bytes(log_bytes, tmp_path / "oracle")
+    )
+
+
+def test_logs_single_pass_matches_oracle_crlf_nul_binary(tmp_path: Path) -> None:
+    log_bytes = (
+        b"a=1\r\npassword = FAKETEST-PW-B3-CRLF\r\n"
+        b"mid\x00dle token =\n" + b"L" * 32 + b"\n"
+        b"tail \xff\xfe end\n"
+    )
+    assert _contribute_log(log_bytes, tmp_path).read_bytes() == (
+        _oracle_log_member_bytes(log_bytes, tmp_path / "oracle")
+    )
+
+
+def test_logs_single_pass_matches_oracle_long_line(tmp_path: Path) -> None:
+    log_bytes = (
+        b"a=1\n"
+        + b"z" * 20000
+        + b" password = FAKETEST-PW-B3-LONG\n"
+        + b"no-newline-end"
+    )
+    assert _contribute_log(log_bytes, tmp_path).read_bytes() == (
+        _oracle_log_member_bytes(log_bytes, tmp_path / "oracle")
+    )
+
+
+def test_logs_read_error_leaves_no_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OSError while reading one log never leaves an unredacted copy."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    src = log_dir / "rigplane.log"
+    src.write_bytes(b"password = FAKETEST-PW-B3-ERR\n")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    real_read_bytes = Path.read_bytes
+
+    def _failing_read_bytes(self: Path) -> bytes:
+        if self == src:
+            raise OSError("simulated read failure")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _failing_read_bytes)
+    LogsContributor().contribute(_make_ctx(log_dir=log_dir), out_dir)
+
+    assert not (out_dir / "rigplane.log").exists()
+    assert list(out_dir.iterdir()) == []
+
+
+def test_logs_outputs_are_prescrubbed() -> None:
+    """The bundle skips its own scrub for logs output (single pass overall)."""
+    assert LogsContributor.outputs_prescrubbed is True
