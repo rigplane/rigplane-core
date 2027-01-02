@@ -28,7 +28,6 @@ __all__ = [
     "CivEventType",
     "CivRequestKey",
     "CivRequestTracker",
-    "FieldReplyLedger",
     "PTT_REPLY_QUIESCENCE_S",
     "OwedReplyEntry",
     "PttReplyLedger",
@@ -57,8 +56,6 @@ def is_directed_ptt_reply(frame: CivFrame, radio_addr: int) -> bool:
 class OwedReplyEntry:
     dispatched_at: float | None = None
     answered_by: CivFrame | None = None
-    #: What a write carried; empty for a question.
-    payload: bytes = b""
 
 
 class PttReplyLedger:
@@ -155,74 +152,6 @@ class PttReplyLedger:
     @property
     def quarantine_until(self) -> float:
         return self._quarantine_until
-
-
-class FieldReplyLedger(PttReplyLedger):
-    """What the radio still owes for one field of one receiver (MOR-7239).
-
-    Questions and writes are counted apart. A reply pays a question first, so
-    a write whose FB was lost stays owed until its own lifetime ends.
-    """
-
-    def __init__(self, *, clock: Callable[[], float], answer_window: float) -> None:
-        super().__init__(clock=clock, answer_window=answer_window)
-        self._writes: deque[OwedReplyEntry] = deque()
-
-    def _expire(self, now: float) -> None:
-        super()._expire(now)
-        self._writes = deque(
-            entry
-            for entry in self._writes
-            if entry.dispatched_at is None
-            or now <= entry.dispatched_at + self._lifetime
-        )
-
-    def owe(self, payload: bytes = b"") -> OwedReplyEntry:
-        """Count a question, or a write with its payload, about to be sent."""
-        self._expire(self._clock())
-        entry = OwedReplyEntry(payload=payload)
-        (self._writes if payload else self._owed).append(entry)
-        return entry
-
-    def discard(self, entry: OwedReplyEntry | None) -> None:
-        super().discard(entry)
-        self._writes = deque(owed for owed in self._writes if owed is not entry)
-
-    def settle_write(self) -> None:
-        """The radio acknowledged or refused the oldest write."""
-        if self._writes:
-            self._writes.popleft()
-
-    def drop_owed(self) -> int:
-        self._owed.extend(self._writes)
-        self._writes.clear()
-        return super().drop_owed()
-
-    def note_reply(self, frame: CivFrame) -> OwedReplyEntry | None:
-        self._expire(self._clock())
-        if self._owed or not self._writes or self._writes[0].payload != frame.data:
-            return super().note_reply(frame)
-        # Nothing was asked: some radios answer a write with its own frame.
-        entry = self._writes.popleft()
-        entry.answered_by = frame
-        return entry
-
-    def eligible(self) -> bool:
-        return super().eligible() and not self._writes
-
-    def eligible_at(self) -> float:
-        """When nothing is owed any more if the radio stays silent."""
-        now = self._clock()
-        self._expire(now)
-        return max(
-            self._quarantine_until,
-            *(
-                (now if entry.dispatched_at is None else entry.dispatched_at)
-                + self._lifetime
-                for entry in (*self._owed, *self._writes)
-            ),
-            0.0,
-        )
 
 
 class CivEventType(StrEnum):
@@ -503,48 +432,6 @@ class CivRequestTracker:
     def note_ack_unclaimed(self) -> None:
         """Record that a write's ACK/NAK can still arrive with no waiter."""
         self._ack_unclaimed_at = time.monotonic()
-
-    @property
-    def ptt_write_pending(self) -> bool:
-        """Whether a PTT write still waits for its FB/FA."""
-        return any(
-            w.write_identity is not None and w.write_identity.command == 0x1C
-            for w in self._ack_waiters
-        )
-
-    def drop_read_sinks(self, reads: set[tuple[int, int | None]]) -> None:
-        """Stop waiting for these fire-and-forget reads, (command, sub) each."""
-        self._ack_waiters = [
-            w
-            for w in self._ack_waiters
-            if w.response_key is None
-            or (w.response_key.command, w.response_key.sub) not in reads
-        ]
-
-    def sole_ack_owner(
-        self, frame: CivFrame, *, unclaimed_for: float
-    ) -> CivRequestKey | None:
-        """The write a bare FB/FA can only belong to, or ``None``.
-
-        ``None`` when another sent entry could own it, or when an answer left
-        unclaimed in the last ``unclaimed_for`` seconds could be this one.
-        """
-        takers = [
-            w
-            for w in self._ack_waiters
-            if w.generation == self._generation
-            and w.sent_monotonic is not None
-            and (
-                frame.command == 0xFA
-                or (not w.nak_only and (w.future is not None or w.response_key is None))
-            )
-        ]
-        unclaimed = self._ack_unclaimed_at
-        if len(takers) != 1 or (
-            unclaimed is not None and time.monotonic() < unclaimed + unclaimed_for
-        ):
-            return None
-        return takers[0].write_identity
 
     def snapshot_stats(self) -> dict[str, int]:
         """Return tracker counters for monitoring."""

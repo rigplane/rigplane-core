@@ -11,17 +11,14 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator, Callable
+from importlib import import_module
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from _helpers import (
-    CIV_HEADER_SIZE,
-    observe_selected_receiver,
-    wrap_civ_in_udp,
-)
+from _helpers import CIV_HEADER_SIZE, observe_selected_receiver
 from rigplane.backends.ic705.serial import XieguSerialRadio
 from rigplane.commander import Priority
 from rigplane.commands import (
@@ -31,7 +28,7 @@ from rigplane.commands import (
     parse_civ_frame,
 )
 from rigplane.core import civ as civ_module
-from rigplane.core.civ import FieldReplyLedger
+from rigplane.core.acquisition_scheduler import tx_active
 from rigplane.core.command_service import (
     CommandExecutionResult,
     command_intent_from_request,
@@ -45,19 +42,19 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
-from rigplane.core.transport import IcomTransport
 from rigplane.radio import IcomRadio
 from rigplane.runtime import _civ_rx
-from rigplane.runtime.managed_tx_state import (
-    ManagedTxState,
-    PttDown,
-    reduce_managed_tx,
-)
+from rigplane.runtime._poller_types import SetNB
+from rigplane.runtime.managed_tx_authority import ManagedTxAuthority
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_fence import TxAbortFence
+from rigplane.runtime.managed_tx_state import ActuationResult
 from rigplane.testing.timing import VirtualClock
 from rigplane.types import CivFrame, bcd_encode
 from rigplane.web.handlers import ControlHandler
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
+from test_managed_tx_authority import FakeConfigStore
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -87,12 +84,16 @@ class _Rig:
         self.latency = 0.005
         self.apply_after = 0.0
         self.lose_answers = 0
+        #: A question gets a bare FA instead of an answer.
+        self.refuse_reads = False
+        self.keyed = 0
         #: Answers every question with this payload instead of the value.
         self.garble: bytes | None = None
         #: The next write returns to its sender only once this is set.
         self.drain: asyncio.Event | None = None
         self.sent: list[tuple[float, CivFrame]] = []
         self._tasks: set[asyncio.Task[None]] = set()
+        self._last_arrival = 0.0
 
     async def send_tracked(
         self, data: bytes, *, is_current: Callable[[], bool] | None = None
@@ -110,10 +111,19 @@ class _Rig:
     def _answer(self, frame: CivFrame) -> None:
         key = (frame.sub or 0, frame.receiver or 0)
         mode = self.modes.get(key, self.mode)
+        if (frame.command, frame.sub) == (0x1C, 0x00):
+            if frame.data:
+                self.keyed = frame.data[0]
+                self.bare(0xFB)
+            else:
+                self.say(frame, bytes([self.keyed]))
+            return
         if frame.command != 0x16 or mode == "silent":
             return
         if frame.data:
             self._write(key, mode, frame)
+        elif self.refuse_reads:
+            self.bare(0xFA)
         elif self.lose_answers:
             self.lose_answers -= 1
         else:
@@ -168,7 +178,9 @@ class _Rig:
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
-        asyncio.get_running_loop().call_later(delay, arrive)
+        # A link keeps the order in which the radio answered.
+        self._last_arrival = max(self._last_arrival, self.clock() + delay)
+        asyncio.get_running_loop().call_at(self._last_arrival, arrive)
 
     def questions(self, sub: int, receiver: int = 0) -> list[float]:
         return [
@@ -224,8 +236,13 @@ class _Station:
         seen: set[str] = set()
         while True:
             while (entry := self.server.command_queue.take_entry()) is not None:
-                await self.poller._execute_queued_entry(entry)
+                try:
+                    await self.poller._execute_queued_entry(entry)
+                except CommandError as exc:
+                    self.poller._mark_queued_command_failed(entry, exc)
                 await asyncio.sleep(0.012)
+            # As the acquisition drain does before every turn.
+            scheduler.note_tx_active(tx_active(self.radio._state_store, None))
             for request in () if self.paused else scheduler.dispatchable_requests():
                 if request.id in seen:
                     continue
@@ -304,6 +321,8 @@ async def station_for(
 
     monkeypatch.setattr(civ_module, "time", _ClockTime())
     monkeypatch.setattr(_civ_rx, "time", _ClockTime())
+    # Not ``rigplane.runtime.radio`` as an attribute: a legacy shim may hide it.
+    monkeypatch.setattr(import_module("rigplane.runtime.radio"), "time", _ClockTime())
     running: list[tuple[_Station, asyncio.Task[None]]] = []
 
     def make(model: str = "IC-705") -> _Station:
@@ -342,21 +361,11 @@ async def test_an_applied_write_is_reconciled(
     assert set(message["details"]) == {"revision", "observationSeq"}
 
 
-@pytest.mark.parametrize(
-    ("latency", "limit"),
-    [
-        (0.005, 1.0),
-        # The refusal meets a read on its way, so it may be that read's: the
-        # write stays owed for its whole lifetime.
-        (0.03, 4.5),
-    ],
-)
 async def test_a_refused_write_is_not_applied_after_the_late_second_read(
-    station_for: Callable[..., _Station], latency: float, limit: float
+    station_for: Callable[..., _Station],
 ) -> None:
     station = station_for()
     station.rig.mode = "refuse"
-    station.rig.latency = latency
     clicked = station.clock()
     command_id = await station.click("set_nb", on=True)
 
@@ -364,8 +373,9 @@ async def test_a_refused_write_is_not_applied_after_the_late_second_read(
     assert station.ended(command_id) == []
     after, state, outcome = await station.outcome(command_id)
 
-    assert (state, outcome, after < limit) == ("failed", "not_applied", True)
-    assert any(0.5 <= at - clicked < after for at in station.rig.questions(_NB))
+    assert (state, outcome, after < 1.0) == ("failed", "not_applied", True)
+    first, second = (at - clicked for at in station.rig.questions(_NB))
+    assert first < 0.1 and 0.5 < second < after
     messages = []
     while not station.page.empty():
         messages.append(station.page.get_nowait())
@@ -434,28 +444,201 @@ async def test_a_late_refusal_of_another_command_is_not_this_writes(
     assert state == "reconciled"
 
 
-async def test_a_lost_acknowledgement_only_delays_the_proof(
+async def test_a_lost_acknowledgement_changes_nothing(
     station_for: Callable[..., _Station],
 ) -> None:
-    """One lifetime: the 2 s answer window and 2 s of quiet."""
     station = station_for()
     station.rig.mode = "no_fb"
 
     after, state, _ = await station.outcome(await station.click("set_nb", on=True))
 
-    assert state == "reconciled"
-    assert 3.99 < after < 4.5
+    assert (state, after < 0.5) == ("reconciled", True)
 
 
-async def test_a_lost_answer_is_asked_for_again(
+@pytest.mark.parametrize(
+    ("mode", "asked_later", "expected", "questions"),
+    [
+        ("apply", False, "no_answer", 1),
+        # Its reply pays the lost question, which was sent after the write too.
+        ("apply", True, "reconciled", 2),
+        # As an answer to the lost question this may be the value before the
+        # radio had settled: one more question decides.
+        ("refuse", True, "not_applied", 3),
+    ],
+)
+async def test_after_a_lost_answer_any_later_reading_serves(
+    station_for: Callable[..., _Station],
+    mode: str,
+    asked_later: bool,
+    expected: str,
+    questions: int,
+) -> None:
+    station = station_for()
+    station.rig.mode = mode
+    station.rig.lose_answers = 1
+    command_id = await station.click("set_nb", on=True)
+    await station.clock.elapse(1.0)
+    assert len(station.rig.questions(_NB)) == 1
+    if asked_later:
+        await station.radio.send_civ(0x16, sub=_NB, wait_response=False)
+
+    _, state, outcome = await station.outcome(command_id)
+
+    assert (outcome or state) == expected
+    assert len(station.rig.questions(_NB)) == questions
+
+
+async def test_a_lost_follow_up_is_no_refusal_and_not_repeated(
     station_for: Callable[..., _Station],
 ) -> None:
     station = station_for()
+    station.rig.mode = "refuse"
+    command_id = await station.click("set_nb", on=True)
+    await station.clock.elapse(0.3)
     station.rig.lose_answers = 1
 
-    after, state, _ = await station.outcome(await station.click("set_nr", on=True))
+    _, state, outcome = await station.outcome(command_id)
 
-    assert (state, after < 3.0) == ("reconciled", True)
+    assert (state, outcome) == ("timed_out", "unverifiable")
+    assert len(station.rig.questions(_NB)) == 2
+    assert station.told("notification") == []
+
+
+async def test_a_slow_answer_from_before_the_pause_is_no_refusal(
+    station_for: Callable[..., _Station],
+) -> None:
+    """It arrives after 0.5 s, and after a question that was sent later."""
+    station = station_for()
+    rig = station.rig
+    rig.apply_after = 0.2
+    rig.latency = 0.55
+    command_id = await station.click("set_nb", on=True)
+    await station.clock.elapse(0.55)
+    assert len(rig.questions(_NB)) == 1
+    rig.latency = 0.005
+    await station.radio.send_civ(0x16, sub=_NB, wait_response=False)
+
+    assert (await station.outcome(command_id))[1] == "reconciled"
+
+
+@pytest.mark.parametrize("name", ["set_nb", "set_agc"])
+async def test_a_click_sends_no_frame_of_its_own(
+    station_for: Callable[..., _Station], name: str
+) -> None:
+    """The same frames at the same times as with nobody asking for outcomes."""
+    params = {"mode": 3} if name == "set_agc" else {"on": True}
+    sent = []
+    for watched in (True, False):
+        station = station_for()
+        if not watched:
+            station.radio.set_physical_write_dispatch_callback(None)
+        clicked = station.clock()
+        command_id = await station.click(name, **params)
+        await station.clock.elapse(10.0)
+        if watched:
+            [(_, event)] = station.ended(command_id)
+            assert event.state == "reconciled"
+        sent.append(
+            [
+                (round(at - clicked, 6), frame.command, frame.sub, frame.data)
+                for at, frame in station.rig.sent
+            ]
+        )
+
+    assert sent[0] == sent[1]
+    assert [bool(data) for *_, data in sent[0]] == [True, False]
+
+
+async def _key_over_a_refused_read(
+    station: _Station, *, follow_up: bool
+) -> tuple[Any, ...]:
+    """PTT ON leaves while a read waits for its answer, which is a bare FA.
+
+    The read is the follow-up of a command, or the poller's ordinary read-back
+    at the same moment with nobody asking for outcomes.
+    """
+    clock, rig = station.clock, station.rig
+    authority = ManagedTxAuthority(
+        ManagedTxEffectLane(station.radio, clock=clock),
+        FakeConfigStore(None),  # type: ignore[arg-type]
+        TxAbortFence(),
+        provider_generation=1,
+        clock=clock,
+    )
+    rig.mode = "refuse"
+    if not follow_up:
+        station.radio.set_physical_write_dispatch_callback(None)
+    await station.click("set_nb", on=True)
+    await clock.elapse(0.3)
+    assert len(rig.questions(_NB)) == 1
+    rig.refuse_reads = True
+    rig.latency = 0.05
+    if not follow_up:
+        await clock.elapse(0.21)
+        station.poller._request_post_write_readback(SetNB(True))
+    await clock.elapse_until(lambda: len(rig.questions(_NB)) == 2, limit=1.0)
+    await clock.elapse(0.01)
+
+    pressed = clock()
+    key = await authority.submit_ptt(True, "page")
+    await clock.elapse(0.3)
+    assert key.settlement_done
+    keyed = await key.wait_settlement()
+    released = clock()
+    release = await authority.submit_ptt(False, "page")
+    await clock.elapse(5.0)
+    assert release.settlement_done
+    freed = await release.wait_settlement()
+    frames = [
+        (round(at - (released if at >= released else pressed), 6), frame.data)
+        for at, frame in rig.sent
+        if (frame.command, frame.sub) == (0x1C, 0x00) and at >= pressed
+    ]
+    await authority.close()
+    return (
+        keyed and keyed.result,
+        release.outcome,
+        freed and freed.result,
+        rig.keyed,
+        frames,
+    )
+
+
+async def test_a_refused_follow_up_read_leaves_a_key_as_an_ordinary_read_does(
+    station_for: Callable[..., _Station],
+) -> None:
+    ordinary = await _key_over_a_refused_read(station_for(), follow_up=False)
+    follow_up = await _key_over_a_refused_read(station_for(), follow_up=True)
+
+    assert follow_up == ordinary
+    keyed, _, _, still_keyed, frames = follow_up
+    assert (keyed, still_keyed) == (ActuationResult.ACCEPTED, 0)
+    # OFF leaves at the moment of the release.
+    assert [frame for frame in frames if frame[1]] == [(0.0, b"\x01"), (0.0, b"\x00")]
+
+
+async def test_a_command_held_past_its_limit_is_never_written(
+    station_for: Callable[..., _Station],
+) -> None:
+    """Another frame keeps the commander busy for more than ten seconds."""
+    station = station_for()
+    drain = station.rig.drain = asyncio.Event()
+    blocker = asyncio.ensure_future(
+        station.radio.send_civ(0x14, sub=0x02, data=b"\x01\x00", wait_response=False)
+    )
+    await station.clock.elapse(0.0)
+    command_id = await station.click("set_nb", on=True)
+    await station.clock.elapse(10.1)
+    assert station.ended(command_id) == []
+    drain.set()
+    await blocker
+
+    after, state, _ = await station.outcome(command_id)
+
+    assert (state, after < 10.2) == ("failed", True)
+    assert [frame.sub for _, frame in station.rig.sent] == [0x02]
+    [notice] = station.told("notification")
+    assert notice["params"] == {"reason": "queued command expired before dispatch"}
 
 
 async def test_a_raw_write_of_the_same_field_ends_the_proof(
@@ -493,7 +676,7 @@ async def test_of_two_quick_toggles_the_first_is_superseded(
     station_for: Callable[..., _Station],
 ) -> None:
     station = station_for()
-    station.rig.latency = 0.04
+    station.rig.latency = 0.1
     first = await station.click("set_nb", on=True)
     await station.clock.elapse(0.05)
     second = await station.click("set_nb", on=False)
@@ -660,44 +843,6 @@ async def test_another_value_after_a_context_change_is_no_refusal(
     assert len(notices) == (expected == "not_applied")
 
 
-async def test_a_repeated_reply_datagram_is_counted_once(
-    station_for: Callable[..., _Station],
-) -> None:
-    """LAN may deliver one datagram twice; one reply answers one question."""
-    station = station_for()
-    station.paused = True
-    radio = station.radio
-    runtime = radio._civ_runtime
-    question = parse_civ_frame(
-        build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x16, sub=_NB)
-    )
-    entries = []
-    for _ in range(2):
-        sending = runtime.write_outcomes.before_send(question, None)
-        runtime.write_outcomes.note_written(sending)
-        entries += [entry for _, entry in sending.owed]
-    reply = wrap_civ_in_udp(
-        build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0x16, sub=_NB, data=b"\x01")
-    )
-    transport = IcomTransport()
-    transport._packet_queue.put_nowait(reply)
-    transport._packet_queue.put_nowait(reply)
-    radio._civ_transport = transport
-
-    def stop_after_batch() -> None:
-        radio._civ_transport = None
-
-    with patch.object(
-        runtime, "_cleanup_stale_civ_waiters", side_effect=stop_after_batch
-    ):
-        await runtime._civ_rx_loop(
-            source_generation=radio._civ_epoch,
-            store_provider_generation=radio._state_store.provider_generation,
-        )
-
-    assert [entry.answered_by is not None for entry in entries] == [True, False]
-
-
 async def test_a_failing_observer_does_not_stop_a_ptt_release(
     station_for: Callable[..., _Station],
     monkeypatch: pytest.MonkeyPatch,
@@ -710,7 +855,14 @@ async def test_a_failing_observer_does_not_stop_a_ptt_release(
     def fail(*_args: Any) -> None:
         raise RuntimeError("observer")
 
-    for name in ("before_send", "note_written", "after_send", "note_frame", "settle"):
+    for name in (
+        "before_send",
+        "note_written",
+        "after_send",
+        "note_frame",
+        "settle",
+        "drop_session",
+    ):
         monkeypatch.setattr(runtime.write_outcomes, name, fail)
 
     await radio._send_civ_raw(
@@ -735,56 +887,10 @@ async def test_a_failing_observer_does_not_stop_a_ptt_release(
         generation=radio._civ_epoch,
     )
     assert runtime._ptt_reply_ledger.owed_count == owed - 1
+    epoch = radio._civ_epoch
+    runtime.advance_generation("test reconnect")
+    assert radio._civ_epoch == epoch + 1
     assert "write outcome: observer failed" in caplog.text
-
-
-async def test_a_queued_question_gives_way_to_a_starting_transmission(
-    station_for: Callable[..., _Station],
-) -> None:
-    """Managed TX is active before the radio's PTT is observed."""
-    station = station_for()
-    radio = station.radio
-    radio._civ_min_interval = 0.2
-    command_id = await station.click("set_nb", on=True)
-    await station.clock.elapse(0.1)
-    assert [frame.data for _, frame in station.rig.sent] == [b"\x01"]
-
-    keyed = reduce_managed_tx(
-        ManagedTxState(), PttDown("page", 1, "1", station.clock(), None)
-    ).state
-    radio._managed_tx_composition = SimpleNamespace(  # type: ignore[assignment]
-        release_required=keyed.release_required
-    )
-    _, state, outcome = await station.outcome(command_id)
-    radio._managed_tx_composition = None
-
-    assert (state, outcome) == ("timed_out", "unverifiable")
-    assert station.rig.questions(_NB) == []
-
-
-async def test_a_lost_answer_never_takes_the_refusal_of_a_ptt_write(
-    station_for: Callable[..., _Station],
-) -> None:
-    station = station_for()
-    station.rig.lose_answers = 1
-    await station.click("set_nb", on=True)
-    await station.clock.elapse(0.1)
-    assert station.rig.questions(_NB)
-
-    press = asyncio.ensure_future(
-        station.radio._send_civ_raw(
-            build_civ_frame(
-                station.radio._radio_addr, CONTROLLER_ADDR, 0x1C, sub=0, data=b"\x01"
-            ),
-            priority=Priority.IMMEDIATE,
-        )
-    )
-    station.rig.bare(0xFA, delay=0.05)
-    await station.clock.elapse(0.1)
-
-    assert press.done()
-    reply = await press
-    assert reply is not None and reply.command == 0xFA
 
 
 @pytest.mark.parametrize("model", ["IC-9700", "IC-7110"])
@@ -843,21 +949,6 @@ async def test_a_malformed_reply_proves_nothing(
     assert (state, outcome) == ("timed_out", "unverifiable")
 
 
-def test_only_its_own_echo_pays_a_write() -> None:
-    clock = VirtualClock(100.0)
-    ledger = FieldReplyLedger(clock=clock, answer_window=2.0)
-    write = ledger.owe(b"\x01")
-    ledger.note_written(write)
-
-    def reply(data: bytes) -> CivFrame:
-        return parse_civ_frame(
-            build_civ_frame(CONTROLLER_ADDR, 0xA4, 0x16, sub=_NB, data=data)
-        )
-
-    assert ledger.note_reply(reply(b"\x00")) is None
-    assert ledger.note_reply(reply(b"\x01")) is write
-
-
 @pytest.mark.parametrize(
     ("model", "commands"),
     [
@@ -878,20 +969,3 @@ def test_the_same_radio_over_usb_proves_agc_too() -> None:
     radio = XieguSerialRadio(device="/dev/ttyUSB0", model="G7250")
 
     assert physical_write_outcome_commands(radio) == {"set_agc", "set_nb"}
-
-
-def test_a_reply_pays_a_question_before_the_write() -> None:
-    clock = VirtualClock(100.0)
-    ledger = FieldReplyLedger(clock=clock, answer_window=2.0)
-    reply = parse_civ_frame(
-        build_civ_frame(CONTROLLER_ADDR, 0xA4, 0x16, sub=_NB, data=b"\x01")
-    )
-    write, question = ledger.owe(b"\x01"), ledger.owe()
-    ledger.note_written(write)
-    ledger.note_written(question)
-
-    assert ledger.note_reply(reply) is question
-    assert not ledger.eligible()
-    assert ledger.eligible_at() == 104.0
-    clock.advance(4.1)
-    assert ledger.eligible()

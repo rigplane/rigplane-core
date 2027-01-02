@@ -19,14 +19,12 @@ from rigplane.core.acquisition_scheduler import (
     AcquisitionScheduler,
     MeterObservationCoalescer,
     derive_active_receiver_value,
-    derive_tx_active,
 )
 from rigplane.core.capabilities import CAP_AGC, CAP_NB, CAP_NR
 from rigplane.core.civ import (
     CivEvent,
     CivEventType,
     CivRequestKey,
-    FieldReplyLedger,
     OwedReplyEntry,
     PttReplyLedger,
     is_directed_ptt_reply,
@@ -82,10 +80,6 @@ from rigplane.core.command_service import (
     expected_observations_for_command,
     observable_field_path,
     power_scale_for_radio,
-)
-from rigplane.core.radio_owned_modes import (
-    ModeWriteCorrelation,
-    mode_write_correlation,
 )
 from rigplane.core.radio_protocol import (
     PhysicalWriteDispatch,
@@ -774,8 +768,6 @@ class _PttReadContext:
 
 #: How long after a write its field may still read the old value (MOR-7239).
 _WRITE_SETTLE_S = 0.5
-#: Added to a timer so that it finds the awaited instant passed.
-_WRITE_TIMER_SLACK_S = 0.01
 #: The writes whose outcome a later reading proves, by capability tag. Write
 #: and read share their CI-V command, so the tag also names the getter.
 _OUTCOME_COMMANDS = {"set_nb": CAP_NB, "set_nr": CAP_NR, "set_agc": CAP_AGC}
@@ -817,24 +809,17 @@ class _WriteWatch:
     correlation: ModeWriteCorrelation
     path: FieldPath
     expected: Any
-    #: The read was refused before; that refusal answers nothing here.
-    refused: bool
     #: When the transport had written it; never while it is still writing.
     written_at: float = float("inf")
-    #: A question went out while nothing sent before it was owed, so every
-    #: later reply of the field answers a question sent after the write.
-    clean: bool = False
-    #: The same for a question sent once the radio had time to settle.
-    settled: bool = False
+    #: The questions sent after it, each with whether the radio had had
+    #: ``_WRITE_SETTLE_S`` by then.
+    questions: list[tuple[OwedReplyEntry, bool]] = field(default_factory=list)
     #: The field may have changed for another reason than this write.
     disturbed: bool = False
     replied: bool = False
     observed: Any = None
     verdict: PhysicalWriteReadbackStatus | None = None
-    first_asked_at: float | None = None
-    asked_at: float = 0.0
-    retry_at: float = 0.0
-    timer: asyncio.TimerHandle | None = None
+    asked_again: bool = False
 
 
 @dataclass(slots=True)
@@ -843,6 +828,15 @@ class _Sending:
 
     owed: list[tuple[_FieldKey, OwedReplyEntry]] = field(default_factory=list)
     watch: _WriteWatch | None = None
+
+
+class _FieldReplyLedger(PttReplyLedger):
+    """The same count of owed answers, for the questions about one field."""
+
+    def note_dispatch(self, frame: CivFrame) -> OwedReplyEntry:
+        self._expire(self._clock())
+        self._owed.append(entry := OwedReplyEntry())
+        return entry
 
 
 @contextmanager
@@ -857,8 +851,13 @@ def _outcome_errors_logged() -> Iterator[None]:
 class WriteOutcomes:
     """Proves by readback what NB, NR and AGC writes did (MOR-7239).
 
-    It sees every frame this process sends and every reply, and it never
-    waits: the scheduler sends the reads, timers and replies move it on.
+    It looks at every frame this process sends and every reply, and changes
+    nothing about them. The reads are those others send, above all the
+    read-back after each command; it asks for one more only if that one
+    proved nothing (:meth:`_ask_again`).
+
+    A reply names no question. It is taken as the answer of the oldest one
+    owed, so with a lost answer it counts as older than it is, never newer.
     """
 
     def __init__(self, runtime: "CivRuntime") -> None:
@@ -866,10 +865,8 @@ class WriteOutcomes:
         self._host = runtime._host
         self._profile: object | None = None
         self._fields: _OutcomeFields = {}
-        self._ledgers: dict[_FieldKey, FieldReplyLedger] = {}
+        self._ledgers: dict[_FieldKey, _FieldReplyLedger] = {}
         self._watches: dict[_FieldKey, _WriteWatch] = {}
-        #: Until when a question this class asked may still be sent or owed.
-        self._asked: dict[_FieldKey, float] = {}
         self.on_result: Callable[[PhysicalWriteReadbackResult], None] | None = None
         self.on_dispatch: Callable[[PhysicalWriteDispatch], None] | None = None
 
@@ -925,9 +922,7 @@ class WriteOutcomes:
                 fields[number, sub] = (command, paths, values)
         return fields
 
-    def _keys(
-        self, frame: CivFrame | CivRequestKey, *, write: bool = False
-    ) -> tuple[_FieldKey, ...]:
+    def _keys(self, frame: CivFrame, *, write: bool = False) -> tuple[_FieldKey, ...]:
         """The fields a frame is about.
 
         Where two receivers are readable, a frame naming none may have
@@ -943,99 +938,68 @@ class WriteOutcomes:
             return ()
         return tuple((frame.command, frame.sub, receiver) for receiver in receivers)
 
-    def _ledger(self, key: _FieldKey) -> FieldReplyLedger:
+    def _ledger(self, key: _FieldKey) -> _FieldReplyLedger:
         ledger = self._ledgers.get(key)
         if ledger is None:
-            ledger = self._ledgers[key] = FieldReplyLedger(
+            ledger = self._ledgers[key] = _FieldReplyLedger(
                 clock=time.monotonic, answer_window=self._host._civ_get_timeout
             )
         return ledger
-
-    def tracks(self, civ_frame: bytes) -> bool:
-        """Whether this is a write somebody wants the outcome of."""
-        if self.on_dispatch is None:
-            return False
-        frame = parse_civ_frame(civ_frame)
-        return bool(frame.data) and (frame.command, frame.sub) in self._declared()
 
     def _valid(self, frame: CivFrame) -> bool:
         """Whether the frame carries exactly one value its field may have."""
         field = self._declared().get((frame.command, frame.sub))
         return field is not None and len(frame.data) == 1 and frame.data[0] in field[2]
 
-    def asked(self, frame: CivFrame) -> bool:
-        """Whether this question is, or may be, one this class asked for."""
-        now = time.monotonic()
-        return not frame.data and any(
-            now < self._asked.get(key, now) for key in self._keys(frame)
-        )
-
-    def transmitting(self) -> bool:
-        """Whether a transmission is on, starting, or not yet released."""
-        composition = getattr(self._host, "_managed_tx_composition", None)
-        return (
-            getattr(composition, "release_required", False)
-            or self._host._civ_request_tracker.ptt_write_pending
-            or derive_tx_active(self._host._state_store)
-        )
-
-    def is_reply(self, frame: CivFrame) -> bool:
-        return (
-            frame.to_addr == CONTROLLER_ADDR
-            and frame.from_addr == self._host._radio_addr
-            and bool(frame.data)
-            and (frame.command, frame.sub) in self._declared()
-        )
-
     # -- sends -------------------------------------------------------------
 
     def before_send(
         self, frame: CivFrame, correlation: ModeWriteCorrelation | None
     ) -> _Sending:
-        write = bool(frame.data)
+        """Account for a frame first: its answer may beat the serial drain."""
         sending = _Sending()
         if frame.to_addr != self._host._radio_addr:
             return sending
-        now = time.monotonic()
-        if write and frame.command == 0x1C:
-            # A refusal from now on is the PTT write's, not a lost question's.
-            self._host._civ_request_tracker.drop_read_sinks(
-                {key[:2] for key, until in self._asked.items() if now < until}
-            )
         if self._watches and self._changes_context(frame):
             self._disturb()
-        if not write and frame.from_addr != CONTROLLER_ADDR:
-            return sending
-        keys = self._keys(frame, write=write)
-        for key in keys:
-            ledger = self._ledger(key)
-            watch = self._watches.get(key)
-            if write:
+        if frame.data:
+            for key in self._keys(frame, write=True):
                 # What is read from now on is this write's doing.
                 self._end(key, "superseded" if correlation else "unverifiable")
-            elif watch is not None and ledger.eligible():
-                watch.clean = True
-                watch.settled |= now >= watch.written_at + _WRITE_SETTLE_S
-            sending.owed.append((key, ledger.owe(frame.data)))
-        if write and correlation is not None and correlation.source is not None:
-            number = (frame.command, frame.sub)
-            key = keys[0] if len(keys) == 1 else (*number, -1)
-            paths = self._declared()[number][1]
-            path = paths.get(key[2]) or next(iter(paths.values()))
-            sending.watch = watch = _WriteWatch(
-                key=key,
-                correlation=correlation,
-                path=path,
-                # A write carries its value exactly as the reply does.
-                expected=self._value(frame) if self._valid(frame) else None,
-                refused=self._refused(path),
-            )
-            if len(keys) == 1 and watch.expected is not None:
-                self._watches[key] = watch
-            else:
-                # No reading of this link can prove it.
-                watch.verdict = "unverifiable"
+            if correlation is not None and self.on_dispatch is not None:
+                sending.watch = self._watch(frame, correlation)
+        elif frame.from_addr == CONTROLLER_ADDR:
+            settled_at = time.monotonic() - _WRITE_SETTLE_S
+            for key in self._keys(frame):
+                entry = self._ledger(key).note_dispatch(frame)
+                sending.owed.append((key, entry))
+                watch = self._watches.get(key)
+                if watch is not None:
+                    watch.questions.append((entry, settled_at >= watch.written_at))
         return sending
+
+    def _watch(
+        self, frame: CivFrame, correlation: ModeWriteCorrelation
+    ) -> _WriteWatch | None:
+        declared = self._declared().get((frame.command, frame.sub))
+        if declared is None or correlation.source is None:
+            return None
+        paths = declared[1]
+        keys = self._keys(frame, write=True)
+        key = keys[0] if len(keys) == 1 else (frame.command, frame.sub, -1)
+        watch = _WriteWatch(
+            key=key,
+            correlation=correlation,
+            path=paths.get(key[2]) or next(iter(paths.values())),
+            # A write carries its value exactly as the reply does.
+            expected=self._value(frame) if self._valid(frame) else None,
+        )
+        if key in keys and watch.expected is not None:
+            self._watches[key] = watch
+        else:
+            # No reading of this link can prove it.
+            watch.verdict = "unverifiable"
+        return watch
 
     def discard(self, sending: _Sending) -> None:
         """The transport refused the frame before sending it."""
@@ -1049,26 +1013,12 @@ class WriteOutcomes:
             self._ledger(key).note_written(entry)
 
     def after_send(self, sending: _Sending) -> None:
-        now = time.monotonic()
-        if sending.watch is not None:
-            self._dispatched(sending.watch, now)
+        watch = sending.watch
+        if watch is None or self.on_dispatch is None:
             return
-        for key, entry in sending.owed:
-            watch = self._watches.get(key)
-            if watch is not None and not entry.payload:
-                if watch.first_asked_at is None:
-                    watch.first_asked_at = now
-                watch.asked_at = now
-                watch.retry_at = 0.0
-                self._drive(key)
-
-    def _dispatched(self, watch: _WriteWatch, now: float) -> None:
         correlation = watch.correlation
-        assert correlation.source is not None  # ``before_send`` requires it
-        if self.on_dispatch is None:
-            self._forget(watch)
-            return
-        watch.written_at = now
+        assert correlation.source is not None  # ``_watch`` requires it
+        watch.written_at = time.monotonic()
         self.on_dispatch(
             PhysicalWriteDispatch(
                 command_id=correlation.command_id,
@@ -1081,8 +1031,6 @@ class WriteOutcomes:
         if watch.verdict is not None:
             # Decided while the transport was still writing, or before.
             self._publish(watch, watch.verdict)
-        else:
-            self._drive(watch.key)
 
     def _changes_context(self, frame: CivFrame) -> bool:
         return (frame.command, frame.sub) in _CONTEXT_COMMANDS and (
@@ -1123,19 +1071,9 @@ class WriteOutcomes:
         """Account for one received frame; pass the result to :meth:`settle`."""
         if self._watches and self._shows_new_tuning(frame):
             self._disturb()
-        if frame.to_addr != CONTROLLER_ADDR:
+        if frame.to_addr != CONTROLLER_ADDR or not frame.data:
             return ()
-        if frame.command in (0xFB, 0xFA):
-            if not self._ledgers:
-                return ()
-            owner = self._host._civ_request_tracker.sole_ack_owner(
-                frame, unclaimed_for=next(iter(self._ledgers.values())).lifetime
-            )
-            keys = () if owner is None else self._keys(owner, write=True)
-            for key in keys:
-                self._ledger(key).settle_write()
-            return keys
-        keys = self._keys(frame) if frame.data else ()
+        keys = self._keys(frame)
         for key in keys:
             # A malformed reply is an answer, but it pays and proves nothing.
             paid = self._ledger(key).note_reply(frame) if self._valid(frame) else None
@@ -1143,16 +1081,16 @@ class WriteOutcomes:
             if watch is None:
                 continue
             watch.replied = True
-            if paid is None or not watch.clean:
-                continue
-            value = self._value(frame, watch.path)
-            if value is None:
-                continue
-            watch.observed = value
-            if value == watch.expected:
-                watch.verdict = "reconciled"
-            elif watch.settled:
-                watch.verdict = "unverifiable" if watch.disturbed else "mismatched"
+            settled = next((late for q, late in watch.questions if q is paid), None)
+            value = None if settled is None else self._value(frame, watch.path)
+            if value is not None:
+                watch.observed = value
+                if value == watch.expected:
+                    watch.verdict = "reconciled"
+                elif settled:
+                    watch.verdict = "unverifiable" if watch.disturbed else "mismatched"
+            if watch.verdict is None:
+                self._ask_again(watch)
         return keys
 
     def settle(self, keys: tuple[_FieldKey, ...]) -> None:
@@ -1161,13 +1099,43 @@ class WriteOutcomes:
             watch = self._watches.get(key)
             if watch is not None and watch.verdict is not None:
                 self._end(key, watch.verdict)
-            else:
-                self._drive(key)
+
+    def _ask_again(self, watch: _WriteWatch) -> None:
+        """Ask for the one follow-up read of a command.
+
+        The first answer showed another value, or may be an older question's.
+        This method, its one call and ``asked_again`` can be deleted as they
+        are: such commands then end ``unverifiable``.
+        """
+        if watch.asked_again or watch.written_at == float("inf"):
+            return
+        watch.asked_again = True
+
+        def ask() -> None:
+            scheduler = getattr(self._host, "_acquisition_scheduler", None)
+            if (
+                self._watches.get(watch.key) is watch
+                and isinstance(scheduler, AcquisitionScheduler)
+                and not scheduler.tx_active
+            ):
+                # The call of ``RadioPoller._request_post_write_readback``.
+                scheduler.ensure_fresh(
+                    (watch.path,),
+                    max_age=_WRITE_CONFIRMATION_MAX_AGE,
+                    priority=AcquisitionPriority.USER,
+                    reason="post_write_readback",
+                    require_fresh_dispatch=True,
+                )
+
+        # A little later, so that the question counts as sent after the pause.
+        due = watch.written_at + _WRITE_SETTLE_S + 0.01
+        asyncio.get_running_loop().call_later(max(0.0, due - time.monotonic()), ask)
 
     def drop_session(self) -> None:
-        """The CI-V session ended: nothing it owed or showed counts any more."""
-        for ledger in self._ledgers.values():
-            ledger.drop_owed()
+        """The CI-V session ended: no reading can prove its writes any more.
+
+        What it owed stays counted: an answer of it may still arrive.
+        """
         for key in tuple(self._watches):
             self._end(key, "provider_lost")
 
@@ -1187,69 +1155,20 @@ class WriteOutcomes:
             None,
         )
 
-    # -- progress ----------------------------------------------------------
-
-    def _drive(self, key: _FieldKey) -> None:
-        """Ask for the next reading when its moment has come, else set a timer."""
-        watch = self._watches.get(key)
-        if watch is None or watch.written_at == float("inf"):
-            return
-        if watch.timer is not None:
-            watch.timer.cancel()
-        now = time.monotonic()
-        ledger = self._ledger(key)
-        if not watch.clean:
-            due = ledger.eligible_at()
-        elif watch.observed is not None and not watch.settled:
-            due = max(ledger.eligible_at(), watch.written_at + _WRITE_SETTLE_S)
-        else:
-            due = watch.asked_at + self._host._civ_get_timeout
-        due = max(due, watch.retry_at)
-        if now >= due:
-            self._ask(watch)
-            # Asked again if nothing was sent by then.
-            due = watch.retry_at = now + _WRITE_SETTLE_S
-        watch.timer = asyncio.get_running_loop().call_later(
-            due - now + _WRITE_TIMER_SLACK_S, self._drive, key
-        )
-
-    def _scheduler(self) -> AcquisitionScheduler | None:
-        scheduler = getattr(self._host, "_acquisition_scheduler", None)
-        return scheduler if isinstance(scheduler, AcquisitionScheduler) else None
-
-    def _refused(self, path: FieldPath) -> bool:
-        scheduler = self._scheduler()
-        return scheduler is not None and path in scheduler.refused_paths()
-
-    def _ask(self, watch: _WriteWatch) -> None:
-        scheduler = self._scheduler()
-        # While transmitting the link is left to the transmit commands.
-        if scheduler is None or self.transmitting():
-            return
-        # One answer window to reach the wire and one to be answered.
-        self._asked[watch.key] = time.monotonic() + 2 * self._host._civ_get_timeout
-        scheduler.ensure_fresh(
-            (watch.path,),
-            max_age=_WRITE_CONFIRMATION_MAX_AGE,
-            priority=AcquisitionPriority.USER,
-            reason="write_outcome",
-            require_fresh_dispatch=True,
-        )
+    # -- ends --------------------------------------------------------------
 
     def _forget(self, watch: _WriteWatch) -> None:
-        if watch.timer is not None:
-            watch.timer.cancel()
         if self._watches.get(watch.key) is watch:
             del self._watches[watch.key]
 
     def _close(self, watch: _WriteWatch) -> PhysicalWriteReadbackResult:
         self._forget(watch)
-        silent = (
-            not watch.replied
-            and watch.first_asked_at is not None
-            and time.monotonic() >= watch.first_asked_at + self._host._civ_get_timeout
-            # A refused reading is an answer, though it names no value.
-            and (watch.refused or not self._refused(watch.path))
+        # No answer: a question sent after the write had its whole answer
+        # window before the cap, and no directed reply of the field came at all.
+        asked_by = time.monotonic() - self._host._civ_get_timeout
+        silent = not watch.replied and any(
+            question.dispatched_at is not None and question.dispatched_at <= asked_by
+            for question, _ in watch.questions
         )
         return self._result(watch, "timed_out" if silent else "unverifiable")
 
@@ -1372,7 +1291,6 @@ class CivRuntime:
         frame: CivFrame,
         is_current: Callable[[], bool] | None = None,
         write_guard: Callable[[], bool] | None = None,
-        correlation: ModeWriteCorrelation | None = None,
     ) -> None:
         entry = self._note_ptt_dispatch(frame, is_current)
         watch = self._commanded_memory()
@@ -1380,7 +1298,12 @@ class CivRuntime:
             watch.note_sent(frame)
         sending = _Sending()
         with _outcome_errors_logged():
-            sending = self.write_outcomes.before_send(frame, correlation)
+            sending = self.write_outcomes.before_send(
+                frame,
+                is_current.correlation
+                if isinstance(is_current, _LimitedWrite)
+                else None,
+            )
         try:
             guard = {"is_current": write_guard} if write_guard is not None else {}
             await transport.send_tracked(pkt, **guard)
@@ -1811,7 +1734,8 @@ class CivRuntime:
                 reason,
                 dropped,
             )
-        self.write_outcomes.drop_session()
+        with _outcome_errors_logged():
+            self.write_outcomes.drop_session()
         self._host._state_store.begin_provider_generation()
         session = getattr(self._host, "_control_scope_session", None)
         if isinstance(session, ScopeSession):
@@ -2821,7 +2745,6 @@ class CivRuntime:
                             del cache[raw]
                     if isinstance(receiving_transport, IcomTransport) and any(
                         is_directed_ptt_reply(f, self._host._radio_addr)
-                        or self.write_outcomes.is_reply(f)
                         for _, f in frames
                     ):
                         if pkt in cache:
@@ -5771,13 +5694,6 @@ class CivRuntime:
                 ) from exc
         assert self._host._civ_transport is not None
         self._ensure_civ_runtime()
-        # The commander's worker runs outside the caller's context.
-        correlation = mode_write_correlation.get()
-        tracked: dict[str, Any] = (
-            {"correlation": correlation}
-            if correlation is not None and self.write_outcomes.tracks(civ_frame)
-            else {}
-        )
 
         async def dispatch() -> CivFrame | None:
             return await self._execute_civ_raw(
@@ -5785,7 +5701,6 @@ class CivRuntime:
                 wait_response=wait_response,
                 is_current=is_current,
                 reply_timeout=reply_timeout,
-                **tracked,
             )
 
         if self._host._commander is None:
@@ -5803,7 +5718,7 @@ class CivRuntime:
             timeout=timeout,
             wait_dispatch=wait_dispatch,
             is_current=is_current,
-            **({"dispatch": dispatch} if reply_timeout is not None or tracked else {}),
+            **({"dispatch": dispatch} if reply_timeout is not None else {}),
         )
 
     def _profile_memory_address_len(self) -> int | None:
@@ -5946,7 +5861,6 @@ class CivRuntime:
         is_current: Callable[[], bool] | None = None,
         deferred_read: _ReadReceipt | None = None,
         reply_timeout: float | None = None,
-        correlation: ModeWriteCorrelation | None = None,
     ) -> "CivFrame | None":
         """Execute one CI-V command via request tracker (serialized by worker).
 
@@ -6005,17 +5919,13 @@ class CivRuntime:
                 raise error
 
         def write_is_current() -> bool:
-            return current_error(is_current) is None and not (
-                withheld and self.write_outcomes.transmitting()
-            )
+            return current_error(is_current) is None
+
+        guard = {"is_current": write_is_current} if is_current is not None else {}
 
         parsed_frame = parse_civ_frame(civ_frame)
         request_key = _response_key(parsed_frame, self._profile_memory_address_len())
         expects_response = self._civ_expects_response(parsed_frame)
-        # A question about a write's outcome leaves the link to a transmission
-        # that started after it was queued; the transport asks before writing.
-        withheld = not wait_response and self.write_outcomes.asked(parsed_frame)
-        guard = {"is_current": write_is_current} if is_current or withheld else {}
         if deferred_read is not None and (not wait_response or not expects_response):
             raise ValueError("deferred CI-V response requires a read")
 
@@ -6070,7 +5980,6 @@ class CivRuntime:
                         parsed_frame,
                         is_current,
                         guard.get("is_current"),
-                        correlation,
                     )
                 except CommandError:
                     # The transport refused before writing: the one
@@ -6159,7 +6068,6 @@ class CivRuntime:
                     parsed_frame,
                     is_current,
                     guard.get("is_current"),
-                    correlation,
                 )
             except CommandError:
                 # The transport refused before writing: the one failure
