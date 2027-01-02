@@ -15,7 +15,6 @@
 
   import { runtime } from '$lib/runtime';
   import { getKeyboardConfig } from '$lib/stores/capabilities.svelte';
-  import { applyModeDefault } from '$lib/stores/tuning.svelte';
   import { getWsConnected, hasEverConnected } from '$lib/stores/connection.svelte';
   import { deriveLinkFault } from '$lib/runtime/adapters/link-fault';
   import AmberCockpit from '../panels/lcd/AmberCockpit.svelte';
@@ -86,7 +85,7 @@
         : peerSplitDisplay,
   );
 
-  let radioState = $derived(runtime.state);
+  // Step driving lives in TuningStepDriver; this layout only reads the shared step.
   let keyboardConfig = $derived(getKeyboardConfig());
 
   // MOR-2241 — the same link-fault veil RadioLayout carries (app.css keys the
@@ -103,7 +102,6 @@
   // Reactive Display Mode (#838) — the class is applied to .lcd-frame
   // so CSS effects in lcd-vintage.css can layer on top of the base render.
   let displayMode = $derived(getLcdDisplayMode());
-  let activeMode = $derived(radioState?.active === 'SUB' ? radioState?.sub?.mode : radioState?.main?.mode);
 
   const keyboardHandlers = getKeyboardHandlers();
 
@@ -112,33 +110,6 @@
   // One mount and one key/unkey authority: the right column below passes
   // `deferRxTx`, so a saved panel or zone order cannot move the control back.
   let deferredRxTx = $state<Snippet | undefined>(undefined);
-
-  // MOR-1486 (owner ruling, session 19): an earlier round of this PR
-  // removed this $effect on the premise that amber-lcd has "no STEP
-  // control anywhere". That premise was false. Neither AmberCockpit nor
-  // AmberScope render a visible STEP readout or an AUTO indicator — that
-  // part is true, and it's why this skin doesn't get the SpectrumToolbar
-  // AUTO toggle (that toggle only exists on skins that render
-  // SpectrumToolbar in the first place). But the shared tuning-step store
-  // is actively WRITTEN and READ on this skin regardless: the global
-  // ArrowUp/Down keyboard binding (`keyboard-map.ts`'s `step-up`/
-  // `step-down`, routed here through the `KeyboardHandler` mounted below)
-  // calls `adjustTuningStep()`, ArrowLeft/Right tuning
-  // (`panel-commands.ts`'s `tune` case, ~line 1389) reads
-  // `getTuningStep()` for the increment, and MediaSession volume-key
-  // tuning (`lib/media/media-session.ts`) reads it too. Silently freezing
-  // mode-follow here — while every other consumption path keeps working
-  // — would have changed arrow-key tuning granularity across mode changes
-  // on this skin with no explanation, which is worse than the missing
-  // on-screen indicator this ticket set out to fix. The owner accepted
-  // the indicator gap (tracked, not solved, by this ticket — see the PR
-  // body) rather than disabling the behavior that's actually consumed
-  // here. Restored.
-  $effect(() => {
-    if (activeMode) {
-      applyModeDefault(activeMode);
-    }
-  });
 </script>
 
 <div class="lcd-layout" data-link-fault={linkFaultAttribute}>

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Tuning step: the automatic step now follows the mode and the band in the same way in every desktop and LCD layout. CW starts at 100 Hz instead of 10 Hz. A step you choose yourself (button, keyboard or RC-28) is remembered for that mode and kind of band and no longer turns AUTO off; with AUTO off the step stays fixed. New steps: 9 kHz and 12.5 kHz. (MOR-7236)
 - A page whose host says that the radio is at a station on another computer (`X-RigPlane-Remote-Station` on the capabilities answer) starts listening (LIVE) by itself, unless LIVE, RADIO or MUTE was chosen for that model at a remote station before, or somebody muted the station. Without that header a radio never listened to here still starts on RADIO, as before. The listening choice is now remembered separately for a radio on this computer and for one at a station. (MOR-7056)
 
 ### Fixed

@@ -6210,6 +6210,17 @@ describe('MOR-7233 stale-picture click-to-tune guard', () => {
     expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_050_000, 0);
   });
 
+  it.each(['spectrum', 'waterfall'] as const)('a receiver change during the press cancels the %s click (MOR-7257)', (surface) => {
+    const { spectrum, waterfall } = currentFrameSetup();
+    const target = surface === 'spectrum' ? spectrum : waterfall.querySelector('canvas')!;
+    pointer(target, 'pointerdown', 80, 100);
+    authorityHarness.state.current = authority({ receiver: 1, frequencyHz: 14_050_000 });
+    flushSync();
+    emitFrame({ receiver: 1, sequence: 2 });
+    pointer(target, 'pointerup', 80, 100);
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+  });
+
   it('tunes the current frame exactly once with frequency and receiver', () => {
     const { spectrum, waterfall } = currentFrameSetup();
     clickSpectrum(spectrum, 67, 104);

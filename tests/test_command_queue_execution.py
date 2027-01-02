@@ -9,16 +9,25 @@ from types import SimpleNamespace
 import pytest
 
 from rigplane.commander import IcomCommander
+from rigplane.core.command_service import CommandExecutionResult, CommandService
 from rigplane.core.state_pipeline_contracts import CommandIntent
+from rigplane.core.state_store import StateStore
 from rigplane.exceptions import StaleBeforeWireError
 from rigplane.runtime import _poller_types as queue_types
 from rigplane.runtime._poller_types import (
+    Command,
     CommandQueue,
     CommandQueueEntry,
     PttOff,
     PttOn,
+    SetAgc,
     SetFreq,
     SetMode,
+    SetNB,
+    SetNbDepth,
+    SetPower,
+    SetPreamp,
+    SwitchScopeReceiver,
 )
 from rigplane.testing.timing import await_until
 
@@ -577,6 +586,209 @@ async def test_kernel_split_reply_then_owner_cancel_joins_cleanup_once(name, out
         release.set()
         reply.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+class _SilentExecutor:
+    """Minimal executor for a real CommandService that never dispatches."""
+
+    async def execute(self, intent: CommandIntent) -> CommandExecutionResult:
+        return CommandExecutionResult()
+
+
+def _command_service() -> CommandService:
+    return CommandService(executor=_SilentExecutor(), state_store=StateStore())
+
+
+def _acknowledge(
+    service: CommandService, command_id: str, *, name: str = "set_nb"
+) -> None:
+    intent = CommandIntent(
+        id=command_id,
+        name=name,
+        params={"session_id": "ws-a"},
+        source="websocket",
+    )
+    service.emit_lifecycle(intent, "acknowledged")
+
+
+@pytest.mark.parametrize(
+    ("main", "sub"),
+    [
+        (SetNB(True, receiver=0), SetNB(True, receiver=1)),
+        (SetAgc(1, receiver=0), SetAgc(3, receiver=1)),
+    ],
+    ids=["nb", "agc"],
+)
+def test_same_command_for_each_receiver_both_survive_one_drain(
+    main: Command, sub: Command
+) -> None:
+    """MOR-2026: a SUB write no longer drops the MAIN one queued ahead of it."""
+    queue = CommandQueue()
+    queue.put(main)
+    queue.put(sub)
+    assert queue.drain() == [main, sub]
+
+
+def test_replaced_same_receiver_write_ends_superseded_in_own_scope() -> None:
+    service = _command_service()
+    _acknowledge(service, "nb-main-on")
+    queue = CommandQueue()
+    queue.put(
+        SetNB(True, receiver=0),
+        command_id="nb-main-on",
+        source="websocket",
+        session_id="ws-a",
+        command_service=service,
+    )
+    queue.put(
+        SetNB(False, receiver=0),
+        command_id="nb-main-off",
+        source="websocket",
+        session_id="ws-b",
+        command_service=service,
+    )
+    assert queue.drain() == [SetNB(False, receiver=0)]
+    events = service.lifecycle_events()
+    assert [event.state for event in events if event.command_id == "nb-main-on"] == [
+        "acknowledged",
+        "superseded",
+    ]
+    (superseded,) = [event for event in events if event.state == "superseded"]
+    assert superseded.source == "websocket"
+    assert (superseded.details or {}).get("session_id") == "ws-a"
+    assert {event.command_id for event in events} == {"nb-main-on"}
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "last"),
+    [
+        (SwitchScopeReceiver(0), SwitchScopeReceiver(1), SwitchScopeReceiver(0)),
+        (SetNbDepth(1, 0), SetNbDepth(2, 1), SetNbDepth(3, 0)),
+        (SetPreamp(1, 0), SetPreamp(2, 1), SetPreamp(0, 0)),
+    ],
+    ids=["scope-receiver", "nb-depth", "preamp"],
+)
+def test_newest_command_runs_last_when_receivers_can_share_the_setting(
+    first: Command, second: Command, last: Command
+) -> None:
+    queue = CommandQueue()
+    for command in (first, second, last):
+        queue.put(command)
+    assert queue.drain() == [second, last]
+
+
+def test_a_replaced_intent_keeps_its_position_among_other_intents() -> None:
+    def intent(name: str, command_id: str) -> CommandIntent:
+        return CommandIntent(id=command_id, name=name, params={}, source="websocket")
+
+    first, other, last = intent("a", "1"), intent("b", "2"), intent("a", "3")
+    queue = CommandQueue()
+    for command in (first, other, last):
+        queue.put(command)
+    assert queue.drain() == [last, other]
+
+
+async def test_reused_command_id_does_not_end_the_new_command() -> None:
+    queue = CommandQueue()
+
+    class QueueExecutor:
+        async def execute(self, intent: CommandIntent) -> CommandExecutionResult:
+            queue.put(
+                SetNB(bool(intent.params["on"]), receiver=0),
+                command_id=intent.id,
+                source=intent.source,
+                session_id="ws-a",
+                command_service=service,
+            )
+            return CommandExecutionResult()
+
+    service = CommandService(executor=QueueExecutor(), state_store=StateStore())
+    for on in (True, False):
+        await service.execute(
+            CommandIntent(
+                id="same-id",
+                name="set_nb",
+                params={"session_id": "ws-a", "on": on, "receiver": 0},
+                source="websocket",
+            )
+        )
+    assert queue.drain() == [SetNB(False, receiver=0)]
+    assert service.lifecycle_events()[-1].state == "acknowledged"
+    assert "superseded" not in {event.state for event in service.lifecycle_events()}
+
+
+def test_replaced_command_intent_ends_superseded() -> None:
+    service = _command_service()
+    first = CommandIntent(
+        id="intent-first",
+        name="set_nb",
+        params={"session_id": "ws-a", "on": True, "receiver": 0},
+        source="websocket",
+    )
+    service.emit_lifecycle(first, "acknowledged")
+    second = CommandIntent(
+        id="intent-second",
+        name="set_nb",
+        params={"session_id": "ws-a", "on": False, "receiver": 0},
+        source="websocket",
+    )
+    queue = CommandQueue()
+    queue.put(
+        first,
+        command_id="intent-first",
+        source="websocket",
+        session_id="ws-a",
+        command_service=service,
+    )
+    queue.put(
+        second,
+        command_id="intent-second",
+        source="websocket",
+        session_id="ws-a",
+        command_service=service,
+    )
+    assert queue.drain() == [second]
+    events = service.lifecycle_events()
+    assert [event.state for event in events if event.command_id == "intent-first"] == [
+        "acknowledged",
+        "superseded",
+    ]
+
+
+def test_replaced_entry_without_command_metadata_ends_silently() -> None:
+    queue = CommandQueue()
+    queue.put(SetNB(True, receiver=0))
+    queue.put(SetNB(False, receiver=0))
+    assert queue.drain() == [SetNB(False, receiver=0)]
+
+
+def test_command_without_receiver_field_still_coalesces_by_type() -> None:
+    queue = CommandQueue()
+    queue.put(SetPower(1))
+    queue.put(SetPower(2))
+    assert queue.drain() == [SetPower(2)]
+
+
+def test_replaced_ordinary_entry_keeps_its_queue_position() -> None:
+    queue = CommandQueue()
+    queue.put(SetNB(True, receiver=0))
+    queue.put(SetAgc(1, receiver=0))
+    queue.put(SetNB(False, receiver=0))
+    assert queue.drain() == [SetNB(False, receiver=0), SetAgc(1, receiver=0)]
+
+
+def test_ptt_entries_keep_order_around_coalesced_commands() -> None:
+    queue = CommandQueue()
+    queue.put(SetNB(True, receiver=0))
+    queue.put(PttOn())
+    queue.put(SetMode("USB"))
+    queue.put(PttOff())
+    assert queue.drain() == [
+        PttOn(),
+        PttOff(),
+        SetNB(True, receiver=0),
+        SetMode("USB"),
+    ]
 
 
 @pytest.mark.parametrize("passes_after_wake", [0, 1, 2])

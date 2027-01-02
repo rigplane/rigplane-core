@@ -1248,12 +1248,11 @@ class RadioProfile:
     def supports_vfo_command(self, command_name: str) -> bool:
         """Whether the VFO-primitive command ``command_name`` is executable.
 
-        Single shared rule for the VFO-swap/equalize admission consumed by
-        capability projection
-        (``web/runtime_helpers.py: projected_vfo_capability_tags``) and
-        command admission
-        (``web/handlers/control.py: _enqueue_rc_frequency``), so the two
-        cannot disagree.
+        Single shared rule for the VFO swap/equalize/select admission
+        consumed by capability projection (``web/runtime_helpers.py:
+        projected_vfo_capability_tags`` and ``vfo_select_supported``) and
+        command admission (``web/handlers/control.py:
+        _enqueue_rc_frequency``), so the two cannot disagree.
 
         The Yaesu CAT family declares these primitives as CAT commands,
         not CI-V opcode bytes: ``ab`` (single-receiver, e.g. the FT-991A
@@ -1267,7 +1266,19 @@ class RadioProfile:
         ``ab_shared`` (dual-RX, e.g. FTX-1) implements both ``vfo_swap``
         (``SV;``) and ``vfo_equalize`` (``AB;``, OM 2508-C) as declared
         commands. Every other family keeps its opcode-byte rule.
+
+        ``set_vfo_slot`` (MOR-7261) is the absolute "use VFO A / VFO B"
+        selection: the CI-V ``set_vfo`` opcode, or the CAT
+        ``set_vfo_select`` of a single-receiver ``ab`` radio (on
+        ``ab_shared`` the same CAT command chooses a receiver). A radio that
+        can only exchange the two VFOs (FT-991A) has no such selection.
         """
+        if command_name == "set_vfo_slot":
+            if self.vfo_scheme == "ab" and self.supports_command("set_vfo_select"):
+                return True
+            return self.vfo_scheme in {"ab", "main_sub"} and self.supports_command(
+                "set_vfo"
+            )
         if command_name not in ("vfo_swap", "vfo_equalize"):
             return False
         if self.protocol_type == "yaesu_cat" and self.vfo_scheme in {
