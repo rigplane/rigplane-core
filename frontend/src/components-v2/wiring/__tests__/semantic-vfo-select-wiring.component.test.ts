@@ -139,6 +139,8 @@ const fresh = {
   storePath: 'x', observed: true, freshness: 'fresh', availability: 'available',
   lastObservedMonotonic: 1,
 };
+/** When the letter was last read: later in every document `pairState` makes. */
+let letterReadAt = 1;
 /** A radio with two named VFOs; `activeSlot` null: it does not say which is in use. */
 function pairState(activeSlot: 'A' | 'B' | null, over: Partial<ServerState> = {}): ServerState {
   const slot = (freqHz: number) => ({ freqHz, mode: 'USB', filterNum: 1, dataMode: 0 });
@@ -150,7 +152,8 @@ function pairState(activeSlot: 'A' | 'B' | null, over: Partial<ServerState> = {}
     txTarget: { status: 'known', receiver: 'MAIN', slot: 'A', frequencyHz: 14_250_000 },
     main: { ...slot(14_250_000), filter: 1, activeSlot, vfoA: slot(14_250_000), vfoB: slot(7_100_000) },
     ...over,
-    fieldStatus: Object.fromEntries(paths.map((path) => [path, fresh])),
+    fieldStatus: Object.fromEntries(paths.map((path) => [path, path === 'main.activeSlot'
+      ? { ...fresh, lastObservedMonotonic: letterReadAt++ } : fresh])),
   } as unknown as ServerState;
 }
 const pairCaps = (over: Partial<Capabilities> = {}): Capabilities => ({
@@ -392,9 +395,54 @@ describe('the A and B keys can be placed in any hosted layout', () => {
     }
   });
 
+  // The server's own documents: A is confirmed while the readout shows B's
+  // frequency, so no letter is marked until the frequencies agree again.
+  it('only a reading newer than the press ends the wait', () => {
+    vi.useFakeTimers();
+    const entry = goldenFile.G7250 as unknown as {
+      connectedLanCapabilities: unknown; connectedLanAbsoluteConfirmedMismatch: { data: ServerState };
+    };
+    h.caps = validateCapabilities(structuredClone(entry.connectedLanCapabilities));
+    h.state = structuredClone(entry.connectedLanAbsoluteConfirmedMismatch.data);
+    place();
+    /** The next document, in which only these leaves were read again. */
+    const read = (leaves: { freqHz?: number; activeSlot?: 'A' | 'B' }) => {
+      const next = structuredClone(h.state) as ServerState;
+      Object.assign(next.main!, leaves);
+      for (const leaf of Object.keys(leaves)) {
+        const status = next.fieldStatus![`main.${leaf}`];
+        status.lastObservedMonotonic = status.lastObservedMonotonic! + 1;
+      }
+      h.state = next;
+      publish();
+    };
+    const placed = target.querySelector('[data-vfo-place="first"]')!;
+    expect(lit(placed)).toEqual([]);
+
+    press(key('first', 'A'));
+    read({ freqHz: 7_100_000 });
+    // The old confirmation marks A again, and every copy still waits.
+    expect(lit(placed)).toEqual(['A']);
+    expect(offers('A')).toEqual([]);
+    press(key('second', 'A'));
+    expect(commands()).toEqual([['set_vfo', { vfo: 'A' }]]);
+    // The same letter, confirmed again.
+    read({ activeSlot: 'A' });
+    expect(key('second', 'A').disabled).toBe(false);
+
+    // An ordinary switch: the letter and its reading come in one document,
+    // and the wait ends with it, not with the time.
+    press(key('second', 'B'));
+    expect(offers('B')).toEqual([]);
+    read({ activeSlot: 'B', freqHz: 1_825_000 });
+    expect(lit(placed)).toEqual(['B']);
+    expect(key('second', 'B').disabled).toBe(false);
+    expect(commands()).toEqual([['set_vfo', { vfo: 'A' }], ['set_vfo', { vfo: 'B' }]]);
+  });
+
   // A RigPlane rigctld in front of an X6200 answers its cached letter: after B
   // is chosen on the front panel every poll still says A, freshly.
-  it('an outdated letter of a daemon can be corrected, with one command per press', () => {
+  it('an outdated letter of a daemon can be corrected, with one command until its next answer', () => {
     vi.useFakeTimers();
     h.caps = pairCaps({ model: 'X6200', vfoScheme: 'single', capabilities: ['vfo'], vfoSelect: true });
     place();
@@ -408,14 +456,16 @@ describe('the A and B keys can be placed in any hosted layout', () => {
       press(keys[first]);
       for (const elapsed of [0, 1000, 1499]) {
         vi.advanceTimersByTime(elapsed);
-        poll();
+        // The answer from before the press, delivered again.
+        publish();
         expect(offers('A')).toEqual([]);
         for (const node of keys) press(node);
       }
       expect(commands()).toEqual([['set_vfo', { vfo: 'A' }]]);
       vi.mocked(sendCommand).mockClear();
-      vi.advanceTimersByTime(1);
-      flushSync();
+      // The next answer names A as well.
+      poll();
+      expect(offers('A')).toHaveLength(3);
     }
   });
 

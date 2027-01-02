@@ -2121,7 +2121,8 @@
   // another radio owes no answer to an earlier press.
   const vfoSelection = createVfoSelectionWait((receiver) =>
     selectedVfoLetter(view, receiver) ?? singleReadoutLetter(runtime.state, runtime.caps, receiver), () =>
-    `${controlSession.epoch}:${runtime.caps?.providerGeneration}:${runtime.caps?.model}`);
+    `${controlSession.epoch}:${runtime.caps?.providerGeneration}:${runtime.caps?.model}`, (receiver) =>
+    getFieldStatus(runtime.state, `${receiver === 'SUB' ? 'sub' : 'main'}.activeSlot`)?.lastObservedMonotonic ?? null);
   function selectVfo(target: VfoSelection): void {
     vfo.onVfoSelect(target.receiver, target.slot.kind === 'slotted' ? target.slot.id : null);
   }

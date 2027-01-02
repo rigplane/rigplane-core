@@ -34,20 +34,22 @@ export interface VfoSelectionWait {
 
 interface PendingSelection {
   readonly letter: VfoLetter;
-  /** The letter was already named at the press, so that reading cannot
-   *  confirm it: the wait ends on its time. */
-  readonly alreadyNamed: boolean;
+  /** `readAt` at the press. */
+  readonly readAt: number | null;
   readonly session: string | null;
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
 /**
- * One wait for every copy of the keys on a page. It ends when `selected`
- * names a newly requested VFO, after the time above, or when `session` changes
- * (another connection or another radio). Call it while a component initialises.
+ * One wait for every copy of the keys on a page. It ends when a reading newer
+ * than the press names the requested VFO, after the time above, or when
+ * `session` changes (another connection or another radio). `readAt` says when
+ * the letter was last read from the radio; without it only the time and the
+ * session end the wait. Call it while a component initialises.
  */
 export function createVfoSelectionWait(
   selected: (receiver: ReceiverId) => VfoLetter | null, session: () => string | null = () => null,
+  readAt: (receiver: ReceiverId) => number | null = () => null,
 ): VfoSelectionWait {
   let pending = $state.raw<Partial<Record<ReceiverId, PendingSelection>>>({});
 
@@ -56,11 +58,16 @@ export function createVfoSelectionWait(
     pending = { ...pending, [receiver]: undefined };
   }
 
+  function confirmed(receiver: ReceiverId, wait: PendingSelection): boolean {
+    if (wait.letter !== selected(receiver)) return false;
+    const now = readAt(receiver);
+    return now !== null && now !== wait.readAt;
+  }
+
   $effect(() => {
     for (const receiver of ['MAIN', 'SUB'] as const) {
       const wait = pending[receiver];
-      if (wait && (wait.session !== session()
-        || (!wait.alreadyNamed && wait.letter === selected(receiver)))) end(receiver);
+      if (wait && (wait.session !== session() || confirmed(receiver, wait))) end(receiver);
     }
   });
   $effect(() => () => { end('MAIN'); end('SUB'); });
@@ -73,7 +80,7 @@ export function createVfoSelectionWait(
       pending = {
         ...pending,
         [receiver]: {
-          letter, alreadyNamed: selected(receiver) === letter, session: session(),
+          letter, readAt: readAt(receiver), session: session(),
           timer: setTimeout(() => end(receiver), CONFIRMATION_WAIT_MS),
         },
       };
