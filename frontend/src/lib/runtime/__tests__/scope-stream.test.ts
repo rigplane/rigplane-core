@@ -242,7 +242,7 @@ it('exposes selected cached pixel presence through grants, health ticks and pixe
   stream.dispose();
 });
 
-it('keeps a painted picture current at its own late grant, never at the grant of a new request', () => {
+it('keeps a painted picture current at its own late grant, never after a pause', () => {
   const input = source(); const stream = new ScopeStream(input.port, context, 'borrowed');
   input.emit();
   const { view, coverage, width } = get(stream.geometry)!;
@@ -253,9 +253,18 @@ it('keeps a painted picture current at its own late grant, never at the grant of
   stream.handleMessage(grant);
   expect(get(stream.geometry)).toMatchObject({ hasPixels: true, freshness: 'fresh' });
 
-  // Hidden and shown again with the same bounds: the old pixels answer no new request.
-  stream.setSubscription({ ...request, maxFps: 0 });
-  stream.setSubscription(request);
+  // Another receiver's request says nothing about this picture.
+  const sub = { ...request, receiver: 1 };
+  const main = Symbol('main'); const other = Symbol('sub');
+  stream.updateSurfaceSubscription(main, request);
+  stream.updateSurfaceSubscription(other, sub);
+  stream.handleMessage(grant);
+  expect(get(stream.geometry)).toMatchObject({ hasPixels: true, freshness: 'fresh' });
+
+  // Hidden and shown again with the same bounds: old pixels, before the grant and after it.
+  stream.updateSurfaceSubscription(main, { ...request, maxFps: 0 });
+  stream.updateSurfaceSubscription(main, request);
+  expect(get(stream.geometry)?.freshness).toBe('stale');
   stream.handleMessage(grant);
   expect(get(stream.geometry)?.hasPixels).toBe(false);
   input.emit();
