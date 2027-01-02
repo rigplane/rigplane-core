@@ -413,7 +413,8 @@ async def _loop_stalls(rig: _Rig) -> AsyncIterator[list[float]]:
 
 def _link_facts(rig: _Rig, stopped: float, worst: list[float]) -> str:
     begun = [round(at - stopped, 2) for at in rig.begun]
-    return f"tries begun at {begun}; longest loop stall {worst[0]:.2f} s"
+    stall = "not measured" if rig.virtual_drain else f"{worst[0]:.2f} s"
+    return f"tries begun at {begun}; longest loop stall {stall}"
 
 
 async def _quit(rig: _Rig) -> bool:
