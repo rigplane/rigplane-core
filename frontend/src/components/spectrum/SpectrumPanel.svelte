@@ -1855,6 +1855,12 @@
     if (pictureIsCurrent) handleTune(hz);
   }
 
+  // The canvas reports a tap at the release. Like a click on the spectrum, it
+  // belongs to the receiver of the press: another or an unknown one gets nothing.
+  function handleWaterfallTap(hz: number): void {
+    if (dragCapture !== null && dragCapture.authority.receiver === readAuthority()?.receiver) handlePictureTune(hz);
+  }
+
   // --- Wheel tuning and local pan ---
   let wheel = idleWheel;
   let wheelOrigin: HTMLElement | null = null;
@@ -2517,7 +2523,7 @@
           options={waterfallOptions}
           trace={traceStatus === 'recording' ? trace : null}
           waiting={scopeWaiting}
-          onFreqClick={audioFft || scopeGestureBlocked || !pictureIsCurrent ? undefined : handlePictureTune}
+          onFreqClick={audioFft || scopeGestureBlocked || !pictureIsCurrent ? undefined : handleWaterfallTap}
           onRegisterClear={(fn) => { waterfallClear = fn; }}
           onRegisterSnapshot={(fn) => { waterfallSnapshot = fn; }}
           onRegisterPush={(fn) => {
