@@ -83,7 +83,8 @@
   } from '$lib/runtime/adapters/panel-adapters';
   import { publishMemoryNames } from '$lib/runtime/memory-names.svelte';
   import {
-    hasVfoKeyPair, rfPowerScale, singleReadoutAbSelection, toRitXitProps, tuningSourceView, vfoSlotSelectable,
+    hasVfoKeyPair, rfPowerScale, singleReadoutAbSelection, singleReadoutLetter, toRitXitProps, tuningSourceView,
+    vfoSlotSelectable,
   } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import {
@@ -2116,9 +2117,10 @@
     tuneFrequency(active.receiver, frequencyHz, 'jump');
   }
 
-  // MOR-7235: one wait for every A/B key on the page. Another connection or
+  // MOR-7263: one wait for every A/B key on the page. Another connection or
   // another radio owes no answer to an earlier press.
-  const vfoSelection = createVfoSelectionWait(() => view, () =>
+  const vfoSelection = createVfoSelectionWait((receiver) =>
+    selectedVfoLetter(view, receiver) ?? singleReadoutLetter(runtime.state, runtime.caps, receiver), () =>
     `${controlSession.epoch}:${runtime.caps?.providerGeneration}:${runtime.caps?.model}`);
   function selectVfo(target: VfoSelection): void {
     vfo.onVfoSelect(target.receiver, target.slot.kind === 'slotted' ? target.slot.id : null);
@@ -2973,7 +2975,7 @@
   {#snippet mainVfoSelect()}
     {#if view}
       <VfoSelectKeys
-        selected={selectedVfoLetter(view, 'MAIN')}
+        selected={vfoSelection.selected('MAIN')}
         disabled={!isOperationalStrip(view, 'MAIN')}
         waiting={vfoSelection.waiting('MAIN')}
         linkReason={runtime.caps?.frontPanelVfoChangeUnreported === true

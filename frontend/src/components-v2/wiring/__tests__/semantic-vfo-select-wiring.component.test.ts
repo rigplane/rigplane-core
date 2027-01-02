@@ -338,6 +338,68 @@ describe('the A and B keys can be placed in any hosted layout', () => {
     }
   });
 
+  /** Rows that carry only a frequency beside the selected readout (MOR-5388):
+   *  the acknowledged slot is marked, and no row is the active one. */
+  function frequencyRows(activeSlot: 'A' | 'B'): ServerState {
+    const state = structuredClone(pairState(activeSlot)) as unknown as {
+      main: { freqHz: number; vfoA: { freqHz: number }; vfoB: { freqHz: number } };
+      fieldStatus: Record<string, unknown>;
+    };
+    state.main.freqHz = activeSlot === 'A' ? state.main.vfoA.freqHz : state.main.vfoB.freqHz;
+    for (const path of Object.keys(state.fieldStatus)) {
+      if (/^main\.vfo[AB]\.(mode|filterNum)$/.test(path)) delete state.fieldStatus[path];
+    }
+    return state as unknown as ServerState;
+  }
+  /** Every enabled control that would choose this VFO. */
+  const offers = (letter: 'A' | 'B') => [...target.querySelectorAll<HTMLButtonElement>(
+    `[data-standard-select-vfo="${letter}"], [data-vfo-select-absolute="${letter}"], `
+    + `[data-vfo-select][data-vfo-slot="${letter}"], [data-vfo-slot="${letter}"] [data-vfo-select]`,
+  )].filter((node) => !node.disabled);
+
+  it('no surface offers a VFO the radio has already named, and one press stays one command', () => {
+    h.caps = pairCaps({ vfoReadback: 'none' });
+    const show: [string, () => unknown, number][] = [
+      // The text key, the row and the two placed keys.
+      ['standard and placed', () => place(), 4],
+      ['sdr', () => render('sdr'), 2],
+      ['semantic', () => render('semantic'), 2],
+    ];
+    for (const [name, mountIt, copies] of show) {
+      h.state = frequencyRows('A');
+      mountIt();
+      expect(target.querySelector('[data-vfo-selected-slot="true"]')?.getAttribute('data-vfo-slot'), name).toBe('A');
+      expect(offers('A'), name).toEqual([]);
+      const keys = offers('B');
+      expect(keys, name).toHaveLength(copies);
+      for (const node of keys) press(node);
+      expect(commands(), name).toEqual([['set_vfo', { vfo: 'B' }]]);
+      h.state = frequencyRows('B');
+      publish();
+      expect(offers('B'), name).toEqual([]);
+      expect(offers('A'), name).toHaveLength(copies);
+      vi.mocked(sendCommand).mockClear();
+      unmount(component!);
+      component = null;
+      target.remove();
+    }
+  });
+
+  it('a single readout ends the wait as soon as its daemon names the VFO', () => {
+    h.caps = pairCaps({ vfoScheme: 'single', capabilities: ['vfo'], vfoSelect: true });
+    place();
+    expect(lit(target.querySelector('[data-vfo-place="first"]')!)).toEqual(['A']);
+    expect(offers('A')).toEqual([]);
+    press(key('first', 'B'));
+    expect(offers('B')).toEqual([]);
+    h.state = pairState('B');
+    publish();
+    expect(lit(target.querySelector('[data-vfo-place="second"]')!)).toEqual(['B']);
+    // The text key and the two placed keys.
+    expect(offers('A')).toHaveLength(3);
+    expect(commands()).toEqual([['set_vfo', { vfo: 'B' }]]);
+  });
+
   it.each([
     ['another connection', () => { h.controlSession = { state: 'connected', epoch: 2 }; }],
     ['another radio', () => { h.caps = pairCaps({ model: 'next radio', providerGeneration: 2 }); }],

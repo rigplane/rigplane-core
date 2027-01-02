@@ -172,6 +172,19 @@ export function singleReadoutAbSelection(caps: Capabilities | null | undefined):
 }
 
 /**
+ * MOR-7263 — the VFO an external rigctld says it uses. Its state is one
+ * readout without named rows, so the letter is read from the receiver.
+ */
+export function singleReadoutLetter(
+  state: ServerState | null, caps: Capabilities | null | undefined, receiver: 'MAIN' | 'SUB',
+): 'A' | 'B' | null {
+  if (receiver !== 'MAIN' || !singleReadoutAbSelection(caps)
+    || !isFieldFreshlyObserved(state, 'main.activeSlot')) return null;
+  const letter = state?.main?.activeSlot;
+  return letter === 'A' || letter === 'B' ? letter : null;
+}
+
+/**
  * Some slot reports a mode, filter or data mode of its own. Slot frequencies
  * alone do not, and a width read without a slot tag belongs to no named slot
  * (MOR-5291), so the passband must not be labelled with one.

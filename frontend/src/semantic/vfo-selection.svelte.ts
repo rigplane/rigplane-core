@@ -12,7 +12,7 @@ export type VfoLetter = (typeof VFO_LETTERS)[number];
 /** How long a press waits for a radio that never names the selected VFO. */
 const CONFIRMATION_WAIT_MS = 2500;
 
-/** The VFO in use on `receiver`, or null while the radio has not named it. */
+/** The VFO a view names as the one in use on `receiver`, or null. */
 export function selectedVfoLetter(
   view: RadioViewModel | null, receiver: ReceiverId,
 ): VfoLetter | null {
@@ -22,9 +22,13 @@ export function selectedVfoLetter(
 }
 
 export interface VfoSelectionWait {
+  /** The VFO in use on this receiver, or null while the radio has not named
+   *  it. No surface offers this letter: there is nothing to choose. */
+  selected(receiver: ReceiverId): VfoLetter | null;
   /** A selection on this receiver was sent and is not confirmed yet. */
   waiting(receiver: ReceiverId): boolean;
-  /** Runs `send` unless a selection on this receiver is still waiting. */
+  /** Runs `send` unless the letter is already in use or a selection on this
+   *  receiver is still waiting. */
   request(receiver: ReceiverId, letter: VfoLetter, send: () => void): void;
 }
 
@@ -35,12 +39,12 @@ interface PendingSelection {
 }
 
 /**
- * One wait for every copy of the keys on a page. It ends when the radio names
- * the requested VFO, after the time above, or when `session` changes (another
- * connection or another radio). Call it while a component initialises.
+ * One wait for every copy of the keys on a page. It ends when `selected`
+ * names the requested VFO, after the time above, or when `session` changes
+ * (another connection or another radio). Call it while a component initialises.
  */
 export function createVfoSelectionWait(
-  view: () => RadioViewModel | null, session: () => string | null = () => null,
+  selected: (receiver: ReceiverId) => VfoLetter | null, session: () => string | null = () => null,
 ): VfoSelectionWait {
   let pending = $state.raw<Partial<Record<ReceiverId, PendingSelection>>>({});
 
@@ -52,16 +56,16 @@ export function createVfoSelectionWait(
   $effect(() => {
     for (const receiver of ['MAIN', 'SUB'] as const) {
       const wait = pending[receiver];
-      if (wait && (wait.session !== session()
-        || wait.letter === selectedVfoLetter(view(), receiver))) end(receiver);
+      if (wait && (wait.session !== session() || wait.letter === selected(receiver))) end(receiver);
     }
   });
   $effect(() => () => { end('MAIN'); end('SUB'); });
 
   return {
+    selected,
     waiting: (receiver) => pending[receiver] !== undefined,
     request(receiver, letter, send) {
-      if (pending[receiver]) return;
+      if (pending[receiver] || selected(receiver) === letter) return;
       pending = {
         ...pending,
         [receiver]: {
