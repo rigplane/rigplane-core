@@ -50,6 +50,8 @@
     !hasHamBands || (hasBroadcast && bandMode === 'broadcast') ? 'broadcast' : 'ham',
   );
 
+  let presetDisabledReason = $derived(receiverKnown ? null : t('core.band.entry.reason.receiverUnconfirmed'));
+
   let bands = $derived(flattenBands(freqRanges));
   let activeBand = $derived(findActiveBand(currentFreq, freqRanges));
   let activeBroadcast = $derived(findActiveBroadcastBand(currentFreq));
@@ -119,7 +121,7 @@
             indicator="edge-left"
             color="amber"
             disabled={!receiverKnown}
-            title={receiverKnown ? null : t('core.band.entry.reason.receiverUnconfirmed')}
+            title={presetDisabledReason}
             onclick={() => onPresetSelect?.(preset.freq, preset.mode)}
           >
             {preset.name}
