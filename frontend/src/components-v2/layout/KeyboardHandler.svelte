@@ -7,8 +7,7 @@
     resolveSequenceStarts,
     shouldIgnoreEvent,
     focusedElementOwnsArrowKey,
-    isDigitKey,
-    isFrequencyDisplayFocused,
+    isFrequencyDigit,
     formatShortcut,
     ALT_HINTS_DELAY_MS,
     type KeyboardActionConfig,
@@ -96,40 +95,23 @@
     return inertFrequencyReadout() && (action.action === 'tune' || action.action === 'band_select');
   }
 
-  /**
-   * MOR-1444: seeds BandSurface's frequency-entry input with a digit typed
-   * while the VFO/frequency display has focus, and moves focus into it.
-   * `[data-freq-entry]` is a production hook on that input (BandSurface.svelte)
-   * distinct from its test id. Every following keystroke targets the
-   * now-focused INPUT, which `shouldIgnoreEvent` already excludes from
-   * shortcut resolution above — so only the FIRST digit of a typed-entry
-   * gesture needs this routing; native typing takes it from there. Resets
-   * (rather than appends to) any stale leftover value, since this is the
-   * start of a fresh gesture. Returns false when the entry surface isn't
-   * mounted or is disabled (no band group on this skin, or BandSurface's own
-   * MOR-1322/rule-5 fail-closed gates: active receiver or tuning bounds not
-   * yet known).
-   *
-   * MOR-1480 owner ruling A: a false return no longer sends the caller on to
-   * band-hotkey resolution — see the swallow-always guard in `handleKeydown`
-   * below. This function only ever decides whether the digit gets ROUTED,
-   * never whether it gets SWALLOWED.
-   */
-  function routeDigitToFrequencyEntry(digit: string): boolean {
-    const input = document.querySelector<HTMLInputElement>('[data-freq-entry]');
-    if (!input || input.disabled) return false;
-    input.focus();
-    input.value = digit;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    return true;
-  }
-
   function handleKeydown(event: KeyboardEvent): void {
     if (!enabled) return;
     // Any keydown other than Alt — including a modifier-only keydown such
     // as the RF chord's Shift — means a chord, and keeps the hints hidden
     // for the rest of that Alt hold.
     if (event.key !== 'Alt' && altHoldActive()) suppressAltHold();
+
+    // MOR-1444 / MOR-1480 owner ruling A: every rig profile binds "1".."9" to
+    // band_select, and a digit typed on ANY VFO frequency display, active
+    // receiver or not, must never change the band. MOR-7237: the owner of the
+    // readout has answered it (`answerFrequencyDigits`); here it only disarms a
+    // pending leader sequence. First, because the dialog it opened may already
+    // hold the focus the checks below look at.
+    if (isFrequencyDigit(event)) {
+      if (pendingSequences.length && !event.isComposing) clearLeaderState();
+      return;
+    }
     if (shouldIgnoreEvent(document.activeElement)) return;
 
     // MOR-2507: a widget that declared data-owns-arrows owns exactly those
@@ -137,47 +119,6 @@
     // pending leader must be disarmed, like the Tab guard below.
     if (focusedElementOwnsArrowKey(document.activeElement, event)) {
       if (pendingSequences.length) clearLeaderState();
-      return;
-    }
-
-    // MOR-1444: with the VFO/frequency display focused, a digit keystroke
-    // must feed the frequency-entry box instead of resolving as a band
-    // hotkey — every rig profile's keyboard config binds "1".."9" to
-    // band_select, and without this guard `resolveAction` below hops bands
-    // on every typed digit. Band hotkeys are untouched everywhere else.
-    // MOR-1444 B3 (round-2 review): a Ctrl/Cmd/Alt-modified digit is a
-    // browser or OS shortcut (Cmd+1 switches tabs in most browsers), never a
-    // frequency-entry keystroke — it must reach neither the entry input nor
-    // preventDefault().
-    //
-    // MOR-1480 owner ruling A (post-verifier BLOCKED, explicit): a digit
-    // typed while focus is on ANY VFO frequency display — active OR
-    // inactive receiver, entry input present/enabled or not — must NEVER
-    // resolve as a band hotkey. This deliberately REVERSES the MOR-1444 B1
-    // recorded behavior for the INACTIVE-receiver case, where a digit used
-    // to fall through to `resolveAction()` and band-hop; on the inactive
-    // display it now routes nothing AND band-hops nothing. The swallow
-    // decision below keys off `[data-vfo-freq]` alone — ANY VFO display,
-    // regardless of `data-vfo-active` — via a direct DOM probe rather than
-    // `isFrequencyDisplayFocused()`, which is still consulted but only to
-    // decide whether to actually ROUTE the digit into the frequency-entry
-    // input: an inactive-receiver digit is swallowed but never routed, so it
-    // can't commit to the wrong VFO (see that function's MOR-1444 B1 doc in
-    // keyboard-map.ts).
-    if (
-      isDigitKey(event.key) && !event.ctrlKey && !event.metaKey && !event.altKey
-      && document.activeElement?.closest('[data-vfo-freq]')
-    ) {
-      if (!inertFrequencyReadout() && isFrequencyDisplayFocused(document.activeElement)) {
-        routeDigitToFrequencyEntry(event.key);
-      }
-      // MOR-1444 B2 (round-2 review): mirrors the MOR-1449 Tab guard
-      // immediately below — an early return must still disarm a pending
-      // leader sequence, or the pill stays armed and a later keystroke
-      // (once focus leaves the now-focused, ignored-tag entry input) can
-      // complete an unintended leader sequence.
-      if (pendingSequences.length) clearLeaderState();
-      event.preventDefault();
       return;
     }
 

@@ -46,6 +46,7 @@
   import LinearSMeter from '../components-v2/meters/LinearSMeter.svelte';
   import type { SignalMeterFrame } from '../components-v2/meters/signal-meter-motion.svelte';
   import VfoPanel, { type VfoPanelSections } from '../components-v2/vfo/VfoPanel.svelte';
+  import { answerFrequencyDigits } from '../components-v2/layout/keyboard-map';
   import { formatRitOffset } from '../components-v2/vfo/vfo-utils';
   import type { RemoteSegment } from '../components/spectrum/band-plan-logic';
   import { HardwareButton } from '$lib/Button';
@@ -95,6 +96,10 @@
     onSelectVfo?: (target: VfoSelection) => void;
     /** Standard-face digit activation with exact VFO identity and focus return node. */
     onOpenFrequencyEntry?: (target: VfoSelection, trigger: HTMLElement) => void;
+    /** MOR-7237: a digit typed on a focused frequency, in every appearance: the
+     *  VFO that readout shows, the node to give focus back to, and the digit.
+     *  Never withheld by capability: the caller answers what it cannot open. */
+    onFrequencyDigit?: (target: VfoSelection, trigger: HTMLElement, digit: string) => void;
     onToggleSplit?: () => void;
     onToggleDualWatch?: () => void;
     /**
@@ -271,6 +276,7 @@
     viewModel, appearance = 'semantic', receiveBandSegments,
     onSelectVfo,
     onOpenFrequencyEntry,
+    onFrequencyDigit,
     onToggleSplit,
     onToggleDualWatch,
     selectionPoolSize,
@@ -635,6 +641,11 @@
     window.setTimeout(() => { relativeSelectionPending = false; }, 2500);
   }
 
+  /** MOR-7237: a digit typed on a tile's readout is for the VFO of that tile. */
+  function typeDigit(vfo: VfoViewModel | undefined, trigger: HTMLElement, digit: string): void {
+    if (vfo !== undefined) onFrequencyDigit?.({ receiver: vfo.receiver, slot: vfo.slot }, trigger, digit);
+  }
+
   function handleOperationIntent(intent: VfoOperationIntent): void {
     invokeVfoOperation(currentVfoOperationInput, intent);
   }
@@ -967,6 +978,7 @@
         data-vfo-active-slot={vfo.isActiveSlot}
         data-vfo-selected-slot={vfo.isSelectedSlot === true}
         data-vfo-tx-target={vfo.isTxTarget}
+        {@attach answerFrequencyDigits((trigger, digit) => typeDigit(vfo, trigger, digit))}
       >
         <span
           class="vfo-role"
@@ -1261,7 +1273,8 @@
         data-vfo-tile={dominant ? '' : undefined} data-vfo-receiver={dominant ? receiver : undefined}
         data-vfo-slot={dominant ? slotKey(dominant.slot) : undefined}
         data-vfo-active={dominant?.isActive} data-vfo-active-slot={dominant?.isActiveSlot}
-        data-vfo-tx-target={dominant?.isTxTarget}>
+        data-vfo-tx-target={dominant?.isTxTarget}
+        {@attach answerFrequencyDigits((trigger, digit) => typeDigit(dominant, trigger, digit))}>
         <VfoPanel
           receiver={receiver === 'SUB' ? 'sub' : 'main'} receiverLabel={fixed ? roleLabel(fixed) : receiver}
           frequencyLabel={dominant?.slot.kind === 'relative' ? dominant.label : undefined}

@@ -88,6 +88,8 @@
   import { t } from '$lib/i18n';
   import FrequencyRendererSeat from '../primitives/frequency/FrequencyRendererSeat.svelte';
   import MeterRendererSeat from '../component-kits/MeterRendererSeat.svelte';
+  import { answerFrequencyDigits } from '../components-v2/layout/keyboard-map';
+  import type { VfoSelection } from './VfoSurface.svelte';
   import {
     createFrequencyInstrumentBinding,
     type FrequencyInstrumentBinding,
@@ -122,6 +124,9 @@
     subscribeControlAuthority: SubscribeReceiverAuthority;
     pendingFrequencyHz?: Partial<Record<ReceiverId, number>>;
     onTuneFrequency?: (receiver: ReceiverId, frequencyHz: number) => void;
+    /** MOR-7237: a digit typed on a frequency that a layout placed by its bare
+     *  handle, with no VFO tile around it; the same contract as `VfoSurface`. */
+    onFrequencyDigit?: (target: VfoSelection, trigger: HTMLElement, digit: string) => void;
     frequencyRenderer?: FrequencyRenderer;
     signalRenderer?: MeterAppearance['signal'];
     presentationIsCurrent?: () => boolean;
@@ -150,6 +155,7 @@
     subscribeControlAuthority,
     pendingFrequencyHz,
     onTuneFrequency,
+    onFrequencyDigit,
     frequencyRenderer,
     signalRenderer,
     presentationIsCurrent,
@@ -345,6 +351,12 @@
     }
   }
 
+  /** No active record, or two of them: the slot is unknown, never guessed. */
+  function typeDigit(owner: ReceiverOwner, trigger: HTMLElement, digit: string): void {
+    const slot = activeRecord(owner.model, owner.receiver)?.slot ?? { kind: 'unknown' };
+    onFrequencyDigit?.({ receiver: owner.receiver, slot }, trigger, digit);
+  }
+
   function frequencyTunable(receiver: ReceiverId): boolean {
     const owner = receiver === 'MAIN' ? mainOwner : subOwner;
     return owner?.tunable ?? false;
@@ -427,22 +439,29 @@
 
 </script>
 
-{#snippet mainFrequency(mount?: ReceiverFrequencyMount)}
-  {#if mainOwner !== null}
-    <FrequencyRendererSeat binding={mainOwner.frequency} presentation="interactive"
-      compact={mount?.compact ?? false} active={mainOwner.active} receiver="main"
-      vfoFreqHook={mount?.vfoFreqHook ?? true} renderer={frequencyRenderer}
+<!-- MOR-7237: a bare handle has no VFO tile around it, so the wrapper is the
+     readout's keyboard hook and answers its digits, whatever renderer draws it. -->
+{#snippet receiverFrequency(owner: ReceiverOwner, mount?: ReceiverFrequencyMount)}
+  {#snippet readout()}
+    <FrequencyRendererSeat binding={owner.frequency} presentation="interactive"
+      compact={mount?.compact ?? false} active={owner.active}
+      receiver={owner.receiver === 'SUB' ? 'sub' : 'main'}
+      vfoFreqHook={false} renderer={frequencyRenderer}
       {presentationIsCurrent} />
-  {/if}
+  {/snippet}
+  {#if mount?.vfoFreqHook ?? true}
+    <span class="frequency-seat" data-vfo-freq data-freq-tunable={owner.tunable} data-vfo-active={owner.active}
+      {@attach answerFrequencyDigits((trigger, digit) => typeDigit(owner, trigger, digit))}
+    >{@render readout()}</span>
+  {:else}{@render readout()}{/if}
+{/snippet}
+
+{#snippet mainFrequency(mount?: ReceiverFrequencyMount)}
+  {#if mainOwner !== null}{@render receiverFrequency(mainOwner, mount)}{/if}
 {/snippet}
 
 {#snippet subFrequency(mount?: ReceiverFrequencyMount)}
-  {#if subOwner !== null}
-    <FrequencyRendererSeat binding={subOwner.frequency} presentation="interactive"
-      compact={mount?.compact ?? false} active={subOwner.active} receiver="sub"
-      vfoFreqHook={mount?.vfoFreqHook ?? true} renderer={frequencyRenderer}
-      {presentationIsCurrent} />
-  {/if}
+  {#if subOwner !== null}{@render receiverFrequency(subOwner, mount)}{/if}
 {/snippet}
 
 {#snippet mainSMeter(renderer?: ReceiverSMeterRenderer)}
@@ -490,4 +509,6 @@
 <style>
   /* The seat only carries the tooltip; the meter keeps its parent's layout. */
   .s-meter-seat { display: contents; }
+  /* Only a keyboard hook: the readout keeps the layout it has without it. */
+  .frequency-seat { display: contents; }
 </style>

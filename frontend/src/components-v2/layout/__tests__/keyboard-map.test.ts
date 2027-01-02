@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  answerFrequencyDigits,
   DEFAULT_KEYBOARD_CONFIG,
   focusedElementOwnsArrowKey,
   formatShortcut,
@@ -104,13 +105,30 @@ describe('resolveAction', () => {
 
 describe('shouldIgnoreEvent', () => {
   function makeEl(tag: string): Element {
-    return { tagName: tag } as Element;
+    return document.createElement(tag);
   }
 
   it('suppresses shortcuts on editable elements', () => {
     expect(shouldIgnoreEvent(makeEl('INPUT'))).toBe(true);
     expect(shouldIgnoreEvent(makeEl('TEXTAREA'))).toBe(true);
     expect(shouldIgnoreEvent(makeEl('SELECT'))).toBe(true);
+  });
+
+  // MOR-7237: text typed into an editable element is text, never a shortcut.
+  it.each(['', 'true', 'plaintext-only'])('suppresses shortcuts inside contenteditable="%s"', (value) => {
+    resetLocalExtensionKeyboardScope();
+    const host = document.createElement('div');
+    host.setAttribute('contenteditable', value);
+    const inner = host.appendChild(document.createElement('b'));
+    expect(shouldIgnoreEvent(host)).toBe(true);
+    expect(shouldIgnoreEvent(inner)).toBe(true);
+  });
+
+  it('keeps shortcuts active inside contenteditable="false"', () => {
+    resetLocalExtensionKeyboardScope();
+    const host = document.createElement('div');
+    host.setAttribute('contenteditable', 'false');
+    expect(shouldIgnoreEvent(host)).toBe(false);
   });
 
   it('keeps shortcuts active on non-editable elements', () => {
@@ -304,12 +322,8 @@ describe('isDigitKey', () => {
 });
 
 describe('isFrequencyDisplayFocused', () => {
-  /**
-   * Mirrors VfoSurface.svelte's real DOM shape: a `[data-vfo-tile]` wrapping
-   * `data-vfo-active` (the RECEIVER-wide active flag) around a `[data-vfo-freq]`
-   * span. `active` defaults to true so the pre-existing tests below (written
-   * before the MOR-1444 B1 fix) keep exercising "the active tile's display".
-   */
+  /** `VfoSurface.svelte`'s DOM shape: a tile that carries `data-vfo-active`
+   *  around the `[data-vfo-freq]` span. */
   function buildVfoTile(active = true): { tile: HTMLElement; freq: HTMLElement } {
     const tile = document.createElement('div');
     tile.setAttribute('data-vfo-tile', '');
@@ -339,27 +353,22 @@ describe('isFrequencyDisplayFocused', () => {
     tile.remove();
   });
 
-  // MOR-1444 B1 — reproduced: on 2/main_sub both receivers mount a focusable
-  // [data-vfo-freq] (hasTunableFrequency gates on isActiveSlot, not isActive
-  // — VfoSurface.svelte:258-259), but only the ACTIVE RECEIVER's tile is the
-  // honest dispatch target for enterFrequency()'s view.activeReceiver write.
-  // Focusing the INACTIVE receiver's display must not qualify as "the VFO
-  // display is focused" for routing purposes — reopening the MOR-1322 B1 /
-  // MOR-1335 G4 cross-dispatch class this predicate exists to keep shut.
-  it('is false when the active element sits inside an INACTIVE tile\'s [data-vfo-freq]', () => {
+  // MOR-7237: the digit carries its own target, so the display of the inactive
+  // receiver qualifies too; it opens the dialog for that receiver's VFO.
+  it('is true when the active element sits inside an INACTIVE tile\'s [data-vfo-freq]', () => {
     const { tile, freq } = buildVfoTile(false);
     const freqRoot = document.createElement('div');
     freq.appendChild(freqRoot);
 
-    expect(isFrequencyDisplayFocused(freqRoot)).toBe(false);
+    expect(isFrequencyDisplayFocused(freqRoot)).toBe(true);
 
     tile.remove();
   });
 
-  it('is false for the [data-vfo-freq] element itself on an inactive tile', () => {
+  it('is true for the [data-vfo-freq] element itself on an inactive tile', () => {
     const { tile, freq } = buildVfoTile(false);
 
-    expect(isFrequencyDisplayFocused(freq)).toBe(false);
+    expect(isFrequencyDisplayFocused(freq)).toBe(true);
 
     tile.remove();
   });
@@ -377,75 +386,61 @@ describe('isFrequencyDisplayFocused', () => {
     expect(isFrequencyDisplayFocused(null)).toBe(false);
   });
 
-  // MOR-1480 — reproduced: VfoPanel.svelte (mounted directly by the
-  // desktop-v2 header via VfoHeader.svelte/DualVfoDisplay.svelte, with NO
-  // [data-vfo-tile] ancestor) renders FrequencyDisplayInteractive, which now
-  // (per MOR-1480) emits `data-vfo-freq` + its own `data-vfo-active` directly
-  // on its focusable root. This block mirrors that self-attributed shape —
-  // no `[data-vfo-tile]` wrapper anywhere in the tree — the shape the
-  // pre-fix guard (ancestor-tile-only) silently failed to recognize.
-  describe('self-attributed [data-vfo-freq] with no [data-vfo-tile] ancestor (MOR-1480)', () => {
-    function buildBareFreqDisplay(active = true): HTMLElement {
-      const freq = document.createElement('div');
-      freq.setAttribute('data-vfo-freq', '');
-      freq.setAttribute('data-vfo-active', String(active));
-      document.body.appendChild(freq);
-      return freq;
-    }
+  it.each([true, false])('is true for a display with no tile around it, data-vfo-active=%s (MOR-1480)', (active) => {
+    const freq = document.createElement('div');
+    freq.setAttribute('data-vfo-freq', '');
+    freq.setAttribute('data-vfo-active', String(active));
+    document.body.appendChild(freq);
 
-    it('is false when the self-attributed [data-vfo-freq] is marked inactive', () => {
-      const freq = buildBareFreqDisplay(false);
+    expect(isFrequencyDisplayFocused(freq)).toBe(true);
 
-      expect(isFrequencyDisplayFocused(freq)).toBe(false);
+    freq.remove();
+  });
+});
 
-      freq.remove();
-    });
+describe('answerFrequencyDigits (MOR-7237)', () => {
+  it.each([
+    ['the readout itself when it is a button', true], ['the focused digits otherwise', false],
+  ] as const)('the nearest owner alone answers, and names %s', (_name, button) => {
+    const outer = document.createElement('div'), inner = document.createElement('span');
+    const readout = document.createElement('span'), digits = document.createElement('span');
+    readout.setAttribute('data-vfo-freq', '');
+    if (button) readout.setAttribute('tabindex', '0');
+    outer.append(inner); inner.append(readout); readout.append(digits);
+    const answers: unknown[] = [];
+    const detach = [outer, inner].map((owner) => answerFrequencyDigits((trigger, digit) => {
+      answers.push([owner, trigger, digit]);
+    })(owner));
+    document.body.append(outer);
+    const heard = vi.fn();
+    document.body.addEventListener('keydown', heard);
+    const typeDigit = () => digits.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true }),
+    );
 
-    /**
-     * F2 (verifier, confirmed): the two tests this replaced —
-     * "is true for the self-attributed [data-vfo-freq] element itself" and
-     * "...when the active element sits inside a self-attributed active
-     * [data-vfo-freq]" — were VACUOUS pre-fix: with no `[data-vfo-tile]`
-     * ancestor at all, `freq.closest('[data-vfo-tile]')` is `null` on BOTH
-     * the pre-fix and post-fix implementations, so `null?.getAttribute(...)
-     * !== 'false'` evaluates `undefined !== 'false'` — true — regardless of
-     * whether the code reads the element's OWN `data-vfo-active` first. They
-     * passed identically before and after the fix and proved nothing about
-     * the "own attribute wins" behavior the fix actually added.
-     *
-     * These two tests below discriminate: they wrap a self-attributed
-     * `[data-vfo-freq]` in an ANCESTOR `[data-vfo-tile]` whose own
-     * `data-vfo-active` DISAGREES with the element's own attribute. The
-     * pre-fix implementation only ever reads the ancestor tile's flag, so it
-     * gets these backwards; only reading the element's own attribute FIRST
-     * (falling back to the ancestor only when absent) gets them right.
-     */
-    function buildConflictingAncestorTile(ownActive: boolean, tileActive: boolean): HTMLElement {
-      const tile = document.createElement('div');
-      tile.setAttribute('data-vfo-tile', '');
-      tile.setAttribute('data-vfo-active', String(tileActive));
-      const freq = document.createElement('div');
-      freq.setAttribute('data-vfo-freq', '');
-      freq.setAttribute('data-vfo-active', String(ownActive));
-      tile.appendChild(freq);
-      document.body.appendChild(tile);
-      return freq;
-    }
+    typeDigit();
+    expect(answers).toEqual([[inner, button ? readout : digits, '7']]);
+    // The key itself goes on: no listener further out loses it.
+    expect(heard).toHaveBeenCalledOnce();
 
-    it('prefers its own data-vfo-active=true over an ancestor [data-vfo-tile] marked inactive', () => {
-      const freq = buildConflictingAncestorTile(true, false);
+    detach.forEach((stop) => stop());
+    typeDigit();
+    expect(answers).toHaveLength(1);
+    document.body.removeEventListener('keydown', heard);
+    outer.remove();
+  });
 
-      expect(isFrequencyDisplayFocused(freq)).toBe(true);
-
-      freq.closest('[data-vfo-tile]')?.remove();
-    });
-
-    it('prefers its own data-vfo-active=false over an ancestor [data-vfo-tile] marked active', () => {
-      const freq = buildConflictingAncestorTile(false, true);
-
-      expect(isFrequencyDisplayFocused(freq)).toBe(false);
-
-      freq.closest('[data-vfo-tile]')?.remove();
-    });
+  it.each([
+    ['a text field inside the readout', '<span data-vfo-freq><input></span>', 'input'],
+    ['a control beside the readout', '<span data-vfo-freq></span><button></button>', 'button'],
+  ])('leaves a digit typed in %s alone', (_name, html, selector) => {
+    const owner = document.createElement('div');
+    owner.innerHTML = html;
+    const answer = vi.fn();
+    answerFrequencyDigits(answer)(owner);
+    const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
+    owner.querySelector(selector)!.dispatchEvent(event);
+    expect(answer).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
   });
 });

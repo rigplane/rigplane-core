@@ -25,6 +25,9 @@
     title?: string;
     closeLabel?: string;
     returnFocus?: HTMLElement | null;
+    /** MOR-7237: text the first field starts with when the dialog was opened by
+     *  typing; the caret goes after it, so the next key continues the value. */
+    initialText?: string;
     status?: string;
     onclose?: () => void;
     children: Snippet;
@@ -32,7 +35,7 @@
 
   let {
     open, targetLabel = '', wide = false, title, closeLabel = 'Close frequency entry', returnFocus = null, status,
-    hideHeader = false, onclose, children,
+    initialText = '', hideHeader = false, onclose, children,
   }: Props = $props();
   const titleId = $props.id();
   let panel: HTMLElement | undefined = $state();
@@ -55,14 +58,24 @@
     node.select();
   }
 
+  function startWithText(node: HTMLElement, text: string): void {
+    if (!(node instanceof HTMLInputElement)) return;
+    node.value = text;
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+    node.setSelectionRange(text.length, text.length);
+  }
+
   $effect(() => {
     if (open && !wasOpen) {
       restoreTarget = returnFocus ?? (document.activeElement instanceof HTMLElement
         ? document.activeElement : null);
+      const typed = initialText;
       queueMicrotask(() => {
         const first = initialFocus();
         first?.focus();
-        if (first !== undefined) selectEntryText(first);
+        if (first === undefined) return;
+        if (typed === '') selectEntryText(first);
+        else startWithText(first, typed);
       });
     } else if (!open && wasOpen) {
       const target = restoreTarget;

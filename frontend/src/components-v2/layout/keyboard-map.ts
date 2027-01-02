@@ -358,7 +358,10 @@ export function findBindingByAction(
 export function shouldIgnoreEvent(activeElement: Element | null): boolean {
   if (isLocalExtensionKeyboardScopeActive()) return true;
   if (!activeElement) return false;
-  return IGNORED_TAGS.has(activeElement.tagName);
+  if (IGNORED_TAGS.has(activeElement.tagName)) return true;
+  // The attribute, not `isContentEditable`: jsdom does not implement the latter.
+  const editable = activeElement.closest('[contenteditable]')?.getAttribute('contenteditable');
+  return editable != null && editable.toLowerCase() !== 'false';
 }
 
 /** MOR-2507: axis each arrow key belongs to, matched against the owning
@@ -401,56 +404,56 @@ export function isDigitKey(key: string): boolean {
 }
 
 /**
- * MOR-1444: true when the active element is the ACTIVE RECEIVER's
- * VFO/frequency display, or sits inside it. `data-vfo-freq` is a production
- * hook: `FrequencyDisplayInteractive.svelte` (MOR-1480) emits it — plus its
- * own `data-vfo-active` mirroring the same `active` prop it already uses for
- * styling — directly on its focusable root, so EVERY mount of that primitive
- * self-qualifies with no bespoke wrapper markup required. `VfoSurface.svelte`
- * additionally wraps it in a `<span data-vfo-freq>` inside a `[data-vfo-tile]`
- * for its own layout/testing needs; that wrapper carries no `data-vfo-active`
- * of its own; and other historical structures.
+ * True when a VFO frequency display, of either receiver, has focus.
+ * `data-vfo-freq` is the production hook: `VfoSurface.svelte`, `VfoPanel.svelte`
+ * and `ReceiverInstrumentHost.svelte` put it around the readout, and
+ * `FrequencyDisplayInteractive.svelte` can emit it on its own root.
  *
- * MOR-1480 (verifier F1, CONFIRMED): the guard originally required an
- * ANCESTOR `[data-vfo-tile]` to supply `data-vfo-active` — a shape only
- * `VfoSurface.svelte` produces. That gap was first attributed to the
- * desktop-v2 header display (`VfoHeader.svelte` -> `VfoPanel.svelte`), which
- * was WRONG: `VfoHeader` rendered on NO shipping skin (deleted outright in
- * MOR-2728 together with its undeclared-layout branch). Reading the matched
- * `[data-vfo-freq]` element's OWN `data-vfo-active` first — falling back to
- * the ancestor tile's only when absent — is kept purely as
- * DEFENSE-IN-DEPTH so any future non-semantic mount is self-sufficient; NO
- * current mount depends on it (`VfoSurface.svelte` opts out with
- * `vfoFreqHook={false}`). The bench-observed uncommanded `set_band` + BSR
- * hops came from the SEMANTIC tree — the `resolveAction()` fall-through now
- * closed by the swallow-always guard in `KeyboardHandler.svelte`.
- *
- * MOR-1444 B1 (round-2 review, reproduced): `hasTunableFrequency` gates on
- * `isActiveSlot`, not the radio-wide `isActive` (VfoSurface.svelte:258-259)
- * — so on a dual-receiver cockpit BOTH receivers can mount a focusable
- * `[data-vfo-freq]` at once. `enterFrequency()` always writes
- * `view.activeReceiver` (SemanticRadioSurfaces.svelte), so qualifying on
- * `[data-vfo-freq]` alone would let a digit typed on the INACTIVE receiver's
- * display commit to the WRONG VFO — reopening the MOR-1322 B1 / MOR-1335 G4
- * cross-dispatch class. `data-vfo-active` (own or ancestor-tile) is the same
- * fact `hasTunableFrequency`'s sibling `tuneFrequency` guard reads and the
- * same fact `VfoPanel`'s callers pass into
- * `FrequencyDisplayInteractive`'s `active` prop — one source of truth, never
- * a second derivation.
- *
- * MOR-1480 owner ruling A: `KeyboardHandler.svelte`'s caller no longer treats
- * a `false` return here as "let the digit fall through to `resolveAction()`"
- * — every digit typed on ANY `[data-vfo-freq]` display is swallowed
- * regardless of this function's answer (see the swallow-always guard in
- * `handleKeydown`). This function's OWN return value is unchanged: it still
- * answers "is the ACTIVE receiver's display focused", and the caller still
- * uses that answer to decide whether to ROUTE the digit into the
- * frequency-entry input, just no longer whether to swallow it.
+ * MOR-1480 owner ruling A: a digit typed here never selects a band, whichever
+ * receiver is active. MOR-7237: it opens the frequency dialog for the VFO the
+ * display shows (`answerFrequencyDigits`).
  */
 export function isFrequencyDisplayFocused(activeElement: Element | null): boolean {
-  const freq = activeElement?.closest('[data-vfo-freq]');
-  if (!freq) return false;
-  const ownActive = freq.getAttribute('data-vfo-active');
-  if (ownActive !== null) return ownActive !== 'false';
-  return freq.closest('[data-vfo-tile]')?.getAttribute('data-vfo-active') !== 'false';
+  return activeElement != null && activeElement.closest('[data-vfo-freq]') !== null;
+}
+
+/**
+ * MOR-7237: a plain digit pressed on a VFO frequency. Judged by the element the
+ * key was pressed on, not by the focus of the moment: the dialog the digit opens
+ * can take the focus before the same event reaches `window`. A Ctrl/Cmd/Alt
+ * digit is a browser or OS shortcut, and text typed into a field is text.
+ */
+export function isFrequencyDigit(event: KeyboardEvent): boolean {
+  if (!isDigitKey(event.key) || event.ctrlKey || event.metaKey || event.altKey) return false;
+  const pressedOn = event.target instanceof Element ? event.target : document.activeElement;
+  return !shouldIgnoreEvent(pressedOn) && isFrequencyDisplayFocused(pressedOn);
+}
+
+/**
+ * MOR-7237: the attachment for the element that knows which VFO a readout inside
+ * it shows. It answers the key itself, so a composition that mounts no
+ * `KeyboardHandler` (a hosted face, the dual cockpit) needs nothing else.
+ *
+ * `trigger` is the focus-return node, the same as for a click: the readout's own
+ * button, or the focused digits where the readout has no button. The event keeps
+ * travelling, so no other listener loses a key; `preventDefault` tells an outer
+ * owner that the digit is already answered. A held digit counts once.
+ */
+export function answerFrequencyDigits(
+  answer: (trigger: HTMLElement, digit: string) => void,
+): (owner: HTMLElement) => () => void {
+  return (owner) => {
+    const handle = (event: KeyboardEvent): void => {
+      const pressedOn = event.target;
+      // Text being composed belongs to the input method, not to the radio.
+      if (event.defaultPrevented || event.isComposing || !isFrequencyDigit(event)
+        || !(pressedOn instanceof HTMLElement)) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      const readout = pressedOn.closest<HTMLElement>('[data-vfo-freq]');
+      answer(readout?.hasAttribute('tabindex') ? readout : pressedOn, event.key);
+    };
+    owner.addEventListener('keydown', handle);
+    return () => owner.removeEventListener('keydown', handle);
+  };
 }
