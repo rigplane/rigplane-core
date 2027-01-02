@@ -467,7 +467,8 @@
     | 'core.toast.commandNotSentReconnecting'
     | 'core.disabledReason.missing'
     | 'core.band.entry.reason.receiverUnconfirmed'
-    | 'core.vfo.ops.identityUnknownReason';
+    | 'core.vfo.ops.identityUnknownReason'
+    | 'core.vfo.select.receiverUnavailableReason';
   function refuseFrequencyEntry(reason: FrequencyEntryRefusal): void {
     // An empty code: the notice shows this already localized text as it is.
     notifyOperator('warning', t(reason), '');
@@ -493,6 +494,10 @@
       && slotIdentity(candidate.slot) === slotIdentity(target.slot));
     if (!candidateExists || target.slot.kind === 'unknown') {
       return refuseFrequencyEntry('core.vfo.ops.identityUnknownReason');
+    }
+    // A frequency sent to an unavailable receiver would be dropped in silence.
+    if (!isOperationalStrip(model, target.receiver)) {
+      return refuseFrequencyEntry('core.vfo.select.receiverUnavailableReason');
     }
     let expectedActiveSlot: FrequencyEntryCapture['expectedActiveSlot'];
     if (target.slot.kind === 'relative') {
