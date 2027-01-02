@@ -71,6 +71,7 @@ from rigplane.web.handlers import ControlHandler
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.leaked_radio_guard import fake_connected
+from test_command_param_validation import _FakeHttpWriter
 
 pytestmark = [
     pytest.mark.timeout(60),
@@ -574,10 +575,9 @@ async def icom(
 
 
 def _run_nb(
-    station: _Station, radio: IcomRadio, limit: float | None
+    station: _Station, radio: IcomRadio, entry: CommandQueueEntry
 ) -> asyncio.Task[None]:
-    """Take the queued NB command and write it through the Icom runtime."""
-    entry = replace(station.take(), expires_at_monotonic=limit)
+    """Write a queued NB command through the Icom runtime."""
 
     async def write(_entry: CommandQueueEntry) -> None:
         await radio.set_nb(True)
@@ -621,7 +621,8 @@ async def test_the_limit_holds_until_the_bytes_leave(
         )
         monkeypatch.setattr(icom, "_civ_recovering", True)
         icom._civ_transport = None
-    running = _run_nb(station, icom, limit)
+    entry = replace(station.take(), expires_at_monotonic=limit)
+    running = _run_nb(station, icom, entry)
     await virtual_clock.elapse(held)
     assert wire.payloads(0x22) == []
 
@@ -646,7 +647,7 @@ async def test_a_limit_that_passes_after_the_write_ends_nothing(
     wire: Any = icom._civ_transport
     wire.drained.clear()
     await station.click("nb")
-    running = _run_nb(station, icom, virtual_clock() + 10.0)
+    running = _run_nb(station, icom, station.take())
     await virtual_clock.elapse(9.9)
     assert wire.payloads(0x22) == [b"\x01"]
 
@@ -655,6 +656,81 @@ async def test_a_limit_that_passes_after_the_write_ends_nothing(
     await running
 
     assert station.ended("nb") == []
+
+
+async def _post(server: WebServer, path: str, body: dict[str, Any]) -> tuple[int, Any]:
+    raw = json.dumps(body).encode()
+    reader = asyncio.StreamReader()
+    reader.feed_data(raw)
+    reader.feed_eof()
+    writer = _FakeHttpWriter()
+    await server._handle_http(
+        writer,
+        "POST",
+        path,
+        headers={"content-length": str(len(raw))},
+        reader=reader,
+    )
+    return writer.response_status, writer.response_body
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(("held", "sent"), [(9.5, True), (11.0, False)])
+async def test_an_http_command_keeps_its_id_and_its_limit(
+    virtual_clock: VirtualClock,
+    icom: IcomRadio,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: bool,
+    held: float,
+    sent: bool,
+) -> None:
+    """Its client was told of the time-out at 10 s: nothing may be sent later."""
+    station = _Station(virtual_clock, _ProvingRadio())
+    server = station.server
+    make_handler = server._control_handler_for
+
+    def handler_on_clock(**kwargs: Any) -> ControlHandler:
+        handler = make_handler(**kwargs)
+        handler._clock = virtual_clock
+        return handler
+
+    monkeypatch.setattr(server, "_control_handler_for", handler_on_clock)
+    wire: Any = icom._civ_transport
+    wire.drained.clear()
+    blocker = asyncio.create_task(icom.send_civ(0x07, wait_response=False))
+    command = {"name": "set_nb", "params": {"on": True}}
+    asked_at = virtual_clock()
+    answer = asyncio.create_task(
+        _post(server, "/api/v1/commands/batch", {"steps": [command]})
+        if batch
+        else _post(server, "/api/v1/commands", command)
+    )
+    await virtual_clock.elapse(0.0)
+    entry = station.take()
+    assert entry.expires_at_monotonic == asked_at + 10.0
+    command_id = entry.command_id
+    assert command_id is not None
+    assert [
+        event.source
+        for event in station.service.lifecycle_events()
+        if event.command_id == command_id and event.state == "accepted"
+    ] == ["http"]
+
+    running = _run_nb(station, icom, entry)
+    await virtual_clock.elapse(held)
+    assert wire.payloads(0x22) == []
+    wire.drained.set()
+    await virtual_clock.elapse(0.5)
+
+    await asyncio.gather(running, blocker)
+    status, body = await answer
+    assert wire.payloads(0x22) == ([b"\x01"] if sent else [])
+    if batch:
+        assert body["results"][0]["status"] == ("executed" if sent else "timed_out")
+    else:
+        assert status == (200 if sent else 504)
+    ended = [event.state for event in station.ended(command_id)]
+    assert ended == ([] if sent else ["timed_out"])
 
 
 @pytest.mark.parametrize("name", ["read", "another task"])

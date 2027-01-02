@@ -264,6 +264,7 @@ from .runtime_helpers import (  # noqa: TID251
     runtime_capabilities,
     snapshot_field_status_inputs,
     store_has_radio_observation,
+    vfo_select_supported,
 )
 from .tx_safety_view import build_tx_safety_payload  # noqa: TID251
 from .protocol import ScopeSourceCapabilities, encode_scope_frame_v2  # noqa: TID251
@@ -561,6 +562,7 @@ class _HttpBatchStep:
     command_id: str | None = None
     source: CommandSource | None = None
     command_service: CommandService | None = None
+    expires_at_monotonic: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,6 +589,7 @@ class _HttpCommandCollector:
         source: CommandSource | None = None,
         session_id: str | None = None,
         command_service: CommandService | None = None,
+        expires_at_monotonic: float | None = None,
     ) -> None:
         self.commands.append(command)
         self.entries.append(
@@ -596,6 +599,7 @@ class _HttpCommandCollector:
                 source=source,
                 session_id=session_id,
                 command_service=command_service,
+                expires_at_monotonic=expires_at_monotonic,
             )
         )
 
@@ -608,6 +612,7 @@ class _HttpCommandCollector:
         source: CommandSource | None = None,
         session_id: str | None = None,
         command_service: CommandService | None = None,
+        expires_at_monotonic: float | None = None,
     ) -> None:
         del future
         self.put(
@@ -616,6 +621,7 @@ class _HttpCommandCollector:
             source=source,
             session_id=session_id,
             command_service=command_service,
+            expires_at_monotonic=expires_at_monotonic,
         )
 
 
@@ -1163,7 +1169,7 @@ def _serialize_max_power(profile: "RadioProfile", radio: object) -> dict[str, ob
 
 
 def _provider_owned_capability_facts(
-    radio: object, caps: Collection[str]
+    radio: "Radio | None", caps: Collection[str]
 ) -> dict[str, object]:
     """The contract-required facts a provider-owned backend states itself.
 
@@ -1206,7 +1212,9 @@ def _provider_owned_capability_facts(
     }
 
 
-def _provider_owned_topology(radio: object, caps: Collection[str]) -> dict[str, object]:
+def _provider_owned_topology(
+    radio: "Radio | None", caps: Collection[str]
+) -> dict[str, object]:
     """The receiver/VFO shape of the state a provider-owned backend reports.
 
     MOR-5718. Whoever owns the STATE owns its SHAPE. A provider-owned backend
@@ -1236,6 +1244,7 @@ def _provider_owned_topology(radio: object, caps: Collection[str]) -> dict[str, 
     return {
         "receivers": 2 if "dual_rx" in caps else 1,
         "vfoScheme": scheme,
+        "vfoSelect": vfo_select_supported(radio, None),
     }
 
 
@@ -5388,6 +5397,7 @@ class WebServer:
                     "filterConfig": _serialize_filter_config(profile),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": _serialize_vfo_readback(profile, self._radio),
+                    "vfoSelect": vfo_select_supported(self._radio, profile),
                     **_serialize_front_panel_vfo_change(profile, self._radio),
                     **_serialize_vfo_equalize_direction(profile),
                     "hasLan": profile.has_lan,
@@ -5447,6 +5457,7 @@ class WebServer:
             if topology:
                 capabilities["maxReceivers"] = topology["receivers"]
                 capabilities["vfoScheme"] = topology["vfoScheme"]
+                capabilities["vfoSelect"] = topology["vfoSelect"]
                 capabilities.pop("vfoReadback", None)
                 capabilities.pop("vfoEqualizeDirection", None)
         else:
@@ -6350,6 +6361,7 @@ class WebServer:
                     **_serialize_memory(profile),
                     "vfoScheme": profile.vfo_scheme,
                     "vfoReadback": _serialize_vfo_readback(profile, self._radio),
+                    "vfoSelect": vfo_select_supported(self._radio, profile),
                     **_serialize_front_panel_vfo_change(profile, self._radio),
                     **_serialize_vfo_equalize_direction(profile),
                     "freqRanges": freq_ranges,
@@ -7961,6 +7973,7 @@ class WebServer:
             command_id=entry.command_id,
             source=entry.source,
             command_service=entry.command_service,
+            expires_at_monotonic=entry.expires_at_monotonic,
         )
 
     async def _execute_http_prepared_step(
@@ -7991,6 +8004,7 @@ class WebServer:
             command_id=step.command_id,
             source=step.source,
             command_service=step.command_service,
+            expires_at_monotonic=step.expires_at_monotonic,
         )
         try:
             await asyncio.wait_for(future, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
