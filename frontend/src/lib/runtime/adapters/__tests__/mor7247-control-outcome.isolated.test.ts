@@ -117,6 +117,9 @@ async function boot(advertised: string[] | null) {
       panel.getControlOutcomeView(control, receiver),
     confirmedNb: () => radio.getRadioState()?.main.nb ?? null,
     sentCommands,
+    onMessage: ws.onMessage,
+    replaceRadio: () => send({ type: 'state_update', data: {
+      ...envelope({ ...snapshot(false, 1, 1, true), providerGeneration: 1 }, 'full'), providerGeneration: 1 } }),
   };
 }
 
@@ -238,6 +241,52 @@ describe('MOR-7247 command outcomes', () => {
     expect(h.view('nb', null)).toBeNull();
     h.socket.simulateClose();
     expect(h.advertised('set_nb')).toBe(false);
+  });
+
+  it('accepts a confirmation that overtakes the command response', async () => {
+    const h = await boot(['set_nb', 'set_nr', 'set_agc']);
+    const sent = h.dispatchNb(true);
+    h.reply(reconciled(sent.lifecycle.id, 12));
+    expect(h.view('nb', 0)?.phase).toBe('idle');
+    h.reply(accepted(sent.lifecycle.id));
+    expect(h.record(sent.lifecycle.id, sent.lifecycle.originalEpoch).status).toBe('confirmed');
+    h.dispatchNb(true);
+    expect(h.sentCommands(), 'the next press is sent').toHaveLength(2);
+  });
+
+  it('ends a command the server replaced on arrival', async () => {
+    const h = await boot(['set_nb', 'set_nr', 'set_agc']);
+    const sent = h.dispatchNb(true);
+    h.reply({ type: 'response', id: sent.lifecycle.id, ok: true, result: { superseded: true } });
+    expect(h.view('nb', 0)?.phase).toBe('idle');
+    h.dispatchNb(true);
+    expect(h.sentCommands()).toHaveLength(2);
+  });
+
+  it('a replaced radio inherits neither the wait nor the failure of the previous one', async () => {
+    const h = await boot(['set_nb', 'set_nr', 'set_agc']);
+    const nb = h.dispatchNb(true);
+    h.reply(accepted(nb.lifecycle.id));
+    const nr = h.dispatchNr(true);
+    h.reply(accepted(nr.lifecycle.id));
+    h.reply(failedOutcome(nr.lifecycle.id, 'refused'));
+    expect(h.view('nr', 0)?.phase).toBe('refused');
+    h.replaceRadio();
+    expect(h.view('nb', 0)?.phase).toBe('idle');
+    expect(h.pendingNb()).toBeNull();
+    expect(h.view('nr', 0)?.phase).toBe('idle');
+    h.dispatchNb(true);
+    expect(h.sentCommands(), 'the press reaches the new radio').toHaveLength(3);
+  });
+
+  it('shows the outcome text without the English cause', async () => {
+    const h = await boot(['set_nb', 'set_nr', 'set_agc']);
+    const shown: unknown[] = [];
+    h.onMessage((message) => { if (message.type === 'notification') shown.push((message as { params?: unknown }).params); });
+    const note = { type: 'notification', level: 'error', message: 'x', code: 'commandExecutionFailed', category: 'command' };
+    h.reply({ ...note, params: { reason: 'the radio refused the setting', outcome: 'refused', control: 'nb', receiver: 0 } });
+    h.reply({ ...note, params: { reason: 'boom' } });
+    expect(shown).toEqual([{ outcome: 'refused', control: 'nb', receiver: 0 }, { reason: 'boom' }]);
   });
 
   it('keeps the AGC wait through an old reading too', async () => {

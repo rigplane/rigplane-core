@@ -55,6 +55,7 @@ import {
   TX_AUX_COMMAND_DESCRIPTORS,
   getCommandLifecycles,
   isCommandLifecycleSuperseded,
+  isReportedCommandOutdated,
   type DspCommandFeedbackField,
   type StateBackedCommandDescriptor,
 } from '$lib/stores/commands.svelte';
@@ -304,7 +305,8 @@ export function getActiveFrequencyHz(): number | null {
 }
 
 const readRuntimeState = (): ServerState | null => runtime.state;
-const lifecycleSuperseded: SupersededPredicate = (command) => isCommandLifecycleSuperseded(command);
+const lifecycleSuperseded: SupersededPredicate = (command) => isCommandLifecycleSuperseded(command)
+  || isReportedCommandOutdated(command, currentControlSessionEpoch());
 
 /** Mode readback can lag native FIX coverage; do not reinterpret that as a span change. */
 export function hasPendingScopeModeChange(providerGeneration: number, sessionEpoch: number): boolean {

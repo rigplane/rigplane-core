@@ -116,6 +116,13 @@ export function commandOutcomeTextKey(outcome: unknown): string | null {
   return OUTCOME_TEXT_KEYS.get(outcome) ?? null;
 }
 
+/** The whole operator line for a command outcome, or `null` when the server named none. */
+export function commandOutcomeText(params: { readonly outcome?: unknown; readonly control?: unknown } | undefined): string | null {
+  const key = commandOutcomeTextKey(params?.outcome);
+  const control = OUTCOME_CONTROL_NAMES.get(params?.control);
+  return key !== null && control !== undefined ? t(key, { control }) : null;
+}
+
 /**
  * Resolve a server-supplied reason code to a localized toast/dialog
  * message. The wire contract is:
@@ -141,11 +148,8 @@ export function messageFromReasonCode(
   if (!/^[a-zA-Z][a-zA-Z0-9]*$/.test(code)) {
     return t('core.toast.unknown', params);
   }
-  if (code === 'commandExecutionFailed') {
-    const outcomeKey = commandOutcomeTextKey(params?.outcome);
-    const control = OUTCOME_CONTROL_NAMES.get(params?.control);
-    if (outcomeKey !== null && control !== undefined) return t(outcomeKey, { control });
-  }
+  const outcomeText = code === 'commandExecutionFailed' ? commandOutcomeText(params) : null;
+  if (outcomeText !== null) return outcomeText;
   const key = `core.toast.${code}`;
   const locale = getLocale();
   if (locale === PSEUDO_LOCALE) {

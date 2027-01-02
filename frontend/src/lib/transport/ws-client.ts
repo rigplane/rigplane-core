@@ -2,7 +2,7 @@ import { tick } from 'svelte';
 import type { WsCommand, WsIncoming } from '../types/protocol';
 import { makeCommandId } from '../types/protocol';
 import { managedTxRefusalToastCode } from '../types/managed-transmit';
-import { messageFromReasonCode } from '../i18n';
+import { commandOutcomeText, messageFromReasonCode } from '../i18n';
 import { refusalBlockedReason, type KeyBlockedReason } from '../../semantic/rx-tx-surface';
 import { isLiveRadioAvailable, setWsConnected, markStateUpdated, setReconnecting, setRadioStatus } from '../stores/connection.svelte';
 import { setRxSilent, setAudioSessionState } from '../stores/rx-silence.svelte';
@@ -38,6 +38,8 @@ export interface CommandDeliveryEvent {
   error?: string;
   errorCode?: string;
   cancelled?: boolean;
+  /** The server replaced the command on arrival and sends nothing more about it. */
+  superseded?: true;
   /** Sanitized finite 0..1 `result.admitted_level`, only on a response-ok frame. */
   admittedLevel?: number;
   /** Sanitized non-negative safe-integer `result.admitted_width` (Hz), only on a response-ok frame. */
@@ -508,6 +510,11 @@ export class WsChannel {
             this.messageHandlers.forEach((h) => h(errNote));
             return;
           }
+          if (raw.type === 'notification' && isPlainRecord(raw.params) && commandOutcomeText(raw.params) !== null) {
+            // The outcome has its own text; `reason` is the English cause older pages show.
+            const { reason: _reason, ...params } = raw.params;
+            raw.params = params;
+          }
           const msg = raw as unknown as WsIncoming;
           this.messageHandlers.forEach((h) => h(msg));
           if (msg.type === 'error') {
@@ -903,6 +910,7 @@ export class WsChannel {
         raw.ok === false ? undefined : admittedLevelOf(raw),
         raw.ok === false ? undefined : admittedWidthOf(raw),
         raw.ok === false ? errorCode : undefined,
+        raw.ok !== false && isPlainRecord(raw.result) && raw.result.superseded === true,
       );
       this.trackedNonPttCommands.delete(id);
     } else if (raw.type === 'error' || raw.status === 'error') {
@@ -1043,6 +1051,7 @@ export class WsChannel {
     admittedLevel?: number,
     admittedWidth?: number,
     errorCode?: string,
+    superseded = false,
   ): void {
     if (tracked.seen.has(kind)) return;
     tracked.seen.add(kind);
@@ -1055,6 +1064,7 @@ export class WsChannel {
       ...(errorCode !== undefined ? { errorCode } : {}),
       ...(admittedLevel !== undefined ? { admittedLevel } : {}),
       ...(admittedWidth !== undefined ? { admittedWidth } : {}),
+      ...(superseded ? { superseded: true as const } : {}),
     });
   }
 
