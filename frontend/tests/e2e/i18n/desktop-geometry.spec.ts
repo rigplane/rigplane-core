@@ -990,12 +990,14 @@ for (const layout of ['standard', 'sdr-test', 'lcd-scope', 'lcd-cockpit']) {
       if (layout.startsWith('lcd')) {
         const scope = await page.locator('.lcd-frame .lcd-scope,.lcd-frame .lcd-filter-row').boundingBox();
         expect.soft(scope!.height, 'LCD keeps space for its scope').toBeGreaterThanOrEqual(80);
-        const clips = await page.locator('.lcd-layout .semantic-slot').evaluate(slot => {
-          const outer = slot.getBoundingClientRect();
-          return [...slot.querySelectorAll('.vfo-tile,.receiver-indicators,.rx-tx-actions button')]
-            .filter(e => { const r = e.getBoundingClientRect(); return r.left < outer.left - 1 || r.right > outer.right + 1 || e.scrollWidth > e.clientWidth + 1; })
-            .map(e => e.className);
-        });
+        // The facts sit in the right column, Key and Unkey in the transmit bar (MOR-7188).
+        const clips = await page.locator('.lcd-layout').evaluate(layoutRoot =>
+          [...layoutRoot.querySelectorAll('.semantic-slot,[data-testid="lcd-tx-bar"]')].flatMap(slot => {
+            const outer = slot.getBoundingClientRect();
+            return [...slot.querySelectorAll('.vfo-tile,.receiver-indicators,.rx-tx-actions button')]
+              .filter(e => { const r = e.getBoundingClientRect(); return r.left < outer.left - 1 || r.right > outer.right + 1 || e.scrollWidth > e.clientWidth + 1; })
+              .map(e => e.className);
+          }));
         expect.soft(clips, 'LCD facts and actions fit the actual column').toEqual([]);
         const digits = page.locator('.lcd-frame .freq-active').first();
         await expect(digits).toContainText('035'); await expect(digits).toContainText('720');

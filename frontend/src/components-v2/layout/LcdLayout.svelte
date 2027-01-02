@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import '../theme/index';
   import { setTheme, getTheme, hasExplicitTheme } from '../theme/theme-switcher';
 
@@ -27,6 +27,7 @@
   import { getLcdDisplayMode } from '$lib/stores/lcd-display-mode.svelte';
   import '../panels/lcd/lcd-vintage.css';
   import VfoControlPanel from '../panels/lcd/VfoControlPanel.svelte';
+  import CollapsiblePanel from '../controls/CollapsiblePanel.svelte';
   import LeftSidebar from './LeftSidebar.svelte';
   import RightSidebar from './RightSidebar.svelte';
   import KeyboardHandler from './KeyboardHandler.svelte';
@@ -106,6 +107,12 @@
 
   const keyboardHandlers = getKeyboardHandlers();
 
+  // MOR-6666 — transmit bar. The semantic RX/TX surface renders here, in the
+  // centre column under the glass, instead of the scrolling right column.
+  // One mount and one key/unkey authority: the right column below passes
+  // `deferRxTx`, so a saved panel or zone order cannot move the control back.
+  let deferredRxTx = $state<Snippet | undefined>(undefined);
+
   // MOR-1486 (owner ruling, session 19): an earlier round of this PR
   // removed this $effect on the premise that amber-lcd has "no STEP
   // control anywhere". That premise was false. Neither AmberCockpit nor
@@ -143,7 +150,7 @@
       <LeftSidebar hideTxPanel />
     </div>
 
-    <main class="content-center">
+    <main class="content-center" class:has-tx-bar={!segmentlineStage}>
       <div
         class="lcd-slot"
         data-lcd-variant={variant}
@@ -172,11 +179,20 @@
         <LcdContrastControl />
         <LcdDisplayModeControl />
       </div>
+      {#if !segmentlineStage}
+        <section class="tx-bar" data-testid="lcd-tx-bar" aria-label="Transmit">
+          <CollapsiblePanel title="TX" panelId="lcd-tx-bar" collapsible={false}>
+            {#if deferredRxTx}{@render deferredRxTx()}{/if}
+          </CollapsiblePanel>
+        </section>
+      {/if}
     </main>
 
     <!-- MOR-1092: the LCD's VFO facts and TX action are owned by the semantic
          surfaces (MOR-1063/1064). For `cockpit`/`scope`, wired exactly once
-         here by SemanticRadioSurfaces — no new TX path. MOR-6575: the
+         here by SemanticRadioSurfaces — no new TX path. MOR-6666: the TX half
+         renders in the centre-column bar above through `deferRxTx` — the same
+         mount and authority, moved not copied. MOR-6575: the
          segmentline glass is read-only (`readonlyDisplay`), so this slot
          stays suppressed while it mounts (`segmentlineStage`) and both
          sidebars keep `hideTxPanel`. -->
@@ -184,7 +200,7 @@
       <VfoControlPanel hideVfoFacts />
       {#if !segmentlineStage}
         <div class="semantic-slot">
-          <SemanticRadioSurfaces />
+          <SemanticRadioSurfaces deferRxTx bind:deferredRxTx />
         </div>
       {/if}
       <RightSidebar hideTxPanel />
@@ -248,6 +264,13 @@
     gap: 6px;
   }
 
+  /* MOR-7188 P0: when the TX bar mounts (`has-tx-bar`, cockpit/scope only)
+     the centre column is the bar's scroll container. The glass above shrinks
+     first (its floor is below); the bar below stays pinned to the bottom
+     through flex growth plus `position: sticky`, so Key/Unkey are on screen
+     without scrolling at every size, idle, transmitting and in the
+     release-fault state. The segmentline variants carry no `has-tx-bar`, so
+     their column computes exactly as before. */
   .content-center {
     min-height: 0;
     min-width: 0;
@@ -255,6 +278,10 @@
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
+  }
+  .content-center.has-tx-bar {
+    overflow-y: auto;
+    overflow-x: hidden;
   }
 
   /* Control strip beneath the amber LCD surface (issue #861). Houses the
@@ -284,11 +311,53 @@
     min-height: 0;
   }
 
+  /* MOR-6666 — transmit bar: the single Key/Unkey authority, moved out of
+     the scrolling right column into the empty lower half of the centre
+     column, in ordinary panel chrome (not amber). MOR-7188 P0: it never
+     shrinks (`flex: 0 0 auto`) and sticks to the column bottom while the
+     glass above shrinks or scrolls; tall fault/MOD notices scroll inside
+     the bar instead of pushing Unkey out. The buttons wrap onto two
+     full-width rows when the column is narrow. */
+  .tx-bar {
+    flex: 0 0 auto;
+    min-height: 0;
+    min-width: 0;
+    max-height: 100%;
+    overflow-y: auto;
+    position: sticky;
+    bottom: 0;
+    /* The layout's own text colour is the dark-theme one. */
+    color: var(--v2-text-primary);
+  }
+
+  /* The key stays the bar's dominant control, UNKEY beside it wide and
+     stacked under it narrow. The surface keeps its own presentation; this
+     only sizes the bar's two buttons. */
+  .tx-bar :global(.rx-tx-actions) {
+    flex-wrap: wrap;
+  }
+  .tx-bar :global(.rx-tx-key) {
+    flex: 2 1 140px;
+    min-height: 56px;
+    font-size: 1.125rem;
+    /* MOR-7188: the shared control-button chrome sets `white-space: nowrap`
+       with hidden overflow, which clips "Key transmitter" at 640 x 640. The
+       bar's labels wrap instead. */
+    white-space: normal;
+  }
+  .tx-bar :global(.rx-tx-unkey) {
+    flex: 1 1 140px;
+    min-height: 56px;
+    white-space: normal;
+  }
+  .tx-bar :global(.panel-content-inner) {
+    padding: 6px 10px 10px;
+  }
+
   /* These facts and actions share the fixed sidebar's available width. */
   .semantic-slot :global(.vfo-list),
   .semantic-slot :global(.vfo-tile),
-  .semantic-slot :global(.receiver-indicators),
-  .semantic-slot :global(.rx-tx-actions) {
+  .semantic-slot :global(.receiver-indicators) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     min-width: 0;
@@ -302,10 +371,24 @@
     max-height: 100%;
   }
 
+  /* MOR-7188 P0, bar-mounted only (`has-tx-bar`): the glass grows to fill
+     the column and shrinks before the TX bar does — the bar never shrinks,
+     so the glass floor below must give first or Unkey clips out at
+     640 x 640 while transmitting. The segmentline variants keep the
+     historic 420px glass floor. */
+  .content-center.has-tx-bar .lcd-slot {
+    flex: 1 1 auto;
+  }
+
   .lcd-slot[data-lcd-variant='scope'],
   .lcd-slot[data-lcd-variant='cockpit'] {
     /* Keep a useful scope below the wrapped frequency and indicator rows. */
     min-height: 420px;
+  }
+
+  .content-center.has-tx-bar .lcd-slot[data-lcd-variant='scope'],
+  .content-center.has-tx-bar .lcd-slot[data-lcd-variant='cockpit'] {
+    min-height: 0;
   }
 
   @container (max-width: 640px) {

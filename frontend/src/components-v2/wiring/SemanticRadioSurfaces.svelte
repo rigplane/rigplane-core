@@ -238,6 +238,20 @@
     scopeManaged?: boolean;
     /** MOR-2442 — the managed region output for the bare `scopeManaged` consumer. */
     managedScopeRegion?: ManagedScopeRegion | undefined;
+    /**
+     * MOR-6666 — LCD transmit bar. When true, the single/default composition
+     * below does NOT render the `rxTx` surface inline; the shell renders it
+     * instead through the `deferredRxTx` snippet below. Only the bare mount
+     * (`LcdLayout`) passes it — the `regions` and `dual` compositions never
+     * do, so their placement is untouched.
+     */
+    deferRxTx?: boolean;
+    /**
+     * MOR-6666 — the deferred `rxTx` body for the `deferRxTx` shell above.
+     * The snippet stays defined here, beside the single `<RxTxSurface>` tag
+     * it renders, so single TX authority remains a property of the source.
+     */
+    deferredRxTx?: Snippet | undefined;
   }
   /**
    * MOR-2231 — `regions` routes `vfo`/`rxTx` through the generic `zoned()`
@@ -260,7 +274,7 @@
    * `zoneOwning()` returns non-null on both faces.
    */
   let {
-    children: hostedChildren, externalPresentation = null, strips = 'single', stripBy = 'receiver', regions = false, regionContent, scopeControlsInRegionContent = false, regionExtras, vfoAppearance = 'semantic', vfoTiles = 'all', suppressModInputTxWarning = false, bandPermitCaption = true, displayFrameSource, readonlyDisplay, displayAudioScope = false, scopeManaged = false, managedScopeRegion = $bindable(),
+    children: hostedChildren, externalPresentation = null, strips = 'single', stripBy = 'receiver', regions = false, regionContent, scopeControlsInRegionContent = false, regionExtras, vfoAppearance = 'semantic', vfoTiles = 'all', suppressModInputTxWarning = false, bandPermitCaption = true, displayFrameSource, readonlyDisplay, displayAudioScope = false, scopeManaged = false, managedScopeRegion = $bindable(), deferRxTx = false, deferredRxTx = $bindable<Snippet | undefined>(undefined),
   }: Props = $props();
 
   /**
@@ -2219,7 +2233,98 @@
       dualWatchUnknown: t('core.vfo.dualWatch.unknownReason'),
     },
   });
+
+  // MOR-6666 — the LCD transmit bar renders this body in its own column.
+  $effect(() => {
+    deferredRxTx = deferRxTx ? deferredRxTxBody : undefined;
+  });
 </script>
+
+<!-- MOR-6666: these two snippets sit at top level so the script block can
+     hand the deferred body to the LCD transmit bar. -->
+{#snippet rxTxSurface(standard = false)}
+  {#if view}
+    <RxTxSurface {view} tx={txState} {standard} hasTx={runtime.caps?.tx ?? null}
+      momentary={runtime.pttStyle === 'momentary'} onPttDown={tx.pttOn} onPttUp={tx.pttOff}
+      onRequestKey={requestKey} onRequestUnkey={requestUnkey} />
+  {/if}
+{/snippet}
+<!--
+  MOR-7188: the TX-adjacent notices live at top level beside `rxTxSurface`,
+  so the script block's deferred body can carry them into the LCD transmit
+  bar. Bodies are unchanged — moved, not copied — and still ungated on the
+  view model, so they appear before the radio view has loaded.
+-->
+<!-- Server failure stays visible beside every RX/TX presentation. -->
+{#snippet txFaultRecovery()}
+  {#if txState.phase === 'failed' || txState.notice}
+    <!-- MOR-4978 round 4: a drained TOT cut is a completed, clean release,
+         not pending recovery — the recovery note must not claim otherwise
+         once the state is settled back in RX. The narrow layout (which has
+         no RX/TX fault line since MOR-2816) then shows the same operator
+         sentence as the TX panel, through `faultMessage`.
+         MOR-5433: the accepted-but-silent notice is likewise never
+         pending recovery — it reads as its sentence from the moment it
+         fires, whether the key is still held or already released.
+         Round 2: the unknown-TX-state notice is the same class.
+         Round 4: a notice never overrides the recovery warning — while
+         the phase is 'failed' (a release still owed), the recovery line
+         wins even when a preserved notice is also present. -->
+    {@const settledCut = (txState.notice != null && txState.phase !== 'failed') || (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault) || isUnknownTxStateNotice(txState.fault)}
+    <div class="tx-fault-recovery" data-testid="tx-fault-recovery" data-dismissable="false">
+      {#if settledCut}
+        <p class="tx-fault-note" data-testid="tx-fault-note" role="status">{faultMessage(txState)}</p>
+      {:else}
+        <p class="tx-fault-note" data-testid="tx-fault-reset-blocked" role="status">
+          {t('core.rxTx.fault.recoveryPending')}
+        </p>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+<!--
+  MOR-1258 (owner decision, 2026-08-04, gate item (b)). The conditional
+  TX-adjacent alerts — the fault recovery above and the two
+  ModInputTxWarning buttons ("Set LAN" / dismiss) — are formal members of
+  the rx-tx zone: they render beside RxTxSurface (inside its bound zone
+  element in the dual composition) rather than in a new `alerts` zone or
+  as a pinned outside-by-design exception. Grouping them in one snippet
+  keeps ONE place that decides where they render, mirroring `rxTxSurface`
+  above.
+
+  MOR-617 network-voice-TX preflight. It ships inside TxPanel, which this
+  layout suppresses (`hideTxPanel`) — but this layout can now key network
+  voice TX, and the controller's `start-audio` effect IS that path. Without
+  the banner the operator keys with a mis-routed MOD input, no warning and
+  no one-click "Set LAN" fix: the exact shape of the "web voice TX = noise"
+  bug. Self-gating on `deriveModInputTxGuardProps().visible`, so the
+  trigger conditions are byte-identical to the panel's, and — same as
+  before MOR-1258 — NOT gated on the view model: it must warn even before
+  capabilities load.
+-->
+{#snippet txAdjacentAlerts()}
+  <!-- MOR-1245: one gate covers every render path (dual zone, single
+       regions, single default, and the hostedChildren handoff), so a
+       shell with its own fixed instance turns ALL of them off together. -->
+  {#if !suppressModInputTxWarning}
+    <ModInputTxWarning />
+  {/if}
+{/snippet}
+<!--
+  MOR-6666 — the deferred body the `deferRxTx` shell renders in its own
+  column. It renders the snippets above, so the file still declares exactly
+  one `<RxTxSurface>` tag and one mount; a saved workspace `zoneOrder` can
+  reorder the surfaces that stay inline, but it cannot move this one back.
+  MOR-7188: the TX-adjacent notices travel with the control — they render
+  here beside it, not inline in the column, so exactly one visible instance
+  of each exists.
+-->
+{#snippet deferredRxTxBody()}
+  {@render rxTxSurface()}
+  {@render txFaultRecovery()}
+  {@render txAdjacentAlerts()}
+{/snippet}
 
 <div class="semantic-surfaces" class:hosted={hostedChildren !== undefined || externalPresentation !== null} data-testid="semantic-radio-surfaces">
   <!-- MOR-6204: the one Memory window dialog, outside every zone — every
@@ -2528,7 +2633,7 @@
     `regions` says. Standard and SDR now request declared region hosts;
     other single compositions retain the existing bare VFO/TX path.
 
-    The snippet is deliberate: it keeps exactly ONE `<RxTxSurface>` tag in
+    The `rxTxSurface` snippet (declared above the markup) is deliberate: it keeps exactly ONE `<RxTxSurface>` tag in
     this file, so single TX authority stays a property of the SOURCE rather
     than of which branch happens to be taken. Pinned as such by
     `presentation/layouts/__tests__/cockpit-responsive-composition.test.ts`.
@@ -2537,70 +2642,10 @@
     must exist even while `view` is still null — see the alerts comment
     below), so the view-model gate now lives on the snippet itself.
   -->
-  {#snippet rxTxSurface(standard = false)}
-    {#if view}
-      <RxTxSurface {view} tx={txState} {standard} hasTx={runtime.caps?.tx ?? null}
-        momentary={runtime.pttStyle === 'momentary'} onPttDown={tx.pttOn} onPttUp={tx.pttOff}
-        onRequestKey={requestKey} onRequestUnkey={requestUnkey} />
-    {/if}
-  {/snippet}
-
-  <!-- Server failure stays visible beside every RX/TX presentation. -->
-  {#snippet txFaultRecovery()}
-    {#if txState.phase === 'failed' || txState.notice}
-      <!-- MOR-4978 round 4: a drained TOT cut is a completed, clean release,
-           not pending recovery — the recovery note must not claim otherwise
-           once the state is settled back in RX. The narrow layout (which has
-           no RX/TX fault line since MOR-2816) then shows the same operator
-           sentence as the TX panel, through `faultMessage`.
-           MOR-5433: the accepted-but-silent notice is likewise never
-           pending recovery — it reads as its sentence from the moment it
-           fires, whether the key is still held or already released.
-           Round 2: the unknown-TX-state notice is the same class.
-           Round 4: a notice never overrides the recovery warning — while
-           the phase is 'failed' (a release still owed), the recovery line
-           wins even when a preserved notice is also present. -->
-      {@const settledCut = (txState.notice != null && txState.phase !== 'failed') || (isCompletedCutFault(txState.fault) && txState.radioTx === 'off' && txState.txRisk === 'none') || isNotTransmittingNotice(txState.fault) || isUnknownTxStateNotice(txState.fault)}
-      <div class="tx-fault-recovery" data-testid="tx-fault-recovery" data-dismissable="false">
-        {#if settledCut}
-          <p class="tx-fault-note" data-testid="tx-fault-note" role="status">{faultMessage(txState)}</p>
-        {:else}
-          <p class="tx-fault-note" data-testid="tx-fault-reset-blocked" role="status">
-            {t('core.rxTx.fault.recoveryPending')}
-          </p>
-        {/if}
-      </div>
-    {/if}
-  {/snippet}
-
-  <!--
-    MOR-1258 (owner decision, 2026-08-04, gate item (b)). The conditional
-    TX-adjacent alerts — the fault recovery above and the two
-    ModInputTxWarning buttons ("Set LAN" / dismiss) — are formal members of
-    the rx-tx zone: they render beside RxTxSurface (inside its bound zone
-    element in the dual composition) rather than in a new `alerts` zone or
-    as a pinned outside-by-design exception. Grouping them in one snippet
-    keeps ONE place that decides where they render, mirroring `rxTxSurface`
-    above.
-
-    MOR-617 network-voice-TX preflight. It ships inside TxPanel, which this
-    layout suppresses (`hideTxPanel`) — but this layout can now key network
-    voice TX, and the controller's `start-audio` effect IS that path. Without
-    the banner the operator keys with a mis-routed MOD input, no warning and
-    no one-click "Set LAN" fix: the exact shape of the "web voice TX = noise"
-    bug. Self-gating on `deriveModInputTxGuardProps().visible`, so the
-    trigger conditions are byte-identical to the panel's, and — same as
-    before MOR-1258 — NOT gated on the view model: it must warn even before
-    capabilities load.
-  -->
-  {#snippet txAdjacentAlerts()}
-    <!-- MOR-1245: one gate covers every render path (dual zone, single
-         regions, single default, and the hostedChildren handoff), so a
-         shell with its own fixed instance turns ALL of them off together. -->
-    {#if !suppressModInputTxWarning}
-      <ModInputTxWarning />
-    {/if}
-  {/snippet}
+  <!-- MOR-7188: `txFaultRecovery` and `txAdjacentAlerts` live at top level
+       beside `rxTxSurface` now (see above the markup), so the deferred bar
+       body can carry them; every `{@render}` below reaches those same
+       snippets. -->
 
   <!--
     MOR-1265. STRUCTURAL gate: the surface mounts only when the view model
@@ -3414,8 +3459,10 @@
       unresolved plan renders exactly the sequence this path renders today, and
       a per-zone reorder lands here. On a layout whose zones hold one surface
       each that flattening is what ORDERS the zones; on one whose single zone
-      mounts both (LCD `control-column`, mobile `portrait-deck`) it is what
-      reorders within it.
+      mounts both (mobile `portrait-deck`) it is what reorders within it.
+      LCD's `control-column` still declares both surfaces, but with
+      `deferRxTx` the rxTx half renders in the shell's transmit bar, not here
+      (MOR-6666) — a saved zone order cannot move it back.
 
       This branch has no desktop columns, so mount order is the tab order.
       MOR-1082: an explicit plan is the order — `singleOrder` already flattens
@@ -3428,8 +3475,10 @@
         {#if surface === 'vfo'}
           {@render vfoSurface()}
         {:else}
-          {@render rxTxSurface()}
-          {@render txFaultRecovery()}
+          {#if !deferRxTx}
+            {@render rxTxSurface()}
+            {@render txFaultRecovery()}
+          {/if}
         {/if}
       {/if}
     {/each}
@@ -3463,17 +3512,22 @@
     )}
     {#if surfacePlan() === null}
       {#each singleOrder as surface (surface)}
-        {#if surface === 'rxTx'}
+        {#if surface === 'rxTx' && !deferRxTx}
           {@render rxTxSurface()}
         {/if}
       {/each}
       <!-- MOR-1347: no plan orders these surfaces, so mount order is the tab
            order and rx-tx stays last once optional surfaces such as rx-audio
            have mounted. Fault recovery still follows the key immediately, and
-           still renders when rxTx is absent. -->
-      {@render txFaultRecovery()}
+           still renders when rxTx is absent. MOR-7188: with `deferRxTx` both
+           notices ride in the bar instead — nothing renders inline. -->
+      {#if !deferRxTx}
+        {@render txFaultRecovery()}
+      {/if}
     {/if}
-    {@render txAdjacentAlerts()}
+    {#if !deferRxTx}
+      {@render txAdjacentAlerts()}
+    {/if}
     {/if}
   {/if}
   {/snippet}

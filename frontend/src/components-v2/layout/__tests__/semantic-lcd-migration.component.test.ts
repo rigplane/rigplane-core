@@ -43,6 +43,9 @@ const h = vi.hoisted(() => {
     acquired: [] as [string, string][],
     released: [] as unknown[],
     leases: [] as unknown[],
+    /** PTT style the fake runtime reports; the latch default matches
+     *  production unless a test opts into the momentary hold. */
+    pttStyle: 'latch' as 'latch' | 'momentary',
   };
   return {
     ...box,
@@ -97,6 +100,7 @@ const h = vi.hoisted(() => {
         return {
           get state() { subscribe(); return h.state; },
           get caps() { subscribe(); return h.caps; },
+          get pttStyle() { subscribe(); return h.pttStyle; },
           subscribeControlAuthority(handler: (typeof h.authoritySubscribers extends Set<infer T> ? T : never)) {
             h.authoritySubscribers.add(handler);
             handler({
@@ -293,6 +297,7 @@ beforeEach(() => {
   h.acquired = [];
   h.released = [];
   h.leases = [];
+  h.pttStyle = 'latch';
   h.scope.registerPresentationDriver.mockClear();
   h.scope.stream.mockClear();
   vi.mocked(hasCapability).mockReturnValue(false);
@@ -337,12 +342,15 @@ describe('the canonical skin loader reaches the migrated entrypoint (MOR-2425)',
 });
 
 describe('the migrated LCD entrypoints own VFO/TX through the semantic surfaces', () => {
-  it.each(VARIANTS)('mounts both surfaces in the %s variant\'s control column', (variant) => {
+  it.each(VARIANTS)('mounts VFO in the %s variant\'s control column and RX/TX in the centre bar', (variant) => {
     const t = render(variant);
     const column = t.querySelector('.content-right')!;
     expect(column.querySelector('[data-testid="semantic-radio-surfaces"]')).not.toBeNull();
     expect(column.querySelector('[data-testid="vfo-surface"]')).not.toBeNull();
-    expect(column.querySelector('[data-testid="rx-tx-surface"]')).not.toBeNull();
+    // MOR-6666: the Key control moved to the centre-column bar — moved, not
+    // copied — so the scrolling column keeps VFO but no RX/TX surface.
+    expect(column.querySelector('[data-testid="rx-tx-surface"]')).toBeNull();
+    expect(t.querySelector('[data-testid="lcd-tx-bar"] [data-testid="rx-tx-surface"]')).not.toBeNull();
   });
 
   // MOR-1413: the retained radio-operation menu is the first top-right block;
@@ -420,6 +428,93 @@ describe('the migrated LCD entrypoints own VFO/TX through the semantic surfaces'
     expect(t.querySelector('.lcd-frame')).not.toBeNull();
     expect(t.querySelector('[data-testid="vfo-surface"]')).toBeNull();
     expect(t.querySelector('[data-testid="rx-tx-surface"]')).toBeNull();
+  });
+});
+
+describe('the LCD transmit bar (MOR-6666)', () => {
+  // MUTATION KILLED: rendering the bar as a second Key/Unkey pair beside the
+  // column's. The bar moves the single RX/TX authority — one Key, one Unkey,
+  // both in the bar, none left in the scrolling column.
+  it.each(VARIANTS)('the %s variant keeps exactly one Key and one Unkey, both in the bar', (variant) => {
+    const t = render(variant);
+    expect(t.querySelectorAll('[data-testid="rx-tx-key"]')).toHaveLength(1);
+    expect(t.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);
+    const bar = t.querySelector('[data-testid="lcd-tx-bar"]')!;
+    expect(bar.querySelector('[data-testid="rx-tx-key"]')).not.toBeNull();
+    expect(bar.querySelector('[data-testid="rx-tx-unkey"]')).not.toBeNull();
+    // The bar sits in the centre column, under the glass and its toolbar.
+    expect(bar.closest('.content-center')).not.toBeNull();
+    const glass = t.querySelector('.content-center .lcd-slot')!;
+    const strip = t.querySelector('.content-center .lcd-control-strip')!;
+    expect(glass.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(strip.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    // Nothing key/unkey remains in the scrolling right column.
+    const column = t.querySelector('.content-right')!;
+    expect(column.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
+    expect(column.querySelector('[data-testid="rx-tx-unkey"]')).toBeNull();
+    // The right column keeps its other controls.
+    expect(column.querySelector('[data-testid="vfo-surface"]')).not.toBeNull();
+  });
+
+  // The bar is shared LCD chrome, not per-topology: one- and two-receiver
+  // radios key through the same single control.
+  it.each(['1/single', '1/ab', '2/ab_shared', '2/main_sub'] as const)(
+    'one Key and one Unkey in the bar on the %s topology', (id) => {
+      h.caps = capsFor(id);
+      const t = render();
+      expect(t.querySelectorAll('[data-testid="rx-tx-key"]')).toHaveLength(1);
+      expect(t.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);
+      const bar = t.querySelector('[data-testid="lcd-tx-bar"]')!;
+      expect(bar.querySelector('[data-testid="rx-tx-key"]')).not.toBeNull();
+      expect(bar.querySelector('[data-testid="rx-tx-unkey"]')).not.toBeNull();
+    },
+  );
+
+  // A radio without transmit keeps the bar's emergency stop: Unkey is never
+  // gated, while the Key button stays absent. The fixture derives both halves
+  // from one capability set without 'tx' — the server derives both from one
+  // set too, so a set that still listed 'tx' would not be receive-only.
+  it('a radio without transmit keeps Unkey, and only Unkey, in the bar', () => {
+    const full = capsFor('1/single');
+    const capabilities = full.capabilities.filter((tag) => tag !== 'tx');
+    h.caps = { ...full, capabilities, tx: capabilities.includes('tx') } satisfies Capabilities;
+    const t = render();
+    expect(t.querySelector('[data-testid="rx-tx-key"]')).toBeNull();
+    expect(t.querySelectorAll('[data-testid="rx-tx-unkey"]')).toHaveLength(1);
+    const bar = t.querySelector('[data-testid="lcd-tx-bar"]')!;
+    expect(bar.querySelector('[data-testid="rx-tx-unkey"]')).not.toBeNull();
+  });
+
+  // MUTATION KILLED: the deferred bar body dropping the TX-adjacent notices —
+  // a failed key would then leave the bar silent while the stop stays buried
+  // in the scrolling column the bar was built to replace.
+  it('shows the failed-TX recovery note exactly once, inside the bar', () => {
+    txHarness.emitServerSnapshot({ observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const t = render();
+    const notes = t.querySelectorAll('[data-testid="tx-fault-recovery"]');
+    expect(notes).toHaveLength(1);
+    const bar = t.querySelector('[data-testid="lcd-tx-bar"]')!;
+    expect(bar.contains(notes[0])).toBe(true);
+  });
+
+  // MUTATION KILLED: tearing the layout down while a momentary hold is down
+  // and never releasing it — the radio would stay keyed after its control
+  // is gone. The hold outlives its button, so the detach must end it as an
+  // automatic (operator-did-not-ask) release.
+  it('unmounting while a momentary key is held releases it', () => {
+    h.pttStyle = 'momentary';
+    const t = render();
+    const key = t.querySelector<HTMLButtonElement>('[data-testid="rx-tx-key"]')!;
+    expect(key.getAttribute('aria-label')).toBe('Hold to talk');
+    key.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1 }));
+    flushSync();
+    expect(txHarness.trace()).toEqual([{ transport: 'ws', operation: 'ptt_on' }]);
+    unmount(mounted.pop()!);
+    flushSync();
+    expect(txHarness.trace()).toEqual([
+      { transport: 'ws', operation: 'ptt_on' },
+      { transport: 'ws', operation: 'ptt_off' },
+    ]);
   });
 });
 

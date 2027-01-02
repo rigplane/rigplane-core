@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On a radio that confirms a command by repeating it, such as the Xiegu G7250 over the network, the end of a transmission is now shown when the radio itself reports receive, usually within half a second. Before, the repeated command alone was shown as receive, even if the radio had kept transmitting. (MOR-7035)
 - Remote access over WebRTC through a relay: on a slow or overloaded link the session no longer ends, after 8 minutes or more, because the relay confirmed a renewal later than 2 seconds. The old relay binding is valid for a while longer, so the session now waits for the late answer, and audio and control go on meanwhile. A refusal by the relay still ends the session at once. (MOR-7092)
 - TCI programs (loggers, digital programs) are now told the transmit state that the radio last reported. Before, when one program sent "off" while another one was transmitting, every program was told "receive"; and a radio that kept transmitting after "off" was shown as receiving until its next change. (MOR-7065)
+- LCD Cockpit and LCD Scope keep the transmit control on screen: Key and Unkey moved from the scrolling right column into a TX bar under the display, so the stop button stays visible while the radio transmits. (MOR-7188)
 
 ## [3.6.14] - 2026-12-31
 
