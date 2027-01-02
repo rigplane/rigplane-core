@@ -150,6 +150,14 @@ export function vfoSlotSelectable(caps: Capabilities | null | undefined): boolea
 }
 
 /**
+ * MOR-7235 — is there a VFO A/B pair to draw keys for? On `main_sub` a letter
+ * is accepted for the active receiver, but its state names no pair.
+ */
+export function hasVfoKeyPair(caps: Capabilities | null | undefined): boolean {
+  return (caps?.vfoScheme === 'ab' || caps?.vfoScheme === 'single') && vfoSlotSelectable(caps);
+}
+
+/**
  * MOR-5718 — can the operator switch the radio's A/B selection on a `single`
  * state? The state's SHAPE (one receiver-level readout: the selected VFO)
  * and the SELECTION are two facts, gated independently. A provider-owned

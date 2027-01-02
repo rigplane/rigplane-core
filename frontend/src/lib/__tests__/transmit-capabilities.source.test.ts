@@ -206,8 +206,6 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
     "ControlInstrumentRendererHost seat={receiverSeat}": notTx("Selects the active receiver; does not swap/copy the transmit VFO."),
   },
   "../../semantic/VfoSurface.svelte": {
-    "HardwareButton onclick={() => selectAbsoluteSlot(id)}": notTx("Selects VFO A or B on the radio; does not key, swap or copy."),
-    "HardwareButton onclick={() => selectVfo(vfo)}": notTx("Selects the active receiver; does not swap/copy the transmit VFO."),
     "button class=\"vfo-select\"": notTx("Selects the active receiver; does not swap/copy the transmit VFO.", 3),
   },
 };
@@ -298,6 +296,7 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../semantic/MemoryWindow.svelte": notTx("Memory browser and ordinary frequency/mode recall; save/edit/delete and the undo change the browser-local catalogue only, while Store writes the current frequency and mode into the chosen radio channel and Clear clears it — each asking once, none keying the transmitter.", 21),
   "../../semantic/RfFrontEndInstrumentHost.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 7),
   "../../semantic/ScopeControlsSurface.svelte": notTx("Receive spectrum display, source and view settings.", 19),
+  "../../semantic/VfoSelectKeys.svelte": notTx("Selects VFO A or B on the radio; does not key, swap or copy.", 1),
   "../../skins/dual-sdr-face/DualSdrFace.svelte": notTx("Read-only TX placeholders and receive preamp; production supplies no command callback.", 4),
 };
 

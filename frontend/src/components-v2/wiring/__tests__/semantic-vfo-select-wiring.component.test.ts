@@ -7,6 +7,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+// @ts-expect-error -- Svelte does not publish types for its reactive test harness.
+import { proxy } from 'svelte/internal/client';
+import { t } from '$lib/i18n';
 import { validateCapabilities, type Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
@@ -21,6 +24,7 @@ const h = vi.hoisted(() => ({
   caps: null as unknown,
   controlSession: { state: 'connected', epoch: 1 } as Authority['session'],
   subscribers: new Set<(next: Authority) => void>(),
+  sessionSubscribers: new Set<(next: Authority['session']) => void>(),
   txController: null as ManagedAppTxController | null,
 }));
 
@@ -65,6 +69,10 @@ vi.mock('$lib/runtime/frontend-runtime', () => ({
     get state() { return h.state; },
     get caps() { return h.caps; },
     get controlSession() { return h.controlSession; },
+    subscribeControlSession(handler: (next: Authority['session']) => void) {
+      h.sessionSubscribers.add(handler);
+      return () => { h.sessionSubscribers.delete(handler); };
+    },
     subscribeControlAuthority(handler: (next: Authority) => void) {
       h.subscribers.add(handler);
       handler({
@@ -102,6 +110,7 @@ import goldenFile from '$lib/transport/__tests__/fixtures/state-wire-goldens.jso
 import { makeVfoHandlers } from '$lib/runtime/commands/panel-commands';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import SemanticRadioSurfaces from '../SemanticRadioSurfaces.svelte';
+import HostedRadioLayoutFixture from '../../layout/__tests__/fixtures/HostedRadioLayoutFixture.svelte';
 
 /** Documents of the real server, one entry per shipped profile. */
 const goldens = goldenFile as unknown as Record<string, {
@@ -170,6 +179,7 @@ beforeEach(() => {
   h.txController = new ManagedAppTxHarness().controller;
   h.controlSession = { state: 'connected', epoch: 1 };
   h.subscribers.clear();
+  h.sessionSubscribers.clear();
   h.state = pairState('A');
   h.caps = pairCaps();
   vi.mocked(sendCommand).mockClear();
@@ -228,5 +238,127 @@ describe('the server says whether VFO A or B can be chosen', () => {
     for (const vfoSelect of ['true', 1, null]) {
       expect(() => validateCapabilities({ ...body, vfoSelect })).toThrow(/vfoSelect/);
     }
+  });
+});
+
+describe('the A and B keys can be placed in any hosted layout', () => {
+  const key = (place: string, letter: 'A' | 'B') =>
+    target.querySelector<HTMLButtonElement>(`[data-vfo-place="${place}"] [data-standard-select-vfo="${letter}"]`)!;
+  const standardKey = (letter: 'A' | 'B') =>
+    target.querySelector<HTMLButtonElement>(`[data-instrument-bridge] [data-standard-select-vfo="${letter}"]`)!;
+  const everyKey = (letter: 'A' | 'B') => [key('first', letter), key('second', letter), standardKey(letter)];
+  const lit = (root: ParentNode = target) => keysIn(root)
+    .filter((node) => node.dataset.active === 'true').map((node) => node.textContent?.trim());
+  const press = (node: HTMLButtonElement) => { node.click(); flushSync(); };
+
+  function place(vfoPlaces: string[] = ['first', 'second']): { vfoPlaces: string[] } {
+    target = document.createElement('div');
+    document.body.appendChild(target);
+    const props = proxy({ vfoPlaces }) as { vfoPlaces: string[] };
+    component = mount(HostedRadioLayoutFixture, { target, props });
+    flushSync();
+    return props;
+  }
+  function publish(): void {
+    for (const handler of h.sessionSubscribers) handler(h.controlSession);
+    for (const handler of h.subscribers) {
+      handler({
+        state: h.state, caps: h.caps, session: h.controlSession,
+        rxAudioTarget: Object.freeze({ muted: false, rxEnabled: true }),
+      });
+    }
+    flushSync();
+  }
+
+  it.each(MODELS)('%s: a layout gets the keys only for a pair that can be chosen from', (model) => {
+    h.caps = capabilitiesOf(model);
+    h.state = stateOf(model);
+    place(['only']);
+    const expected = WITHOUT_KEYS.includes(model) ? [] : ['A', 'B'];
+    expect(keysIn(target.querySelector('[data-vfo-place="only"]')!).map((node) => node.textContent?.trim()))
+      .toEqual(expected);
+    expect(sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('one press in one of three copies sends one command, and every copy waits for the radio', () => {
+    place();
+    expect(lit()).toEqual(['A', 'A', 'A']);
+    press(key('second', 'B'));
+    for (const node of everyKey('B')) {
+      expect(node.disabled).toBe(true);
+      expect(node.title).toBe(t('core.vfo.select.pendingReason'));
+      press(node);
+    }
+    // Only the VFO is chosen: no receiver, split or transmit command.
+    expect(commands()).toEqual([['set_vfo', { vfo: 'B' }]]);
+    // The old letter stays lit until the radio names the new one.
+    expect(lit()).toEqual(['A', 'A', 'A']);
+
+    h.state = pairState('B');
+    publish();
+    expect(lit()).toEqual(['B', 'B', 'B']);
+    expect(everyKey('A').map((node) => node.disabled)).toEqual([false, false, false]);
+    press(standardKey('A'));
+    expect(commands()).toEqual([['set_vfo', { vfo: 'B' }], ['set_vfo', { vfo: 'A' }]]);
+  });
+
+  it('a press in the Standard header waits with the placed keys too', () => {
+    place();
+    const header = target.querySelector<HTMLButtonElement>('[data-standard-vfo-slot="B"] .panel-header')!;
+    press(header);
+    press(header);
+    press(key('first', 'B'));
+    expect(commands()).toEqual([['set_vfo', { vfo: 'B' }]]);
+  });
+
+  it('marks no letter while the radio has not named one, and both keys work', () => {
+    vi.useFakeTimers();
+    h.state = pairState(null);
+    place();
+    expect(lit()).toEqual([]);
+    for (const letter of ['A', 'B'] as const) {
+      expect(everyKey(letter).map((node) => node.disabled)).toEqual([false, false, false]);
+      press(key('first', letter));
+      press(key('second', letter === 'A' ? 'B' : 'A'));
+      expect(commands()).toEqual([['set_vfo', { vfo: letter }]]);
+      expect(lit()).toEqual([]);
+      vi.mocked(sendCommand).mockClear();
+      vi.advanceTimersByTime(2499);
+      flushSync();
+      expect(key('second', letter).disabled).toBe(true);
+      vi.advanceTimersByTime(1);
+      flushSync();
+    }
+  });
+
+  it.each([
+    ['another connection', () => { h.controlSession = { state: 'connected', epoch: 2 }; }],
+    ['another radio', () => { h.caps = pairCaps({ model: 'next radio', providerGeneration: 2 }); }],
+  ])('%s owes no answer to an earlier press', (_name, change) => {
+    place();
+    press(key('first', 'B'));
+    expect(key('second', 'B').disabled).toBe(true);
+    change();
+    publish();
+    expect(everyKey('B').map((node) => node.disabled)).toEqual([false, false, false]);
+  });
+
+  it('adding, moving or removing a copy sends nothing, keeps the wait and repeats no id', () => {
+    const props = place();
+    press(key('second', 'B'));
+    vi.mocked(sendCommand).mockClear();
+    for (const places of [['second', 'first'], ['third', 'second', 'first'], ['third']]) {
+      props.vfoPlaces = places;
+      flushSync();
+      const ids = [...target.querySelectorAll('[id]')].map((node) => node.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      for (const name of places) {
+        const node = key(name, 'B');
+        expect(node.disabled).toBe(true);
+        const reason = node.closest('[data-vfo-place]')!.querySelector(`[id="${node.getAttribute('aria-describedby')}"]`);
+        expect(reason?.textContent).toBe(t('core.vfo.select.pendingReason'));
+      }
+    }
+    expect(sendCommand).not.toHaveBeenCalled();
   });
 });
