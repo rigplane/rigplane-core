@@ -226,7 +226,9 @@ describe('the server says whether VFO A or B can be chosen', () => {
   });
 
   it('leaves the choice of a receiver alone', () => {
-    h.caps = { ...capabilitiesOf('FTX-1'), vfoSelect: false };
+    // The stored document is of a server without a connected radio: no tags.
+    h.caps = { ...capabilitiesOf('FTX-1'), capabilities: ['dual_rx'] };
+    expect((h.caps as Capabilities).vfoSelect).toBe(false);
     h.state = stateOf('FTX-1');
     render('semantic').querySelector<HTMLButtonElement>('[data-vfo-tile][data-vfo-receiver="SUB"] [data-vfo-select]')!.click();
     expect(commands()).toEqual([['set_vfo', { vfo: 'SUB' }]]);
