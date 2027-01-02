@@ -36,7 +36,7 @@ from rigplane.core.command_service import (
     CommandExecutionResult,
     command_intent_from_request,
 )
-from rigplane.core.exceptions import CommandError, CommandRejectedError
+from rigplane.core.exceptions import CommandError
 from rigplane.core.radio_protocol import physical_write_outcome_commands
 from rigplane.core.state_pipeline_contracts import (
     CommandIntent,
@@ -783,8 +783,8 @@ async def test_a_lost_answer_never_takes_the_refusal_of_a_ptt_write(
     await station.clock.elapse(0.1)
 
     assert press.done()
-    with pytest.raises(CommandRejectedError):
-        await press
+    reply = await press
+    assert reply is not None and reply.command == 0xFA
 
 
 @pytest.mark.parametrize("model", ["IC-9700", "IC-7110"])
