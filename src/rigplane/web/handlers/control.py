@@ -254,6 +254,7 @@ from ...radio_protocol import (
     MemoryCapable,
     PowerControlCapable,
     ProviderOwnedStateCapable,
+    provider_state_vfo_scheme,
 )
 
 __all__ = ["ControlHello", "ControlHandler", "control_hello_message"]
@@ -467,18 +468,24 @@ def _level_for_power(value: Any, radio: Any) -> int:
     return int(native)
 
 
-def _command_profile(radio: "Radio | None") -> RadioProfile | None:
-    """The profile that admits a VFO command: the radio's own, or its model's."""
+def _command_profile(
+    radio: "Radio | None", configured_model: str | None = None
+) -> RadioProfile | None:
+    """The profile that admits a VFO command: the radio's own, or its model's.
+
+    ``configured_model`` is tried last, the order in which the capability
+    documents find the profile they publish.
+    """
     profile = getattr(radio, "profile", None)
     if isinstance(profile, RadioProfile):
         return profile
-    model = getattr(radio, "model", None)
-    if not isinstance(model, str) or not model.strip():
-        return None
-    try:
-        return resolve_radio_profile(model=model)
-    except KeyError:
-        return None
+    for model in (getattr(radio, "model", None), configured_model):
+        if isinstance(model, str) and model.strip():
+            try:
+                return resolve_radio_profile(model=model)
+            except KeyError:
+                continue
+    return None
 
 
 def _refuse_unsupported_receiver(radio: Any, receiver: int, *, operation: str) -> None:
@@ -3687,13 +3694,20 @@ class ControlHandler:
                 return {"on": on}
             case "set_vfo" | "select_vfo":
                 vfo = str(params.get("vfo", "A"))
-                profile = _command_profile(radio)
+                # getattr: a few tests build the handler without __init__.
+                profile = _command_profile(radio, getattr(self, "_radio_model", None))
                 # MOR-7261: one shared rule with the published ``vfoSelect``.
-                # On ``ab_shared`` the letters name the two receivers.
+                # On a radio's own ``ab_shared`` profile the letters name its
+                # two receivers; a backend that owns its state answers itself.
+                names_receiver = (
+                    provider_state_vfo_scheme(radio) is None
+                    and profile is not None
+                    and profile.vfo_scheme == "ab_shared"
+                )
                 if (
                     vfo.strip().upper() in ("A", "B", "VFOA", "VFOB")
+                    and not names_receiver
                     and vfo_select_supported(radio, profile) is False
-                    and not (profile is not None and profile.vfo_scheme == "ab_shared")
                 ):
                     raise ValueError(
                         f"command {name!r} is not supported by active profile"
