@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from rigplane.diagnostics import redaction
 from rigplane.diagnostics.redaction import (
     REDACTORS,
     _SCRUB_LINES_PER_PIECE,
@@ -359,8 +360,9 @@ _PIECE = _SCRUB_LINES_PER_PIECE
                 "-----BEGIN PRIVATE KEY-----\n",
                 "FAKEPEM-BODY-12345\n",
                 "password=\n",
-                "-----END CERTIFICATE-----\n",
-                "filler line\n",
+                # Eaten as the password's value, so the block ends further down.
+                "-----END PRIVATE KEY-----\n",
+                *["FAKEPEM-BODY-67890\n"] * _PIECE,
                 "-----END PRIVATE KEY-----\n",
             ],
             _PIECE - 1,
@@ -377,13 +379,12 @@ def test_nonjson_pieces_match_whole_text_at_borders(
     assert redact_diagnostic_text(text) == _whole_text_scrub(text)
 
 
-def test_private_key_block_is_redacted_whole() -> None:
-    """A text with a private-key block takes the whole-text scrub (no cutting)."""
+def test_private_key_block_across_pieces_is_redacted_whole() -> None:
+    """A text with a private key is not cut, so the whole block goes."""
     text = _text_with_border(
         [
             "-----BEGIN PRIVATE KEY-----\n",
-            "FAKEPEM-BODY-12345\n",
-            "password=\n",
+            *["FAKEPEM-BODY-12345\n"] * _PIECE,
             "-----END PRIVATE KEY-----\n",
         ],
         _PIECE - 1,
@@ -392,6 +393,26 @@ def test_private_key_block_is_redacted_whole() -> None:
     assert out == _whole_text_scrub(text)
     assert "<PRIVATE KEY REDACTED>" in out
     assert "FAKEPEM-BODY-12345" not in out
+
+
+def test_a_pause_is_possible_after_every_piece(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every piece that used up the work budget is followed by one pause."""
+    clock = [0.0]
+    events: list[str] = []
+
+    def _slow_piece(text: str) -> str:
+        clock[0] += 2 * redaction.SCRUB_WORK_BUDGET_S
+        events.append("piece")
+        return text
+
+    monkeypatch.setattr(redaction, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(redaction, "sleep", lambda _s: events.append("pause"))
+    monkeypatch.setattr(redaction, "_scrub_piece", _slow_piece)
+    redact_nonjson_pieces("".join(_filler_line(i) for i in range(_PIECE * 4)))
+    assert events == ["piece", "pause"] * (len(events) // 2)
+    assert events.count("piece") >= 4
 
 
 def test_encoded_value_rule_applies_to_whole_text_only() -> None:
