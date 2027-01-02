@@ -829,7 +829,7 @@
   <div class="content-left">
     <LeftSidebar
       hideTxPanel={semanticRxTx} {declared} dragOwner={owner} {showReset}
-      semanticHamBands={instruments.bandInstruments?.bandChoice}
+      bandTabs={instruments.bandTabs}
     />
   </div>
   <div class="content-right">

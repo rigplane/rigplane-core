@@ -734,7 +734,7 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
     // not from `runtime.caps` — without this the grid is empty and the band
     // pin below would only ever be about the tab strip.
     vi.mocked(getCapabilities).mockReturnValue(
-      { freqRanges: HAM_RANGES, modes: ['LSB', 'USB', 'CW'], filters: ['FIL1', 'FIL2', 'FIL3'] } as never,
+      { freqRanges: HAM_RANGES, modes: ['LSB', 'USB', 'CW', 'AM'], filters: ['FIL1', 'FIL2', 'FIL3'] } as never,
     );
     vi.mocked(hasCapability).mockImplementation((tag: string) => tag === 'cw');
     vi.mocked(hasAnyScope).mockReturnValue(true);
@@ -2401,7 +2401,7 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
   /** Two HAM bands the legacy `BandSelector` grid renders by name — so the
    *  "HAM half is gone" pin below is about content, not just a tab strip. */
   const HAM_RANGES = [{
-    start: 1_800_000, end: 30_000_000, label: 'HF',
+    start: 100_000, end: 30_000_000, label: 'HF',
     bands: [
       { name: '40m', start: 7_000_000, end: 7_300_000, default: 7_100_000 },
       { name: '20m', start: 14_000_000, end: 14_350_000, default: 14_225_000, bsrCode: 5 },
@@ -2609,6 +2609,14 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
     const names = texts(panel, '.grid button');
     expect(names).toEqual([...BROADCAST_LW_MW_BANDS, ...BROADCAST_SW_BANDS].map(({ name }) => name));
     expect(names).toHaveLength(16);
+  });
+
+  it('shows Standard no Broadcast tab on a radio that tunes none of the presets', () => {
+    vi.mocked(getCapabilities).mockReturnValue({
+      freqRanges: [{ start: 144_000_000, end: 148_000_000, label: '2m', bands: [] }], modes: ['AM'], filters: [],
+    } as never);
+    const panel = renderAll('desktop-v2').querySelector('.left-sidebar [data-panel-id="band"]')!;
+    expect(texts(panel, '.band-tab')).toEqual(['HAM']);
   });
 
   it('an undeclared layout renders both HAM and Broadcast in the sidebar', () => {

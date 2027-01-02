@@ -12,7 +12,7 @@ import goldenFile from '../../../lib/transport/__tests__/fixtures/state-wire-gol
 
 const HF_RANGES: FreqRange[] = [
   {
-    start: 1_800_000,
+    start: 100_000,
     end: 30_000_000,
     label: 'HF',
     bands: [
@@ -52,7 +52,7 @@ const mockPresetHandlers = {
  * block below swaps in the real-handler documents; every other test
  * keeps the hand-rolled HF fixture above.
  */
-let capabilitiesDocument: { freqRanges: FreqRange[] } = { freqRanges: HF_RANGES };
+let capabilitiesDocument: { freqRanges: FreqRange[]; modes?: string[] } = { freqRanges: HF_RANGES };
 
 vi.mock('$lib/stores/capabilities.svelte', () => ({
   getCapabilities: vi.fn(() => capabilitiesDocument),
@@ -84,6 +84,7 @@ function mountPanel(
 
 beforeEach(() => {
   components = [];
+  capabilitiesDocument = { freqRanges: HF_RANGES };
   mockProps.currentFreq = 14_074_000;
   mockBandHandlers.onBandSelect = vi.fn();
   mockPresetHandlers.onPresetSelect = vi.fn();
@@ -296,6 +297,20 @@ describe('BandSelector HAM and Broadcast tabs', () => {
       .find((el) => el.textContent?.trim() === selectedPreset.name);
     button!.click();
     expect(mockPresetHandlers.onPresetSelect).toHaveBeenCalledExactlyOnceWith(selectedPreset.freq, selectedPreset.mode);
+  });
+
+  it('keeps every preset when the radio declares no ranges and no modes (external rigctld)', () => {
+    capabilitiesDocument = { freqRanges: [], modes: [] };
+    const t = mountPanel(undefined, { hamBands: false });
+    expect(grid(t)).toHaveLength(16);
+  });
+
+  it.each([
+    ['a radio that tunes none of them', { freqRanges: [{ start: 144_000_000, end: 148_000_000, label: '2m' }], modes: ['AM'] }],
+    ['a radio without AM', { freqRanges: HF_RANGES, modes: ['USB', 'CW'] }],
+  ])('offers no broadcast presets to %s', (_radio, document) => {
+    capabilitiesDocument = document;
+    expect(tabs(mountPanel())).toEqual(['HAM']);
   });
 
   it('updates the tab and group labels when the locale switches to Russian', () => {

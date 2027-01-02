@@ -45,6 +45,12 @@
     entryRendererContext, entryRenderer, frequencyEntryEnabled = true,
     frequencyEntryUnavailableReason, showPermitCaption = true, children,
   }: Props = $props();
+
+  const uid = $props.id();
+  let compactCopies = 0;
+  /** A layout may place the compact choice more than once: every rendered
+   *  copy takes its own id prefix. */
+  const nextCompactCopyId = (): string => `${uid}-band-${++compactCopies}`;
   let band = $derived(view?.band);
   let receiverKnown = $derived(view?.activeReceiver.status === 'known');
   let boundsKnown = $derived(
@@ -209,10 +215,11 @@
 {#snippet bandChoice(compact = false)}
   {#if band?.bandChoices.length}
     {#if compact}
+      {@const copyId = nextCompactCopyId()}
       <div role="group" aria-label="Band select" data-testid="band-choices-compact">
         {#each band.bandChoices as choice, index (choice.name)}
           {@const permit = defaultPermitLabel(choice)}
-          {@const descriptionId = `band-choice-compact-permit-${index}`}
+          {@const descriptionId = `${copyId}-permit-${index}`}
           <HardwareButton
             active={bandChoiceBehavior.isSelected(choice.name)}
             disabled={!bandChoiceBehavior.available}

@@ -24,7 +24,10 @@
  * Isolated pool by name (`*.component.test.ts`), per the MOR-1272 doctrine.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readdirSync, readFileSync } from 'node:fs';
 import { flushSync, mount, unmount } from 'svelte';
+// @ts-expect-error -- Svelte does not publish types for its reactive test harness.
+import { proxy } from 'svelte/internal/client';
 import { t } from '$lib/i18n';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
@@ -139,6 +142,8 @@ vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
 
 import { sendCommand } from '$lib/transport/ws-client';
 import SemanticRadioSurfaces from '../SemanticRadioSurfaces.svelte';
+import HostedRadioLayoutFixture from '../../layout/__tests__/fixtures/HostedRadioLayoutFixture.svelte';
+import { BROADCAST_LW_MW_BANDS, BROADCAST_SW_BANDS } from '../../controls/broadcast-presets';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import { makeBandHandlers, makeVfoHandlers } from '$lib/runtime/commands/panel-commands';
 import {
@@ -1071,5 +1076,175 @@ describe('the layout decides whether the band key prints its permit', () => {
       expect(key.ariaLabel).toBe(before.ariaLabel);
       expect(key.defaultPermit).toBe(before.defaultPermit);
     }
+  });
+});
+
+/* ── the HAM / Broadcast tabs as a placeable instrument (MOR-7235) ─ */
+
+describe('the band tabs can be placed in any hosted layout (MOR-7235)', () => {
+  const ALL_PRESETS = [...BROADCAST_LW_MW_BANDS, ...BROADCAST_SW_BANDS];
+  const PRESET_NAMES = ALL_PRESETS.map(({ name }) => name);
+  const BROADCAST = t('core.band.tab.broadcast');
+
+  interface ProfileBands {
+    modes: string[];
+    freqRanges: { start: number; end: number; bands: { name: string; start: number; end: number; default: number }[] }[];
+  }
+
+  /** The tuning ranges, bands and modes a rig file declares. */
+  function readProfile(file: string): ProfileBands {
+    const freqRanges: ProfileBands['freqRanges'] = [];
+    let modes: string[] = [];
+    for (const section of readFileSync(`../rigs/${file}`, 'utf8').split(/^\[/m)) {
+      const number = (key: string) =>
+        Number(new RegExp(`^${key}\\s*=\\s*([\\d_]+)`, 'm').exec(section)?.[1]?.replaceAll('_', ''));
+      if (section.startsWith('[freq_ranges.ranges]]')) {
+        freqRanges.push({ start: number('start_hz'), end: number('end_hz'), bands: [] });
+      } else if (section.startsWith('[freq_ranges.ranges.bands]]')) {
+        freqRanges.at(-1)!.bands.push({
+          name: /^name\s*=\s*"([^"]+)"/m.exec(section)![1]!,
+          start: number('start_hz'), end: number('end_hz'), default: number('default_hz'),
+        });
+      } else if (section.startsWith('modes]')) {
+        const list = /^list\s*=\s*\[([^\]]*)\]/m.exec(section)![1]!;
+        modes = [...list.replace(/#.*$/gm, '').matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
+      }
+    }
+    return { modes, freqRanges };
+  }
+
+  function useProfile({ modes, freqRanges }: ProfileBands): void {
+    h.caps = { ...liveCaps(freqRanges), modes } as Capabilities;
+  }
+
+  function place(bandPlaces: string[]): { bandPlaces: string[] } {
+    target = document.createElement('div');
+    document.body.appendChild(target);
+    const props = proxy({ bandPlaces }) as { bandPlaces: string[] };
+    component = mount(HostedRadioLayoutFixture, { target, props });
+    flushSync();
+    return props;
+  }
+
+  const copy = (name: string) => q<HTMLElement>(`[data-band-place="${name}"]`)!;
+  const texts = (root: HTMLElement, selector: string) =>
+    [...root.querySelectorAll<HTMLElement>(selector)].map((node) => node.textContent?.trim());
+  const keys = (name: string) => texts(copy(name), '.grid button');
+  const tab = (name: string, label: string) =>
+    [...copy(name).querySelectorAll<HTMLButtonElement>('.band-tab')]
+      .find((node) => node.textContent?.trim() === label);
+  const key = (name: string, label: string) =>
+    [...copy(name).querySelectorAll<HTMLButtonElement>('.grid button')]
+      .find((node) => node.textContent?.trim() === label)!;
+  const openBroadcast = (name: string) => { tab(name, BROADCAST)!.click(); flushSync(); };
+
+  const rigFiles = readdirSync('../rigs').filter((file) => /^[a-z].*\.toml$/.test(file));
+  /** Profiles that cannot receive every preset; all others offer the full list. */
+  const NARROWER: Record<string, string[]> = {
+    'g7250.toml': PRESET_NAMES.filter((name) => name !== 'LW'),
+    'ic905.toml': [],
+    'ic9700.toml': [],
+  };
+
+  it('covers every shipped rig profile', () => {
+    expect(rigFiles).toHaveLength(13);
+  });
+
+  it.each(rigFiles)('offers the bands and presets %s can receive, in every copy', (file) => {
+    const profile = readProfile(file);
+    const expected = NARROWER[file] ?? PRESET_NAMES;
+    useProfile(profile);
+    place(['first', 'second']);
+    for (const name of ['first', 'second']) {
+      expect(keys(name)).toEqual(profile.freqRanges.flatMap(({ bands }) => bands.map((band) => band.name)));
+      expect(texts(copy(name), '.band-tab')).toEqual(expected.length > 0 ? ['HAM', BROADCAST] : ['HAM']);
+      if (expected.length === 0) continue;
+      openBroadcast(name);
+      expect(keys(name)).toEqual(expected);
+    }
+    expect(sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('follows the declared facts of an unfamiliar radio', () => {
+    useProfile({
+      modes: ['USB', 'AM', 'X-DIGITAL'],
+      freqRanges: [
+        { start: 5_000_000, end: 8_000_000, bands: [{ name: 'q1', start: 7e6, end: 7.2e6, default: 7.1e6 }] },
+        { start: 25_000_000, end: 27_000_000, bands: [] },
+      ],
+    });
+    place(['only']);
+    expect(keys('only')).toEqual(['q1']);
+    openBroadcast('only');
+    // 4.9 MHz lies below the first range, 9.5-21.5 MHz in the gap.
+    expect(keys('only')).toEqual(['49m', '41m', '11m']);
+  });
+
+  it('offers no AM preset to a radio without AM', () => {
+    useProfile({ modes: ['USB', 'FM'], freqRanges: BAND_PLAN as ProfileBands['freqRanges'] });
+    place(['only']);
+    expect(texts(copy('only'), '.band-tab')).toEqual(['HAM']);
+  });
+
+  it.each([['MAIN', 0], ['SUB', 1]] as const)(
+    'one press in one of two copies tunes the active receiver %s once', (active, receiver) => {
+      h.state = liveState({ active } as Partial<ServerState>);
+      place(['first', 'second']);
+      openBroadcast('second');
+      // The other copy keeps its own tab.
+      expect(keys('first')).toEqual(['40m', '20m', 'MW']);
+      key('second', '49m').click();
+      flushSync();
+      expect(vi.mocked(sendCommand).mock.calls).toEqual([
+        ['set_freq', { freq: 6_000_000, receiver }],
+        ['set_mode', { mode: 'AM', filter: 1, receiver }],
+      ]);
+      vi.mocked(sendCommand).mockClear();
+      key('first', '20m').click();
+      flushSync();
+      expect(vi.mocked(sendCommand).mock.calls).toEqual([
+        ['set_band', { band: 5, ...(receiver === 0 ? {} : { receiver }) }],
+      ]);
+    },
+  );
+
+  it('turns both tabs off and says why while the active receiver is unconfirmed', () => {
+    const state = liveState() as unknown as Record<string, unknown>;
+    const fieldStatus = { ...(state.fieldStatus as Record<string, unknown>) };
+    delete fieldStatus.active;
+    h.state = { ...state, active: undefined, fieldStatus };
+    place(['only']);
+    expect(key('only', '20m').disabled).toBe(true);
+    openBroadcast('only');
+    const preset = key('only', '49m');
+    expect(preset.disabled).toBe(true);
+    expect(preset.title).toBe(t('core.band.entry.reason.receiverUnconfirmed'));
+    preset.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    flushSync();
+    expect(sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('gives every copy its own ids, and adding, moving or removing a copy sends nothing', () => {
+    const props = place(['first', 'second']);
+    const describedBy = (name: string) => [...copy(name).querySelectorAll('.grid button')]
+      .map((node) => node.getAttribute('aria-describedby')!);
+    const check = (names: string[]) => {
+      const ids = [...target.querySelectorAll('[id]')].map((node) => node.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      for (const name of names) {
+        expect(describedBy(name)).toHaveLength(3);
+        for (const id of describedBy(name)) expect(copy(name).querySelector(`[id="${id}"]`)).not.toBeNull();
+      }
+    };
+    check(['first', 'second']);
+    openBroadcast('second');
+    for (const places of [['second', 'first'], ['third', 'second', 'first'], ['second']]) {
+      props.bandPlaces = places;
+      flushSync();
+      // The moved copy keeps its open tab.
+      expect(keys('second')).toContain('49m');
+      check(places.filter((name) => name !== 'second'));
+    }
+    expect(sendCommand).not.toHaveBeenCalled();
   });
 });
