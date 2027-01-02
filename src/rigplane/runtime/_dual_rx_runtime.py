@@ -46,6 +46,7 @@ from rigplane.commands import (
 from rigplane.commands import (
     parse_selected_mode_response as _parse_selected_mode_response,
 )
+from rigplane.core.command_service import FrequencyRefusedError, FrequencyRefusal
 from rigplane.core.exceptions import (
     CommandError,
     CommandRejectedError,
@@ -667,6 +668,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         # Known only when both registers were just read; a remembered slot's
         # stored frequency may be older than the radio's own dial.
         previous_hz: int | None = None
+        other_hz: int | None = None
         if slot is None:
             selected = await self._read_selected_frequency()
             slot_a = await self._read_absolute_slot_frequency("A")
@@ -711,6 +713,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 )
                 slot = "B"
             previous_hz = slot_a if slot == "A" else slot_b
+            other_hz = slot_b if slot == "A" else slot_a
         require_selection()
 
         def mismatch(observed: int) -> CommandError:
@@ -732,6 +735,22 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             )
             observed = await FrequencyReadback.settle(freq_hz, read_selected)
             if observed != freq_hz:
+                if (
+                    other_hz is not None
+                    and previous_hz is not None
+                    and observed == previous_hz
+                    and previous_hz != other_hz
+                    and selection_current()
+                ):
+                    # The selected VFO still holds the value it had before
+                    # the write, and that is not the other VFO's value: the
+                    # radio acknowledged the write but kept the previous
+                    # value, so nothing to write back and nobody to blame
+                    # for a selection change.
+                    previous_hz = None
+                    raise FrequencyRefusedError(
+                        FrequencyRefusal(requested_hz=freq_hz, kept_hz=observed)
+                    )
                 raise mismatch(observed)
         except BaseException:
             # The failed write must not leave the new frequency behind:
