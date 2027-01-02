@@ -357,7 +357,8 @@ describe('the A and B keys can be placed in any hosted layout', () => {
     + `[data-vfo-select][data-vfo-slot="${letter}"], [data-vfo-slot="${letter}"] [data-vfo-select]`,
   )].filter((node) => !node.disabled);
 
-  it('no surface offers a VFO the radio has already named, and one press stays one command', () => {
+  it('a press on a marked frequency row is one command, whether or not its VFO is the named one', () => {
+    vi.useFakeTimers();
     h.caps = pairCaps({ vfoReadback: 'none' });
     const show: [string, () => unknown, number][] = [
       // The text key, the row and the two placed keys.
@@ -369,14 +370,20 @@ describe('the A and B keys can be placed in any hosted layout', () => {
       h.state = frequencyRows('A');
       mountIt();
       expect(target.querySelector('[data-vfo-selected-slot="true"]')?.getAttribute('data-vfo-slot'), name).toBe('A');
-      expect(offers('A'), name).toEqual([]);
-      const keys = offers('B');
-      expect(keys, name).toHaveLength(copies);
-      for (const node of keys) press(node);
-      expect(commands(), name).toEqual([['set_vfo', { vfo: 'B' }]]);
+      // The named VFO: the mark it already has is no confirmation.
+      const named = offers('A');
+      expect(named, name).toHaveLength(copies);
+      for (const node of named) press(node);
+      expect(commands(), name).toEqual([['set_vfo', { vfo: 'A' }]]);
+      vi.advanceTimersByTime(2500);
+      flushSync();
+      // The other one: its mark ends the wait.
+      const other = offers('B');
+      expect(other, name).toHaveLength(copies);
+      for (const node of other) press(node);
+      expect(commands(), name).toEqual([['set_vfo', { vfo: 'A' }], ['set_vfo', { vfo: 'B' }]]);
       h.state = frequencyRows('B');
       publish();
-      expect(offers('B'), name).toEqual([]);
       expect(offers('A'), name).toHaveLength(copies);
       vi.mocked(sendCommand).mockClear();
       unmount(component!);
@@ -385,11 +392,37 @@ describe('the A and B keys can be placed in any hosted layout', () => {
     }
   });
 
-  it('a single readout ends the wait as soon as its daemon names the VFO', () => {
+  // A RigPlane rigctld in front of an X6200 answers its cached letter: after B
+  // is chosen on the front panel every poll still says A, freshly.
+  it('an outdated letter of a daemon can be corrected, with one command per press', () => {
+    vi.useFakeTimers();
+    h.caps = pairCaps({ model: 'X6200', vfoScheme: 'single', capabilities: ['vfo'], vfoSelect: true });
+    place();
+    const poll = () => { h.state = pairState('A'); publish(); };
+    for (const first of [0, 1, 2]) {
+      poll();
+      expect(lit(target.querySelector('[data-vfo-place="first"]')!)).toEqual(['A']);
+      // The text key and the two placed keys.
+      const keys = offers('A');
+      expect(keys).toHaveLength(3);
+      press(keys[first]);
+      for (const elapsed of [0, 1000, 1499]) {
+        vi.advanceTimersByTime(elapsed);
+        poll();
+        expect(offers('A')).toEqual([]);
+        for (const node of keys) press(node);
+      }
+      expect(commands()).toEqual([['set_vfo', { vfo: 'A' }]]);
+      vi.mocked(sendCommand).mockClear();
+      vi.advanceTimersByTime(1);
+      flushSync();
+    }
+  });
+
+  it('a single readout ends the wait as soon as its daemon names the other VFO', () => {
     h.caps = pairCaps({ vfoScheme: 'single', capabilities: ['vfo'], vfoSelect: true });
     place();
     expect(lit(target.querySelector('[data-vfo-place="first"]')!)).toEqual(['A']);
-    expect(offers('A')).toEqual([]);
     press(key('first', 'B'));
     expect(offers('B')).toEqual([]);
     h.state = pairState('B');
@@ -398,6 +431,12 @@ describe('the A and B keys can be placed in any hosted layout', () => {
     // The text key and the two placed keys.
     expect(offers('A')).toHaveLength(3);
     expect(commands()).toEqual([['set_vfo', { vfo: 'B' }]]);
+  });
+
+  it('only the Standard bridge keeps the key of the named VFO off', () => {
+    place();
+    expect(standardKey('A').disabled).toBe(true);
+    expect([key('first', 'A').disabled, key('second', 'A').disabled]).toEqual([false, false]);
   });
 
   it.each([

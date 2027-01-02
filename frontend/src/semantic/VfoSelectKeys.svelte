@@ -1,7 +1,7 @@
 <!--
   VfoSelectKeys — the A and B keys of one receiver (MOR-7235). The Standard
-  bridge draws them and a layout can place them; the letter in use is lit only
-  when the radio has named it, and then only the other key can be pressed.
+  bridge draws them and a layout can place them. The letter in use is lit only
+  when the radio has named it.
 -->
 <script lang="ts">
   import { HardwareButton } from '$lib/Button';
@@ -12,6 +12,10 @@
   interface Props {
     /** The VFO in use, or null while the radio has not named it. */
     selected: VfoLetter | null;
+    /** Keeps the key of the VFO in use off, as the Standard bridge always has.
+     *  Elsewhere it can be pressed: no published fact says that a letter comes
+     *  from the radio itself, and an outdated one must stay correctable. */
+    lockSelected?: boolean;
     disabled?: boolean;
     /** A selection was sent and the radio has not confirmed it yet. */
     waiting?: boolean;
@@ -20,13 +24,15 @@
     onSelect: (letter: VfoLetter) => void;
   }
 
-  let { selected, disabled = false, waiting = false, linkReason, onSelect }: Props = $props();
+  let {
+    selected, lockSelected = false, disabled = false, waiting = false, linkReason, onSelect,
+  }: Props = $props();
 
   const reasonId = $props.id();
   let reason = $derived(disabled ? t('core.vfo.select.receiverUnavailableReason')
     : waiting ? t('core.vfo.select.pendingReason') : undefined);
-  let help = $derived(selected === null
-    ? linkReason ?? t('core.vfo.ops.identityUnknownReason') : controlTooltip('vfoSelect'));
+  let help = $derived(selected === null ? linkReason ?? t('core.vfo.ops.identityUnknownReason')
+    : lockSelected ? controlTooltip('vfoSelect') : linkReason ?? controlTooltip('vfoSelect'));
 </script>
 
 <div class="standard-vfo-selectors" aria-label="Select VFO">
@@ -36,7 +42,7 @@
       color="cyan"
       active={selected === id}
       ariaLabel={`SELECT ${id}`}
-      disabled={reason !== undefined || selected === id}
+      disabled={reason !== undefined || (lockSelected && selected === id)}
       title={reason ?? help}
       describedBy={reason === undefined ? undefined : reasonId}
       data={{ 'standard-select-vfo': id, ...(selected === null ? { 'vfo-select-absolute': id } : {}) }}

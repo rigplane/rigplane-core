@@ -23,24 +23,27 @@ export function selectedVfoLetter(
 
 export interface VfoSelectionWait {
   /** The VFO in use on this receiver, or null while the radio has not named
-   *  it. No surface offers this letter: there is nothing to choose. */
+   *  it. It is what the page last heard, not proof: the letter stays
+   *  choosable, or an outdated one could not be corrected. */
   selected(receiver: ReceiverId): VfoLetter | null;
   /** A selection on this receiver was sent and is not confirmed yet. */
   waiting(receiver: ReceiverId): boolean;
-  /** Runs `send` unless the letter is already in use or a selection on this
-   *  receiver is still waiting. */
+  /** Runs `send` unless a selection on this receiver is still waiting. */
   request(receiver: ReceiverId, letter: VfoLetter, send: () => void): void;
 }
 
 interface PendingSelection {
   readonly letter: VfoLetter;
+  /** The letter was already named at the press, so that reading cannot
+   *  confirm it: the wait ends on its time. */
+  readonly alreadyNamed: boolean;
   readonly session: string | null;
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
 /**
  * One wait for every copy of the keys on a page. It ends when `selected`
- * names the requested VFO, after the time above, or when `session` changes
+ * names a newly requested VFO, after the time above, or when `session` changes
  * (another connection or another radio). Call it while a component initialises.
  */
 export function createVfoSelectionWait(
@@ -56,7 +59,8 @@ export function createVfoSelectionWait(
   $effect(() => {
     for (const receiver of ['MAIN', 'SUB'] as const) {
       const wait = pending[receiver];
-      if (wait && (wait.session !== session() || wait.letter === selected(receiver))) end(receiver);
+      if (wait && (wait.session !== session()
+        || (!wait.alreadyNamed && wait.letter === selected(receiver)))) end(receiver);
     }
   });
   $effect(() => () => { end('MAIN'); end('SUB'); });
@@ -65,11 +69,12 @@ export function createVfoSelectionWait(
     selected,
     waiting: (receiver) => pending[receiver] !== undefined,
     request(receiver, letter, send) {
-      if (pending[receiver] || selected(receiver) === letter) return;
+      if (pending[receiver]) return;
       pending = {
         ...pending,
         [receiver]: {
-          letter, session: session(), timer: setTimeout(() => end(receiver), CONFIRMATION_WAIT_MS),
+          letter, alreadyNamed: selected(receiver) === letter, session: session(),
+          timer: setTimeout(() => end(receiver), CONFIRMATION_WAIT_MS),
         },
       };
       send();

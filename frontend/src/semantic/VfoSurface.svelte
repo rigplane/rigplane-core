@@ -632,7 +632,7 @@
   }
 
   function isSelectable(vfo: VfoViewModel): boolean {
-    return hasVfoPair && vfo.slot.kind !== 'relative' && !vfo.isActive && vfo.isSelectedSlot !== true
+    return hasVfoPair && vfo.slot.kind !== 'relative' && !vfo.isActive
       && (slotSelectable || vfo.slot.kind === 'unslotted');
   }
 
@@ -1110,21 +1110,20 @@
         ? t('core.vfo.select.pendingReason')
         : undefined}
     {@const absoluteReasonId = reasonId('select-absolute', absoluteReason)}
-    {@const absoluteSelected = selection.selected(relativeReceiver)}
-    {@const absoluteHelp = absoluteSelected === null ? linkReason ?? relativeSelectionHelp : controlTooltip('vfoSelect')}
+    {@const absoluteHelp = linkReason ?? (selection.selected(relativeReceiver) === null ? relativeSelectionHelp : controlTooltip('vfoSelect'))}
     <div class="vfo-identity-selectors" data-testid="vfo-identity-selectors">
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="A"
         title={absoluteReason ?? absoluteHelp} aria-label="Select VFO A"
         aria-describedby={absoluteReasonId}
-        disabled={disabled || relativeSelectionPending || absoluteSelected === 'A'}
+        disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('A')}
       >Select VFO A</button>
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="B"
         title={absoluteReason ?? absoluteHelp} aria-label="Select VFO B"
         aria-describedby={absoluteReasonId}
-        disabled={disabled || relativeSelectionPending || absoluteSelected === 'B'}
+        disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('B')}
       >Select VFO B</button>
       {#if absoluteReason !== undefined}
@@ -1172,7 +1171,7 @@
 
   {#snippet standardPairSelectors(pair: { receiver: ReceiverId; left: VfoViewModel; right: VfoViewModel; absolute: boolean })}
     {#if pair.absolute ? slotSelectable : !suppressIdentitySelectors && relativeReceiver !== null}
-      <VfoSelectKeys selected={selection.selected(pair.receiver)} {linkReason}
+      <VfoSelectKeys selected={selection.selected(pair.receiver)} lockSelected={pair.absolute} {linkReason}
         disabled={disabled || disabledForReceiver?.(pair.receiver) === true}
         waiting={selection.waiting(pair.receiver)} onSelect={(id) => selectLetter(pair.receiver, id)} />
     {/if}
@@ -1234,7 +1233,7 @@
               active: choice.isActive, activeSlot: choice.isActiveSlot, txTarget: choice.isTxTarget,
               selectedSlot: choice.isSelectedSlot === true,
               disabled: disabled || selectionWaiting(choice) || choice.slot.kind === 'unknown' || choice.slot.kind === 'relative'
-                || choice.isSelectedSlot === true || (!slotSelectable && choice.slot.kind === 'slotted'),
+                || (!slotSelectable && choice.slot.kind === 'slotted'),
               reason: choice.slot.kind === 'relative' ? identityOnlyReasonText() : selectReasonText(choice),
             }]
           : [])}
