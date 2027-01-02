@@ -215,8 +215,12 @@ describe('the server says whether VFO A or B can be chosen', () => {
     h.caps = pairCaps(over as unknown as Partial<Capabilities>);
     for (const appearance of ['standard', 'sdr', 'semantic'] as const) {
       const root = render(appearance);
-      const buttons = [...keysIn(root), ...root.querySelectorAll('[data-vfo-select]')];
+      const buttons = [...root.querySelectorAll<HTMLButtonElement>(`${KEYS}, [data-vfo-select]`)];
       expect(buttons.length > 0, appearance).toBe(offered);
+      buttons.find((button) => /B$/.test(button.textContent?.trim() ?? ''))?.click();
+      flushSync();
+      expect(commands(), appearance).toEqual(offered ? [['set_vfo', { vfo: 'B' }]] : []);
+      vi.mocked(sendCommand).mockClear();
       unmount(component!);
       component = null;
       root.remove();
