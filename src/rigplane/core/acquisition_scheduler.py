@@ -12,7 +12,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, TypedDict
 
-from rigplane.core.exceptions import BackgroundSendDropped, CommandError
+from rigplane.core.exceptions import BackgroundSendDropped
 from rigplane.core.state_acquisition_policy import (
     ACQUISITION_BUDGET_MARGIN,
     SLOW_RECEIVER_DEMOTION_PATH,
@@ -445,16 +445,6 @@ class IcomCivAcquisitionExecutor:
                 if sent:
                     return AcquisitionExecutionResult(sent_paths=tuple(sent))
                 raise
-            except CommandError as exc:
-                # The send seats check the receive-only list against the
-                # body that really goes out (a 0x27 scope read with the live
-                # scope receiver substituted in). A read the substituted
-                # body forbids ends only itself here, never its poll group.
-                if getattr(exc, "reason_code", None) != "receive_only":
-                    raise
-                failed.append(path)
-                failure_reason = failure_reason or "receive_only_refused"
-                continue
             sent_queries.add(query)
             sent.append(path)
         return AcquisitionExecutionResult(

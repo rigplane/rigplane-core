@@ -1450,3 +1450,243 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     }
   });
 });
+
+describe('RxPlayer kept context across automatic stops (MOR-7168)', () => {
+  it('keeps one context across a kept stop and restart, dropping the queued sound', () => {
+    let constructions = 0;
+    const factory = (globalThis as any).AudioContext;
+    (globalThis as any).AudioContext = function () { constructions++; return factory(); } as any;
+    try {
+      const p = new RxPlayer();
+      p.start();
+      expect(constructions).toBe(1);
+      ctx.currentTime = 0;
+      p.feed(pcm16(480));
+      const scheduled = ctx._lastSrc;
+      expect(scheduled.start).toHaveBeenCalledTimes(1);
+      // The link drops while LIVE is still wanted: stop playing, keep the graph.
+      p.stop({ keepContext: true });
+      expect(ctx.close).not.toHaveBeenCalled();
+      expect(p.active).toBe(true);
+      expect(p.kept).toBe(true);
+      // Nothing queued before the cut may be heard after it.
+      expect(scheduled.stop).toHaveBeenCalledTimes(1);
+      // The link returns: the same context goes on, counters start over.
+      p.start();
+      expect(p.kept).toBe(false);
+      expect(constructions).toBe(1);
+      ctx.currentTime = 10;
+      p.feed(pcm16(480));
+      expect(ctx._lastSrc.start).toHaveBeenCalledTimes(1);
+      expect(p.stats().playback.scheduledFrames).toBe(1);
+      // LIVE off afterwards still closes.
+      p.stop();
+      expect(ctx.close).toHaveBeenCalledTimes(1);
+    } finally {
+      (globalThis as any).AudioContext = factory;
+    }
+  });
+
+  it('closes a kept context on explicit stop (LIVE off during the outage)', () => {
+    const p = new RxPlayer();
+    p.start();
+    p.feed(pcm16(480));
+    p.stop({ keepContext: true });
+    expect(p.active).toBe(true);
+    expect(ctx.close).not.toHaveBeenCalled();
+    p.stop();
+    expect(p.active).toBe(false);
+    expect(ctx.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a live non-kept context alone when start meets it interrupted', () => {
+    let constructions = 0;
+    const factory = (globalThis as any).AudioContext;
+    (globalThis as any).AudioContext = function () { constructions++; return factory(); } as any;
+    try {
+      const p = new RxPlayer();
+      p.start();
+      expect(p.kept).toBe(false);
+      // iOS reports 'interrupted' mid-session and resumes by itself.
+      ctx.state = 'interrupted';
+      p.start();
+      expect(constructions).toBe(1);
+      expect(ctx.close).not.toHaveBeenCalled();
+      expect(p.kept).toBe(false);
+      expect(p.active).toBe(true);
+      p.stop();
+    } finally {
+      (globalThis as any).AudioContext = factory;
+    }
+  });
+
+  it('keeps a kept interrupted context for a later gesture, and replaces a kept closed one', async () => {
+    let constructions = 0;
+    const factory = (globalThis as any).AudioContext;
+    (globalThis as any).AudioContext = function () { constructions++; return factory(); } as any;
+    try {
+      const p = new RxPlayer();
+      p.start();
+      // Park it, then iOS reports 'interrupted' mid-session.
+      p.stop({ keepContext: true });
+      expect(p.kept).toBe(true);
+      expect(ctx.close).not.toHaveBeenCalled();
+      ctx.state = 'interrupted';
+      // The next start keeps the operator's context — never closes it — and
+      // does not resume it by itself: only a gesture may do that.
+      p.start();
+      expect(constructions).toBe(1);
+      expect(ctx.close).not.toHaveBeenCalled();
+      expect(p.kept).toBe(false);
+      expect(p.active).toBe(true);
+      expect(ctx.resume).not.toHaveBeenCalled();
+      // A tap brings the sound back through the same resume path.
+      window.dispatchEvent(new Event('pointerdown'));
+      expect(p.stats().playback.resumeOutcome).toBe('pending');
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctx.resume).toHaveBeenCalledTimes(1);
+      expect(p.stats().playback.resumeOutcome).toBe('resolved');
+      // A kept context that reached 'closed' is replaced instead.
+      p.stop({ keepContext: true });
+      ctx.state = 'closed';
+      p.start();
+      expect(ctx.close).toHaveBeenCalledTimes(1);
+      expect(constructions).toBe(2);
+      // The fake is shared by every construction: a fresh context runs.
+      ctx.state = 'running';
+      expect(p.active).toBe(true);
+      p.stop();
+    } finally {
+      (globalThis as any).AudioContext = factory;
+    }
+  });
+
+  it('keeps resume listeners attached across kept stops without doubling them', () => {
+    const add = vi.spyOn(document, 'addEventListener');
+    const remove = vi.spyOn(document, 'removeEventListener');
+    try {
+      const p = new RxPlayer();
+      p.start();
+      p.stop({ keepContext: true });
+      p.start();
+      p.stop({ keepContext: true });
+      p.start();
+      const added = add.mock.calls.filter(([event]) => event === 'visibilitychange');
+      expect(added.length).toBe(1);
+      expect(remove.mock.calls.filter(([event]) => event === 'visibilitychange')).toEqual([]);
+      p.stop();
+      expect(remove).toHaveBeenCalledWith('visibilitychange', added[0][1]);
+    } finally {
+      add.mockRestore();
+      remove.mockRestore();
+    }
+  });
+
+  it('runs no renewal timer while kept stopped, and renews again after the restart', async () => {
+    const WEBKITGTK_UA =
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => WEBKITGTK_UA });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    ctx.suspend = vi.fn().mockImplementation(() => {
+      ctx.state = 'suspended';
+      return Promise.resolve();
+    });
+    ctx.resume = vi.fn().mockImplementation(() => {
+      ctx.state = 'running';
+      return Promise.resolve();
+    });
+    try {
+      const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+      p.stop({ keepContext: true });
+      expect(ctx.close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(400_000);
+      expect(ctx.suspend).not.toHaveBeenCalled();
+      p.start(); p.feed(pcm16(480));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(ctx.suspend).toHaveBeenCalledTimes(1);
+      p.stop();
+    } finally {
+      vi.useRealTimers();
+      delete (navigator as any).userAgent;
+    }
+  });
+
+  it('a kept stop during the renewal suspend never trims the restarted queue but still resumes', async () => {
+    const WEBKITGTK_UA =
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => WEBKITGTK_UA });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let releaseSuspend!: () => void;
+    // The context stays 'running' until the pending suspend settles, after
+    // the restart: only the renewal's own resume can bring it back then.
+    ctx.suspend = vi.fn().mockImplementation(() => new Promise<void>((resolve) => {
+      releaseSuspend = () => { ctx.state = 'suspended'; resolve(); };
+    }));
+    ctx.resume = vi.fn().mockImplementation(() => {
+      ctx.state = 'running';
+      return Promise.resolve();
+    });
+    try {
+      const p = new RxPlayer();
+      p.start();
+      p.feed(pcm16(480));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(ctx.suspend).toHaveBeenCalledTimes(1);
+      // The link drops and returns while the renewal suspend is in flight.
+      p.stop({ keepContext: true });
+      p.start();
+      ctx.currentTime = 10;
+      for (let i = 0; i < 10; i++) p.feed(pcm16(480));
+      const tail = ctx._lastSrc;
+      const droppedBefore = p.stats().droppedFrames;
+      expect(ctx.resume).not.toHaveBeenCalled();
+      releaseSuspend();
+      await vi.advanceTimersByTimeAsync(0);
+      // The restarted queue is intact, and the late suspend did not leave
+      // the kept context suspended.
+      expect(tail.stop).not.toHaveBeenCalled();
+      expect(p.stats().droppedFrames).toBe(droppedBefore);
+      expect(ctx.resume).toHaveBeenCalled();
+      expect(ctx.state).toBe('running');
+      p.stop();
+    } finally {
+      vi.useRealTimers();
+      delete (navigator as any).userAgent;
+    }
+  });
+
+  it('a kept stop with no restart never trims the queue fed afterwards', async () => {
+    const WEBKITGTK_UA =
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => WEBKITGTK_UA });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let releaseSuspend!: () => void;
+    ctx.suspend = vi.fn().mockImplementation(
+      () => new Promise<void>((resolve) => { releaseSuspend = resolve; }),
+    );
+    try {
+      const p = new RxPlayer();
+      p.start();
+      p.feed(pcm16(480));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(ctx.suspend).toHaveBeenCalledTimes(1);
+      // Stopped and never restarted: the suspend lands late, but the queue
+      // fed onto the parked context afterwards is not its backlog to trim.
+      // (The fake suspend leaves the state alone so the feed schedules.)
+      p.stop({ keepContext: true });
+      ctx.currentTime = 10;
+      for (let i = 0; i < 10; i++) p.feed(pcm16(480));
+      const tail = ctx._lastSrc;
+      const droppedBefore = p.stats().droppedFrames;
+      releaseSuspend();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(tail.stop).not.toHaveBeenCalled();
+      expect(p.stats().droppedFrames).toBe(droppedBefore);
+      p.stop();
+    } finally {
+      vi.useRealTimers();
+      delete (navigator as any).userAgent;
+    }
+  });
+});

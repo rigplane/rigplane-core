@@ -16,6 +16,7 @@
   
   import { runtime } from '$lib/runtime';
   import { getWsConnected, hasEverConnected } from '$lib/stores/connection.svelte';
+  import { deriveVfoEqualizeTooltip } from '$lib/runtime/adapters/vfo-adapter';
   import { deriveLinkFault } from '$lib/runtime/adapters/link-fault';
   import { applyModeDefault } from '$lib/stores/tuning.svelte';
   import { getKeyboardConfig, getScopeSource, hasAnyScope, hasSpectrum } from '$lib/stores/capabilities.svelte';
@@ -430,10 +431,8 @@
   // The Operating group below exists while ANY of its members lacks a
   // main-screen home: the VFO row (shown only without the semantic deck) or an
   // undeclared DSP / RF front end / RIT-XIT / CW surface (AGC rides on DSP).
-  // MOR-7061: a receive-only radio refuses every one of them.
-  let hasSettingsRadioControls = $derived(caps?.receiveOnly !== true && (!semanticDeck
-    || !declared.has('dsp') || !declared.has('rfFrontEnd') || !declared.has('ritXitScan')
-    || !declared.has('cwKeyer')));
+  let hasSettingsRadioControls = $derived(!semanticDeck || !declared.has('dsp')
+    || !declared.has('rfFrontEnd') || !declared.has('ritXitScan') || !declared.has('cwKeyer'));
 
   /**
    * MOR-5791 C1 — the single guarded entry point for the desktop Settings
@@ -1048,7 +1047,7 @@
         indicator="edge-left"
         color="cyan"
         ariaLabel={t('core.vfo.ops.equalize')}
-        title={controlTooltip('vfoEqualize')}
+        title={deriveVfoEqualizeTooltip()}
         onclick={vfoHandlers.onEqual}
         data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
       >

@@ -22,6 +22,7 @@
 -->
 <script lang="ts">
   import { deriveQsyRecent } from '$lib/runtime/adapters/qsy-history-adapter';
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
 
   interface Props {
     /** Invoked when a recent-QSY chip is tapped. Parent routes to runtime. */
@@ -62,7 +63,7 @@
           type="button"
           class="slot slot-qsy"
           onclick={() => handleQsyClick(entry.freqHz, entry.mode)}
-          title={`Return to ${formatFreqShort(entry.freqHz)} MHz ${entry.mode}`}
+          title={controlTooltip(entry.mode === '' ? 'qsyReturnFreqOnly' : 'qsyReturn')}
         >
           <span class="slot-value">{formatFreqShort(entry.freqHz)}</span>
           <span class="slot-mode">{entry.mode}</span>

@@ -35,7 +35,10 @@ vi.mock('$lib/runtime/adapters/panel-adapters', () => ({
   bindVfoTunerContext: () => ({ read: bindings.read }),
 }));
 
-vi.mock('$lib/runtime/adapters/vfo-adapter', () => ({ deriveVfoOps: () => props.ops }));
+vi.mock('$lib/runtime/adapters/vfo-adapter', () => ({
+  deriveVfoOps: () => props.ops,
+  deriveVfoEqualizeTooltip: () => 'Copy one VFO to the other',
+}));
 vi.mock('$lib/runtime/commands/panel-commands', () => ({
   makeVfoHandlers: () => bindings.vfo,
   makeRitXitHandlers: () => bindings.ritXit,

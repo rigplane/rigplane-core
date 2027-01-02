@@ -168,9 +168,6 @@ class RadioScopeSource:
         self._preset_semantics = profile.scope_span_preset_semantics
         self._caps = radio_scope_capabilities(profile, max_fps=max_fps)
         self._callbacks: list[Callable[[NativeFrame], None]] = []
-        # A receive-only radio is shown as it is: a follow view writes nothing
-        # and is granted the whole window the radio reports, in every mode.
-        self._window_is_the_radios = profile.receive_only_bodies is not None
         self._active = False
         self._native_widths: dict[int, int] = {}
         # MOR-4392 round 2: last streamed (mode, coverage) per receiver —
@@ -269,11 +266,8 @@ class RadioScopeSource:
         the hub regrants); the ``set_view`` fixed branch passes that
         same remembered window, so both paths agree. The scroll modes
         move their own edges on the radio; the view is whatever window
-        the frames report. CENTER keeps the rule above, except on a
-        receive-only radio, whose window is its own in CENTER too.
+        the frames report. CENTER keeps the rule above.
         """
-        if self._window_is_the_radios:
-            return View(native.start_hz, native.end_hz)
         remembered = self._native_coverages.get(self._receiver(receiver))
         if remembered is not None and remembered[0] in RADIO_OWNED_WINDOW_SCOPE_MODES:
             return View(native.start_hz, native.end_hz)
@@ -315,8 +309,6 @@ class RadioScopeSource:
         apply_width: bool = True,
     ) -> GrantedView:
         selected = self._receiver(receiver)
-        if isinstance(view, FollowView) and self._window_is_the_radios:
-            return self._follow_grant(view, selected)
         resolved = self.resolve_view(view, selected)
         observed_mode = (
             await self._writer.observed_scope_mode(selected)

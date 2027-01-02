@@ -71,7 +71,6 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal, cast
 from rigplane.audio.bus import AudioBus, AudioSubscription, DeadAudioCaptureClosable
 from rigplane.audio.rx_repair import RxRepairRadio, RxSilenceRepair
 from rigplane.audio.usb_driver import AudioAlreadyStartedError
-from rigplane.core.radio_protocol import ReceiveOnlyCapable
 
 if TYPE_CHECKING:
     from rigplane.audio import AudioPacket
@@ -558,12 +557,6 @@ class AudioSession:
         A TX start failure unwinds the lease and re-raises. A press beside
         a repair round never waits for it: it registers and returns.
         """
-        radio = self._radio
-        if isinstance(radio, ReceiveOnlyCapable):
-            # A receive-only radio refuses transmit audio at once and holds
-            # no lease; receive audio is unaffected. A radio without the
-            # protocol behaves as today.
-            radio.refuse_tx_if_receive_only("acquire_tx")
         lease = TxLease(self, owner)
         if self._restoring() and self._lock.locked():
             self._tx_leases.append(lease)

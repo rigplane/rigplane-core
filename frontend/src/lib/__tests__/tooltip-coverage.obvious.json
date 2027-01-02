@@ -11,6 +11,18 @@
       "reason": "Plain x close button"
     }
   },
+  "../../components-v2/layout/DesktopSettingsDialog.svelte": {
+    "button data-testid={`settings-section-${id}`}": {
+      "count": 1,
+      "reason": "Section menu key: the visible label names the section"
+    }
+  },
+  "../../components-v2/layout/MobileNav.svelte": {
+    "button onclick={() => { activeTab = tab.id; }}": {
+      "count": 1,
+      "reason": "View tab key: the visible label names the view"
+    }
+  },
   "../../components-v2/layout/MobileRadioLayout.svelte": {
     "HardwareButton {d === 0 ? 'OFF' : `D${d}`}": {
       "count": 1,
@@ -25,12 +37,6 @@
       "reason": "Full-screen click-through backdrop: a tooltip would follow the pointer everywhere"
     }
   },
-  "../../components-v2/layout/DesktopSettingsDialog.svelte": {
-    "button data-testid={`settings-section-${id}`}": {
-      "count": 1,
-      "reason": "Section menu key: the visible label names the section"
-    }
-  },
   "../../components-v2/layout/RadioLayout.svelte": {
     "a {t('core.settings.txAudio.openLink')}": {
       "count": 1,
@@ -43,6 +49,12 @@
       "reason": "Plain x close button"
     }
   },
+  "../../components-v2/panels/DspPanel.svelte": {
+    "button aria-label=\"Close DSP settings\"": {
+      "count": 1,
+      "reason": "Full-screen click-through backdrop: a tooltip would follow the pointer everywhere"
+    }
+  },
   "../../components-v2/panels/EssentialsPanel.svelte": {
     "HardwareButton {m}": {
       "count": 1,
@@ -53,6 +65,10 @@
     "button Close": {
       "count": 1,
       "reason": "Plain Close button with a visible word"
+    },
+    "button aria-label=\"Close filter settings\"": {
+      "count": 1,
+      "reason": "Full-screen click-through backdrop: a tooltip would follow the pointer everywhere"
     }
   },
   "../../components-v2/panels/TxPanel.svelte": {
@@ -63,6 +79,10 @@
     "button aria-label={t('common.action.close')}": {
       "count": 1,
       "reason": "Plain x close button"
+    },
+    "button aria-label={t('core.settings.txLevels.close')}": {
+      "count": 1,
+      "reason": "Full-screen click-through backdrop: a tooltip would follow the pointer everywhere"
     }
   },
   "../../components-v2/ui/UiMenu.svelte": {
@@ -76,18 +96,40 @@
       "count": 1,
       "reason": "Popup link: the visible text is the link address"
     },
+    "button aria-label=\"Close band info\"": {
+      "count": 1,
+      "reason": "Full-screen click-through backdrop: a tooltip would follow the pointer everywhere"
+    },
     "button ✕": {
       "count": 1,
       "reason": "Plain x close button"
+    }
+  },
+  "../../components/spectrum/ScopeMorePanel.svelte": {
+    "summary onclick={(event) => toggleSection(event, panelId)}": {
+      "count": 1,
+      "reason": "Section heading: the visible label names the section"
     }
   },
   "../../components/spectrum/ScopeSettingsPopover.svelte": {
     "button x": {
       "count": 1,
       "reason": "Plain x close button"
+    },
+    "div aria-label=\"Close scope settings\"": {
+      "count": 1,
+      "reason": "Full-screen click-through backdrop: a tooltip would follow the pointer everywhere"
     }
   },
   "../../components/spectrum/SpectrumToolbar.svelte": {
+    "button aria-label=\"Close display settings\"": {
+      "count": 1,
+      "reason": "Full-screen click-through backdrop: a tooltip would follow the pointer everywhere"
+    },
+    "button aria-label=\"Close layer menu\"": {
+      "count": 1,
+      "reason": "Full-screen click-through backdrop: a tooltip would follow the pointer everywhere"
+    },
     "button aria-label=\"Close\"": {
       "count": 1,
       "reason": "Plain x close button"

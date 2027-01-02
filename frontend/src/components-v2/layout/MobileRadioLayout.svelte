@@ -292,16 +292,14 @@
   // per #842, TX-capable rigs get TX). Labels resolve through the i18n
   // catalog (RP-ML-005); glossary-stable tokens (BAND/DSP/RF/RIT/XIT/TX)
   // are kept verbatim inside the catalog VALUE — enforced by RP-ML-013A.
-  const tunable = $derived(caps?.receiveOnly !== true);
   const mobileChips = $derived([
     { id: 'essentials', label: t('core.mobile.chip.essentials'), title: t('core.tooltips.phone.tab.essentials') },
-    // MOR-7061: BAND, SCAN and MEMORY only tune, which a receive-only radio refuses.
-    ...(tunable ? [{ id: 'band', label: t('core.mobile.chip.band'), title: t('core.tooltips.phone.tab.band') }] : []),
+    { id: 'band', label: t('core.mobile.chip.band'), title: t('core.tooltips.phone.tab.band') },
     // MOR-2851: the SCOPE tab carries the panorama's view keys and the
     // semantic scope controls. It exists exactly when the radio has a
     // spectrum — the same `hasSpectrum()` gate as the panorama itself.
     ...(hasSpectrum() ? [{ id: 'scope', label: t('core.mobile.chip.scope'), title: t('core.tooltips.phone.tab.scope') }] : []),
-    ...(tunable ? [{ id: 'scan', label: t('core.mobile.chip.scan'), title: t('core.tooltips.phone.tab.scan') }] : []),
+    { id: 'scan', label: t('core.mobile.chip.scan'), title: t('core.tooltips.phone.tab.scan') },
     // MOR-6204: the MEMORY chip is a dialog chip — selecting it opens the
     // one Memory window directly instead of switching to a dead page. It
     // never becomes the selected tab, so closing the window leaves the
@@ -309,23 +307,15 @@
     // own radio place keeps the `memory_read` gate (`memoryReadable` in
     // SemanticRadioSurfaces), so a radio without it (e.g. IC-7300) still
     // gets the number grid and the local channels.
-    ...(tunable ? [{ id: 'memory', label: t('core.mobile.chip.memory'), title: t('core.tooltips.phone.tab.memory'), dialog: true }] : []),
-    // MOR-7061: on a receive-only radio the RF and DSP tabs hold nothing
-    // usable — every control in RfFrontEnd/DspPanel writes, which Core
-    // refuses — so neither chip is offered. The AGC panel lives in DSP.
-    ...(tunable ? [{ id: 'rf', label: t('core.mobile.chip.rf'), title: t('core.tooltips.phone.tab.rf') }] : []),
+    { id: 'memory', label: t('core.mobile.chip.memory'), title: t('core.tooltips.phone.tab.memory'), dialog: true },
+    { id: 'rf', label: t('core.mobile.chip.rf'), title: t('core.tooltips.phone.tab.rf') },
     // DSP chip carries the level/threshold controls that ESSENTIALS exposes
     // only as on/off toggles (codex P2 on PR #925 — removing the SETUP
     // DSP panel left no mobile path to tune NR level, NB level, notch freq).
-    ...(tunable ? [{ id: 'dsp', label: t('core.mobile.chip.dsp'), title: t('core.tooltips.phone.tab.dsp') }] : []),
+    { id: 'dsp', label: t('core.mobile.chip.dsp'), title: t('core.tooltips.phone.tab.dsp') },
     ...(ritXit.hasRit || ritXit.hasXit ? [{ id: 'rit', label: t('core.mobile.chip.ritXit'), title: t('core.tooltips.phone.tab.rit') }] : []),
     ...(txCapable ? [{ id: 'tx', label: t('core.mobile.chip.tx'), title: t('core.tooltips.phone.tab.tx') }] : []),
   ]);
-
-  // MOR-7061: the sheets can be open while the page moves to a receive-only radio.
-  $effect(() => {
-    if (!tunable) setupOpen = modeModalOpen = filterModalOpen = false;
-  });
 
   // Reset to ESSENTIALS if the active chip disappears from the list
   // (e.g., capability refresh after reconnecting to a non-TX radio).
@@ -579,13 +569,6 @@
   let releaseGivenUpOnAir = $derived(
     pttFabClaim === 'on-air' && isReleaseUnconfirmedNotice(txState.notice),
   );
-  // MOR-7061: the bottom strip stays only while it holds something — the
-  // tuning keys, or the UNKEY/PTT release path which behaves as today.
-  // Otherwise the fixed-height bar would stand empty.
-  const showTuningStrip = $derived(
-    tunable || txCapable || pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air' || releaseGivenUpOnAir,
-  );
-
   // ── TX indicator color: the information channel (managed RF state, then
   // where the frequency sits against the listed ranges) ──
   let txPermit = $derived(getTxPermit(mainVfo.freq, caps?.txBands));
@@ -825,9 +808,7 @@
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(sync);
     resize?.observe(node);
     sync();
-    // MOR-7061: an unmounted bar publishes 0 — otherwise a removed strip
-    // would keep its old height in the bottom inset. Unchanged while
-    // mounted, so every other radio reads exactly as before.
+    // An unmounted bar publishes 0, or its old height would stay in the inset.
     return { destroy: () => { resize?.disconnect(); publish(0); } };
   }
 
@@ -912,8 +893,6 @@
         <span class="m-vfo-memory"><MemoryTag tag={memoryTag} /></span>
       {/if}
     </div>
-    <!-- MOR-7061: a receive-only radio offers no mode choice; the mode stays a reading. -->
-    {#if tunable}
     <div class="m-ls-quick-modes">
       {#each QUICK_MODES as m}
         <button
@@ -923,9 +902,6 @@
         >{m}</button>
       {/each}
     </div>
-    {:else}
-    <span class="m-ls-mode">{dvActiveVfoMode}</span>
-    {/if}
     <!-- MOR-2705 part 4a: calibration is a profile fact — an uncalibrated
          radio draws no S-unit number and no dBm readout at all for the
          whole session (no empty reserved slot); a calibrated radio keeps
@@ -938,9 +914,6 @@
     {/if}
     </div>
     <div class="m-ls-controls">
-      <!-- MOR-7061: tune controls are not drawn on a receive-only radio;
-           UNKEY and PTT below stay exactly as they are. -->
-      {#if tunable}
       <button class="m-ls-step-btn" title={t('core.tooltips.phone.step')} onclick={() => (stepPickerOpen = !stepPickerOpen)}>
         {formatStep(tuningStep)}
       </button>
@@ -950,7 +923,6 @@
       <button class="m-ls-tune-btn" onclick={() => tuneBy(1)} title={t('core.mobile.tune.upStep')}>
         <ChevronRight size={20} />
       </button>
-      {/if}
       <span class="m-ls-filter">{activeVfo.filter}</span>
       {#if txCapable || pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
         <!-- Unkey is never gated (NEVER_GUARDED.unkey). MOR-5457: the
@@ -1030,16 +1002,12 @@
   <header class="m-vfo-bar" bind:this={receiverDeckElement} style={receiverDeckStyle}>
     {#if hasDualReceiver()}
       <div class="m-receiver-selector" role="group" aria-label={t('core.mobile.receiverSelector.label')}>
-        <!-- MOR-7061: Core refuses the receiver select on a receive-only
-             radio — the pills stay drawn and the active one stays marked
-             (a reading), but both are disabled like on the desktop. -->
         <button
           type="button"
           class="m-receiver-pill"
           class:m-receiver-pill-active={activeReceiver === 'MAIN'}
           aria-pressed={activeReceiver === 'MAIN'}
           title={t('core.tooltips.phone.receiver')}
-          disabled={!tunable}
           onclick={() => selectReceiver('MAIN')}
         >
           {receiverLabel('MAIN')}
@@ -1050,7 +1018,6 @@
           class:m-receiver-pill-active={activeReceiver === 'SUB'}
           aria-pressed={activeReceiver === 'SUB'}
           title={t('core.tooltips.phone.receiver')}
-          disabled={!tunable}
           onclick={() => selectReceiver('SUB')}
         >
           {receiverLabel('SUB')}
@@ -1065,13 +1032,10 @@
       <div class="m-vfo-freq" bind:this={vfoFreqElement}>
         <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
       </div>
-      <!-- MOR-7061: the sheet holds radio settings only, all refused by a receive-only radio. -->
-      {#if tunable}
-        <button class="m-settings-btn" onclick={(event) => void requestOpen('setup-entry', 'root', event.currentTarget)} aria-label={t('core.mobile.setupButton')} title={t('core.tooltips.phone.setup')}>
-          <Settings size={16} />
-          <span>{t('core.mobile.sheet.setup')}</span>
-        </button>
-      {/if}
+      <button class="m-settings-btn" onclick={(event) => void requestOpen('setup-entry', 'root', event.currentTarget)} aria-label={t('core.mobile.setupButton')} title={t('core.tooltips.phone.setup')}>
+        <Settings size={16} />
+        <span>{t('core.mobile.sheet.setup')}</span>
+      </button>
     </div>
   </header>
 
@@ -1211,7 +1175,6 @@
     {#if activeChipId === 'essentials'}
       <section class="m-section" id="m-chip-panel-essentials" role="tabpanel">
         <EssentialsPanel
-          tunable={tunable}
           vfoOps={vfoOps}
           mode={{ ...mode, currentMode: dvDisplayMode }}
           filter={filter}
@@ -1292,14 +1255,9 @@
                MOR-2987: the fourth argument opts the ⋯ menu into a
                BottomSheet (one labelled setting per row, pressable keys);
                the desktop omits it and keeps the popover. -->
-          <!-- MOR-7061: the shared scope-controls surface draws no leaf on a
-               receive-only radio (all structural false), so only the
-               browser-side keys above are offered. -->
-          {#if tunable}
           <div class="m-scope-controls">
             {@render instruments.scopeControls(true, undefined, undefined, true)}
           </div>
-          {/if}
         </CollapsiblePanel>
       </section>
     {:else if activeChipId === 'scan'}
@@ -1437,13 +1395,8 @@
     </div>
   {/if}
 
-  <!-- ═══ TUNING STRIP ═══
-       MOR-7061: the five tuning keys are not drawn on a receive-only
-       radio; PTT/UNKEY below stay exactly as they are, and the strip
-       itself stays only while it holds one of them. -->
-  {#if showTuningStrip}
+  <!-- ═══ TUNING STRIP ═══ -->
   <nav class="m-tuning-strip" data-bottom-bar use:measureHeight={(height: number) => { stripHeight = height; }}>
-    {#if tunable}
     <button class="m-tune-btn m-tune-fast" onclick={() => tuneBy(-10)} aria-label={t('core.mobile.tune.downFast')} title={t('core.tooltips.phone.tuneDownFast')}>
       <ChevronsLeft size={18} />
     </button>
@@ -1487,7 +1440,6 @@
     <button class="m-tune-btn m-tune-fast" onclick={() => tuneBy(10)} aria-label={t('core.mobile.tune.upFast')} title={t('core.tooltips.phone.tuneUpFast')}>
       <ChevronsRight size={18} />
     </button>
-    {/if}
 
     <!-- ═══ PTT (MOR-2874) ═══
          The FAB lives IN the fixed tuning strip — its own reserved place
@@ -1549,7 +1501,6 @@
       />
     {/if}
   </nav>
-  {/if}
 
   <!-- ═══ SETUP BOTTOM SHEET (#841 rename, SETUP-only content) ═══
        Per docs/plans/2026-04-18-mobile-ia.md §6, rare-config home.
@@ -1860,7 +1811,6 @@
     border-color: #00d4ff;
   }
 
-  .m-ls-mode,
   .m-ls-filter {
     font-family: 'Roboto Mono', monospace;
     font-size: 10px;

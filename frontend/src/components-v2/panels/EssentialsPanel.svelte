@@ -11,6 +11,7 @@
   import { ValueControl } from '../controls/value-control';
   import { normalizedPercentDisplay } from '../../primitives/scalar/value-control-core';
   import { finiteValue, valueText } from '../../primitives/reading-text';
+  import { deriveVfoEqualizeTooltip } from '$lib/runtime/adapters/vfo-adapter';
   import { getAfLevelControlFeedback } from '$lib/runtime/adapters/panel-adapters';
   import { RX_AF_LEVEL_MAX } from '$lib/audio/rx-player';
   import {
@@ -19,11 +20,6 @@
   } from '../../primitives/scalar/continuous-scalar.svelte';
 
   interface Props {
-    // MOR-7061: false on a receive-only radio — Core refuses every write,
-    // so the VFO-ops, mode, filter and DSP-toggle rows are not drawn at
-    // all. Browser sound (monitor mode, AF level) stays. Defaults true,
-    // so every existing caller renders exactly as before.
-    tunable?: boolean;
     // MOR-2979: `splitKnown`/`nbKnown`/`nrKnown`/`manualNotchKnown`/
     // `autoNotchKnown` ride `toVfoOpsProps`/`toDspProps` — the SPLIT/NB/NR/
     // NOTCH keys expose the confirmed on/off and stay disabled until
@@ -56,7 +52,6 @@
   }
 
   let {
-    tunable = true,
     vfoOps,
     mode,
     filter,
@@ -141,9 +136,6 @@
 </script>
 
 <div class="m-essentials">
-  <!-- MOR-7061: every key in these three rows writes — none is offered on
-       a receive-only radio. Browser sound below stays. -->
-  {#if tunable}
   <!-- VFO ops -->
   <div class="m-row m-vfo-ops">
     <HardwareButton
@@ -162,7 +154,7 @@
       data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}>
       A↔B
     </HardwareButton>
-    <HardwareButton indicator="edge-left" color="cyan" title={t('core.tooltips.phone.vfoEqualize')} onclick={onEqual}
+    <HardwareButton indicator="edge-left" color="cyan" title={deriveVfoEqualizeTooltip()} onclick={onEqual}
       data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}>
       A=B
     </HardwareButton>
@@ -202,7 +194,6 @@
       More…
     </HardwareButton>
   </div>
-  {/if}
 
   <!-- AUDIO monitor mode -->
   <div class="m-row">
@@ -232,9 +223,6 @@
     variant="hardware-illuminated"
   />
 
-  <!-- MOR-7061: NB/NR/NOTCH only ever toggle a radio write, which Core
-       refuses on a receive-only radio — the row is not drawn. -->
-  {#if tunable}
   <!-- DSP toggles -->
   <div class="m-row">
     <HardwareButton
@@ -271,7 +259,6 @@
       NOTCH
     </HardwareButton>
   </div>
-  {/if}
   <RnnControl phone />
 </div>
 

@@ -1,8 +1,8 @@
 # Parity and Reliability → Test Mapping
 
-This document maps **IC-7610 parity command families** and **reliability integration scenarios** to the test files and (where useful) test cases that cover them. Use it to see where to add or extend tests when updating the [command matrix](ic7610_command_matrix.json) or the reliability checklist.
+This document maps **IC-7610 parity command families** and **reliability integration scenarios** to the test files and (where useful) test cases that cover them. Use it to see where to add or extend tests.
 
-**Source of truth:** `docs/parity/ic7610_command_matrix.json`. Each matrix entry can list `test_patterns` (e.g. `tests/test_commands.py::test_get_frequency`). The mapping below is derived from those patterns per family.
+The mapping below lists, per family, the test files and representative cases that cover it.
 
 ---
 
@@ -53,14 +53,3 @@ PYTHONPATH=src pytest -m integration tests/integration/test_reliability_matrix_i
 ```
 
 ---
-
-## Matrix and meta-validation
-
-- **Matrix schema and evidence:** `tests/test_ic7610_parity_matrix.py` checks that the JSON matrix matches the wfview rig reference, status/family counts are consistent, and every implemented/partial entry has runtime symbols and test patterns whose referenced files contain the given pattern.
-- **Test file collectability:** `tests/test_ic7610_parity_matrix.py::test_parity_matrix_test_files_are_collectable` (see below) ensures every test file referenced in the matrix can be collected by pytest, so renamed or removed test files break the gate.
-
-When adding a new command or family to the matrix, add at least one `test_patterns` entry pointing to an existing (or new) test; then run:
-
-```bash
-PYTHONPATH=src pytest tests/test_ic7610_parity_matrix.py -q
-```

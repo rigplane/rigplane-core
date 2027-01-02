@@ -408,14 +408,7 @@
     runtime.caps?.vfoScheme === 'main_sub' || runtime.caps?.vfoScheme === 'single',
   );
   let frequencyEntrySupported = $derived(
-    // MOR-7061: a receive-only radio is tuned at the radio, so the readout opens no entry.
-    runtime.caps?.receiveOnly !== true
-      && (directFrequencyEntrySupported || receiverFrequencyEntrySupported),
-  );
-  // MOR-7061: without a tune handler every frequency readout is a reading — no digit
-  // select, arrow or wheel step that Core would refuse.
-  let tuneFromReadout = $derived(
-    runtime.caps?.receiveOnly === true ? undefined : tuneFrequency,
+    directFrequencyEntrySupported || receiverFrequencyEntrySupported,
   );
 
   type FrequencyEntryCapture = Readonly<{
@@ -1025,11 +1018,6 @@
       throw error;
     }
   };
-
-  // MOR-7061: the window can be open while the tab moves to a receive-only radio.
-  $effect(() => {
-    if (runtime.caps?.receiveOnly === true) closeMemoryWindow();
-  });
 
   const stopWatchingTx = tx.subscribe((next) => {
     txState = next;
@@ -2288,7 +2276,7 @@
     subscribeControlAuthority={(handler) => runtime.subscribeControlAuthority((publication) =>
       handler({ ...publication, view: projectRadioView(publication.state, publication.caps, true) }))}
     {pendingFrequencyHz}
-    onTuneFrequency={tuneFromReadout}
+    onTuneFrequency={tuneFrequency}
     vfoOperations={receiverVfoOperations}
     frequencyRenderer={externalPresentation?.record.appearances.frequency}
     signalRenderer={externalPresentation?.record.appearances.meter.signal}
@@ -2469,7 +2457,7 @@
               digitalVoiceReceiver={digitalVoiceRx}
               {groupLabel}
               onSelectVfo={selectVfo}
-              onTuneFrequency={tuneFromReadout}
+              onTuneFrequency={tuneFrequency}
               onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
               disabled={!operational}
               indicatorReceiver={receiverId}
@@ -2531,8 +2519,8 @@
         {operationControls}
         onSelectVfo={selectVfo}
         abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
+        onTuneFrequency={tuneFrequency}
         frontPanelVfoChangeUnreported={runtime.caps?.frontPanelVfoChangeUnreported === true}
-        onTuneFrequency={tuneFromReadout}
         onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
         {hasDualReceiver}
         {receiverInstruments}
@@ -3094,7 +3082,6 @@
         moreScreen={screenGroup}
         {rowTail}
         {moreAsSheet}
-        receiveOnly={runtime.caps?.receiveOnly === true}
         onToggleChange={(field, next) => SCOPE_TOGGLE_INTENT[field](next)}
         onChoiceChange={(field, value) => SCOPE_CHOICE_INTENT[field](value)}
         spanHz={runtime.scope?.spanControl?.spanHz ?? null}
@@ -3260,10 +3247,7 @@
     {@render zoned('cwKeyer', view?.cwKeyer !== undefined, body, allowBare, chrome)}
   {/snippet}
   {#snippet hostedMemory(allowBare = allowBareSurfaces, chrome?: PanelChrome)}
-    <!-- MOR-7061: a stored channel exists to be tuned to, which a
-         receive-only radio refuses — the surface stays unmounted, so no
-         declared zone keeps an empty memory frame. -->
-    {@render zoned('memory', runtime.caps?.receiveOnly !== true, memorySurface, allowBare, chrome)}
+    {@render zoned('memory', true, memorySurface, allowBare, chrome)}
   {/snippet}
   {#snippet hostedRepeater(allowBare = allowBareSurfaces, chrome?: PanelChrome)}
     {@render zoned('repeater', repeaterReceiver(view) !== null, repeaterSurface, allowBare, chrome)}

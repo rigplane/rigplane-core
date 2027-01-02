@@ -1367,8 +1367,7 @@ class TestTxBandsCoverRegionalAllocations:
     def test_tx_bands_cover_the_regional_allocations(self):
         tomls = sorted(p for p in RIGS_DIR.glob("*.toml") if not p.name.startswith("_"))
         assert len(tomls) == 13, "shipped rig count changed; re-run the ruling"
-        # The IC-7110 is the receive-only profile: every one of its band
-        # rows is rx_only, so it contributes no TX band below by design.
+        # Band rows flagged rx_only contribute no TX band below by design.
         for toml_path in tomls:
             bands = self._tx_bands(load_rig(toml_path).to_profile())
             for name, points in self._REQUIRED_POINTS.items():

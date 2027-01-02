@@ -3,6 +3,7 @@
   import { ValueControl } from '../controls/value-control';
   import { rawToPercentDisplay } from '../../primitives/scalar/value-control-core';
   import { HardwareButton } from '$lib/Button';
+  import { controlTooltip } from '$lib/i18n/control-tooltip';
 
   interface Props {
     voxOn: boolean;
@@ -33,7 +34,7 @@
 
 <div class="panel-body" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}>
   <div class="toggle-row">
-    <HardwareButton indicator="edge-left" active={voxOn} color="amber" onclick={onVoxToggle}
+    <HardwareButton indicator="edge-left" active={voxOn} color="amber" title={controlTooltip('vox')} onclick={onVoxToggle}
       data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vox.id }}>
       VOX {voxOn ? 'ON' : 'OFF'}
     </HardwareButton>
@@ -42,6 +43,7 @@
   {#if voxOn}
     <ValueControl
       label="VOX Gain"
+      title={controlTooltip('voxGain')}
       value={voxGain}
       min={0}
       max={255}
@@ -55,6 +57,7 @@
 
     <ValueControl
       label="Anti-VOX"
+      title={controlTooltip('antiVoxGain')}
       value={antiVoxGain}
       min={0}
       max={255}
@@ -68,6 +71,7 @@
 
     <ValueControl
       label="VOX Delay"
+      title={controlTooltip('voxDelay')}
       value={voxDelay}
       min={0}
       max={20}

@@ -538,6 +538,7 @@
           active={nrModalMode === option.value}
           indicator="edge-left"
           color="cyan"
+          title={controlTooltip(option.value === 0 ? 'nrOff' : 'noiseReduction')}
           onclick={() => handleNrModalMode(option.value)}
         >
           {option.label}
@@ -549,6 +550,7 @@
         <ValueControl
           {...feedbackIntegratedControl}
           label="NR Level"
+          title={controlTooltip('nrLevel')}
           binding={nrLevelBinding}
           renderer="discrete"
           tickStyle="notch"
@@ -575,6 +577,7 @@
         pressed={nbKnown ? nbActive : undefined}
         disabled={!nbKnown}
         color="orange"
+        title={controlTooltip('noiseBlanker')}
         onclick={() => onNbToggle(!nbActive)}
       >
         {nbActive ? 'ON' : 'OFF'}
@@ -583,6 +586,7 @@
     <ValueControl
       {...feedbackIntegratedControl}
       label="NB Level"
+      title={controlTooltip('nbLevel')}
       binding={nbLevelBinding}
       renderer="hbar"
       displayFn={nbLevelDisplayFn}
@@ -594,6 +598,7 @@
       <ValueControl
         {...feedbackIntegratedControl}
         label="NB Depth"
+        title={controlTooltip('nbDepth')}
         binding={nbDepthBinding}
         renderer="discrete"
         tickStyle="notch"
@@ -605,6 +610,7 @@
       <ValueControl
         {...feedbackIntegratedControl}
         label="NB Width"
+        title={controlTooltip('nbWidth')}
         binding={nbWidthBinding}
         renderer="hbar"
         displayFn={rawToPercentDisplay}
@@ -640,6 +646,7 @@
             active={notchMode === option.value}
             indicator="edge-left"
             color="cyan"
+            title={controlTooltip(option.value === 'off' ? 'notchOff' : 'notchMode')}
             armed={isPending}
             describedBy={isPending ? pendingId : undefined}
             onclick={() => handleNotchModalMode(option.value)}
@@ -661,6 +668,7 @@
       <ValueControl
         {...feedbackIntegratedControl}
         label="Notch Position"
+        title={controlTooltip('notchPosition')}
         binding={notchPositionBinding}
         renderer="hbar"
         accentColor="var(--v2-accent-cyan)"
@@ -669,9 +677,9 @@
       />
       {#if hasManualNotchWidth}
         <div class="dsp-modal-block dsp-mode-grid">
-          <HardwareButton active={manualNotchWidth === 0} indicator="edge-left" color="cyan" onclick={() => onManualNotchWidthChange(0)}>WIDE</HardwareButton>
-          <HardwareButton active={manualNotchWidth === 1} indicator="edge-left" color="cyan" onclick={() => onManualNotchWidthChange(1)}>MID</HardwareButton>
-          <HardwareButton active={manualNotchWidth === 2} indicator="edge-left" color="cyan" onclick={() => onManualNotchWidthChange(2)}>NAR</HardwareButton>
+          <HardwareButton active={manualNotchWidth === 0} indicator="edge-left" color="cyan" title={controlTooltip('notchWidth')} onclick={() => onManualNotchWidthChange(0)}>WIDE</HardwareButton>
+          <HardwareButton active={manualNotchWidth === 1} indicator="edge-left" color="cyan" title={controlTooltip('notchWidth')} onclick={() => onManualNotchWidthChange(1)}>MID</HardwareButton>
+          <HardwareButton active={manualNotchWidth === 2} indicator="edge-left" color="cyan" title={controlTooltip('notchWidth')} onclick={() => onManualNotchWidthChange(2)}>NAR</HardwareButton>
         </div>
       {/if}
     {/if}
@@ -684,6 +692,7 @@
     <ValueControl
       {...feedbackIntegratedControl}
       label="AGC Time"
+      title={controlTooltip('agcTimeLevel')}
       binding={agcTimeBinding}
       renderer="discrete"
       tickStyle="notch"

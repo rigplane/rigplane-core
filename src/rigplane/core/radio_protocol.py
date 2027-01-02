@@ -87,7 +87,6 @@ __all__ = [
     "RxAudioCapable",
     "AudioRetryCapable",
     "AudioTransport",
-    "ReceiveOnlyCapable",
     "CivCommandCapable",
     "CivTransactionCapable",
     "ModeInfoCapable",
@@ -1276,35 +1275,6 @@ class AudioRetryCapable(Protocol):
         have arrived. False means the backend cannot retry in its current
         state. Observe audio recovery events and RX frames for the outcome.
         With ``wait=False``, return acceptance without awaiting repair.
-        """
-        ...
-
-
-@runtime_checkable
-class ReceiveOnlyCapable(Protocol):
-    """A radio whose profile forbids transmit audio (receive-only, MOR-7010).
-
-    The :class:`~rigplane.audio.session.AudioSession` asks the radio through
-    this protocol so ``rigplane.audio`` never imports ``rigplane.profiles``
-    or ``rigplane.runtime`` (mid-tier siblings stay independent). A radio
-    without this protocol behaves as today.
-    """
-
-    @property
-    def is_receive_only(self) -> bool:
-        """Whether this radio's profile forbids transmit (MOR-7010).
-
-        A read-only fact for layers that must announce it before any
-        command (e.g. TCI ``receive_only``/``tx_enable``) without reading
-        the profile from another layer.
-        """
-        ...
-
-    def refuse_tx_if_receive_only(self, operation: str) -> None:
-        """Raise the receive-only refusal when this radio refuses TX audio.
-
-        No-op on any other radio. Stopping (``stop_tx``/``stop_audio_tx_*``),
-        releasing a lease, and disconnecting never raise.
         """
         ...
 

@@ -865,6 +865,7 @@
           {:else if isTableMode}
             <ValueControl
               label={label}
+              title={controlTooltip('filterWidth')}
               value={hzToTableIndex(draftWidths[index] ?? visibleWidths[index] ?? factoryDefaults[index])}
               min={0}
               max={(filterConfig?.table?.length ?? 1) - 1}
@@ -879,6 +880,7 @@
           {:else}
             <ValueControl
               label={label}
+              title={controlTooltip('filterWidth')}
               value={draftWidths[index] ?? visibleWidths[index] ?? factoryDefaults[index]}
               min={modalMin}
               max={modalMax}
@@ -921,6 +923,7 @@
                 aria-pressed={shapeKnown ? filterShape === shapeChoice.value : undefined}
                 disabled={!shapeKnown}
                 aria-describedby={isShapeArmed ? shapeArmedId : undefined}
+                title={controlTooltip('filterShape')}
                 onclick={() => onFilterShapeChange?.(shapeChoice.value)}
               >
                 {shapeChoice.label}
@@ -952,6 +955,7 @@
           type="button"
           class="defaults-button v2-control-button"
           style="--control-accent:var(--v2-accent-green-bright); --control-active-text:var(--v2-bg-darkest)"
+          title={controlTooltip('filterPresetDefaults')}
           onclick={handleRestoreDefaults}
         >
           Restore Defaults

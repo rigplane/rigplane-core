@@ -194,6 +194,10 @@ export interface LookupControlDomain extends ControlDomainBase {
 
 export type ControlDomain = ScalarControlDomain | CenteredControlDomain | LookupControlDomain;
 
+/** Sides `vfo_equalize` can overwrite (MOR-6159); Core: `VfoEqualizeDirection`. */
+export const VFO_EQUALIZE_DIRECTIONS = ['selected_to_other', 'a_to_b', 'main_to_sub'] as const;
+export type VfoEqualizeDirection = (typeof VFO_EQUALIZE_DIRECTIONS)[number];
+
 export type VfoScheme = 'single' | 'ab' | 'ab_shared' | 'main_sub';
 export type VfoReadback = 'absolute' | 'selected_unselected' | 'none';
 
@@ -301,11 +305,6 @@ export interface Capabilities {
    *  the capability for the RF-power level only. Absent on older servers
    *  (treated as unknown, not false). */
   powerOnCommand?: boolean;
-  /** Present only when the radio's profile forbids transmit (a
-   *  `[receive_only]` table): the page offers no band/mode/filter
-   *  choice and sends no tuning command. Absent on every other
-   *  radio — treat absence as false, never as unknown. */
-  receiveOnly?: boolean;
   /** Absent on older servers. */
   cwText?: CwTextCapability;
   /** The profile's `[memory]` section. Present only when the active
@@ -316,6 +315,10 @@ export interface Capabilities {
   vfoScheme: VfoScheme;
   /** Provider identity semantics; absent on older compatible servers. */
   vfoReadback?: VfoReadback;
+  /** Which side `vfo_equalize` overwrites (MOR-6159). Absent when the radio
+   *  has no such copy and on older servers; an unknown value means the
+   *  direction is not known. Only the hover text reads it. */
+  vfoEqualizeDirection?: string;
   /** MOR-4565: `true` only when the active profile declares
    *  `[vfo].front_panel_vfo_change_by_transport` `"unreported"` for the live
    *  link (the Xiegu G7250 over LAN): a VFO change made on the radio's own
@@ -757,9 +760,6 @@ export function validateCapabilities(value: unknown): Capabilities {
   requireInteger(raw.receivers, '$.receivers', true);
   if (Object.prototype.hasOwnProperty.call(raw, 'hasRxAntenna')) {
     requireBoolean(raw.hasRxAntenna, '$.hasRxAntenna');
-  }
-  if (Object.prototype.hasOwnProperty.call(raw, 'receiveOnly')) {
-    requireBoolean(raw.receiveOnly, '$.receiveOnly');
   }
   for (const field of ['scanTypeValues', 'scanResumeValues'] as const) {
     if (Object.prototype.hasOwnProperty.call(raw, field)) {

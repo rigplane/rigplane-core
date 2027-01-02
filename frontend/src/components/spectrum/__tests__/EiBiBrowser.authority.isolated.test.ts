@@ -50,9 +50,9 @@ function view(
   };
 }
 
-async function mountBrowser(freqKHz: unknown = 14_074.125, tunable = true): Promise<HTMLTableRowElement> {
+async function mountBrowser(freqKHz: unknown = 14_074.125): Promise<HTMLTableRowElement> {
   h.freqKHz = freqKHz;
-  component = mount(EiBiBrowser, { target, props: { visible: true, tunable } });
+  component = mount(EiBiBrowser, { target, props: { visible: true } });
   flushSync();
   await vi.waitFor(() => {
     expect(target.querySelector('.station-row')).not.toBeNull();
@@ -194,15 +194,6 @@ describe('MOR-1409 A05b EiBi tune authority', () => {
       expect(headers.get('Content-Type')).toBe('application/json');
       expect(headers.has('Authorization')).toBe(false);
     });
-  });
-
-  it.each([true, false])('tunable %s decides the Tune key and the double click (MOR-7061)', async (tunable) => {
-    const row = await mountBrowser(14_074.125, tunable);
-    row.click();
-    flushSync();
-    expect(target.querySelector('.tune-btn') !== null).toBe(tunable);
-    doubleClick(row);
-    expect(h.onFreqChange).toHaveBeenCalledTimes(tunable ? 1 : 0);
   });
 
   it('has no direct transport/command edge and binds the reviewed VFO seam', () => {

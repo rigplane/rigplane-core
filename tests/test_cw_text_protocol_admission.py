@@ -33,7 +33,6 @@ from rigplane.profiles import CwTextSpec, CwTextUnsupportedError
 from rigplane.rig_loader import RigConfig, RigLoadError, load_rig
 from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.radio import IcomRadio
-from rigplane.runtime.tx_interlock import TxInterlockRefusal
 from rigplane.web.server import _serialize_cw_text
 
 RIGS = Path(__file__).resolve().parents[1] / "rigs"
@@ -213,11 +212,6 @@ async def _backend_sends(rig: RigConfig) -> bool:
     try:
         await send("CQ")
     except CwTextUnsupportedError:
-        assert not sent()
-        return False
-    except TxInterlockRefusal as exc:
-        assert rig.receive_only is not None
-        assert exc.reason_code == "receive_only"
         assert not sent()
         return False
     assert sent()

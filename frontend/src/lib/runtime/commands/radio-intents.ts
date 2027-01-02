@@ -1,5 +1,4 @@
 import { acknowledgeCommand, applyCommandLifecycleProjection, beginCommand, cancelPendingCommands, failCommand, isDirectVfoSlot, markCommandDispatched, type CommandLifecycle } from '$lib/stores/commands.svelte';
-import { getCapabilities } from '$lib/stores/capabilities.svelte';
 import { makeCommandId } from '$lib/types/protocol';
 import * as controlTransport from '$lib/transport/ws-client';
 import { getControlSession, onCommandDelivery, onControlSessionTransition, sendCommand } from '$lib/transport/ws-client';
@@ -184,43 +183,6 @@ export interface RadioIntentDispatchResult {
   readonly transportAccepted: boolean;
 }
 
-/**
- * MOR-7061: on a receive-only radio (`receiveOnly`, a `[receive_only]`
- * profile) Core refuses every radio-state write, and the page offers none
- * of them — so a send from any path (panorama drag, wheel, digit, dialog,
- * keyboard, recall) is dropped here, at the one funnel every path shares,
- * with no message. Turned round in the second round: instead of naming the
- * writes to drop, everything is dropped EXCEPT the intents that may still
- * pass, decided below. Unkey, PTT and CW-key paths never enter this funnel
- * (the TX controller sends them direct), so transmit keying is untouched
- * and Core answers it as before.
- *
- * The pass set, established by reading Core and the server handlers:
- * - `scan_stop`: a stop — stops are never swallowed. (Unreachable here: the
- *   STOP key is inert without an observed `scanning`, and the server gates
- *   the command on the `scan` tag the profile lacks.)
- * - `set_monitor_mute`: server-owned process state (web/monitor_mute.py) —
- *   on a profile without an addressable `set_af_level` route
- *   (`_addressable_receivers`) it writes no radio frame at all, so the
- *   browser MUTE control keeps working.
- * - `set_tuner_status` with `value: 0`: the tuner-off release (radio.py:
- *   `0=off, 1=on, 2=tune`); only the off actuation passes, the arming
- *   values are writes like any other.
- * The panorama stream on/off needs no entry: it rides the subscription
- * demand (scope-controller `sendRaw`), never an intent, and the receive-only
- * server grants the follow view without a radio write. Browser sound needs
- * none either: live volume never leaves the page (panel-commands
- * `onAfLevelChange` sets `runtime` volume without dispatching).
- */
-const RECEIVE_ONLY_PASS_INTENTS: ReadonlySet<string> = new Set<RadioIntentName>([
-  'scan_stop', 'set_monitor_mute',
-]);
-
-function receiveOnlyPasses(name: string, params: Record<PropertyKey, unknown>): boolean {
-  if (name === 'set_tuner_status') return params['value'] === 0;
-  return RECEIVE_ONLY_PASS_INTENTS.has(name);
-}
-
 export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentDispatchResult {
   if (typeof intent !== 'object' || intent === null || Array.isArray(intent)) throw new TypeError('Invalid radio intent envelope');
   const candidate = intent as unknown as Record<PropertyKey, unknown>;
@@ -245,18 +207,6 @@ export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentD
   }
   const id = (candidate.id as string | undefined) ?? makeCommandId();
   const originalEpoch = getControlSession().epoch;
-  if (getCapabilities()?.receiveOnly === true && !receiveOnlyPasses(name, paramsRecord)) {
-    // Not offered, so never sent: no lifecycle is begun (nothing observes
-    // it) and the stillborn record below only satisfies the signatures the
-    // tuning accumulator and the extension host read. `cancelled` with no
-    // error is silent everywhere and retires any in-flight burst at once.
-    const now = Date.now();
-    const stillborn: CommandLifecycle = {
-      id, name, params: params as Record<string, unknown>, originalEpoch,
-      createdAt: now, updatedAt: now, timeoutMs: 0, status: 'cancelled',
-    };
-    return { lifecycle: stillborn, transportAccepted: false };
-  }
   const lifecycle = beginCommand({ id, name, params: params as Record<string, unknown>, originalEpoch });
   const wireParams = specsByName.get(name)?.level === 'normalized'
     ? { ...(params as Record<string, unknown>), level_unit: 'normalized' }

@@ -97,7 +97,7 @@ Maximum batch size: 128 steps. Per-step timeout: 10 seconds.
 | `set_vfo` | `vfo?: str="A"` | — | Yes | Canonical. Values: `"A"` or `"B"`. |
 | `select_vfo` | `vfo?: str="A"` | — | Yes | Alias for `set_vfo`. |
 | `vfo_swap` | — | — | Yes | Swap VFO A↔B (or MAIN↔SUB). |
-| `vfo_equalize` | — | — | Yes | Copy active VFO frequency to the inactive VFO. |
+| `vfo_equalize` | — | — | Yes | Make the two VFOs or receivers equal. Which side is overwritten depends on the radio: read `vfoEqualizeDirection` from the capabilities (`selected_to_other`, `a_to_b`, `main_to_sub`). |
 | `set_data_mode` | `mode: int`, `receiver?: int=0` | `data_mode` | Yes | `mode`: 0=DATA-OFF, 1=DATA1, 2=DATA2, 3=DATA3. |
 
 ### `set_band` BSR workflow
