@@ -539,7 +539,9 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       await expect.poll(() => frames.count, { timeout: 30_000 }).toBeGreaterThan(10);
       await clickPanorama(page, page.getByTestId('scope-zoom-band').first());
       await expect.poll(() => sent.at(-1)?.view).toEqual({ startHz: 14_000_000, endHz: 14_350_000 });
-      for (let i = 0; i < 4; i++) await clickPanorama(page, page.getByRole('button', { name: 'Increase tuning step' }).first());
+      // From the 1 kHz SSB step up to 100 kHz: 5, 9, 10, 12.5, 25, 100.
+      for (let i = 0; i < 6; i++) await clickPanorama(page, page.getByRole('button', { name: 'Increase tuning step' }).first());
+      await expect(page.getByTestId('toolbar-row-step').first()).toContainText('100kHz');
       await expect.poll(() => sent.at(-1)?.view).toEqual({ startHz: 14_000_000, endHz: 14_350_000 });
       for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowRight');
       await expect.poll(async () => (await page.request.get(`http://127.0.0.1:${port}/api/v1/state`)).json())
