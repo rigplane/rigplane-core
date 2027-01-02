@@ -1402,6 +1402,18 @@ describe('KeyboardHandler', () => {
       expect(onAction).not.toHaveBeenCalled();
     });
 
+    it('leaves a digit that is part of a composition to the input method', () => {
+      const onAction = vi.fn();
+      mountHandler({ config: configWithDigitBinding, onAction });
+      const { readout, digits } = appendVfoFreqDisplay();
+      readout.focus();
+
+      expect(press('7', { isComposing: true }).defaultPrevented).toBe(false);
+
+      expect(digits).toEqual([]);
+      expect(onAction).not.toHaveBeenCalled();
+    });
+
     // MOR-1444 B2: "g" arms the leader; a digit on the display must disarm it,
     // or a later "a" completes "g a" into an unintended focus_target.
     it('disarms a pending leader sequence', () => {

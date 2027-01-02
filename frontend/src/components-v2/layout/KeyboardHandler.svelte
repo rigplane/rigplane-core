@@ -124,6 +124,8 @@
       isDigitKey(event.key) && !event.ctrlKey && !event.metaKey && !event.altKey
       && isFrequencyDisplayFocused(document.activeElement)
     ) {
+      // Text being composed belongs to the input method, not to the radio.
+      if (event.isComposing) return;
       // An early return must still disarm a pending leader sequence.
       if (pendingSequences.length) clearLeaderState();
       event.preventDefault();

@@ -24,7 +24,9 @@
  * Isolated pool by name (`*.component.test.ts`), per the MOR-1272 doctrine.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { flushSync, mount, unmount } from 'svelte';
+import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
+// @ts-expect-error -- Svelte's reactive test proxy is intentionally internal.
+import { proxy } from 'svelte/internal/client';
 import { t } from '$lib/i18n';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
@@ -140,7 +142,13 @@ vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
 
 import { sendCommand } from '$lib/transport/ws-client';
 import { notifyOperator } from '$lib/runtime/commands/radio-intents';
-import SemanticRadioSurfaces from '../SemanticRadioSurfaces.svelte';
+import SemanticRadioSurfaces, { type ExternalPresentation } from '../SemanticRadioSurfaces.svelte';
+import FrequencyEntryDialog from '../../../semantic/FrequencyEntryDialog.svelte';
+import { SURFACE_PLAN_CONTEXT_KEY, type SurfacePlan } from '../../../presentation/workspace/resolution';
+import FaceA from '../../../../component-kit-api/fixtures/external-kit/src/FaceA.svelte';
+import FixtureFrequencyRenderer from '../../../../component-kit-api/fixtures/external-kit/src/FixtureFrequencyRenderer.svelte';
+import FixtureSignalMeter from '../../../../component-kit-api/fixtures/external-kit/src/FixtureSignalMeter.svelte';
+import FixtureLevelMeter from '../../../../component-kit-api/fixtures/external-kit/src/FixtureLevelMeter.svelte';
 import KeyboardHandler from '../../layout/KeyboardHandler.svelte';
 import type { KeyboardConfig } from '../../layout/keyboard-map';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
@@ -509,17 +517,21 @@ describe('digits typed on a focused VFO frequency open the dialog for that VFO (
     })),
   };
   /** Standard, the LCD side column (semantic tiles, in-page band entry beside
-   *  them) and the two-column cockpit (no band group at all). */
+   *  them) and the two-column surface. The last row proves the surface alone:
+   *  this test mounts the KeyboardHandler, the shipped dual cockpit has none. */
   const compositions = [
     ['Standard', { vfoAppearance: 'standard' }],
     ['LCD', { deferRxTx: true }],
-    ['dual cockpit', { strips: 'dual' }],
+    ['the two-column surface beside a keyboard handler', { strips: 'dual' }],
   ] as const;
   const onAction = vi.fn();
   let keyboard: ReturnType<typeof mount> | null = null;
 
   function open(props: Parameters<typeof render>[0]): void {
     render(props);
+    mountKeyboard();
+  }
+  function mountKeyboard(): void {
     keyboard = mount(KeyboardHandler, { target: document.body, props: { config: keyboardConfig, onAction } });
     flushSync();
   }
@@ -779,6 +791,240 @@ describe('digits typed on a focused VFO frequency open the dialog for that VFO (
     expect(notifyOperator).toHaveBeenCalledExactlyOnceWith(
       'warning', t('core.vfo.select.receiverUnavailableReason'), '',
     );
+  });
+
+  /** A readout whose VFO is "the one in use": the radio can switch it between
+   *  A and B without any change in the name the dialog shows. */
+  const singleCaps = () => mainSubCaps({
+    capabilities: ['audio', 'tx', 'vfo'], receivers: 1, vfoScheme: 'single',
+  } as Partial<Capabilities>);
+  const singleState = () => ({ ...mainSubState(), sub: undefined }) as unknown as ServerState;
+  const AUTHORITY_CHANGED = 'Radio authority changed. Close this dialog and open it again.';
+  const live = () => h.state as unknown as {
+    main: Record<string, unknown>; sub: Record<string, unknown>; fieldStatus: Record<string, unknown>;
+  };
+  const unread = { ...fresh, observed: false, freshness: 'unknown', availability: 'missing' };
+
+  function expectHeldOpen(reason: string): void {
+    expect(vi.mocked(sendCommand)).not.toHaveBeenCalled();
+    expect(dialog()).not.toBeNull();
+    expect(dialog()!.textContent).toContain(reason);
+  }
+
+  describe.each([
+    ['the one readout of a one-receiver radio', 'MAIN', 'main', singleState, singleCaps],
+    ['the SUB readout of a two-receiver radio', 'SUB', 'sub', mainSubState, mainSubCaps],
+  ] as const)('the radio switches A/B under %s', (_name, receiver, key, state, caps) => {
+    const readout = `[data-vfo-receiver="${receiver}"]`;
+    const index = receiver === 'MAIN' ? 0 : 1;
+
+    it.each([
+      ['to the other letter', (rx: Record<string, unknown>) => { rx.activeSlot = 'B'; }],
+      ['to no letter', (rx: Record<string, unknown>) => { rx.activeSlot = null; }],
+    ] as const)('%s: says so at once and sends nothing', async (_change, change) => {
+      h.state = proxy(state()); h.caps = caps();
+      open({ vfoAppearance: 'standard' });
+      focusReadout(readout);
+      await type('7100');
+      expect(dialog()!.textContent).not.toContain(AUTHORITY_CHANGED);
+      change(live()[key]);
+      flushSync();
+      expectHeldOpen(AUTHORITY_CHANGED);
+      await press('Enter');
+      btn('entry-set')?.click();
+      flushSync();
+      expectHeldOpen(AUTHORITY_CHANGED);
+    });
+
+    it('sends nothing and says so when the change is seen only on Enter', async () => {
+      h.state = state(); h.caps = caps();
+      open({ vfoAppearance: 'standard' });
+      focusReadout(readout);
+      await type('7100');
+      h.state = { ...state(), [key]: { ...state()[key]!, activeSlot: 'B' } };
+      await press('Enter');
+      expectHeldOpen(AUTHORITY_CHANGED);
+    });
+
+    it('still sends when only the age of the same letter changes', async () => {
+      h.state = proxy(state()); h.caps = caps();
+      open({ vfoAppearance: 'standard' });
+      focusReadout(readout);
+      await type('7100');
+      live().fieldStatus[`${key}.activeSlot`] = { ...fresh, freshness: 'stale' };
+      flushSync();
+      await press('Enter');
+      expect(setFreqCalls()).toEqual([['set_freq', { freq: 7_100_000, receiver: index }]]);
+      expect(dialog()).toBeNull();
+    });
+  });
+
+  it.each(['selected', 'unselected'] as const)('sends nothing to the %s VFO once the reported letter changes', async (role) => {
+    const base = relativeState();
+    h.state = proxy({ ...base, main: { ...base.main!, activeSlot: 'A' } });
+    h.caps = abCaps({ vfoReadback: 'selected_unselected' });
+    open({ vfoAppearance: 'standard' });
+    focusReadout(`[data-vfo-slot="${role}"]`);
+    await type('7100');
+    expect(dialog()!.textContent).toContain(`MAIN ${role} VFO`);
+    live().main.activeSlot = 'B';
+    flushSync();
+    expectHeldOpen(AUTHORITY_CHANGED);
+    await press('Enter');
+    expectHeldOpen(AUTHORITY_CHANGED);
+  });
+
+  it('sends where the radio never reports a letter', async () => {
+    h.state = proxy(singleState()); h.caps = singleCaps();
+    live().fieldStatus['main.activeSlot'] = { ...unread };
+    open({ vfoAppearance: 'standard' });
+    focusReadout('[data-vfo-receiver="MAIN"]');
+    await type('7100');
+    await press('Enter');
+    expect(setFreqCalls()).toEqual([['set_freq', { freq: 7_100_000, receiver: 0 }]]);
+  });
+
+  describe('the frequency of the target receiver is not available', () => {
+    const reason = 'core.memory.window.saveDisabledUnknown';
+    const loseFrequency = () => {
+      live().sub.freqHz = null;
+      live().fieldStatus['sub.freqHz'] = { ...unread };
+    };
+
+    it('keeps the dialog open with the reason when it is lost after opening', async () => {
+      h.state = proxy(mainSubState()); h.caps = mainSubCaps();
+      open({ vfoAppearance: 'standard' });
+      focusReadout('[data-vfo-receiver="SUB"]');
+      await type('7100');
+      loseFrequency();
+      flushSync();
+      expectHeldOpen(t(reason));
+      await press('Enter');
+      expectHeldOpen(t(reason));
+    });
+
+    it('keeps the dialog open with the reason when the loss is seen only on Enter', async () => {
+      h.state = mainSubState(); h.caps = mainSubCaps();
+      open({ vfoAppearance: 'standard' });
+      focusReadout('[data-vfo-receiver="SUB"]');
+      await type('7100');
+      h.state = mainSubState();
+      loseFrequency();
+      await press('Enter');
+      expectHeldOpen(t(reason));
+    });
+
+    it('says why instead of opening', async () => {
+      h.state = mainSubState(); h.caps = mainSubCaps();
+      loseFrequency();
+      open({ vfoAppearance: 'standard' });
+      await expectRefusal('[data-vfo-receiver="SUB"]', reason);
+    });
+
+    it('sends when only the mode is unread', async () => {
+      h.state = mainSubState(); h.caps = mainSubCaps();
+      live().sub.mode = null;
+      live().fieldStatus['sub.mode'] = { ...unread };
+      open({ vfoAppearance: 'standard' });
+      focusReadout('[data-vfo-receiver="SUB"]');
+      await type('7100');
+      await press('Enter');
+      expect(setFreqCalls()).toEqual([['set_freq', { freq: 7_100_000, receiver: 1 }]]);
+    });
+  });
+
+  // A hosted face places `receiver.mainFrequency()` with no VFO tile around it.
+  function openFace(frequency?: typeof FixtureFrequencyRenderer): void {
+    const presentation = { component: FaceA, isCurrent: () => true, record: { appearances: {
+      frequency, meter: { signal: FixtureSignalMeter, level: FixtureLevelMeter },
+    } } } as unknown as ExternalPresentation;
+    const plan = new Map([['receiver-zone', ['vfo']]]) as SurfacePlan;
+    target = document.createElement('div');
+    document.body.appendChild(target);
+    component = mount(SemanticRadioSurfaces, {
+      target, props: { externalPresentation: presentation },
+      context: new Map([[SURFACE_PLAN_CONTEXT_KEY, () => plan]]),
+    });
+    mountKeyboard();
+    expect(q('.vfo-tile')).toBeNull();
+  }
+  function focusHandle(index: number): HTMLElement {
+    const readout = target.querySelectorAll('.receiver')[index]!
+      .querySelector<HTMLElement>('[tabindex], [data-fixture-frequency] button')!;
+    readout.focus();
+    expect(document.activeElement).toBe(readout);
+    return readout;
+  }
+  describe.each([
+    ['the Standard readout', undefined], ['the readout of an external kit', FixtureFrequencyRenderer],
+  ] as const)('a bare frequency handle drawn with %s', (_name, frequency) => {
+    it.each([['MAIN', 0], ['SUB', 1]] as const)('types 7100 on %s and tunes it', async (receiver, index) => {
+      h.state = mainSubState(); h.caps = mainSubCaps();
+      openFace(frequency);
+      const readout = focusHandle(index);
+      await type('7');
+      expect(dialog()!.textContent).toContain(`Set frequency — ${receiver}`);
+      await press('Escape');
+      expect(document.activeElement).toBe(readout);
+
+      await type('7100');
+      await press('Enter');
+
+      expect(target.querySelectorAll('[role="dialog"]')).toHaveLength(0);
+      expect(setFreqCalls()).toEqual([['set_freq', { freq: 7_100_000, receiver: index }]]);
+      expect(onAction).not.toHaveBeenCalled();
+      expect(notifyOperator).not.toHaveBeenCalled();
+    });
+
+    it('aims at the slot of its active record', async () => {
+      h.state = abState(); h.caps = abCaps();
+      (h.state as ServerState).main!.activeSlot = 'B';
+      openFace(frequency);
+      focusHandle(0);
+      await type('7100');
+      expect(dialog()!.textContent).toContain('Set frequency — MAIN VFO B');
+      await press('Enter');
+      expect(setDirectFreqCalls()).toEqual([['set_vfo_freq', {
+        freq: 7_100_000, receiver: 0, slot: 'B', expected_active_slot: 'B', provider_generation: 1,
+      }]]);
+    });
+  });
+
+  it('says why on a bare handle whose slot the radio has not named', async () => {
+    const base = abState();
+    h.state = { ...base, main: { ...base.main!, vfoA: null, vfoB: null, activeSlot: null } } as unknown as ServerState;
+    h.caps = abCaps();
+    openFace();
+    const readout = focusHandle(0);
+    expect((await press('7')).defaultPrevented).toBe(true);
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).toBe(readout);
+    expect(vi.mocked(notifyOperator).mock.calls).toEqual([
+      ['warning', t('core.vfo.ops.identityUnknownReason'), ''],
+    ]);
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
+  // The field starts with the typed digit and the next key continues it, also
+  // over a draft the field kept.
+  it('the dialog starts with the typed text and the caret after it', async () => {
+    target = document.createElement('div');
+    document.body.appendChild(target);
+    const filled = createRawSnippet(() => ({
+      render: () => '<div><input data-dialog-input value="14.305"></div>',
+    }));
+    component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, targetLabel: 'VFO B', initialText: '7', children: filled },
+    });
+    flushSync();
+    const input = q<HTMLInputElement>('[data-dialog-input]')!;
+    const onInput = vi.fn();
+    input.addEventListener('input', onInput);
+    await Promise.resolve();
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('7');
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1]);
+    expect(onInput).toHaveBeenCalledOnce();
   });
 
   it.each(['textarea', 'select', 'contenteditable'] as const)('leaves a digit typed in a %s beside the panel there', async (kind) => {

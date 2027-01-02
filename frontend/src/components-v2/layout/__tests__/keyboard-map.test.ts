@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  answerFrequencyDigits,
   DEFAULT_KEYBOARD_CONFIG,
+  FREQUENCY_DIGIT_EVENT,
   focusedElementOwnsArrowKey,
   formatShortcut,
   hasCommandModifier,
@@ -394,5 +396,31 @@ describe('isFrequencyDisplayFocused', () => {
     expect(isFrequencyDisplayFocused(freq)).toBe(true);
 
     freq.remove();
+  });
+});
+
+describe('answerFrequencyDigits (MOR-7237)', () => {
+  it.each([
+    ['the readout itself when it is a button', true], ['the focused digits otherwise', false],
+  ] as const)('the nearest owner alone answers, and names %s', (_name, button) => {
+    const outer = document.createElement('div'), inner = document.createElement('span');
+    const readout = document.createElement('span'), digits = document.createElement('span');
+    readout.setAttribute('data-vfo-freq', '');
+    if (button) readout.setAttribute('tabindex', '0');
+    outer.append(inner); inner.append(readout); readout.append(digits);
+    const answers: unknown[] = [];
+    const detach = [outer, inner].map((owner) => answerFrequencyDigits((trigger, digit) => {
+      answers.push([owner, trigger, digit]);
+    })(owner));
+    const typeDigit = () => digits.dispatchEvent(
+      new CustomEvent(FREQUENCY_DIGIT_EVENT, { bubbles: true, detail: { digit: '7' } }),
+    );
+
+    typeDigit();
+    expect(answers).toEqual([[inner, button ? readout : digits, '7']]);
+
+    detach.forEach((stop) => stop());
+    typeDigit();
+    expect(answers).toHaveLength(1);
   });
 });

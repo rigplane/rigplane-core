@@ -405,8 +405,8 @@ export function isDigitKey(key: string): boolean {
 
 /**
  * True when a VFO frequency display, of either receiver, has focus.
- * `data-vfo-freq` is the production hook: `VfoSurface.svelte` and
- * `VfoPanel.svelte` put it around the readout, and
+ * `data-vfo-freq` is the production hook: `VfoSurface.svelte`, `VfoPanel.svelte`
+ * and `ReceiverInstrumentHost.svelte` put it around the readout, and
  * `FrequencyDisplayInteractive.svelte` can emit it on its own root.
  *
  * MOR-1480 owner ruling A: a digit typed here never selects a band, whichever
@@ -419,8 +419,32 @@ export function isFrequencyDisplayFocused(activeElement: Element | null): boolea
 
 /**
  * MOR-7237: a digit typed on a focused VFO frequency. `KeyboardHandler.svelte`
- * dispatches it on the focused element; it bubbles to the VFO tile, the one
- * place that knows which receiver and slot the readout shows.
+ * dispatches it on the focused element; it bubbles to the nearest element that
+ * knows which receiver and slot the readout shows (`answerFrequencyDigits`).
  */
 export const FREQUENCY_DIGIT_EVENT = 'rigplane:frequency-digit';
 export type FrequencyDigitEvent = CustomEvent<{ readonly digit: string }>;
+
+/**
+ * The attachment for the element that knows which VFO a readout inside it shows.
+ * `trigger` is the focus-return node, the same as for a click: the readout's own
+ * button, or the focused digits where the readout has no button. The event stops
+ * here, so an outer owner never answers it a second time.
+ */
+export function answerFrequencyDigits(
+  answer: (trigger: HTMLElement, digit: string) => void,
+): (owner: HTMLElement) => () => void {
+  return (owner) => {
+    const handle = (event: Event): void => {
+      event.stopPropagation();
+      if (!(event.target instanceof HTMLElement)) return;
+      const readout = event.target.closest<HTMLElement>('[data-vfo-freq]');
+      answer(
+        readout?.hasAttribute('tabindex') ? readout : event.target,
+        (event as FrequencyDigitEvent).detail.digit,
+      );
+    };
+    owner.addEventListener(FREQUENCY_DIGIT_EVENT, handle);
+    return () => owner.removeEventListener(FREQUENCY_DIGIT_EVENT, handle);
+  };
+}

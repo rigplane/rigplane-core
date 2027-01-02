@@ -46,7 +46,7 @@
   import LinearSMeter from '../components-v2/meters/LinearSMeter.svelte';
   import type { SignalMeterFrame } from '../components-v2/meters/signal-meter-motion.svelte';
   import VfoPanel, { type VfoPanelSections } from '../components-v2/vfo/VfoPanel.svelte';
-  import { FREQUENCY_DIGIT_EVENT, type FrequencyDigitEvent } from '../components-v2/layout/keyboard-map';
+  import { answerFrequencyDigits } from '../components-v2/layout/keyboard-map';
   import { formatRitOffset } from '../components-v2/vfo/vfo-utils';
   import type { RemoteSegment } from '../components/spectrum/band-plan-logic';
   import { HardwareButton } from '$lib/Button';
@@ -636,24 +636,9 @@
     window.setTimeout(() => { relativeSelectionPending = false; }, 2500);
   }
 
-  /** MOR-7237: attached to a VFO tile, whose record names the digit's target. */
-  function frequencyDigits(readVfo: () => VfoViewModel | undefined) {
-    return (tile: HTMLElement): (() => void) => {
-      const handle = (event: Event): void => {
-        const vfo = readVfo();
-        if (vfo === undefined || !(event.target instanceof HTMLElement)) return;
-        // The same focus-return node as a click: the Standard readout's own
-        // button, or the focused digits where the readout has no button.
-        const readout = event.target.closest<HTMLElement>('[data-vfo-freq]');
-        onFrequencyDigit?.(
-          { receiver: vfo.receiver, slot: vfo.slot },
-          readout?.hasAttribute('tabindex') ? readout : event.target,
-          (event as FrequencyDigitEvent).detail.digit,
-        );
-      };
-      tile.addEventListener(FREQUENCY_DIGIT_EVENT, handle);
-      return () => tile.removeEventListener(FREQUENCY_DIGIT_EVENT, handle);
-    };
+  /** MOR-7237: a digit typed on a tile's readout is for the VFO of that tile. */
+  function typeDigit(vfo: VfoViewModel | undefined, trigger: HTMLElement, digit: string): void {
+    if (vfo !== undefined) onFrequencyDigit?.({ receiver: vfo.receiver, slot: vfo.slot }, trigger, digit);
   }
 
   function handleOperationIntent(intent: VfoOperationIntent): void {
@@ -988,7 +973,7 @@
         data-vfo-active-slot={vfo.isActiveSlot}
         data-vfo-selected-slot={vfo.isSelectedSlot === true}
         data-vfo-tx-target={vfo.isTxTarget}
-        {@attach frequencyDigits(() => vfo)}
+        {@attach answerFrequencyDigits((trigger, digit) => typeDigit(vfo, trigger, digit))}
       >
         <span
           class="vfo-role"
@@ -1283,7 +1268,7 @@
         data-vfo-slot={dominant ? slotKey(dominant.slot) : undefined}
         data-vfo-active={dominant?.isActive} data-vfo-active-slot={dominant?.isActiveSlot}
         data-vfo-tx-target={dominant?.isTxTarget}
-        {@attach frequencyDigits(() => dominant)}>
+        {@attach answerFrequencyDigits((trigger, digit) => typeDigit(dominant, trigger, digit))}>
         <VfoPanel
           receiver={receiver === 'SUB' ? 'sub' : 'main'} receiverLabel={fixed ? roleLabel(fixed) : receiver}
           frequencyLabel={dominant?.slot.kind === 'relative' ? dominant.label : undefined}

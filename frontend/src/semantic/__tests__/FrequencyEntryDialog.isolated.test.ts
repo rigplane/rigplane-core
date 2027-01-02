@@ -278,27 +278,6 @@ describe('FrequencyEntryDialog', () => {
     unmount(component);
   });
 
-  // MOR-7237: opened by typing a digit, the field starts with that digit and
-  // the next key continues it, also over a draft the field kept.
-  it('starts with the typed text and the caret after it', async () => {
-    const filled = createRawSnippet(() => ({
-      render: () => '<div><input data-dialog-input value="14.305"></div>',
-    }));
-    const component = mount(FrequencyEntryDialog, {
-      target, props: { open: true, targetLabel: 'VFO B', initialText: '7', children: filled },
-    });
-    flushSync();
-    const input = target.querySelector<HTMLInputElement>('[data-dialog-input]')!;
-    const onInput = vi.fn();
-    input.addEventListener('input', onInput);
-    await Promise.resolve();
-    expect(document.activeElement).toBe(input);
-    expect(input.value).toBe('7');
-    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1]);
-    expect(onInput).toHaveBeenCalledOnce();
-    unmount(component);
-  });
-
   // The select-on-open must not throw when the first control carries no
   // selectable text (MOR-4220's Memory dialog opens on buttons).
   it('opens safely when the first control is not a text field', async () => {
