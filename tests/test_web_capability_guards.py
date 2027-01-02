@@ -1463,9 +1463,13 @@ async def _published_vfo_select(radio: object) -> list[object]:
     ]
 
 
-def _admits_vfo(radio: object, name: str, letter: str) -> bool:
+def _admits_vfo(
+    radio: object, name: str, letter: str, configured_model: str | None = None
+) -> bool:
     handler = ControlHandler.__new__(ControlHandler)
     handler._radio = radio  # type: ignore[assignment]
+    if configured_model is not None:
+        handler._radio_model = configured_model
     queue: list[object] = []
     try:
         handler._enqueue_rc_frequency(  # noqa: SLF001
@@ -1514,7 +1518,7 @@ def test_vfo_select_follows_the_declared_command_not_the_model(command: str) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answers_vfo", [True, False])
-@pytest.mark.parametrize("model", ["FT-991A", "IC-7300", None])
+@pytest.mark.parametrize("model", ["FT-991A", "FTX-1", "IC-7300", "IC-7610", None])
 async def test_vfo_select_of_an_external_rigctld_is_the_daemons_answer(
     answers_vfo: bool, model: str | None
 ) -> None:
@@ -1528,3 +1532,20 @@ async def test_vfo_select_of_an_external_rigctld_is_the_daemons_answer(
     await server._serve_capabilities(writer)  # noqa: SLF001
     assert _parse_json_body(writer)["vfoSelect"] is answers_vfo
     assert _admits_vfo(radio, "set_vfo", "B") is answers_vfo
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [None, "", "no such radio"])
+@pytest.mark.parametrize(("model", "expected"), [("FT-991A", False), ("IC-7300", True)])
+async def test_vfo_select_of_an_unnamed_radio_follows_the_configured_model(
+    name: str | None, model: str, expected: bool
+) -> None:
+    """Published value and admission find the profile in the same order."""
+    radio = _make_radio(model)
+    radio.profile = None
+    radio.model = name
+    server = WebServer(radio, WebConfig(radio_model=model))
+    writer = _FakeWriter()
+    await server._serve_capabilities(writer)  # noqa: SLF001
+    assert _parse_json_body(writer)["vfoSelect"] is expected
+    assert _admits_vfo(radio, "set_vfo", "B", configured_model=model) is expected
