@@ -19,7 +19,10 @@ import pytest
 from rigplane_testkit.serial.endpoints import PtyEndpoint, pty_supported
 from testkit.ic7300_fakes import ic7300_profile_fake
 
-pytestmark = pytest.mark.mock_integration
+pytestmark = [
+    pytest.mark.mock_integration,
+    pytest.mark.realtime(reason="measures a real Core process (bench, never merge)"),
+]
 
 LINE = (
     "2027-01-02 16:2{m}:{s:02},{ms:03} INFO rigplane.rigctld.audit "
