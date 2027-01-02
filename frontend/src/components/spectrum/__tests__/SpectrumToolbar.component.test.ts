@@ -1184,6 +1184,7 @@ describe('semantic scope host (MOR-2358)', () => {
     expect(target.querySelector('.toolbar-select')).toBeNull();
     expect(target.querySelector('.icon-btn')).not.toBeNull();
     expect(buttons(target).filter((item) => item.textContent?.trim().startsWith('STEP'))).toEqual([]); // STEP moved into the row-tail payload
+    expect(target.querySelector('.step-arrow')).toBeNull();
     expect(sendCommandAlarm).not.toHaveBeenCalled();
   });
 });

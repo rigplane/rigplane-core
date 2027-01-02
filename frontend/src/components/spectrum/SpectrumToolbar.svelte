@@ -693,7 +693,7 @@ ${moreText('reason.spanModes')}` : moreText('increase', { control: moreText('spa
       <button
         class="toolbar-btn small"
         onclick={() => (showDisplayGear = !showDisplayGear)}
-        title={hasCapability('scope') && !hideScopeControls ? moreText('display.hint') : moreText('brightness.hint')}
+        title={hasCapability('scope') && !hideScopeControls ? moreText('display.hint') : moreText('display.brightnessHint')}
         aria-label="Display settings"
       >&#9881;</button>
       {#if showDisplayGear}
