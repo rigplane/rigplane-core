@@ -953,6 +953,17 @@ function mountPanel(props: Record<string, unknown> = {}) {
   return target;
 }
 
+/**
+ * The ‹ › arrow keys of the SPAN group, found by the group's visible label
+ * and the glyph — never by tooltip text.
+ */
+function spanArrow(root: HTMLElement, glyph: '◀' | '▶') {
+  const group = Array.from(root.querySelectorAll<HTMLElement>('.step-group'))
+    .find((candidate) => candidate.querySelector('.toolbar-label')?.textContent === 'SPAN')!;
+  return Array.from(group.querySelectorAll<HTMLButtonElement>('button'))
+    .find((key) => key.textContent === glyph)!;
+}
+
 beforeEach(() => {
   localStorage.removeItem('rigplane-auto-floor');
   HTMLCanvasElement.prototype.getContext = vi.fn(panelCanvasContext) as any;
@@ -1486,7 +1497,7 @@ describe('SpectrumPanel component', () => {
     control.step(1); flushSync();
     expect(view()).toEqual({ follow: 'vfo', spanHz: 100_000 });
     expect(control.spanHz).toBe(100_000);
-    expect(Array.from(target.querySelectorAll<HTMLButtonElement>('[title="Change the width of the displayed frequency range"]')).find((btn) => btn.textContent === '▶')!.disabled).toBe(true);
+    expect(spanArrow(target, '▶').disabled).toBe(true);
     expect(target.querySelector('[title="Change the width of the displayed frequency range"] .toolbar-value')?.textContent).toBe('±50k');
   });
 
@@ -1503,7 +1514,7 @@ describe('SpectrumPanel component', () => {
     expect(view()).toEqual({ follow: 'vfo', spanHz: 100_000 });
     control.step(-1); flushSync();
     expect(view()).toEqual({ follow: 'vfo', spanHz: 50_000 });
-    expect(Array.from(target.querySelectorAll<HTMLButtonElement>('[title="Change the width of the displayed frequency range"]')).find((btn) => btn.textContent === '▶')!.disabled).toBe(false);
+    expect(spanArrow(target, '▶').disabled).toBe(false);
   });
 
   // MOR-4452: at the ±50 kHz preset the server grants the preset's 100 kHz

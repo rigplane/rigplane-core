@@ -208,12 +208,12 @@
       {#each stackedTraceTunables as item (item.key)}
         <label>
           <span>{t(`core.scope.stackedTrace.tune.${item.key}`)}</span>
-          <input type="range" min={item.min} max={item.max} step={item.step} value={settings[item.key]} data-setting={item.key} title={t('core.scope.stackedTrace.tune.title')}
+          <input type="range" min={item.min} max={item.max} step={item.step} value={settings[item.key]} data-setting={item.key} title={t(`core.scope.stackedTrace.tune.${item.key}.hint`)}
             oninput={(event) => setStackedTraceSettings({ [item.key]: Number(event.currentTarget.value) })} />
           <output>{Number(settings[item.key].toFixed(2))}</output>
         </label>
       {/each}
-      <button type="button" data-testid="stacked-trace-tune-reset" title={controlTooltip('restoreDefaults')} onclick={() => setStackedTraceSettings(null)}>
+      <button type="button" data-testid="stacked-trace-tune-reset" title={controlTooltip('stackedTraceReset')} onclick={() => setStackedTraceSettings(null)}>
         {t('core.scope.stackedTrace.tune.reset')}</button>
     </div>
   {/if}

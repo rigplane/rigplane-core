@@ -288,6 +288,10 @@
   // writes nothing, so the keys DISABLE on the observed mode (never silently
   // inert) while the granted width stays on display.
   let spanUsable = $derived(scopeMode !== null && scopeSpan !== null && isSpanApplicable(scopeMode));
+  // The component knows the disabled reason only for an observed fixed-edges
+  // mode (FIX/S-F): the window is wire-owned there, so a span step writes
+  // nothing. An unread mode or span leaves the reason unknown.
+  let spanFixedEdges = $derived(scopeMode !== null && !isSpanApplicable(scopeMode));
   let edgeApplicable = $derived(scopeMode !== null && isEdgeApplicable(scopeMode));
 
   function selectMode(mode: number) {
@@ -401,14 +405,14 @@
        receiver). BANDS keeps its lit state; its layers stay in More. -->
   <span class="scope-stepper scope-capsule" data-overflow="step" data-testid="toolbar-row-step">
     <button type="button" class="scope-step-key" onclick={cycleStepDown}
-      title={moreText('step.hint')} aria-label="Decrease tuning step">&#8249;</button>
+      title={moreText('decrease', { control: moreText('step') })} aria-label="Decrease tuning step">&#8249;</button>
     <button type="button" class="scope-step-key step-cycler" onclick={cycleStep}
       oncontextmenu={cycleStepDown} title={`${moreText('step.hint')} ${moreText('step.cycle')}`}>
       <span class="scope-name">STEP</span>
       <span class="scope-step-value step-wide-value">{stepLabel}</span>
     </button>
     <button type="button" class="scope-step-key" onclick={cycleStep}
-      title={moreText('step.hint')} aria-label="Increase tuning step">&#8250;</button>
+      title={moreText('increase', { control: moreText('step') })} aria-label="Increase tuning step">&#8250;</button>
   </span>
   <button type="button" class="scope-flat-key" data-lit={showBandPlan} aria-pressed={showBandPlan}
     onclick={() => (showBandPlan = !showBandPlan)} title={controlTooltip('bandPlan')}>BANDS</button>
@@ -449,13 +453,13 @@
       {@render moreCopy('step')}
       <span class="scope-stepper scope-capsule">
         <button type="button" class="scope-step-key" onclick={cycleStepDown}
-          title={moreText('step.hint')} aria-label={moreText('decrease', { control: moreText('step') })}>{moreText('glyph.previous')}</button>
+          title={moreText('decrease', { control: moreText('step') })} aria-label={moreText('decrease', { control: moreText('step') })}>{moreText('glyph.previous')}</button>
         <button type="button" class="scope-step-key step-cycler" onclick={cycleStep}
           oncontextmenu={cycleStepDown} title={`${moreText('step.hint')} ${moreText('step.cycle')}`}>
           <span class="scope-step-value step-wide-value">{moreText(stepHz >= 1000 ? 'step.khz' : 'step.hz', { value: stepHz >= 1000 ? stepHz / 1000 : stepHz })}</span>
         </button>
         <button type="button" class="scope-step-key" onclick={cycleStep}
-          title={moreText('step.hint')} aria-label={moreText('increase', { control: moreText('step') })}>{moreText('glyph.next')}</button>
+          title={moreText('increase', { control: moreText('step') })} aria-label={moreText('increase', { control: moreText('step') })}>{moreText('glyph.next')}</button>
       </span>
     </div>
     {#if !hideAutoStepToggle}
@@ -536,7 +540,7 @@
     <button
       class="toolbar-btn small step-arrow"
       onclick={cycleStepDown}
-      title={moreText('step.hint')}
+      title={moreText('decrease', { control: moreText('step') })}
     >◀</button>
     <button
       class="toolbar-btn step-control"
@@ -550,7 +554,7 @@
     <button
       class="toolbar-btn small step-arrow"
       onclick={cycleStep}
-      title={moreText('step.hint')}
+      title={moreText('increase', { control: moreText('step') })}
     >▶</button>
     {#if !hideAutoStepToggle}
       <button
@@ -608,24 +612,26 @@
       <div class="toolbar-group-c">
       {#if spanApplicable}
         <div class="toolbar-group step-group">
-          <button class="toolbar-btn small step-arrow" disabled={!spanUsable} onclick={() => cycleSpan(-1)} title={moreText('span.hint')}>◀</button>
+          <button class="toolbar-btn small step-arrow" disabled={!spanUsable} onclick={() => cycleSpan(-1)} title={spanFixedEdges ? `${moreText('decrease', { control: moreText('span') })}
+${moreText('reason.spanModes')}` : moreText('decrease', { control: moreText('span') })}>◀</button>
           <button class="toolbar-btn step-control" disabled={!spanUsable} onclick={() => cycleSpan(1)} title={moreText('span.hint')}>
             <span class="toolbar-label">SPAN</span>
             <span class="toolbar-value">{spanText}</span>
           </button>
-          <button class="toolbar-btn small step-arrow" disabled={!spanUsable} onclick={() => cycleSpan(1)} title={moreText('span.hint')}>▶</button>
+          <button class="toolbar-btn small step-arrow" disabled={!spanUsable} onclick={() => cycleSpan(1)} title={spanFixedEdges ? `${moreText('increase', { control: moreText('span') })}
+${moreText('reason.spanModes')}` : moreText('increase', { control: moreText('span') })}>▶</button>
         </div>
         <div class="toolbar-sub-separator"></div>
       {/if}
       <div class="toolbar-group step-group">
-        <button class="toolbar-btn small step-arrow" disabled={scopeSpeed === null} onclick={() => cycleSpeed(-1)} title={moreText('speed.hint')}>◀</button>
+        <button class="toolbar-btn small step-arrow" disabled={scopeSpeed === null} onclick={() => cycleSpeed(-1)} title={moreText('decrease', { control: moreText('speed') })}>◀</button>
         <button class="toolbar-btn step-control" disabled={scopeSpeed === null} onclick={() => cycleSpeed(1)} title={moreText('speed.hint')}>
           <span class="toolbar-label">{SPEED_STATIC_LABEL}</span>
           <!-- MOR-2658: an unread speed renders EMPTY in the reserved
                `.toolbar-value` slot (min-width below) — never a '—'. -->
           <span class="toolbar-value">{scopeSpeed === null ? '' : (SPEED_LABELS[scopeSpeed] ?? '')}</span>
         </button>
-        <button class="toolbar-btn small step-arrow" disabled={scopeSpeed === null} onclick={() => cycleSpeed(1)} title={moreText('speed.hint')}>▶</button>
+        <button class="toolbar-btn small step-arrow" disabled={scopeSpeed === null} onclick={() => cycleSpeed(1)} title={moreText('increase', { control: moreText('speed') })}>▶</button>
       </div>
       <div class="toolbar-sub-separator"></div>
       <div class="toolbar-group">
@@ -687,7 +693,7 @@
       <button
         class="toolbar-btn small"
         onclick={() => (showDisplayGear = !showDisplayGear)}
-        title={moreText('display.hint')}
+        title={hasCapability('scope') && !hideScopeControls ? moreText('display.hint') : moreText('brightness.hint')}
         aria-label="Display settings"
       >&#9881;</button>
       {#if showDisplayGear}

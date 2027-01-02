@@ -538,7 +538,7 @@
           active={nrModalMode === option.value}
           indicator="edge-left"
           color="cyan"
-          title={controlTooltip('noiseReduction')}
+          title={controlTooltip(option.value === 0 ? 'nrOff' : 'noiseReduction')}
           onclick={() => handleNrModalMode(option.value)}
         >
           {option.label}
@@ -646,7 +646,7 @@
             active={notchMode === option.value}
             indicator="edge-left"
             color="cyan"
-            title={controlTooltip('notchMode')}
+            title={controlTooltip(option.value === 'off' ? 'notchOff' : 'notchMode')}
             armed={isPending}
             describedBy={isPending ? pendingId : undefined}
             onclick={() => handleNotchModalMode(option.value)}

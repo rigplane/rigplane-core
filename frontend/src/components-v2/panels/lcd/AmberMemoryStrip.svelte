@@ -63,7 +63,7 @@
           type="button"
           class="slot slot-qsy"
           onclick={() => handleQsyClick(entry.freqHz, entry.mode)}
-          title={controlTooltip('qsyReturn')}
+          title={controlTooltip(entry.mode === '' ? 'qsyReturnFreqOnly' : 'qsyReturn')}
         >
           <span class="slot-value">{formatFreqShort(entry.freqHz)}</span>
           <span class="slot-mode">{entry.mode}</span>

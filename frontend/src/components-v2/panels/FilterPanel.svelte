@@ -955,7 +955,7 @@
           type="button"
           class="defaults-button v2-control-button"
           style="--control-accent:var(--v2-accent-green-bright); --control-active-text:var(--v2-bg-darkest)"
-          title={controlTooltip('restoreDefaults')}
+          title={controlTooltip('filterPresetDefaults')}
           onclick={handleRestoreDefaults}
         >
           Restore Defaults
