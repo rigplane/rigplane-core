@@ -561,6 +561,7 @@ class _HttpBatchStep:
     command_id: str | None = None
     source: CommandSource | None = None
     command_service: CommandService | None = None
+    expires_at_monotonic: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,6 +588,7 @@ class _HttpCommandCollector:
         source: CommandSource | None = None,
         session_id: str | None = None,
         command_service: CommandService | None = None,
+        expires_at_monotonic: float | None = None,
     ) -> None:
         self.commands.append(command)
         self.entries.append(
@@ -596,6 +598,7 @@ class _HttpCommandCollector:
                 source=source,
                 session_id=session_id,
                 command_service=command_service,
+                expires_at_monotonic=expires_at_monotonic,
             )
         )
 
@@ -608,6 +611,7 @@ class _HttpCommandCollector:
         source: CommandSource | None = None,
         session_id: str | None = None,
         command_service: CommandService | None = None,
+        expires_at_monotonic: float | None = None,
     ) -> None:
         del future
         self.put(
@@ -616,6 +620,7 @@ class _HttpCommandCollector:
             source=source,
             session_id=session_id,
             command_service=command_service,
+            expires_at_monotonic=expires_at_monotonic,
         )
 
 
@@ -7961,6 +7966,7 @@ class WebServer:
             command_id=entry.command_id,
             source=entry.source,
             command_service=entry.command_service,
+            expires_at_monotonic=entry.expires_at_monotonic,
         )
 
     async def _execute_http_prepared_step(
@@ -7991,6 +7997,7 @@ class WebServer:
             command_id=step.command_id,
             source=step.source,
             command_service=step.command_service,
+            expires_at_monotonic=step.expires_at_monotonic,
         )
         try:
             await asyncio.wait_for(future, timeout=_COMMAND_BATCH_STEP_TIMEOUT)

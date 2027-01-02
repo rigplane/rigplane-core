@@ -440,6 +440,7 @@ class _CommandMetadataQueue:
                 source=self.source,
                 session_id=self.session_id,
                 command_service=self.command_service,
+                **self.limits,
             )
         except TypeError:
             self.queue.put_ordered(command, future=future)
