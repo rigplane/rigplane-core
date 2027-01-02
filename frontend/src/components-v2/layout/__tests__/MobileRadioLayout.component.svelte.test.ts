@@ -905,7 +905,7 @@ describe('MobileRadioLayout shares the tuning step (MOR-7259)', () => {
   });
 });
 
-// The phone still hides the AUTO key; MOR-7270 removes the property.
+// The phone has no place where the AUTO key could be pressed (MOR-7259).
 describe('MobileRadioLayout hides the AUTO toggle (MOR-1486 ruling B)', () => {
   it('passes hideAutoStepToggle={true} on both SpectrumPanel mounts', () => {
     const matches = mobileLayoutSource.match(/<SpectrumPanel\b[^/]*\/>/g) ?? [];

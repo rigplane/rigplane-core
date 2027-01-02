@@ -105,11 +105,8 @@
   // `hideScopeControls={declared.has('scopeControls')}`, which is `true`
   // there. This prop stays a pure pass-through, no logic of its own.
   //
-  // `hideAutoStepToggle` is forwarded the same way (MOR-1486 ruling B,
-  // owner session 19): it hides the toolbar's AUTO (mode-follow) toggle on
-  // layouts that have no `applyModeDefault()` driver for the shared
-  // tuning-step store. `MobileRadioLayout` passes `true`; `RadioLayout`
-  // omits it (defaults `false`, toggle shown) because it owns the driver.
+  // `hideAutoStepToggle` is forwarded the same way; the toolbar says who
+  // passes it and why.
   //
   // MOR-2545 PR2: `scopeControls` may take a second optional argument — the
   // toolbar's screen-only More group — and `scopeStatusIndicator` is the

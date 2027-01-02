@@ -2673,10 +2673,10 @@
   }
 
   /* PTT and UNKEY stay free: one touch must release the radio while the step
-     list is open (MOR-7259). In landscape their whole bar does, in portrait
-     they stand above the backdrop inside the strip. */
-  .m-landscape .m-step-picker-backdrop {
-    top: var(--m-header-bottom, 0px);
+     list is open (MOR-7259). In landscape their whole bar stands above the
+     backdrop and the list, in portrait the keys themselves do. */
+  .m-landscape:has(> .m-step-picker-backdrop) .m-ls-overlay {
+    z-index: 1001;
   }
   .m-tuning-strip > :global(.ptt-fab),
   .m-strip-unkey,
