@@ -117,12 +117,9 @@ for (const layout of ['lcd-cockpit', 'lcd-scope'] as const) {
           { timeout: 10_000 },
         );
         // Keying with the browser microphone against the ACC-selected
-        // simulator raises the MOD-input warning; when it shows, exactly
-        // one warning shows, and it shows inside the bar.
-        if ((await page.getByTestId('mod-input-tx-warning').count()) > 0) {
-          await expect(page.getByTestId('mod-input-tx-warning'), 'exactly one MOD warning').toHaveCount(1);
-          await expect(bar.getByTestId('mod-input-tx-warning'), 'the MOD warning renders inside the bar').toHaveCount(1);
-        }
+        // simulator raises the MOD-input warning: exactly one, inside the bar.
+        await expect(bar.getByTestId('mod-input-tx-warning'), 'the MOD warning renders inside the bar').toBeVisible();
+        await expect(page.getByTestId('mod-input-tx-warning'), 'exactly one MOD warning').toHaveCount(1);
 
         await pressAtCenter(page, unkey);
         await expect.poll(async () => (await simState()).ptt_on, 'the server reports receive').toBe(false);

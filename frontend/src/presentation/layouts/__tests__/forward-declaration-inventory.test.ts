@@ -120,7 +120,7 @@ const sharedShellMounts = (manifest: LayoutManifest): boolean => {
 const lcdMountsSurfacesAndTransmitBar =
   /<SemanticRadioSurfaces\s+deferRxTx\s+bind:deferredRxTx\s*\/>/.test(lcdLayoutSource)
   && /\{@render deferredRxTx\(\)\}/.test(lcdLayoutSource)
-  && /\{#snippet deferredRxTxBody\(\)\}[\s\S]*?\{@render rxTxSurface\(\)\}[\s\S]*?\{\/snippet\}/.test(semanticHostSource);
+  && /\{#snippet deferredRxTxBody\(\)\}(?:(?!\{\/snippet\})[\s\S])*?\{@render rxTxSurface\(\)\}/.test(semanticHostSource);
 
 /**
  * Per-manifest DOM-backing proof, read off the ACTUAL skin source — never a
