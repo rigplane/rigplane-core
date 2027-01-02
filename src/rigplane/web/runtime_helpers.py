@@ -25,6 +25,7 @@ from ..core.radio_protocol import (
     RadioIdentityStatus,
     RefusalObservable,
     ReplyObservable,
+    provider_state_vfo_scheme,
 )
 from ..core.tx_target import TxTarget, tx_target_from_dict, validate_tx_target
 from ..profiles import RadioProfile, admit_memory_clear, resolve_radio_profile
@@ -64,6 +65,7 @@ __all__ = [
     "projected_tuning_source_tag",
     "projected_receiver_control_tags",
     "projected_vfo_capability_tags",
+    "vfo_select_supported",
 ]
 
 # Reserved runtime capability tags for the VFO-primitive commands
@@ -949,6 +951,21 @@ def projected_vfo_capability_tags(
     ):
         tags.add("vfo_freq_direct")
     return frozenset(tags)
+
+
+def vfo_select_supported(
+    radio: "Radio | None", profile: RadioProfile | None
+) -> bool | None:
+    """Whether choosing VFO A or B works on this radio, or ``None`` if unknown.
+
+    MOR-7235: the one answer behind the published ``vfoSelect`` and the
+    admission of ``set_vfo`` with a VFO letter. A backend that owns its state
+    (an external rigctld) answers for itself with its ``vfo`` tag, whatever
+    model is configured; every other radio is answered by its profile.
+    """
+    if radio is not None and provider_state_vfo_scheme(radio) is not None:
+        return "vfo" in radio.capabilities
+    return None if profile is None else profile.supports_vfo_command("set_vfo_slot")
 
 
 def radio_ready(radio: "Radio | None") -> bool:

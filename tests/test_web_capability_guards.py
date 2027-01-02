@@ -1424,3 +1424,107 @@ async def test_direct_vfo_frequency_gate_uses_profile_data(changes):
     radio.profile = replace(radio.profile, **changes)
     for tags in await _endpoint_vfo_tags(radio):
         assert ("vfo_freq_direct" in tags) == ("id" in changes)
+
+
+# ── MOR-7235: ``vfoSelect``, whether the radio can be told to use VFO A or B ──
+
+_VFO_SELECT_BY_MODEL = {
+    "FT-991A": False,  # SV; only exchanges the two VFOs, nothing selects one
+    "FTX-1": False,  # one VFO per receiver: VS; chooses the receiver
+    "G7250": True,
+    "IC-705": True,
+    "IC-7110": True,
+    "IC-7300": True,
+    "IC-7300MK2": True,
+    "IC-7610": True,
+    "IC-905": True,
+    "IC-9700": True,
+    "TX-500": True,
+    "X6100": True,
+    "X6200": True,
+}
+
+
+def test_vfo_select_rows_cover_every_shipped_profile() -> None:
+    from rigplane.profiles.rig_loader import discover_rigs
+
+    assert set(_VFO_SELECT_BY_MODEL) == set(discover_rigs(_RIGS_DIR))
+
+
+async def _published_vfo_select(radio: object) -> list[object]:
+    """``vfoSelect`` of ``/api/v1/capabilities`` and of ``/api/v1/info``."""
+    server = WebServer(radio)
+    capabilities, info = _FakeWriter(), _FakeWriter()
+    await server._serve_capabilities(capabilities)  # noqa: SLF001
+    await server._serve_info(info)  # noqa: SLF001
+    return [
+        _parse_json_body(capabilities)["vfoSelect"],
+        _parse_json_body(info)["capabilities"]["vfoSelect"],
+    ]
+
+
+def _admits_vfo(radio: object, name: str, letter: str) -> bool:
+    handler = ControlHandler.__new__(ControlHandler)
+    handler._radio = radio  # type: ignore[assignment]
+    queue: list[object] = []
+    try:
+        handler._enqueue_rc_frequency(  # noqa: SLF001
+            name,
+            {"vfo": letter},
+            SimpleNamespace(put=queue.append),
+            radio,  # type: ignore[arg-type]
+        )
+    except ValueError as exc:
+        assert "not supported by active profile" in str(exc)
+        assert queue == []
+        return False
+    assert len(queue) == 1
+    return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "expected"), sorted(_VFO_SELECT_BY_MODEL.items()))
+async def test_vfo_select_published_value_matches_command_admission(
+    model: str, expected: bool
+) -> None:
+    radio = _make_radio(model)
+    assert await _published_vfo_select(radio) == [expected, expected]
+    # On a radio with one VFO per receiver the letters name its receivers:
+    # that choice keeps working, and it is not an A/B selection.
+    admitted = expected or radio.profile.vfo_scheme == "ab_shared"
+    for name in ("set_vfo", "select_vfo"):
+        for letter in ("A", "B", "VFOA", "VFOB"):
+            assert _admits_vfo(radio, name, letter) is admitted, (name, letter)
+    assert _admits_vfo(radio, "set_vfo", "MAIN")
+
+
+@pytest.mark.parametrize("command", ["set_vfo", "set_vfo_select"])
+def test_vfo_select_follows_the_declared_command_not_the_model(command: str) -> None:
+    from rigplane.profiles import resolve_radio_profile
+
+    profile = resolve_radio_profile(
+        model="IC-7300" if command == "set_vfo" else "TX-500"
+    )
+    assert profile.supports_vfo_command("set_vfo_slot")
+    without = replace(
+        profile, command_names=frozenset(profile.command_names) - {command}
+    )
+    assert not without.supports_vfo_command("set_vfo_slot")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers_vfo", [True, False])
+@pytest.mark.parametrize("model", ["FT-991A", "IC-7300", None])
+async def test_vfo_select_of_an_external_rigctld_is_the_daemons_answer(
+    answers_vfo: bool, model: str | None
+) -> None:
+    """The daemon decides, whatever the configured model's profile declares."""
+    from rigplane.backends.rigctld_client.radio import RigctldClientRadio
+
+    radio = RigctldClientRadio(host="127.0.0.1", port=0, model=model)
+    radio._vfo_supported = answers_vfo  # noqa: SLF001
+    server = WebServer(radio)
+    writer = _FakeWriter()
+    await server._serve_capabilities(writer)  # noqa: SLF001
+    assert _parse_json_body(writer)["vfoSelect"] is answers_vfo
+    assert _admits_vfo(radio, "set_vfo", "B") is answers_vfo
