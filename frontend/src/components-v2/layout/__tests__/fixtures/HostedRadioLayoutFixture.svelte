@@ -103,15 +103,22 @@
 
   let {
     skinId = 'desktop-v2', rxAudioLayout = 'production', rfFrontEndLayout = 'production',
+    bandPlaces,
   }: {
     skinId?: SkinId; rxAudioLayout?: 'production' | 'grouped' | 'independent';
     rfFrontEndLayout?: 'production' | 'grouped' | 'independent';
+    /** MOR-7260: places one copy of the band tabs under each name. */
+    bandPlaces?: readonly string[];
   } = $props();
 </script>
 
 <SemanticRadioSurfaces>
   {#snippet children(instruments: InstrumentComposition)}
-    {#if rfFrontEndLayout === 'grouped'}
+    {#if bandPlaces}
+      {#each bandPlaces as place (place)}
+        <div data-band-place={place}>{@render instruments.bandTabs?.()}</div>
+      {/each}
+    {:else if rfFrontEndLayout === 'grouped'}
       {@render instruments.rfFrontEnd()}
     {:else if rfFrontEndLayout === 'independent'}
       <div data-rf-layout="independent" data-handle-kind={instruments.rfFrontEndInstruments.kind}>
