@@ -51,6 +51,7 @@ vi.mock('$lib/stores/radio.svelte', () => ({
 vi.mock('$lib/stores/capabilities.svelte', () => ({
   capabilitiesMatchGeneration: vi.fn(() => true),
   getCapabilities: vi.fn(() => h.caps),
+  hasCapability: vi.fn((tag: string) => (h.caps as Capabilities | null)?.capabilities.includes(tag) ?? false),
   getControlRange: vi.fn(() => null),
   getKeyboardConfig: vi.fn(() => null),
   getSmeterCalibration: vi.fn(() => null),
@@ -119,8 +120,8 @@ const goldens = goldenFile as unknown as Record<string, {
 const MODELS = Object.keys(goldens).sort();
 const capabilitiesOf = (model: string) =>
   validateCapabilities(structuredClone(goldens[model].capabilities));
-/** Two profiles have no state document: they borrow their sibling's. */
-const SIBLING: Record<string, string> = { 'IC-7300MK2': 'IC-7300', X6100: 'X6200' };
+/** Three profiles have no fully observed state document: they borrow another radio's. */
+const SIBLING: Record<string, string> = { 'IC-7300MK2': 'IC-7300', X6100: 'X6200', 'TX-500': 'FT-991A' };
 const stateOf = (model: string) => structuredClone(goldens[SIBLING[model] ?? model].allObserved!.data);
 
 /** FT-991A can only exchange its two VFOs; the rest have one per receiver. */
