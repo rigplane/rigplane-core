@@ -20,6 +20,7 @@ import type { DspNotchMode } from '../dsp-instruments';
 import { topologyFixtures, withDsp } from '../fixtures/topologies';
 import type { Availability, DspViewModel, RadioViewModel } from '../radio-view-model';
 import DspScalarHostFixture from './fixtures/DspScalarHostFixture.svelte';
+import type { DspControlOutcomes } from '../DspInstrumentHost.svelte';
 
 /** `1/single` + a fully-observed dsp group (nrActive true, nbActive false —
  *  both toggles exercised at least once by the base fixture). */
@@ -97,7 +98,7 @@ type Handlers = {
 };
 type Props = Handlers & {
   agcLabels?: Record<string, string>; nbLevelMax?: number; nbLevelPercent?: boolean;
-  pendingNb?: boolean | null; pendingNr?: boolean | null;
+  outcomes?: DspControlOutcomes | null;
   pendingNotch?: DspNotchMode | null;
   compactAgcTime?: boolean;
 };
@@ -704,6 +705,15 @@ describe('agcMode renders the capability-derived settable choice set', () => {
 // ── 7b. Pending-target affordance (MOR-1441 leg 2) ──────────────────────────
 
 describe('pending-target affordance (MOR-1441 leg 2)', () => {
+  const waiting = (control: 'nb' | 'nr', requested: boolean): DspControlOutcomes => {
+    const view = {
+      control, receiver: 0 as const, phase: 'pending' as const,
+      requested, textKey: null, commandId: `test-${control}`,
+    };
+    return control === 'nb'
+      ? { nb: view, nr: null, agc: null }
+      : { nb: null, nr: view, agc: null };
+  };
   // base(): nrActive known(true), nbActive known(false).
   it('marks the pending toggle distinctly, leaves aria-pressed reading CONFIRMED', () => {
     withSurface(base(), (s) => {
@@ -711,7 +721,7 @@ describe('pending-target affordance (MOR-1441 leg 2)', () => {
       expect(s.control('nrActive')!.getAttribute('aria-pressed')).toBe('true'); // confirmed, unchanged
       expect(s.control('nbActive')!.dataset.pendingStatus).toBe('confirmed');
       expect(s.control('nbActive')!.getAttribute('aria-pressed')).toBe('false'); // confirmed, unchanged
-    }, { pendingNr: false });
+    }, { outcomes: waiting('nr', false) });
   });
 
   it('renders confirmed status and no announcement for both toggles when nothing is pending', () => {
@@ -726,7 +736,7 @@ describe('pending-target affordance (MOR-1441 leg 2)', () => {
     withSurface(base(), (s) => {
       expect(s.control('nbActive')!.parentElement!.querySelector('.sr-only')).not.toBeNull();
       expect(target.querySelectorAll('.sr-only')).toHaveLength(1);
-    }, { pendingNb: true });
+    }, { outcomes: waiting('nb', true) });
   });
 
   // THE seam test — the exact class of defect leg 1's runaway bug belonged
@@ -739,13 +749,13 @@ describe('pending-target affordance (MOR-1441 leg 2)', () => {
   it('SEAM: toggling while pending computes the next value from CONFIRMED, never from pending', () => {
     const onToggle = vi.fn();
     // Confirmed nrActive=true, but an in-flight "turn OFF" is pending
-    // (pendingNr=false) — reading pending would compute `!false=true`
+    // (requested=false) — reading pending would compute `!false=true`
     // (re-affirming ON); reading confirmed correctly computes `!true=false`.
     withSurface(base(), (s) => {
       s.control('nrActive')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       flushSync();
       expect(onToggle).toHaveBeenCalledExactlyOnceWith('nrActive', false);
-    }, { onToggle, pendingNr: false });
+    }, { onToggle, outcomes: waiting('nr', false) });
   });
 
   it('SEAM: the mirror case — confirmed nbActive=false, pending "turn ON" (true), still flips from confirmed', () => {
@@ -754,7 +764,7 @@ describe('pending-target affordance (MOR-1441 leg 2)', () => {
       s.control('nbActive')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       flushSync();
       expect(onToggle).toHaveBeenCalledExactlyOnceWith('nbActive', true);
-    }, { onToggle, pendingNb: true });
+    }, { onToggle, outcomes: waiting('nb', true) });
   });
 });
 

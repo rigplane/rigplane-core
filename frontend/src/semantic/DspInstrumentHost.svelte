@@ -1,3 +1,16 @@
+<script module lang="ts">
+  import type { ControlOutcomePhase, ControlOutcomeView } from '$lib/runtime/adapters/pending-intent-table';
+
+  /** One `ControlOutcomeView` per DSP on/off command for the receiver the
+   *  host renders from; `null` members mean no waiting and no failure (the
+   *  receiver is unknown). Every drawn copy reads this same object. */
+  export interface DspControlOutcomes {
+    readonly nb: ControlOutcomeView | null;
+    readonly nr: ControlOutcomeView | null;
+    readonly agc: ControlOutcomeView | null;
+  }
+</script>
+
 <script lang="ts">
   import { controlTooltip } from '$lib/i18n/control-tooltip';
   import RnnControl from '../components-v2/panels/RnnControl.svelte';
@@ -21,10 +34,8 @@
   interface ExistingProps {
     view: RadioViewModel | null;
     agcLabels?: Record<string, string>;
-    pendingNb?: boolean | null;
-    pendingNr?: boolean | null;
+    outcomes?: DspControlOutcomes | null;
     pendingNotch?: DspNotchMode | null;
-    pendingAgcMode?: number | null;
     onToggle?: (field: DspToggleField, next: boolean) => void;
     onNotchModeChange?: (mode: DspNotchMode) => void;
     onAgcModeChange?: (mode: number) => void;
@@ -38,16 +49,27 @@
   type Props = ExistingProps & RendererSelection;
 
   let {
-    view, agcLabels = {}, pendingNb = null, pendingNr = null, pendingNotch = null,
-    pendingAgcMode = null,
+    view, agcLabels = {}, outcomes = null, pendingNotch = null,
     onToggle, onNotchModeChange, onAgcModeChange, settingsPanel = null, onOpenSettings,
     finiteAppearance, rendererContext, children,
   }: Props = $props();
 
   let dsp = $derived(view?.dsp);
   let agcOptions = $derived(dsp ? buildAgcOptions([...dsp.agcModes], agcLabels) : []);
-  const pendingOf = (field: DspToggleField): boolean | null =>
-    field === 'nrActive' ? pendingNr : pendingNb;
+  type OutcomeControl = keyof DspControlOutcomes;
+  const OUTCOME_CONTROL_NAME: Record<OutcomeControl, string> = { nb: 'NB', nr: 'NR', agc: 'AGC' };
+  const phaseOf = (control: OutcomeControl): ControlOutcomePhase => outcomes?.[control]?.phase ?? 'idle';
+  const waitingOf = (control: OutcomeControl): boolean =>
+    phaseOf(control) === 'queued' || phaseOf(control) === 'pending';
+  const requestedOf = (control: OutcomeControl): boolean | number | null =>
+    outcomes?.[control]?.requested ?? null;
+  /** Operator text for a failed command; null while it waits or when there is none. */
+  const failureTextOf = (control: OutcomeControl): string | null => {
+    const textKey = outcomes?.[control]?.textKey;
+    return textKey ? t(textKey, { control: OUTCOME_CONTROL_NAME[control] }) : null;
+  };
+  const fieldControlOf = (field: DspToggleField): 'nb' | 'nr' =>
+    field === 'nrActive' ? 'nr' : 'nb';
   const usable = (field: DspToggleField): boolean => fieldUsable(dsp?.[field]);
   const toggleBehavior = (field: DspToggleField) => bindToggleInstrument(() => ({
     field: dsp?.[field], invoke: (next) => onToggle?.(field, next),
@@ -63,9 +85,14 @@
     invoke: (mode) => onAgcModeChange?.(mode),
   }));
 
+  // The kit seats keep their contract: only `requested`, only while the
+  // command is queued or pending — never a failure phase or text.
   const requested = (field: DspToggleField) => {
-    const target = pendingOf(field);
-    return target === null ? undefined : { kind: 'requested-target' as const, target };
+    const control = fieldControlOf(field);
+    if (!waitingOf(control)) return undefined;
+    const target = requestedOf(control);
+    return typeof target !== 'boolean'
+      ? undefined : { kind: 'requested-target' as const, target };
   };
   const requestedNotch = () => pendingNotch === null
     ? undefined : { kind: 'requested-target' as const, target: pendingNotch };
@@ -160,14 +187,17 @@
   function compactNotch(mode: 'manual' | 'auto'): void {
     notchBehavior.invoke(notchBehavior.isSelected(mode) ? 'off' : mode);
   }
-  const agcSeat = createChoiceRendererSeat<DspFiniteChoiceValue>(() => ({
-    context: rendererContext ?? null, title: disabledFieldReasonText(dsp?.agcMode), field: dsp?.agcMode, label: 'AGC mode',
-    options: agcOptions.map(option => ({ value: option.value, label: option.label, disabledReason: disabledFieldReasonText(dsp?.agcMode) })),
-    ...(pendingAgcMode === null ? {} : {
-      requested: { kind: 'requested-target' as const, target: pendingAgcMode },
-    }),
-    invoke: (mode) => onAgcModeChange?.(mode as number),
-  }));
+  const agcSeat = createChoiceRendererSeat<DspFiniteChoiceValue>(() => {
+    const target = waitingOf('agc') ? requestedOf('agc') : null;
+    return {
+      context: rendererContext ?? null, title: disabledFieldReasonText(dsp?.agcMode), field: dsp?.agcMode, label: 'AGC mode',
+      options: agcOptions.map(option => ({ value: option.value, label: option.label, disabledReason: disabledFieldReasonText(dsp?.agcMode) })),
+      ...(typeof target !== 'number' ? {} : {
+        requested: { kind: 'requested-target' as const, target },
+      }),
+      invoke: (mode) => onAgcModeChange?.(mode as number),
+    };
+  });
   onDestroy(() => {
     nrSeat.destroy(); nbSeat.destroy(); notchSeat.destroy(); manualNotchSeat.destroy();
     autoNotchSeat.destroy(); agcSeat.destroy();
@@ -179,11 +209,16 @@
   {#if current?.availability.structural}
     <InstrumentPlacement>
       {#snippet children(placementId)}
-        {@const pending = pendingOf(field)}
+        {@const control = fieldControlOf(field)}
+        {@const phase = phaseOf(control)}
+        {@const waiting = waitingOf(control)}
+        {@const failureText = failureTextOf(control)}
+        {@const statusText = waiting ? t('core.dsp.pendingAnnouncement') : failureText}
         {@const behavior = field === 'nrActive' ? nrBehavior : nbBehavior}
         {@const id = `${placementId}-${field}`}
         {@const reasonText = disabledFieldReasonText(current)}
         {@const reasonId = `${id}-reason`}
+        {@const describedIds = [statusText ? id : '', reasonText ? reasonId : ''].filter(Boolean).join(' ') || undefined}
         {#if finiteAppearance}
           {#key rendererContext}{#key finiteAppearance.toggle}<ControlInstrumentRendererHost
             seat={field === 'nrActive' ? nrSeat : nbSeat} renderer={finiteAppearance.toggle}
@@ -198,14 +233,16 @@
           <button
             type="button" class="dsp-toggle" data-testid={`dsp-${field}`} data-field={field}
             data-disabled-reason={usable(field) ? undefined : 'field-not-observed'}
-            title={controlTooltip(field === 'nrActive' ? 'noiseReduction' : 'noiseBlanker', disabledFieldReasonText(current))}
+            title={controlTooltip(field === 'nrActive' ? 'noiseReduction' : 'noiseBlanker',
+              [reasonText, failureText].filter(Boolean).join('\n') || undefined)}
             aria-pressed={behavior.confirmed}
-            data-pending-status={pending !== null ? 'pending' : 'confirmed'}
-            aria-describedby={[pending !== null ? id : '', reasonText ? reasonId : ''].filter(Boolean).join(' ') || undefined}
+            data-pending-status={waiting ? 'pending' : 'confirmed'}
+            data-outcome={phase}
+            aria-describedby={describedIds}
             disabled={!behavior.available} onclick={() => behavior.invoke()}
           >{label}</button>
           {#if reasonText}<span id={reasonId} class="sr-only">{reasonText}</span>{/if}
-          {#if pending !== null}<span {id} class="sr-only">{t('core.dsp.pendingAnnouncement')}</span>{/if}
+          {#if statusText}<span {id} class="sr-only">{statusText}</span>{/if}
         {/if}
       {/snippet}
     </InstrumentPlacement>
@@ -229,8 +266,18 @@
         <!-- MOR-2907 F3: the pending marker `toggle()`/`notchMode()` render,
              dropped by the compact keys before — display-only, the confirmed
              reading stays the sole pressed state. -->
-        {@const pending = kind === 'notch' ? notchTogglePending('manual') : pendingOf(field) !== null}
+        {@const outcomeControl = kind === 'notch' ? null : (kind === 'nr' ? 'nr' : 'nb')}
+        {@const phase = outcomeControl === null ? 'idle' : phaseOf(outcomeControl)}
+        {@const waiting = outcomeControl === null ? false : waitingOf(outcomeControl)}
+        {@const failureText = outcomeControl === null ? null : failureTextOf(outcomeControl)}
+        {@const statusText = kind === 'notch'
+          ? (notchTogglePending('manual') ? t('core.dsp.pendingAnnouncement') : null)
+          : (waiting ? t('core.dsp.pendingAnnouncement') : failureText)}
+        {@const pending = kind === 'notch' ? notchTogglePending('manual') : waiting}
         {@const id = `${placementId}-compact-${kind}`}
+        {@const reasonText = outcomeControl === null ? null : disabledFieldReasonText(current)}
+        {@const reasonId = `${id}-reason`}
+        {@const describedIds = [statusText ? id : '', reasonText ? reasonId : ''].filter(Boolean).join(' ') || undefined}
         <div class="compact-dsp-button" role="group" aria-label={`${label} control`}
           data-expanded={settingsPanel === kind}
           use:settingsHold={kind}>
@@ -243,10 +290,14 @@
             <button type="button" class="dsp-toggle" data-testid={`dsp-compact-${kind}`}
               aria-pressed={pressed} disabled={!available}
               data-pending-status={pending ? 'pending' : 'confirmed'}
-              aria-describedby={pending ? id : undefined}
-              title={controlTooltip(kind === 'nb' ? 'noiseBlanker' : kind === 'nr' ? 'noiseReduction' : 'manualNotch', disabledFieldReasonText(current) ?? controlTooltip('holdForSettings'))}
+              data-outcome={outcomeControl === null ? undefined : phase}
+              aria-describedby={describedIds}
+              title={controlTooltip(kind === 'nb' ? 'noiseBlanker' : kind === 'nr' ? 'noiseReduction' : 'manualNotch',
+                [(disabledFieldReasonText(current) ?? controlTooltip('holdForSettings')), failureText]
+                  .filter(Boolean).join('\n') || undefined)}
               onclick={() => kind === 'notch' ? compactNotch('manual') : compactToggle(field)}>{label}</button>
-            {#if pending}<span {id} class="sr-only">{t('core.dsp.pendingAnnouncement')}</span>{/if}
+            {#if reasonText}<span id={reasonId} class="sr-only">{reasonText}</span>{/if}
+            {#if statusText}<span {id} class="sr-only">{statusText}</span>{/if}
           {/if}
           <span class="dsp-settings-chevron">
             <HardwareButton compact={true} indicator="edge-left" active={settingsPanel === kind}
@@ -338,20 +389,31 @@
   {/if}
 {/snippet}
 {#snippet agcKeys(placementId: string)}
+  {@const phase = phaseOf('agc')}
+  {@const waiting = waitingOf('agc')}
+  {@const requested = requestedOf('agc')}
+  {@const failureText = failureTextOf('agc')}
+  {@const reasonText = disabledFieldReasonText(dsp?.agcMode)}
+  {@const reasonId = `${placementId}-agcMode-reason`}
   {#each agcOptions as option (option.value)}
     {@const isAuto = option.value === dsp?.agcMode.autoMode}
     <!-- MOR-2907 F3: the AGC key's own armed fact (set_agc), same seat and
          vocabulary `standardDataMode`'s keys use — display-only; the
-         confirmed reading below stays the sole selection source. -->
-    {@const isArmed = pendingAgcMode === option.value}
-    {@const armedId = `${placementId}-agcMode-${option.value}`}
+         confirmed reading below stays the sole selection source. A failed
+         command arms nothing: the requested key carries the failure text. -->
+    {@const isArmed = waiting && requested === option.value}
+    {@const isFailedTarget = !waiting && failureText !== null && requested === option.value}
+    {@const statusText = isArmed ? t('core.agcPanel.pendingAnnouncement') : (isFailedTarget ? failureText : null)}
+    {@const statusId = `${placementId}-agcMode-${option.value}`}
+    {@const describedIds = [statusText ? statusId : '', reasonText ? reasonId : ''].filter(Boolean).join(' ') || undefined}
     <div class="agc-key">
       <ControlButton surface="hardware" indicatorStyle="edge-left" indicatorColor="cyan"
         active={agcBehavior.isSelected(option.value)} disabled={!agcBehavior.available}
-        title={controlTooltip('agcMode', disabledFieldReasonText(dsp?.agcMode))}
-        data={{ testid: `dsp-agcMode-${option.value}` }}
+        title={controlTooltip('agcMode',
+          [reasonText, isFailedTarget ? failureText : null].filter(Boolean).join('\n') || undefined)}
+        data={{ testid: `dsp-agcMode-${option.value}`, outcome: phase }}
         role="radio" ariaChecked={agcBehavior.isSelected(option.value)}
-        armed={isArmed} describedBy={isArmed ? armedId : undefined}
+        armed={isArmed} describedBy={describedIds}
         ariaLabel={isAuto && dsp?.agcMode.autoSelectedSpeed
           ? `${option.label} ${dsp.agcMode.autoSelectedSpeed}` : option.label}
         onclick={() => agcBehavior.invoke(option.value)}>
@@ -360,9 +422,10 @@
           {#if isAuto}<span class="agc-auto-speed">{dsp?.agcMode.autoSelectedSpeed ?? ''}</span>{/if}
         </span>
       </ControlButton>
-      {#if isArmed}<span id={armedId} class="sr-only">{t('core.agcPanel.pendingAnnouncement')}</span>{/if}
+      {#if statusText}<span id={statusId} class="sr-only">{statusText}</span>{/if}
     </div>
   {/each}
+  {#if reasonText && !finiteAppearance}<span id={reasonId} class="sr-only">{reasonText}</span>{/if}
 {/snippet}
 {#snippet agcMode(rfFrontEndRow = false)}
   {#if dsp?.agcMode.availability.structural}

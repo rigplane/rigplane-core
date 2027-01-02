@@ -1,7 +1,7 @@
 /**
  * MOR-1488 / MOR-1473 — the discrete-control pending affordance (MOR-1441
- * leg 2: `FilterSurface`/`RfFrontEndSurface`/`DspSurface`'s `pendingFilter`/
- * `pendingPreamp`/`pendingNb`/`pendingNr`), proved over the REAL wiring
+ * leg 2: `FilterSurface`/`RfFrontEndSurface`'s `pendingFilter`/
+ * `pendingPreamp`, `DspSurface`'s NB/NR outcome views), proved over the REAL wiring
  * path: the real `$lib/stores/radio.svelte` + `$lib/stores/capabilities
  * .svelte` stores (seeded through their own epoch-gated setters, never
  * module-mocked — the PR #2409 "seed real store" idiom), a real
@@ -458,9 +458,11 @@ describe('discrete pending markers reach the mounted DOM over the real wiring pa
     flushSync();
 
     expect(q('[data-testid="dsp-nbActive"]')!.dataset.pendingStatus).toBe('pending');
-    // Kills a `pendingNb`/`pendingNr` swap in the wiring's two DSP props —
-    // the untouched toggle must stay confirmed.
+    expect(q('[data-testid="dsp-nbActive"]')!.dataset.outcome).toBe('pending');
+    // Kills an nb/nr swap in the wiring's outcome views — the untouched
+    // toggle must stay confirmed.
     expect(q('[data-testid="dsp-nrActive"]')!.dataset.pendingStatus).toBe('confirmed');
+    expect(q('[data-testid="dsp-nrActive"]')!.dataset.outcome).toBe('idle');
   });
 
   it('marks the NR toggle pending while set_nr is in flight, NB untouched (DspSurface)', () => {
@@ -469,7 +471,35 @@ describe('discrete pending markers reach the mounted DOM over the real wiring pa
     flushSync();
 
     expect(q('[data-testid="dsp-nrActive"]')!.dataset.pendingStatus).toBe('pending');
+    expect(q('[data-testid="dsp-nrActive"]')!.dataset.outcome).toBe('pending');
     expect(q('[data-testid="dsp-nbActive"]')!.dataset.pendingStatus).toBe('confirmed');
+  });
+
+  it('shows each receiver\'s own NB outcome on the same key when the active receiver changes (MOR-7250)', () => {
+    const state = seedData('SUB');
+    render();
+    const key = () => q<HTMLButtonElement>('[data-testid="dsp-nbActive"]')!;
+    expect(key().dataset.outcome).toBe('idle');
+    const node = key();
+
+    dispatchRadioIntent({ name: 'set_nb', params: { on: true, receiver: 1 } });
+    flushSync();
+    expect(key()).toBe(node);
+    expect(key().dataset.outcome).toBe('pending');
+    expect(key().dataset.pendingStatus).toBe('pending');
+
+    expect(setRadioState({ ...state, active: 'MAIN',
+      revision: 2, stateRevision: 2, freshnessRevision: 2, observationSeq: 2,
+    } as unknown as ServerState)).toBe(true);
+    flushSync();
+    expect(key()).toBe(node);
+    expect(key().dataset.outcome).toBe('idle');
+    expect(key().dataset.pendingStatus).toBe('confirmed');
+
+    dispatchRadioIntent({ name: 'set_nb', params: { on: true, receiver: 0 } });
+    flushSync();
+    expect(key()).toBe(node);
+    expect(key().dataset.outcome).toBe('pending');
   });
 
   it('marks the clicked notch choice pending while its command is in flight, the other choices untouched (DspSurface)', () => {

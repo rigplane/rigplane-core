@@ -42,8 +42,8 @@
   guessing a value.
 
   FINITE PENDING AFFORDANCE (MOR-1441 leg 2) is owned by
-  `DspInstrumentHost`. `pendingNb`/`pendingNr` stay command-bus-blind display
-  facts there and never become the arithmetic base for a toggle.
+  `DspInstrumentHost`. The NB/NR/AGC `outcomes` stay command-bus-blind
+  display facts there and never become the arithmetic base for a toggle.
 -->
 <script module lang="ts">
   import type { DspField, DspViewModel } from './radio-view-model';

@@ -14,12 +14,13 @@
  * F3 — Standard marked nothing pending for MODE / AGC / ATT clicks, and the
  *   compact NB/NR/NOTCH keys dropped the pending marker `toggle()` and
  *   `notchMode()` already render. The pending source is the ARMED-SIGNAL
- *   CONTRACT (`panel-adapters.ts`: `getModeArmed`/`getAgcArmed`/
- *   `getAttenuatorArmed`, `getPendingNbOn`/`getPendingNrOn`/
- *   `getPendingNotchMode`) — display only; the confirmed reading stays the
- *   sole selection source. Visual vocabulary is the shared armed seat
- *   (`control-button-armed.css`: `data-armed` on the actual key) and the
- *   compact `.dsp-toggle[data-pending-status]` rule this file already ships.
+ *   CONTRACT (`panel-adapters.ts`: `getModeArmed`/`getAttenuatorArmed`,
+ *   `getPendingNotchMode`) and — for NB/NR/AGC — the `getControlOutcomeView`
+ *   outcome the wiring passes as one `outcomes` prop — display only; the
+ *   confirmed reading stays the sole selection source. Visual vocabulary is
+ *   the shared armed seat (`control-button-armed.css`: `data-armed` on the
+ *   actual key) and the compact `.dsp-toggle[data-pending-status]` rule this
+ *   file already ships.
  *
  * Fast-pool-safe by construction (MOR-1272): no `vi.mock`, no stubbed
  * globals. The real wiring seam (`SemanticRadioSurfaces` -> host props) is
@@ -34,6 +35,28 @@ import {
   topologyFixtures, withCwKeyer, withDsp, withFilterPassband, withModeFilter, withRfFrontEnd,
 } from '../fixtures/topologies';
 import DspInstrumentHostFixture from './fixtures/DspInstrumentHostFixture.svelte';
+import type { DspControlOutcomes } from '../DspInstrumentHost.svelte';
+import type {
+  ControlOutcomePhase, ControlOutcomeView,
+} from '../../lib/runtime/adapters/pending-intent-table';
+
+const outcome = (
+  control: 'nb' | 'nr' | 'agc',
+  phase: ControlOutcomePhase,
+  requested: boolean | number | null,
+): ControlOutcomeView => ({
+  control,
+  receiver: 0,
+  phase,
+  requested,
+  textKey: phase === 'refused' ? 'core.toast.commandRefused'
+    : phase === 'not-applied' ? 'core.toast.commandNotApplied'
+    : phase === 'no-answer' ? 'core.toast.commandNoAnswer' : null,
+  commandId: `test-${control}`,
+});
+const outcomesWith = (patch: Partial<DspControlOutcomes>): DspControlOutcomes => ({
+  nb: null, nr: null, agc: null, ...patch,
+});
 import FilterInstrumentHostFixture from './fixtures/FilterInstrumentHostFixture.svelte';
 import RfFrontEndInstrumentHostFixture, {
   rfTestAuthorityPublication,
@@ -174,7 +197,10 @@ describe('MOR-2907 F3 — pending targets on the Standard face', () => {
   it('arms the requested AGC key while set_agc is in flight, confirmed selection untouched', () => {
     const component = mount(DspInstrumentHostFixture, {
       target,
-      props: { view: withDsp(topologyFixtures['1/single']), presentation: 'standard', pendingAgcMode: 1 },
+      props: {
+        view: withDsp(topologyFixtures['1/single']), presentation: 'standard',
+        outcomes: outcomesWith({ agc: outcome('agc', 'pending', 1) }),
+      },
     });
     flushSync();
     const armed = q('[data-testid="dsp-agcMode-1"]')!;
@@ -222,7 +248,10 @@ describe('MOR-2907 F3 — pending targets on the Standard face', () => {
   it('marks the compact NB key pending while set_nb is in flight, NR untouched', () => {
     const component = mount(DspInstrumentHostFixture, {
       target,
-      props: { view: withDsp(topologyFixtures['1/single']), presentation: 'standard', pendingNb: true },
+      props: {
+        view: withDsp(topologyFixtures['1/single']), presentation: 'standard',
+        outcomes: outcomesWith({ nb: outcome('nb', 'pending', true) }),
+      },
     });
     flushSync();
     const nb = q('[data-testid="dsp-compact-nb"]')!;
@@ -273,13 +302,21 @@ describe('MOR-2907 F3 — the wiring seam passes each armed signal to its host',
   // (MOR-1473's original test-gap finding).
   const SOURCE = readFileSync('src/components-v2/wiring/SemanticRadioSurfaces.svelte', 'utf8');
 
-  it('derives the mode/AGC/attenuator armed facts through the panel-adapters accessors', () => {
+  it('derives the mode/attenuator armed facts through the panel-adapters accessors', () => {
     expect(SOURCE).toMatch(/getModeArmed\(\)/);
-    expect(SOURCE).toMatch(/getAgcArmed\(\)/);
     expect(SOURCE).toMatch(/getAttenuatorArmed\(\)/);
   });
 
-  it('passes pendingMode, pendingAgcMode and pendingAtt at the three host mounts', () => {
+  it('derives the NB/NR/AGC outcome views for the active receiver and passes them as one prop', () => {
+    expect(SOURCE).toMatch(/getControlOutcomeView\('nb', activeReceiverIndex\)/);
+    expect(SOURCE).toMatch(/getControlOutcomeView\('nr', activeReceiverIndex\)/);
+    expect(SOURCE).toMatch(/getControlOutcomeView\('agc', activeReceiverIndex\)/);
+    expect(SOURCE).not.toMatch(/getPendingNbOn/);
+    expect(SOURCE).not.toMatch(/getPendingNrOn/);
+    expect(SOURCE).not.toMatch(/getAgcArmed/);
+  });
+
+  it('passes pendingMode, outcomes and pendingAtt at the three host mounts', () => {
     // The mounts carry `=>` arrow props, so a naive `.split('>')[0]` would
     // truncate at the first arrow — slice to the opening tag's own `\n  >`
     // close instead (the style all three mounts use).
@@ -289,7 +326,10 @@ describe('MOR-2907 F3 — the wiring seam passes each armed signal to its host',
       return SOURCE.slice(start, end);
     };
     expect(mountChunk('FilterInstrumentHost')).toContain('{pendingMode}');
-    expect(mountChunk('DspInstrumentHost')).toContain('{pendingAgcMode}');
+    expect(mountChunk('DspInstrumentHost')).toContain('outcomes={dspOutcomes}');
+    expect(mountChunk('DspInstrumentHost')).not.toContain('pendingNb');
+    expect(mountChunk('DspInstrumentHost')).not.toContain('pendingNr');
+    expect(mountChunk('DspInstrumentHost')).not.toContain('pendingAgcMode');
     expect(mountChunk('RfFrontEndInstrumentHost')).toContain('{pendingAtt}');
   });
 });
