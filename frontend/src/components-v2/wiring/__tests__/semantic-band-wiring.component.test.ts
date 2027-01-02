@@ -649,7 +649,7 @@ describe('digits typed on a focused VFO frequency open the dialog for that VFO (
     }]]);
   });
 
-  it('replaces a draft left in the in-page entry, and leaves that field alone', async () => {
+  it('replaces a draft left in the in-page entry, and types into the dialog', async () => {
     h.state = mainSubState(); h.caps = mainSubCaps();
     open({});
     typeFrequency('14.305');
@@ -700,6 +700,7 @@ describe('digits typed on a focused VFO frequency open the dialog for that VFO (
     open({ vfoAppearance: 'standard' });
     focusReadout('[data-vfo-receiver="SUB"]');
     await type('7100');
+    expect(field().value).toBe('7100');
     h.state = { ...mainSubState(), sub: undefined } as unknown as ServerState;
     h.caps = mainSubCaps({ receivers: 1, vfoScheme: 'single', capabilities: ['audio', 'tx'] } as Partial<Capabilities>);
     await press('Enter');
