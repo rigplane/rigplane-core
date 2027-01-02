@@ -46,11 +46,15 @@
   import LinearSMeter from '../components-v2/meters/LinearSMeter.svelte';
   import type { SignalMeterFrame } from '../components-v2/meters/signal-meter-motion.svelte';
   import VfoPanel, { type VfoPanelSections } from '../components-v2/vfo/VfoPanel.svelte';
+  import { answerFrequencyDigits } from '../components-v2/layout/keyboard-map';
   import { formatRitOffset } from '../components-v2/vfo/vfo-utils';
   import type { RemoteSegment } from '../components/spectrum/band-plan-logic';
-  import { HardwareButton } from '$lib/Button';
   import VfoIndicatorRow from './VfoIndicatorRow.svelte';
   import VfoOperationGroup from './VfoOperationGroup.svelte';
+  import VfoSelectKeys from './VfoSelectKeys.svelte';
+  import {
+    createVfoSelectionWait, selectedVfoLetter, type VfoLetter, type VfoSelectionWait,
+  } from './vfo-selection.svelte';
   import { formatKnownLevel, levelFormatsBelowMax } from './format-level';
   import { RF_FRONT_END_LEVELS } from './rf-front-end-instruments';
   import {
@@ -95,6 +99,10 @@
     onSelectVfo?: (target: VfoSelection) => void;
     /** Standard-face digit activation with exact VFO identity and focus return node. */
     onOpenFrequencyEntry?: (target: VfoSelection, trigger: HTMLElement) => void;
+    /** MOR-7237: a digit typed on a focused frequency, in every appearance: the
+     *  VFO that readout shows, the node to give focus back to, and the digit.
+     *  Never withheld by capability: the caller answers what it cannot open. */
+    onFrequencyDigit?: (target: VfoSelection, trigger: HTMLElement, digit: string) => void;
     onToggleSplit?: () => void;
     onToggleDualWatch?: () => void;
     /**
@@ -216,6 +224,12 @@
    *  switches the radio's A/B selection -- the identity selectors render
    *  for that readout. False keeps the readout with no selector. */
   abSelectionOnReadout?: boolean;
+  /** MOR-7262: the radio can be told to use VFO A or B. False draws no A/B
+   *  selection at all; choosing a receiver is another matter and stays. */
+  slotSelectable?: boolean;
+  /** The wait shared by every copy of the A/B keys on the page; a surface
+   *  mounted alone keeps its own. */
+  vfoSelection?: VfoSelectionWait;
   /**
    * MOR-4565 — a PLAIN boolean, not a capability lookup (the
    * `hasDualReceiver` precedent: this surface stays capability-blind, so
@@ -268,6 +282,7 @@
     viewModel, appearance = 'semantic', receiveBandSegments,
     onSelectVfo,
     onOpenFrequencyEntry,
+    onFrequencyDigit,
     onToggleSplit,
     onToggleDualWatch,
     selectionPoolSize,
@@ -284,6 +299,8 @@
     indicatorReceiver,
     suppressIdentitySelectors = false,
     abSelectionOnReadout = false,
+    slotSelectable = true,
+    vfoSelection,
     frontPanelVfoChangeUnreported = false,
     continuitySession,
     frequencyLifetimeKey,
@@ -316,14 +333,15 @@
   // the selectors address that readout's receiver. A daemon without the
   // tag shows the readout with no selector.
   let relativeReceiver = $derived(
-    viewModel.vfos.find((vfo) => vfo.slot.kind === 'relative')?.receiver
+    !slotSelectable ? null : viewModel.vfos.find((vfo) => vfo.slot.kind === 'relative')?.receiver
       ?? (abSelectionOnReadout
         ? viewModel.vfos.find((vfo) => vfo.receiver === 'MAIN')?.receiver ?? null
         : null),
   );
-  let relativeSelectionPending = $state(false);
+  const ownSelection = createVfoSelectionWait((receiver) => selectedVfoLetter(viewModel, receiver));
+  let selection = $derived(vfoSelection ?? ownSelection);
+  let relativeSelectionPending = $derived(relativeReceiver !== null && selection.waiting(relativeReceiver));
   const relativeSelectionHelp = $derived(t('core.vfo.ops.identityUnknownReason'));
-  const ABSOLUTE_SELECT_IDS = ['A', 'B'] as const;
   /**
    * MOR-4565 — the ONE localized sentence for a link that does not report a
    * VFO change made on the radio, or `undefined` on every other link. It is
@@ -359,9 +377,14 @@
     return disabled || disabledForReceiver?.(vfo.receiver) === true;
   }
 
+  function selectionWaiting(vfo: VfoViewModel): boolean {
+    return vfo.slot.kind === 'slotted' && selection.waiting(vfo.receiver);
+  }
+
   function selectReasonText(vfo: VfoViewModel): string | undefined {
     if (vfo.slot.kind === 'unknown') return t('core.vfo.select.unknownSlotReason');
     if (receiverSelectDisabled(vfo)) return t('core.vfo.select.receiverUnavailableReason');
+    if (selectionWaiting(vfo)) return t('core.vfo.select.pendingReason');
     return undefined;
   }
 
@@ -615,19 +638,28 @@
   }
 
   function isSelectable(vfo: VfoViewModel): boolean {
-    return hasVfoPair && vfo.slot.kind !== 'relative' && !vfo.isActive;
+    return hasVfoPair && vfo.slot.kind !== 'relative' && !vfo.isActive
+      && (slotSelectable || vfo.slot.kind === 'unslotted');
   }
 
   function selectVfo(vfo: VfoViewModel): void {
     if (!isSelectable(vfo) || vfo.slot.kind === 'unknown' || receiverSelectDisabled(vfo)) return;
-    onSelectVfo?.({ receiver: vfo.receiver, slot: vfo.slot });
+    if (vfo.slot.kind === 'slotted') selectLetter(vfo.receiver, vfo.slot.id);
+    else onSelectVfo?.({ receiver: vfo.receiver, slot: vfo.slot });
   }
 
-  function selectAbsoluteSlot(id: 'A' | 'B'): void {
-    if (disabled || relativeSelectionPending || relativeReceiver === null) return;
-    relativeSelectionPending = true;
-    onSelectVfo?.({ receiver: relativeReceiver, slot: { kind: 'slotted', id } });
-    window.setTimeout(() => { relativeSelectionPending = false; }, 2500);
+  function selectLetter(receiver: ReceiverId, id: VfoLetter): void {
+    if (disabled) return;
+    selection.request(receiver, id, () => onSelectVfo?.({ receiver, slot: { kind: 'slotted', id } }));
+  }
+
+  function selectAbsoluteSlot(id: VfoLetter): void {
+    if (relativeReceiver !== null) selectLetter(relativeReceiver, id);
+  }
+
+  /** MOR-7237: a digit typed on a tile's readout is for the VFO of that tile. */
+  function typeDigit(vfo: VfoViewModel | undefined, trigger: HTMLElement, digit: string): void {
+    if (vfo !== undefined) onFrequencyDigit?.({ receiver: vfo.receiver, slot: vfo.slot }, trigger, digit);
   }
 
   function handleOperationIntent(intent: VfoOperationIntent): void {
@@ -935,7 +967,7 @@
 
   {#snippet vfoTile(vfo: VfoViewModel, i: number)}
       {@const selectable = isSelectable(vfo)}
-      {@const selectDisabled = selectable && (vfo.slot.kind === 'unknown' || receiverSelectDisabled(vfo))}
+      {@const selectDisabled = selectable && (vfo.slot.kind === 'unknown' || receiverSelectDisabled(vfo) || selectionWaiting(vfo))}
       {@const freq = frequencyDisplay(vfo)}
       {@const pendingHz = pendingFrequencyHz?.[vfo.receiver] ?? null}
       {@const displayHz = observationValue(vfo.display?.frequencyHz, vfo.frequencyHz)}
@@ -962,6 +994,7 @@
         data-vfo-active-slot={vfo.isActiveSlot}
         data-vfo-selected-slot={vfo.isSelectedSlot === true}
         data-vfo-tx-target={vfo.isTxTarget}
+        {@attach answerFrequencyDigits((trigger, digit) => typeDigit(vfo, trigger, digit))}
       >
         <span
           class="vfo-role"
@@ -1089,17 +1122,18 @@
         ? t('core.vfo.select.pendingReason')
         : undefined}
     {@const absoluteReasonId = reasonId('select-absolute', absoluteReason)}
+    {@const absoluteHelp = linkReason ?? (selection.selected(relativeReceiver) === null ? relativeSelectionHelp : controlTooltip('vfoSelect'))}
     <div class="vfo-identity-selectors" data-testid="vfo-identity-selectors">
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="A"
-        title={absoluteReason ?? linkReason ?? relativeSelectionHelp} aria-label="Select VFO A"
+        title={absoluteReason ?? absoluteHelp} aria-label="Select VFO A"
         aria-describedby={absoluteReasonId}
         disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('A')}
       >Select VFO A</button>
       <button
         type="button" class="vfo-select" data-vfo-select-absolute="B"
-        title={absoluteReason ?? linkReason ?? relativeSelectionHelp} aria-label="Select VFO B"
+        title={absoluteReason ?? absoluteHelp} aria-label="Select VFO B"
         aria-describedby={absoluteReasonId}
         disabled={disabled || relativeSelectionPending}
         onclick={() => selectAbsoluteSlot('B')}
@@ -1148,41 +1182,10 @@
   {/snippet}
 
   {#snippet standardPairSelectors(pair: { receiver: ReceiverId; left: VfoViewModel; right: VfoViewModel; absolute: boolean })}
-    {#if pair.absolute}
-    <!--
-      MOR-2509 bridge: the A/B selector keys render through HardwareButton;
-      the edge-left indicator says which slot is active
-      (`data-standard-select-vfo` keeps the pinned e2e hook).
-    -->
-    <div class="standard-vfo-selectors" aria-label="Select VFO">
-      {#each [pair.left, pair.right] as vfo (slotKey(vfo.slot))}
-        {@const slot = vfo.slot.kind === 'slotted' ? vfo.slot.id : '—'}
-        <HardwareButton
-          indicator="edge-left"
-          color="cyan"
-          active={vfo.isActiveSlot}
-          ariaLabel={`SELECT ${slot}`}
-          disabled={disabled || vfo.isActiveSlot}
-          title={controlTooltip('vfoSelect')}
-          data={{ 'standard-select-vfo': slot }}
-          onclick={() => selectVfo(vfo)}
-        >{slot}</HardwareButton>
-      {/each}
-    </div>
-    {:else if !suppressIdentitySelectors && relativeReceiver !== null}
-      {@const absoluteReason = disabled ? t('core.vfo.select.receiverUnavailableReason') : relativeSelectionPending ? t('core.vfo.select.pendingReason') : undefined}
-      {@const absoluteReasonId = reasonId('select-absolute', absoluteReason)}
-      <div class="standard-vfo-selectors" aria-label="Select VFO">
-        {#each ABSOLUTE_SELECT_IDS as id (id)}
-          <HardwareButton indicator="edge-left" color="cyan" ariaLabel={`SELECT ${id}`}
-            title={absoluteReason ?? linkReason ?? relativeSelectionHelp}
-            describedBy={absoluteReasonId} disabled={disabled || relativeSelectionPending}
-            data={{ 'standard-select-vfo': id, 'vfo-select-absolute': id }}
-            onclick={() => selectAbsoluteSlot(id)}
-          >{id}</HardwareButton>
-        {/each}
-      </div>
-      {#if absoluteReason !== undefined}<span id={absoluteReasonId} class="sr-only">{absoluteReason}</span>{/if}
+    {#if pair.absolute ? slotSelectable : !suppressIdentitySelectors && relativeReceiver !== null}
+      <VfoSelectKeys selected={selection.selected(pair.receiver)} lockSelected={pair.absolute} {linkReason}
+        disabled={disabled || disabledForReceiver?.(pair.receiver) === true}
+        waiting={selection.waiting(pair.receiver)} onSelect={(id) => selectLetter(pair.receiver, id)} />
     {/if}
   {/snippet}
 
@@ -1241,7 +1244,8 @@
               frequencyText: formatFrequency(observationValue(choice.display?.frequencyHz, choice.frequencyHz)),
               active: choice.isActive, activeSlot: choice.isActiveSlot, txTarget: choice.isTxTarget,
               selectedSlot: choice.isSelectedSlot === true,
-              disabled: disabled || choice.slot.kind === 'unknown' || choice.slot.kind === 'relative',
+              disabled: disabled || selectionWaiting(choice) || choice.slot.kind === 'unknown' || choice.slot.kind === 'relative'
+                || (!slotSelectable && choice.slot.kind === 'slotted'),
               reason: choice.slot.kind === 'relative' ? identityOnlyReasonText() : selectReasonText(choice),
             }]
           : [])}
@@ -1255,7 +1259,8 @@
         data-vfo-tile={dominant ? '' : undefined} data-vfo-receiver={dominant ? receiver : undefined}
         data-vfo-slot={dominant ? slotKey(dominant.slot) : undefined}
         data-vfo-active={dominant?.isActive} data-vfo-active-slot={dominant?.isActiveSlot}
-        data-vfo-tx-target={dominant?.isTxTarget}>
+        data-vfo-tx-target={dominant?.isTxTarget}
+        {@attach answerFrequencyDigits((trigger, digit) => typeDigit(dominant, trigger, digit))}>
         <VfoPanel
           receiver={receiver === 'SUB' ? 'sub' : 'main'} receiverLabel={fixed ? roleLabel(fixed) : receiver}
           frequencyLabel={dominant?.slot.kind === 'relative' ? dominant.label : undefined}
@@ -1536,11 +1541,6 @@
     min-width: 0;
     text-align: center;
   }
-  .standard-vfo-selectors {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px;
-    flex: 1 1 0; min-height: 28px; margin-block-end: 6px;
-  }
-  .standard-vfo-selectors > :global(button) { min-width: 0; width: 100%; height: 100%; }
   .standard-tx-target {
     display: block; padding: 3px 5px; border: 1px solid var(--v2-accent-red, #ff2020);
     border-radius: 3px; color: var(--v2-accent-red, #ff2020); font-size: 9px;

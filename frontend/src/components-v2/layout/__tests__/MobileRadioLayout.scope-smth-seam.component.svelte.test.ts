@@ -170,7 +170,11 @@ vi.mock('$lib/utils/tx-permit', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/utils/tx-permit')>(),
   getTxPermit: vi.fn(() => 'allowed'),
 }));
-vi.mock('$lib/stores/tuning.svelte', () => ({ applyModeDefault: vi.fn() }));
+vi.mock('$lib/stores/tuning.svelte', async (importOriginal) => ({
+  // MOR-7236: the phone reads the real shared tuning-step store, so this is
+  // a pass-through, not a stub.
+  ...await importOriginal<typeof import('$lib/stores/tuning.svelte')>(),
+}));
 vi.mock('$lib/stores/capabilities.svelte', () => ({
   hasTx: vi.fn(() => true), hasDualReceiver: vi.fn(() => false), hasAnyScope: vi.fn(() => false),
   hasSpectrum: vi.fn(() => false), getCapabilities: vi.fn(() => ({ freqRanges: [], modes: [], filters: [] })),

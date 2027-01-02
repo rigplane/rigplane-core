@@ -60,7 +60,8 @@
     vfoLayoutStyleVars,
   } from './vfo-layout-tokens';
   import { getTxPermit } from '$lib/utils/tx-permit';
-  import { getStepsForMode, formatStep, formatSValue, formatDbm, formatPower } from './mobile-layout-logic';
+  import { formatStep, formatSValue, formatDbm, formatPower } from './mobile-layout-logic';
+  import { TUNING_STEPS, getTuningStep, setTuningStep } from '$lib/stores/tuning.svelte';
   import { isSmeterCalibrated } from '../meters/smeter-scale';
   import { openMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
   // MOR-1409 A13a: reads come from the A11/A12-hardened canonical projections
@@ -337,41 +338,21 @@
   }
 
   // ── Tuning strip ──
-  // MOR-1486 ruling B: `tuningStep` here is local `$state`, disconnected
-  // from the shared `$lib/stores/tuning.svelte` store that SpectrumPanel's
-  // SpectrumToolbar reads (also mounted on this layout, below) — the two
-  // can show contradictory STEP values on one screen (defect tracked as
-  // MOR-1509). This layout also never drives the store's mode-follow via
-  // `applyModeDefault()` (only `RadioLayout.svelte` and, per ruling A,
-  // `LcdLayout.svelte` do). Both SpectrumPanel mounts below pass
-  // `hideAutoStepToggle` so the AUTO toggle doesn't appear here promising
-  // continuous mode-follow behavior this layout can't provide. The right
-  // mobile step UX — whether to unify onto the shared store (MOR-1509)
-  // and whether mobile should get the mode-follow driver at all — is an
-  // owner-commissioned design-research ticket, MOR-1513, not solved by
-  // this ticket.
-  let availableSteps = $derived(getStepsForMode(mode.currentMode));
-  let tuningStep = $state(1000); // Hz
+  // One shared tuning-step store; driving lives in TuningStepDriver.
+  let tuningStep = $derived(getTuningStep());
   let stepPickerOpen = $state(false);
-
-  // Reset step when mode changes and current step is not in new mode's list
-  $effect(() => {
-    const steps = getStepsForMode(mode.currentMode);
-    if (!steps.includes(tuningStep)) {
-      tuningStep = steps[Math.floor(steps.length / 2)] ?? 1000;
-    }
-  });
 
   function tuneBy(delta: number) {
     // MOR-2511: a step tunes the active receiver — onFreqChange takes the
     // receiver (0 = MAIN, 1 = SUB) and 'step' for a relative tune; pinned by
     // the "tunes the active receiver" test in MobileRadioLayout.component.svelte.test.ts.
-    const freq = activeVfo.freq + delta * tuningStep;
+    const freq = activeVfo.freq + delta * getTuningStep();
     vfoHandlers.onFreqChange(freq, activeReceiver === 'SUB' ? 1 : 0, 'step');
   }
 
   function selectStep(hz: number) {
-    tuningStep = hz;
+    // Remembered per band/mode pair; AUTO stays on.
+    setTuningStep(hz);
     stepPickerOpen = false;
   }
 
@@ -969,13 +950,13 @@
       onclick={() => (stepPickerOpen = false)}
       onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); stepPickerOpen = false; } }}
     ></div>
-    <div class="m-ls-step-picker" class:with-extensions={panels !== 'none'}>
-      {#each availableSteps as step}
+    <div class="m-ls-step-picker">
+      {#each TUNING_STEPS as step}
         <button
           class="m-step-option"
           class:m-step-active={step === tuningStep}
           title={t('core.tooltips.phone.stepOption', { step: formatStep(step) })}
-          onclick={() => { tuningStep = step; stepPickerOpen = false; }}
+          onclick={() => selectStep(step)}
         >{formatStep(step)}</button>
       {/each}
     </div>
@@ -1409,7 +1390,7 @@
           style:margin-bottom={panels === 'collapsed' ? `${panelHeight + notice}px` : undefined}
           style:max-height={panels === 'collapsed' ? `calc(100dvh - ${headerBottom + bottomInset + panelHeight}px)` : undefined}
         >
-          {#each availableSteps as s}
+          {#each TUNING_STEPS as s}
             <button
               class="m-step-option"
               class:m-step-active={s === tuningStep}
@@ -2002,19 +1983,15 @@
     padding: 2px 4px;
   }
 
-  .m-ls-step-picker.with-extensions {
-    bottom: env(safe-area-inset-bottom, 0px);
-    max-height: calc(100dvh - var(--m-header-bottom, 0px) - env(safe-area-inset-bottom, 0px));
-    overflow-y: auto;
-  }
-
   .m-ls-step-picker {
     position: fixed;
-    bottom: 50%;
+    bottom: env(safe-area-inset-bottom, 0px);
     right: env(safe-area-inset-right, 8px);
+    max-height: calc(100dvh - var(--m-header-bottom, 0px) - env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
     z-index: 1000;
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
     gap: 2px;
     background: rgba(10, 10, 15, 0.95);
     border: 1px solid rgba(42, 42, 62, 0.8);
@@ -2695,14 +2672,26 @@
     z-index: 149;
   }
 
+  /* PTT and UNKEY stay free: one touch must release the radio while the step
+     list is open (MOR-7259). In landscape their whole bar stands above the
+     backdrop and the list, in portrait the keys themselves do. */
+  .m-landscape:has(> .m-step-picker-backdrop) .m-ls-overlay {
+    z-index: 1001;
+  }
+  .m-tuning-strip > :global(.ptt-fab),
+  .m-strip-unkey,
+  .m-portrait-unkey {
+    z-index: 150;
+  }
+
   .m-step-picker {
     position: absolute;
     bottom: 100%;
     left: 50%;
     transform: translateX(-50%);
     margin-bottom: 4px;
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
     gap: 1px;
     background: var(--v2-bg-card);
     border: 1px solid var(--v2-border-panel, #333);
@@ -2710,7 +2699,7 @@
     overflow-y: auto;
     box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.5);
     z-index: 150;
-    min-width: 100px;
+    min-width: 180px;
   }
 
   .m-step-option {

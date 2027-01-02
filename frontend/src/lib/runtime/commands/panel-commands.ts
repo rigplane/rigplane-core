@@ -27,7 +27,7 @@ import { getModeFilter } from '$lib/radio/mode-filter-memory';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { t } from '$lib/i18n';
 import type { MemoryTagLeave } from '../../../primitives/memory-tag/memory-tag';
-import { relativeVfoIdentityUnknown, resolveFilterModeConfig, singleReadoutAbSelection, tuningSourceView } from '../props/panel-props';
+import { relativeVfoIdentityUnknown, resolveFilterModeConfig, tuningSourceView, vfoSlotSelectable } from '../props/panel-props';
 import type {
   Capabilities, FilterModeConfig, FilterSegmentConfig, MemoryCapability,
 } from '$lib/types/capabilities';
@@ -1738,9 +1738,7 @@ function supportsVfoSlot(
 ): boolean {
   if (slot === null) return true;
   if (slot !== 'A' && slot !== 'B') return false;
-  return context.caps.vfoScheme === 'ab' || context.caps.vfoScheme === 'main_sub'
-    // MOR-5718: one readout whose provider still switches A/B.
-    || singleReadoutAbSelection(context.caps);
+  return vfoSlotSelectable(context.caps);
 }
 
 function tuningReceiverPath(receiver: number): 'main' | 'sub' | null {

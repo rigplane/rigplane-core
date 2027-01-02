@@ -17,11 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Tuning step: the automatic step now follows the mode and the band in the same way in every desktop and LCD layout. CW starts at 100 Hz instead of 10 Hz. A step you choose yourself (button, keyboard or RC-28) is remembered for that mode and kind of band and no longer turns AUTO off; with AUTO off the step stays fixed. New steps: 9 kHz and 12.5 kHz. (MOR-7236)
+- Tuning step: the automatic step now follows the mode and the band in the same way in every layout, the phone included. CW starts at 100 Hz instead of 10 Hz. A step you choose yourself (button, keyboard or RC-28) is remembered for that mode and kind of band and no longer turns AUTO off; with AUTO off the step stays fixed. New steps: 9 kHz and 12.5 kHz. (MOR-7236, MOR-7259)
 - A page whose host says that the radio is at a station on another computer (`X-RigPlane-Remote-Station` on the capabilities answer) starts listening (LIVE) by itself, unless LIVE, RADIO or MUTE was chosen for that model at a remote station before, or somebody muted the station. Without that header a radio never listened to here still starts on RADIO, as before. The listening choice is now remembered separately for a radio on this computer and for one at a station. (MOR-7056)
 
 ### Fixed
 
+- A radio that cannot be told to use VFO A or VFO B no longer shows keys for it. The Yaesu FT-991A, for example, can only exchange its two VFOs: the A and B keys on the page did nothing there. Choosing between the MAIN and SUB receivers is unchanged. (MOR-7262)
 - Mac with a radio whose USB sound is one shared device (FTX-1, Icom and Xiegu radios over USB): a transmission from the page carries the operator's voice also when the page's receive sound is off. Before, only the first press after a start did; every later one keyed the radio without sound. Receive sound switched on or off during a transmission no longer cuts it. (MOR-7119)
 - Icom over LAN: a connect right after a radio search, or soon after the program was closed, no longer waits about a minute and a half (measured on an IC-705). Radio searches and "is it there" checks of one computer now come from one sender, UDP port 28613. The wait can still occur when that port is taken, when the computer's address has just changed, or when two network adapters reach the radio. (MOR-7093, MOR-6463)
 - Xiegu G7250 over USB: speech from the computer goes on the air in voice modes. The radio sends it only with DATA on, so RigPlane turns DATA on before a transmission that carries the computer's sound and puts it back after the release; if the radio refuses, a notice says so and the transmission goes on. (MOR-4822)
@@ -40,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TCI programs (loggers, digital programs) are now told the transmit state that the radio last reported. Before, when one program sent "off" while another one was transmitting, every program was told "receive"; and a radio that kept transmitting after "off" was shown as receiving until its next change. (MOR-7065)
 - LCD Cockpit and LCD Scope keep the transmit control on screen: Key and Unkey moved from the scrolling right column into a TX bar under the display, so the stop button stays visible while the radio transmits. (MOR-7188)
 - Xiegu G7250 over LAN: when the radio does not keep a new frequency, the page now says that the radio did not accept it, instead of "the VFO selection changed on the radio", and the previous value is no longer written to the radio again. (MOR-7214)
+- Typing a frequency with the keyboard: a digit pressed on a VFO frequency opens the "Set frequency" window for that VFO, with the digit already in it. Before, the digit went to the frequency field of the active receiver, or nowhere, without a word. If the frequency cannot be entered this way, the page says why. (MOR-7237)
+- Phone: with the list of tuning steps open, the first touch on PTT or UNKEY now works. Before, it only closed the list. (MOR-7259)
 
 ## [3.6.14] - 2026-12-31
 

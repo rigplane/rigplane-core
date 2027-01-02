@@ -394,6 +394,7 @@ describe.each(['FT-991A', 'IC-7610'] as const)('A/B selection on a single readou
   it('sends no slot command to a daemon without VFO selection', () => {
     const caps = structuredClone(recognized[model].capabilities) as any;
     caps.capabilities = caps.capabilities.filter((tag: string) => tag !== 'vfo');
+    caps.vfoSelect = false;
     vi.mocked(getCapabilities).mockReturnValue(caps);
 
     makeVfoHandlers().onVfoSelect('MAIN', 'B');

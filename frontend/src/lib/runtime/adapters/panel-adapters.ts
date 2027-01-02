@@ -30,6 +30,8 @@ export { holdTuningGesture, isTuningBurstObservation, memoryTagLeave } from '../
 // these through the adapter binder, never the command facade directly
 // (semantic-surface-handler-binder.isolated.test.ts).
 export { getLocalTuneBlockedReason, getMemoryActionState, requestRadioClear, requestRadioStore } from '../commands/panel-commands';
+// MOR-7237: the wiring root's own refusals use the notice the command modules use.
+export { notifyOperator } from '../commands/radio-intents';
 import { toRadioViewModel } from './radio-view-model-adapter';
 import {
   getManagedAppTxController, type ManagedAppTxController,

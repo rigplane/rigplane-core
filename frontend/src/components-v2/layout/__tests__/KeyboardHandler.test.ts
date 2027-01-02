@@ -6,12 +6,17 @@ import type { RadioViewModel } from '../../../semantic/radio-view-model';
 import KeyboardHandler from '../KeyboardHandler.svelte';
 import {
   ALT_HINTS_DELAY_MS,
+  answerFrequencyDigits,
   resolveSequenceContinuation,
   resolveSequenceStarts,
   type KeyboardConfig,
   type KeyboardActionConfig,
 } from '../keyboard-map';
-import VfoSurface from '../../../semantic/VfoSurface.svelte';
+import VfoSurface, { type VfoSelection } from '../../../semantic/VfoSurface.svelte';
+import FrequencyDisplayInteractive from '../../../primitives/frequency/FrequencyDisplayInteractive.svelte';
+import {
+  resetLocalExtensionKeyboardScope, setLocalExtensionKeyboardScope,
+} from '$lib/local-extensions/keyboard-scope';
 import ValueControl from '../../controls/value-control/ValueControl.svelte';
 import SegmentedButton from '../../controls/SegmentedButton.svelte';
 import AttenuatorControl from '../../controls/AttenuatorControl.svelte';
@@ -140,12 +145,11 @@ describe('KeyboardHandler', () => {
       const state = writable({ viewModel: initialView, disabled: initial === 'disabled' });
       const live = fromStore(state);
       const target = document.createElement('div'); document.body.appendChild(target);
-      const onTuneFrequency = vi.fn(); const onAction = vi.fn();
-      components.push(mount(VfoSurface, { target, props: { onTuneFrequency,
+      const onTuneFrequency = vi.fn(); const onAction = vi.fn(); const onFrequencyDigit = vi.fn();
+      components.push(mount(VfoSurface, { target, props: { onTuneFrequency, onFrequencyDigit,
         get viewModel() { return live.current.viewModel; }, get disabled() { return live.current.disabled; },
       } }));
       const handler = mountHandler({ config: bindings, onAction });
-      const input = document.createElement('input'); input.setAttribute('data-freq-entry', ''); document.body.appendChild(input);
       flushSync(); const frequency = target.querySelector<HTMLElement>('.freq')!; frequency.focus();
       function set(kind: 'current' | 'null' | 'ancestor-stale' | 'disabled') {
         state.set({ disabled: kind === 'disabled', viewModel: { ...current, vfos: current.vfos.map((vfo) => ({ ...vfo,
@@ -157,19 +161,20 @@ describe('KeyboardHandler', () => {
         const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...flags });
         frequency.dispatchEvent(event); flushSync(); return event;
       };
-      return { set, key, frequency, input, onAction, onTuneFrequency, handler };
+      return { set, key, frequency, onFrequencyDigit, onAction, onTuneFrequency, handler };
     }
-    it.each(['null', 'disabled'] as const)('blocks direct and leader tuning/digits while %s, then restores current routing', (kind) => {
+    it.each(['null', 'disabled'] as const)('blocks direct and leader tuning and bands while %s, and hands digits to the dialog opener', (kind) => {
       const h = harness(); h.set(kind);
       expect(document.activeElement).toBe(h.frequency);
       for (const key of ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'j', 'b', '7']) h.key(key);
       for (const suffix of ['t', 'b', '7']) { h.key('g'); h.key(suffix); }
       expect(h.onAction).not.toHaveBeenCalled(); expect(h.onTuneFrequency).not.toHaveBeenCalled();
-      expect(h.input.value).toBe(''); expect(document.activeElement).toBe(h.frequency);
+      // MOR-7237: the opener decides, and says why when it refuses.
+      expect(h.onFrequencyDigit).toHaveBeenCalledTimes(2); expect(document.activeElement).toBe(h.frequency);
       expect(h.handler.querySelector('.keyboard-leader-pill')).toBeNull();
       h.set('current'); h.key('ArrowUp');
       expect(h.onAction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action: 'tune' }));
-      h.key('7'); expect(h.input.value).toBe('7'); expect(document.activeElement).toBe(h.input);
+      h.key('7'); expect(h.onFrequencyDigit).toHaveBeenCalledTimes(3); expect(h.onAction).toHaveBeenCalledOnce();
     });
     // MOR-2425/R29+R40: 'ancestor-stale' left the inert set.
     it('routes direct and leader tuning while ancestor-stale', () => {
@@ -189,7 +194,7 @@ describe('KeyboardHandler', () => {
     it.each(['null', 'disabled'] as const)('cannot arm a tuning leader from an initially %s readout', (initial) => {
       const h = harness(initial); h.key('ArrowUp'); h.key('7'); h.key('g');
       h.set('current'); h.key('t');
-      expect(h.onAction).not.toHaveBeenCalled(); expect(h.input.value).toBe('');
+      expect(h.onAction).not.toHaveBeenCalled();
       h.key('g'); h.key('t');
       expect(h.onAction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action: 'tune' }));
     });
@@ -208,7 +213,7 @@ describe('KeyboardHandler', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }));
       window.dispatchEvent(new KeyboardEvent('keydown', { key: '7' }));
       expect(h.onAction.mock.calls.map(([action]) => action.action)).toEqual(['tune', 'band_select']);
-      expect(h.input.value).toBe('');
+      expect(h.onFrequencyDigit).not.toHaveBeenCalled();
     });
   });
 
@@ -1303,480 +1308,242 @@ describe('KeyboardHandler', () => {
     expect(followUp.defaultPrevented).toBe(false);
   });
 
-  // MOR-1444 — every rig profile's keyboard config binds "1".."9" to
-  // `band_select` (rigs/_keyboard-default.toml). Typing a frequency with the
-  // VFO/frequency display focused used to hop bands on every digit instead
-  // of reaching BandSurface's typed-entry box. These pins cover both sides:
-  // digits route to the entry input while the VFO display has focus, and
-  // keep firing band hotkeys exactly as before everywhere else.
-  describe('digit routing to the frequency-entry input (MOR-1444)', () => {
+  // MOR-1444 / MOR-1480 / MOR-7237: every rig profile's keyboard config binds
+  // "1".."9" to band_select. A digit typed on a VFO frequency display never
+  // reaches that binding: the tile around the display, which knows the receiver
+  // and the VFO, answers it. Everywhere else the band hotkeys are untouched.
+  describe('a digit typed on a VFO frequency display (MOR-7237)', () => {
     const configWithDigitBinding: KeyboardConfig = {
       ...config,
       bindings: [
         ...config.bindings,
         {
-          id: 'band-7',
-          section: 'Band',
-          label: 'Select band 7',
-          sequence: ['7'],
-          action: 'band_select',
-          params: { index: 7 },
+          id: 'band-7', section: 'Band', label: 'Select band 7',
+          sequence: ['7'], action: 'band_select', params: { index: 7 },
         },
         {
-          id: 'focus-af',
-          section: 'Focus',
-          label: 'Go to AF',
-          sequence: ['g', 'a'],
-          action: 'focus_target',
-          params: { target: 'af' },
+          id: 'focus-af', section: 'Focus', label: 'Go to AF',
+          sequence: ['g', 'a'], action: 'focus_target', params: { target: 'af' },
         },
       ],
     };
 
-    /**
-     * Mirrors VfoSurface.svelte's real DOM shape: a `[data-vfo-tile]` with
-     * the RECEIVER-wide `data-vfo-active` flag wrapping the `[data-vfo-freq]`
-     * span. `active` defaults to true so every pre-existing test below keeps
-     * exercising "the active receiver's display has focus".
-     */
-    function appendVfoFreqDisplay({ active = true }: { active?: boolean } = {}): HTMLElement {
+    /** VfoSurface.svelte's DOM shape: a tile with the receiver-wide
+     *  `data-vfo-active` flag around the `[data-vfo-freq]` span. */
+    function appendVfoFreqDisplay({ active = true }: { active?: boolean } = {}) {
       const tile = document.createElement('div');
       tile.setAttribute('data-vfo-tile', '');
       tile.setAttribute('data-vfo-active', String(active));
       const wrapper = document.createElement('span');
       wrapper.setAttribute('data-vfo-freq', '');
-      const focusTarget = document.createElement('div');
-      focusTarget.tabIndex = 0;
-      wrapper.appendChild(focusTarget);
+      const readout = document.createElement('div');
+      readout.tabIndex = 0;
+      wrapper.appendChild(readout);
       tile.appendChild(wrapper);
       document.body.appendChild(tile);
-      return focusTarget;
+      const digits: string[] = [];
+      answerFrequencyDigits((trigger, digit) => {
+        expect(trigger).toBe(readout);
+        digits.push(digit);
+      })(tile);
+      return { readout, digits };
     }
 
-    function appendFreqEntryInput(): HTMLInputElement {
-      const input = document.createElement('input');
-      input.setAttribute('data-freq-entry', '');
-      document.body.appendChild(input);
-      return input;
+    function press(key: string, init: KeyboardEventInit = {}): KeyboardEvent {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+      (document.activeElement ?? window).dispatchEvent(event);
+      flushSync();
+      return event;
     }
 
-    it('feeds the digit into the frequency-entry input and does not fire the band hotkey', () => {
+    it.each([true, false])('goes to the focused display (active receiver: %s), not to the band hotkey nor to an entry field elsewhere', (active) => {
       const onAction = vi.fn();
       mountHandler({ config: configWithDigitBinding, onAction });
-      const vfoFocusTarget = appendVfoFreqDisplay();
-      const entryInput = appendFreqEntryInput();
-      vfoFocusTarget.focus();
-      expect(document.activeElement).toBe(vfoFocusTarget);
+      const other = document.createElement('input');
+      other.setAttribute('data-freq-entry', '');
+      document.body.appendChild(other);
+      const { readout, digits } = appendVfoFreqDisplay({ active });
+      readout.focus();
 
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
+      const event = press('7');
 
       expect(event.defaultPrevented).toBe(true);
+      expect(digits).toEqual(['7']);
       expect(onAction).not.toHaveBeenCalled();
-      expect(document.activeElement).toBe(entryInput);
-      expect(entryInput.value).toBe('7');
+      expect(other.value).toBe('');
+      expect(document.activeElement).toBe(readout);
     });
 
-    it('resets the entry to the freshly typed digit rather than appending to a stale value', () => {
+    it('still selects a band when focus is elsewhere', () => {
       const onAction = vi.fn();
       mountHandler({ config: configWithDigitBinding, onAction });
-      const vfoFocusTarget = appendVfoFreqDisplay();
-      const entryInput = appendFreqEntryInput();
-      entryInput.value = '14250000';
-      vfoFocusTarget.focus();
+      const { digits } = appendVfoFreqDisplay();
 
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true }));
+      press('7');
 
-      expect(entryInput.value).toBe('7');
-    });
-
-    it('still dispatches the band hotkey when focus is elsewhere', () => {
-      const onAction = vi.fn();
-      mountHandler({ config: configWithDigitBinding, onAction });
-      appendVfoFreqDisplay();
-      appendFreqEntryInput();
-      // Focus stays on document.body (the jsdom default) — nowhere near the
-      // VFO display.
-
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true }));
-
-      expect(onAction).toHaveBeenCalledWith(
+      expect(onAction).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({ action: 'band_select', params: { index: 7 } }),
       );
+      expect(digits).toEqual([]);
     });
 
-    // MOR-1480 owner ruling A (post-verifier BLOCKED, explicit): reverses
-    // this test's pre-ruling expectation. A digit typed while the VFO
-    // display has focus must NEVER resolve as a band hotkey, even when the
-    // entry surface isn't mounted at all (no band group on this skin, or
-    // BandSurface not yet rendered) — it is swallowed instead.
-    it('swallows the digit — never the band hotkey — when the VFO display is focused but no entry input exists', () => {
+    it('swallows the auto-repeat of a held digit', () => {
       const onAction = vi.fn();
       mountHandler({ config: configWithDigitBinding, onAction });
-      const vfoFocusTarget = appendVfoFreqDisplay();
-      vfoFocusTarget.focus();
+      const { readout, digits } = appendVfoFreqDisplay();
+      readout.focus();
 
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
+      press('7');
+      expect(press('7', { repeat: true }).defaultPrevented).toBe(true);
+      press('7', { repeat: true });
 
-      expect(event.defaultPrevented).toBe(true);
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'band_select' }),
-      );
-      // Nothing to route into — focus stays put, exactly as routing would
-      // leave it when the entry input is absent.
-      expect(document.activeElement).toBe(vfoFocusTarget);
+      expect(digits).toEqual(['7']);
+      expect(onAction).not.toHaveBeenCalled();
     });
 
-    // MOR-1480 owner ruling A: reverses this test's pre-ruling expectation.
-    // A digit typed while the VFO display has focus must NEVER resolve as a
-    // band hotkey, even when BandSurface's own MOR-1322/rule-5 fail-closed
-    // gates have disabled the entry input (active receiver or tuning bounds
-    // not yet known) — it is swallowed instead of falling through.
-    it('swallows the digit — never the band hotkey — when the entry input is disabled', () => {
+    it('leaves a digit that is part of a composition to the input method', () => {
       const onAction = vi.fn();
       mountHandler({ config: configWithDigitBinding, onAction });
-      const vfoFocusTarget = appendVfoFreqDisplay();
-      const entryInput = appendFreqEntryInput();
-      entryInput.disabled = true;
-      vfoFocusTarget.focus();
+      const { readout, digits } = appendVfoFreqDisplay();
+      readout.focus();
 
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
+      expect(press('7', { isComposing: true }).defaultPrevented).toBe(false);
 
-      expect(event.defaultPrevented).toBe(true);
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'band_select' }),
-      );
-      expect(entryInput.value).toBe('');
+      expect(digits).toEqual([]);
+      expect(onAction).not.toHaveBeenCalled();
     });
 
-    // MOR-1444 B1 (round-2 review) — REPRODUCED: on a dual-receiver cockpit
-    // (2/main_sub) both receivers mount a focusable [data-vfo-freq], since
-    // VfoSurface.svelte's hasTunableFrequency gates on isActiveSlot, not the
-    // radio-wide isActive. enterFrequency() always writes view.activeReceiver
-    // (SemanticRadioSurfaces.svelte), so routing a digit typed on the
-    // INACTIVE receiver's display would silently commit to the WRONG VFO —
-    // reopening the MOR-1322 B1 / MOR-1335 G4 cross-dispatch class.
-    //
-    // MOR-1480 owner ruling A (post-verifier BLOCKED, explicit): REVERSES
-    // this test's original "falls back to the band hotkey" expectation.
-    // Owner ruled that a digit typed while focus is on ANY VFO display —
-    // including the INACTIVE receiver's — must never band-hop either. The
-    // digit is now swallowed: no routing (still protects against the
-    // wrong-VFO commit above) AND no band hotkey.
-    it('swallows the digit — routing nothing and band-hopping nothing — when the focused VFO tile is not the active receiver', () => {
-      const onAction = vi.fn();
-      mountHandler({ config: configWithDigitBinding, onAction });
-      const vfoFocusTarget = appendVfoFreqDisplay({ active: false });
-      const entryInput = appendFreqEntryInput();
-      vfoFocusTarget.focus();
-
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
-
-      expect(event.defaultPrevented).toBe(true);
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'band_select' }),
-      );
-      expect(entryInput.value).toBe('');
-      expect(document.activeElement).toBe(vfoFocusTarget);
-    });
-
-    // MOR-1444 B2 (round-2 review) — REPRODUCED: the digit guard returned
-    // above the `if (pendingSequence)` block without disarming it, unlike
-    // the MOR-1449 Tab guard 12 lines below which explicitly does. Repro:
-    // "g" arms the leader pill, "7" (VFO focused) routes to the entry input
-    // and returns early — the pill must NOT still be armed afterward, or a
-    // later "a" within leaderTimeoutMs completes "g a" into an unintended
-    // focus_target once focus leaves the (ignored-tag) entry input.
-    it('disarms a pending leader sequence when a digit routes to the frequency-entry input', () => {
+    // MOR-1444 B2: "g" arms the leader; a digit on the display must disarm it,
+    // or a later "a" completes "g a" into an unintended focus_target.
+    it('disarms a pending leader sequence', () => {
       const onAction = vi.fn();
       const target = mountHandler({ config: configWithDigitBinding, onAction });
-      const vfoFocusTarget = appendVfoFreqDisplay();
-      const entryInput = appendFreqEntryInput();
+      const { readout, digits } = appendVfoFreqDisplay();
 
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g' }));
-      flushSync();
+      press('g');
       expect(target.querySelector('.keyboard-leader-pill')).not.toBeNull();
-
-      vfoFocusTarget.focus();
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true }));
-      flushSync();
+      readout.focus();
+      press('7');
       expect(target.querySelector('.keyboard-leader-pill')).toBeNull();
+      expect(digits).toEqual(['7']);
 
-      // The repro's "blur → next key within the timeout": had the leader
-      // stayed armed, this "a" would complete "g a" -> focus_target once
-      // focus leaves the entry input (an ignored tag while it holds focus).
-      entryInput.blur();
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'focus_target' }),
-      );
+      readout.blur();
+      press('a');
+      expect(onAction).not.toHaveBeenCalled();
     });
 
-    // MOR-1444 B3 (round-2 review) — a Ctrl/Cmd/Alt-modified digit is a
-    // BROWSER OR OS shortcut (Cmd+1 switches tabs in most browsers), not a
-    // frequency-entry keystroke. Routing it would both hijack focus into the
-    // entry input AND swallow the browser's own shortcut via preventDefault.
-    it.each(['ctrlKey', 'metaKey', 'altKey'] as const)(
-      'does not route a %s-modified digit to the entry input',
-      (modifier) => {
+    // A browser runs microtasks between two listeners of one key press, so the
+    // dialog's field already has the focus when the press reaches `window`.
+    it('disarms the leader and picks no band when the answer has moved the focus to a field', () => {
+      const onAction = vi.fn();
+      const target = mountHandler({ config: configWithDigitBinding, onAction });
+      const readout = document.createElement('div'), field = document.createElement('input');
+      readout.setAttribute('data-vfo-freq', '');
+      readout.tabIndex = 0;
+      document.body.append(readout, field);
+      answerFrequencyDigits(() => field.focus())(readout);
+
+      press('g');
+      expect(target.querySelector('.keyboard-leader-pill')).not.toBeNull();
+      readout.focus();
+      press('7');
+
+      expect(document.activeElement).toBe(field);
+      expect(target.querySelector('.keyboard-leader-pill')).toBeNull();
+      expect(onAction).not.toHaveBeenCalled();
+    });
+
+    // MOR-1444 B3: Cmd+1 switches tabs in most browsers.
+    it.each(['ctrlKey', 'metaKey', 'altKey'] as const)('leaves a %s digit to the browser', (modifier) => {
+      mountHandler({ config: configWithDigitBinding });
+      const { readout, digits } = appendVfoFreqDisplay();
+      readout.focus();
+
+      expect(press('7', { [modifier]: true }).defaultPrevented).toBe(false);
+      expect(digits).toEqual([]);
+    });
+
+    it('leaves the digit to a local extension that owns the keyboard', () => {
+      const onAction = vi.fn();
+      mountHandler({ config: configWithDigitBinding, onAction });
+      const { readout, digits } = appendVfoFreqDisplay();
+      readout.focus();
+      setLocalExtensionKeyboardScope('extension-input');
+      try {
+        expect(press('7').defaultPrevented).toBe(false);
+      } finally {
+        resetLocalExtensionKeyboardScope();
+      }
+      expect(digits).toEqual([]);
+      expect(onAction).not.toHaveBeenCalled();
+    });
+
+    // MOR-1480: the primitive can carry the hook on its own root.
+    it.each([true, false])('reaches a standalone FrequencyDisplayInteractive (active: %s)', (active) => {
+      const onAction = vi.fn();
+      mountHandler({ config: configWithDigitBinding, onAction });
+      const target = document.createElement('div');
+      document.body.appendChild(target);
+      components.push(mount(FrequencyDisplayInteractive, { target, props: { freq: 14074000, active } }));
+      flushSync();
+      const received = vi.fn();
+      answerFrequencyDigits(received)(target);
+      target.querySelector<HTMLElement>('.freq')!.focus();
+
+      expect(press('7').defaultPrevented).toBe(true);
+      expect(received).toHaveBeenCalledOnce();
+      expect(onAction).not.toHaveBeenCalled();
+    });
+
+    describe('on the real VfoSurface', () => {
+      const unknownSlot: RadioViewModel = {
+        ...topologyFixtures['1/ab'],
+        vfos: [{ ...topologyFixtures['1/ab'].vfos[0], slot: { kind: 'unknown' } }],
+      };
+      const relative: RadioViewModel = {
+        ...topologyFixtures['1/ab'],
+        vfos: topologyFixtures['1/ab'].vfos.map((vfo, index) => ({
+          ...vfo, slot: { kind: 'relative', role: index === 0 ? 'selected' : 'unselected' },
+        })),
+      };
+      const main = (vfo: VfoSelection['slot']): VfoSelection => ({ receiver: 'MAIN', slot: vfo });
+      const rows: [string, 'semantic' | 'sdr' | 'standard', RadioViewModel, VfoSelection][] = [
+        ...(['semantic', 'sdr', 'standard'] as const).flatMap((appearance) => [
+          ['MAIN', appearance, topologyFixtures['2/main_sub'], main({ kind: 'unslotted' })],
+          ['SUB', appearance, topologyFixtures['2/main_sub'], { receiver: 'SUB', slot: { kind: 'unslotted' } }],
+          ['A', appearance, topologyFixtures['1/ab'], main({ kind: 'slotted', id: 'A' })],
+          ['selected', appearance, relative, main({ kind: 'relative', role: 'selected' })],
+          ['unknown', appearance, unknownSlot, main({ kind: 'unknown' })],
+        ] as [string, 'semantic' | 'sdr' | 'standard', RadioViewModel, VfoSelection][]),
+        ['B', 'standard', topologyFixtures['1/ab'], main({ kind: 'slotted', id: 'B' })],
+        ['unselected', 'standard', relative, main({ kind: 'relative', role: 'unselected' })],
+      ];
+
+      it.each(rows)('names the %s VFO of the focused %s readout', (_name, appearance, viewModel, expected) => {
         const onAction = vi.fn();
+        const onFrequencyDigit = vi.fn();
         mountHandler({ config: configWithDigitBinding, onAction });
-        const vfoFocusTarget = appendVfoFreqDisplay();
-        const entryInput = appendFreqEntryInput();
-        vfoFocusTarget.focus();
+        const target = document.createElement('div');
+        document.body.appendChild(target);
+        components.push(mount(VfoSurface, { target, props: {
+          viewModel, appearance, onTuneFrequency: vi.fn(), onFrequencyDigit,
+          onOpenFrequencyEntry: vi.fn(),
+        } }));
+        flushSync();
+        const slot = expected.slot.kind === 'slotted' ? expected.slot.id
+          : expected.slot.kind === 'relative' ? expected.slot.role : expected.slot.kind;
+        const tile = target.querySelector<HTMLElement>(
+          `.vfo-tile[data-vfo-receiver="${expected.receiver}"][data-vfo-slot="${slot}"]`,
+        )!;
+        const readout = tile.querySelector<HTMLElement>('[data-vfo-freq][tabindex="0"], [data-vfo-freq] [tabindex="0"]')!;
+        readout.focus();
+        expect(document.activeElement).toBe(readout);
 
-        const event = new KeyboardEvent('keydown', {
-          key: '7', [modifier]: true, bubbles: true, cancelable: true,
-        });
-        window.dispatchEvent(event);
+        press('7');
 
-        expect(event.defaultPrevented).toBe(false);
-        expect(entryInput.value).toBe('');
-        expect(document.activeElement).toBe(vfoFocusTarget);
-      },
-    );
-  });
-
-  // MOR-1480 verifier finding F1 (confirmed): `VfoHeader.svelte`/
-  // `VfoPanel.svelte` — the desktop-v2 HEADER VFO display this block
-  // originally targeted — never actually renders on any shipping skin
-  // (`RadioLayout.svelte:83` `semanticDeck` is true for every registered
-  // manifest; `VfoHeader` is the dead else-branch, pinned by
-  // `semantic-desktop-migration.component.test.ts` "drops the legacy twin").
-  // The live bug lives in the SEMANTIC tree instead — see the
-  // "digit routing against the real semantic VfoSurface tree" describe block
-  // below, which is the actual mechanism reproduction and fix verification.
-  //
-  // This block is kept as DEFENSE-IN-DEPTH coverage for
-  // `FrequencyDisplayInteractive`'s own `vfoFreqHook` self-attribution
-  // (`data-vfo-freq` + `data-vfo-active` on its own focusable root): it
-  // makes the primitive self-sufficient for any FUTURE non-semantic mount
-  // (e.g. a revived header), even though no current mount depends on it —
-  // `VfoSurface.svelte` opts out via `vfoFreqHook={false}` and supplies its
-  // own equivalent `[data-vfo-tile]`-wrapped `[data-vfo-freq]` hook instead.
-  describe('digit routing from a bare FrequencyDisplayInteractive mount, no [data-vfo-tile] ancestor — defense-in-depth for the primitive-level self-hook, not the live bug (MOR-1480)', () => {
-    const configWithDigitBinding: KeyboardConfig = {
-      ...config,
-      bindings: [
-        ...config.bindings,
-        {
-          id: 'band-7',
-          section: 'Band',
-          label: 'Select band 7',
-          sequence: ['7'],
-          action: 'band_select',
-          params: { index: 7 },
-        },
-      ],
-    };
-
-    function appendFreqEntryInput(): HTMLInputElement {
-      const input = document.createElement('input');
-      input.setAttribute('data-freq-entry', '');
-      document.body.appendChild(input);
-      return input;
-    }
-
-    async function mountBareFrequencyDisplay(active = true) {
-      const { default: FrequencyDisplayInteractive } = await import(
-        '../../../primitives/frequency/FrequencyDisplayInteractive.svelte'
-      );
-      const target = document.createElement('div');
-      document.body.appendChild(target);
-      const component = mount(FrequencyDisplayInteractive, {
-        target,
-        props: { freq: 14074000, active },
+        expect(onFrequencyDigit).toHaveBeenCalledExactlyOnceWith(expected, readout, '7');
+        expect(onAction).not.toHaveBeenCalled();
       });
-      flushSync();
-      components.push(component);
-      return target.querySelector<HTMLElement>('.freq')!;
-    }
-
-    it('routes a digit typed on a standalone active FrequencyDisplayInteractive to the frequency-entry input, not the band hotkey', async () => {
-      const onAction = vi.fn();
-      mountHandler({ config: configWithDigitBinding, onAction });
-      const freqDisplay = await mountBareFrequencyDisplay(true);
-      const entryInput = appendFreqEntryInput();
-      freqDisplay.focus();
-      expect(document.activeElement).toBe(freqDisplay);
-
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
-
-      expect(event.defaultPrevented).toBe(true);
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'band_select' }),
-      );
-      expect(document.activeElement).toBe(entryInput);
-      expect(entryInput.value).toBe('7');
-    });
-
-    // MOR-1480 owner ruling A: REVERSES this test's original "falls through
-    // to the band hotkey" expectation for the inactive-receiver case — a
-    // standalone mount marked inactive must swallow the digit (routing
-    // nothing, to avoid committing to the wrong VFO) AND never band-hop.
-    it('swallows the digit — routing nothing and band-hopping nothing — when the standalone display is marked inactive', async () => {
-      const onAction = vi.fn();
-      mountHandler({ config: configWithDigitBinding, onAction });
-      const freqDisplay = await mountBareFrequencyDisplay(false);
-      const entryInput = appendFreqEntryInput();
-      freqDisplay.focus();
-
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
-
-      expect(event.defaultPrevented).toBe(true);
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'band_select' }),
-      );
-      expect(entryInput.value).toBe('');
-      expect(document.activeElement).toBe(freqDisplay);
-    });
-  });
-
-  // MOR-1480 — the ACTUAL live mechanism (verifier F1a) and owner ruling A,
-  // reproduced and verified against the REAL semantic tree instead of
-  // hand-rolled DOM or the dead header path: `VfoSurface.svelte`, mounted
-  // for real via the `2/main_sub` topology fixture. `hasTunableFrequency`
-  // gates on `isActiveSlot`, not radio-wide `isActive`
-  // (`VfoSurface.svelte:269`), so the fixture's SUB record
-  // (`isActiveSlot: true`, `isActive: false`) mounts a focusable, tunable
-  // `[data-vfo-freq]` display while MAIN is the radio's active receiver —
-  // exactly the dual-receiver shape `BandSurface.svelte` and
-  // `SemanticRadioSurfaces.svelte` produce on the bench.
-  describe('digit routing against the real semantic VfoSurface tree (MOR-1480 mechanism + owner ruling A)', () => {
-    const configWithDigitBinding: KeyboardConfig = {
-      ...config,
-      bindings: [
-        ...config.bindings,
-        {
-          id: 'band-7',
-          section: 'Band',
-          label: 'Select band 7',
-          sequence: ['7'],
-          action: 'band_select',
-          params: { index: 7 },
-        },
-      ],
-    };
-
-    function mountRealVfoSurface(): HTMLElement {
-      const target = document.createElement('div');
-      document.body.appendChild(target);
-      const component = mount(VfoSurface, {
-        target,
-        props: { viewModel: topologyFixtures['2/main_sub'], onTuneFrequency: vi.fn() },
-      });
-      flushSync();
-      components.push(component);
-      return target;
-    }
-
-    function appendFreqEntryInput(): HTMLInputElement {
-      const input = document.createElement('input');
-      input.setAttribute('data-freq-entry', '');
-      document.body.appendChild(input);
-      return input;
-    }
-
-    /** The focusable root FrequencyDisplayInteractive mounts for a given receiver's active-slot tile. */
-    function focusTargetFor(surface: HTMLElement, receiver: 'MAIN' | 'SUB'): HTMLElement {
-      const el = surface.querySelector<HTMLElement>(
-        `[data-vfo-tile][data-vfo-receiver="${receiver}"] .freq`,
-      );
-      if (!el) throw new Error(`no tunable .freq found for receiver ${receiver}`);
-      return el;
-    }
-
-    // Verifier F1a mechanism, reproduced against the real tree: BandSurface
-    // disables/removes `[data-freq-entry]` when the active receiver or
-    // tuning bounds aren't yet known (`BandSurface.svelte:367-368`).
-    // `routeDigitToFrequencyEntry` returns `false` in both cases — pre-fix,
-    // the caller fell through to `resolveAction()` and fired `band_select`.
-    it('swallows the digit — no band_select — when the entry input is absent, focus on the real ACTIVE tile', () => {
-      const onAction = vi.fn();
-      mountHandler({ config: configWithDigitBinding, onAction });
-      const surface = mountRealVfoSurface();
-      const freqDisplay = focusTargetFor(surface, 'MAIN');
-      freqDisplay.focus();
-      expect(document.activeElement).toBe(freqDisplay);
-
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
-
-      expect(event.defaultPrevented).toBe(true);
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'band_select' }),
-      );
-    });
-
-    it('swallows the digit — no band_select, no routing — when the entry input is disabled, focus on the real ACTIVE tile', () => {
-      const onAction = vi.fn();
-      mountHandler({ config: configWithDigitBinding, onAction });
-      const surface = mountRealVfoSurface();
-      const entryInput = appendFreqEntryInput();
-      entryInput.disabled = true;
-      const freqDisplay = focusTargetFor(surface, 'MAIN');
-      freqDisplay.focus();
-
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
-
-      expect(event.defaultPrevented).toBe(true);
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'band_select' }),
-      );
-      expect(entryInput.value).toBe('');
-    });
-
-    // Repairs/keeps the "active display routes into the entry" case against
-    // the real tree (not just the hand-rolled MOR-1444 block above).
-    it('routes the digit into the frequency-entry input when the real ACTIVE tile is focused and the entry is enabled', () => {
-      const onAction = vi.fn();
-      mountHandler({ config: configWithDigitBinding, onAction });
-      const surface = mountRealVfoSurface();
-      const entryInput = appendFreqEntryInput();
-      const freqDisplay = focusTargetFor(surface, 'MAIN');
-      freqDisplay.focus();
-
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
-
-      expect(event.defaultPrevented).toBe(true);
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'band_select' }),
-      );
-      expect(document.activeElement).toBe(entryInput);
-      expect(entryInput.value).toBe('7');
-    });
-
-    // MOR-1480 owner ruling A, reproduced against the real tree: SUB is
-    // tunable (`isActiveSlot: true`) but NOT the active receiver
-    // (`isActive: false`, MAIN is active in this fixture). Pre-rework code
-    // (isFrequencyDisplayFocused gating the swallow decision) fell through
-    // to resolveAction() and fired band_select here — this test must FAIL
-    // on that pre-rework code (see red-phase verification).
-    it('swallows the digit — no routing, no band_select — when the real INACTIVE-receiver tile is focused', () => {
-      const onAction = vi.fn();
-      mountHandler({ config: configWithDigitBinding, onAction });
-      const surface = mountRealVfoSurface();
-      const entryInput = appendFreqEntryInput();
-      const freqDisplay = focusTargetFor(surface, 'SUB');
-      freqDisplay.focus();
-      expect(document.activeElement).toBe(freqDisplay);
-
-      const event = new KeyboardEvent('keydown', { key: '7', bubbles: true, cancelable: true });
-      window.dispatchEvent(event);
-
-      expect(event.defaultPrevented).toBe(true);
-      expect(onAction).not.toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'band_select' }),
-      );
-      expect(entryInput.value).toBe('');
-      expect(document.activeElement).toBe(freqDisplay);
     });
   });
 

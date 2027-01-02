@@ -278,6 +278,8 @@ export function getMemoryActionState() {
 export function getLocalTuneBlockedReason(_receiver: 'MAIN' | 'SUB' | null) {
   return 'core.memory.window.receiverUnknown' as const;
 }
+// MOR-7237: the offline harness has no operator to notify.
+export function notifyOperator(_level: string, _message: string, _code: string): void {}
 
 export function getAfLevelControlFeedback() { return unavailableScalarFeedback('af-level'); }
 export function getRfPowerControlFeedback() { return unavailableScalarFeedback('rf-power'); }

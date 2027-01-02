@@ -6,7 +6,9 @@
   import { getCapabilities } from '$lib/stores/capabilities.svelte';
   import { flattenBands, findActiveBand } from './band-utils';
   import { getShortcutHint } from '../layout/shortcut-hints';
-  import { BROADCAST_SW_BANDS, BROADCAST_LW_MW_BANDS, findActiveBroadcastBand } from './broadcast-presets';
+  import {
+    BROADCAST_SW_BANDS, BROADCAST_LW_MW_BANDS, findActiveBroadcastBand, offeredPresets, offersBandTabs,
+  } from './broadcast-presets';
 
   import { deriveBandSelectorProps, getBandHandlers, getPresetHandlers } from '$lib/runtime/adapters/panel-adapters';
 
@@ -16,10 +18,13 @@
    * controls supplied by the host.
    */
   let {
-    hamBands = true, semanticHamBands,
+    hamBands = true, semanticHamBands, receiverKnown = true,
   }: {
     hamBands?: boolean;
     semanticHamBands?: Snippet<[compact?: boolean]>;
+    /** False while the active receiver is unconfirmed: a preset then has no
+     *  receiver to tune, so its key is off and says why. */
+    receiverKnown?: boolean;
   } = $props();
 
   const bandH = getBandHandlers();
@@ -33,10 +38,22 @@
   let bandMode = $state<'ham' | 'broadcast'>('ham');
   let hasHamBands = $derived(hamBands || semanticHamBands !== undefined);
 
-  let shownMode = $derived(hasHamBands ? bandMode : 'broadcast');
+  let freqRanges = $derived(getCapabilities()?.freqRanges ?? []);
+  let broadcastGroups = $derived([
+    { heading: 'core.band.broadcast.lwmw' as const, presets: offeredPresets(BROADCAST_LW_MW_BANDS, getCapabilities()) },
+    { heading: 'core.band.broadcast.sw' as const, presets: offeredPresets(BROADCAST_SW_BANDS, getCapabilities()) },
+  ].filter(({ presets }) => presets.length > 0));
+  let hasBroadcast = $derived(broadcastGroups.length > 0);
+  let offersAny = $derived(offersBandTabs(getCapabilities(), hasHamBands));
 
-  let bands = $derived(flattenBands(getCapabilities()?.freqRanges ?? []));
-  let activeBand = $derived(findActiveBand(currentFreq, getCapabilities()?.freqRanges ?? []));
+  let shownMode = $derived(
+    !hasHamBands || (hasBroadcast && bandMode === 'broadcast') ? 'broadcast' : 'ham',
+  );
+
+  let presetDisabledReason = $derived(receiverKnown ? null : t('core.band.entry.reason.receiverUnconfirmed'));
+
+  let bands = $derived(flattenBands(freqRanges));
+  let activeBand = $derived(findActiveBand(currentFreq, freqRanges));
   let activeBroadcast = $derived(findActiveBroadcastBand(currentFreq));
 
   function handleClick(name: string, defaultFreq: number, bsrCode?: number) {
@@ -52,24 +69,28 @@
 
 </script>
 
-<div class="band-tabs">
-  {#if hasHamBands}
-    <button
-      class="band-tab"
-      class:active={shownMode === 'ham'}
-      title={controlTooltip('bandTabHam')}
-      onclick={(e: MouseEvent) => { bandMode = 'ham'; (e.currentTarget as HTMLElement)?.blur(); }}
-    >HAM</button>
-  {/if}
-  <button
-    class="band-tab"
-    class:active={shownMode === 'broadcast'}
-    title={controlTooltip('bandTabBroadcast')}
-    onclick={(e: MouseEvent) => { bandMode = 'broadcast'; (e.currentTarget as HTMLElement)?.blur(); }}
-  >{t('core.band.tab.broadcast')}</button>
-</div>
+{#if offersAny}
+  <div class="band-tabs">
+    {#if hasHamBands}
+      <button
+        class="band-tab"
+        class:active={shownMode === 'ham'}
+        title={controlTooltip('bandTabHam')}
+        onclick={(e: MouseEvent) => { bandMode = 'ham'; (e.currentTarget as HTMLElement)?.blur(); }}
+      >HAM</button>
+    {/if}
+    {#if hasBroadcast}
+      <button
+        class="band-tab"
+        class:active={shownMode === 'broadcast'}
+        title={controlTooltip('bandTabBroadcast')}
+        onclick={(e: MouseEvent) => { bandMode = 'broadcast'; (e.currentTarget as HTMLElement)?.blur(); }}
+      >{t('core.band.tab.broadcast')}</button>
+    {/if}
+  </div>
+{/if}
 
-{#if shownMode === 'ham'}
+{#if offersAny && shownMode === 'ham'}
   <div class="grid">
     {#if semanticHamBands}
       {@render semanticHamBands(true)}
@@ -90,18 +111,17 @@
     {/if}
   </div>
 {:else}
-  {#each [
-    { heading: t('core.band.broadcast.lwmw'), presets: BROADCAST_LW_MW_BANDS },
-    { heading: t('core.band.broadcast.sw'), presets: BROADCAST_SW_BANDS },
-  ] as { heading, presets } (presets)}
+  {#each broadcastGroups as { heading, presets } (heading)}
     <div class="broadcast-group">
-      <h3>{heading}</h3>
+      <h3>{t(heading)}</h3>
       <div class="grid">
         {#each presets as preset (preset.name)}
           <HardwareButton
             active={activeBroadcast === preset.name}
             indicator="edge-left"
             color="amber"
+            disabled={!receiverKnown}
+            title={presetDisabledReason}
             onclick={() => onPresetSelect?.(preset.freq, preset.mode)}
           >
             {preset.name}

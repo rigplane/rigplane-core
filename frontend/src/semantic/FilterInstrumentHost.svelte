@@ -18,6 +18,7 @@
     FILTER_SHAPES, type FilterFiniteChoiceValue, type FilterInstrumentHandles,
   } from './filter-instruments';
   import { disabledFieldReasonText } from './disabled-reason';
+  import InstrumentPlacement from './InstrumentPlacement.svelte';
   import { readingText } from '../primitives/reading-text';
   import type { RadioViewModel } from './radio-view-model';
 
@@ -55,10 +56,8 @@
 
   let modeFilter = $derived(view?.modeFilter);
   let filterPassband = $derived(view?.filterPassband);
-  const pendingId = $props.id();
-  const pendingFilterShapeId = `${pendingId}-shape`;
-  const pendingDataModeId = `${pendingId}-data-mode`;
-  const pendingModInputId = `${pendingId}-mod-input`;
+  // Every description id is derived inside its handle snippet from the
+  // `InstrumentPlacement` id, so a handle drawn twice repeats no id.
   const reason = (field: Parameters<typeof usable>[0]) =>
     usable(field) ? undefined : 'field-not-observed';
   const requested = <T,>(target: T | null) => target === null
@@ -205,158 +204,182 @@
 {/snippet}
 {#snippet filter()}
   {#if modeFilter?.currentFilter.availability.structural}
-    {#if finiteAppearance}{@render external(filterSeat)}{:else}
-      <div class="filter-choice-group" data-testid="filter-select" data-disabled-reason={reason(modeFilter.currentFilter)}
-        data-filter-status={pendingFilter !== null ? 'pending' : 'confirmed'} aria-describedby={pendingFilter !== null ? pendingId : undefined}>
-        {#each modeFilter.filterChoices as choice, index (choice)}<button type="button" class="filter-choice"
-          data-testid={`filter-select-${index + 1}`} aria-pressed={filterBehavior.available && filterBehavior.isSelected(index + 1)}
-          data-shortcut-hint={cycleFilterShortcut() ?? undefined} title={controlTooltip('filterPreset', disabledFieldReasonText(modeFilter.currentFilter), cycleFilterShortcut())}
-          data-pending={pendingFilter === index + 1} disabled={!filterBehavior.available}
-          onclick={() => filterBehavior.invoke(index + 1)}>{choice}</button>{/each}
-        {#if pendingFilter !== null}<span id={pendingId} class="sr-only">{t('core.filter.select.pendingAnnouncement')}</span>{/if}
-      </div>
-    {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {#if finiteAppearance}{@render external(filterSeat)}{:else}
+          <div class="filter-choice-group" data-testid="filter-select" data-disabled-reason={reason(modeFilter.currentFilter)}
+            data-filter-status={pendingFilter !== null ? 'pending' : 'confirmed'} aria-describedby={pendingFilter !== null ? placementId : undefined}>
+            {#each modeFilter.filterChoices as choice, index (choice)}<button type="button" class="filter-choice"
+              data-testid={`filter-select-${index + 1}`} aria-pressed={filterBehavior.available && filterBehavior.isSelected(index + 1)}
+              data-shortcut-hint={cycleFilterShortcut() ?? undefined} title={controlTooltip('filterPreset', disabledFieldReasonText(modeFilter.currentFilter), cycleFilterShortcut())}
+              data-pending={pendingFilter === index + 1} disabled={!filterBehavior.available}
+              onclick={() => filterBehavior.invoke(index + 1)}>{choice}</button>{/each}
+            {#if pendingFilter !== null}<span id={placementId} class="sr-only">{t('core.filter.select.pendingAnnouncement')}</span>{/if}
+          </div>
+        {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 {#snippet shape()}
   {#if filterPassband?.filterShapeControlStructural}
-    {#if finiteAppearance}{@render external(shapeSeat)}{:else}
-      <!-- MOR-1689: same pending affordance the filter() snippet above uses —
-           data-pending on the in-flight choice only, a group announcement
-           while one is in flight, and the confirmed filterShape reading as
-           the sole selection source — PLUS the shared choice seam's
-           structural feedback: the lifecycle's data-command-phase and
-           aria-busy on the actual buttons, the status sentence naming the
-           requested target, and a transition-deduplicated polite live
-           region. Italic stays a secondary channel, never the only one. -->
-      {@const shapePhase = filterShapeFeedback?.phase}
-      <div class="filter-choice-group" data-testid="filter-shape" data-disabled-reason={reason(filterPassband.filterShape)}
-        data-command-phase={shapePhase}
-        aria-busy={shapeBusy}
-        aria-describedby={pendingFilterShape !== null ? pendingFilterShapeId : undefined}>
-        {#each FILTER_SHAPES as [value, label] (value)}<button type="button" class="filter-choice"
-          data-testid={`filter-shape-${value}`} title={controlTooltip('filterShape', disabledFieldReasonText(filterPassband.filterShape))} aria-pressed={shapeBehavior.available && shapeBehavior.isSelected(value)}
-          data-pending={pendingFilterShape === value} disabled={!shapeBehavior.available}
-          data-command-phase={shapePhase}
-          aria-busy={shapeBusy}
-          onclick={() => shapeBehavior.invoke(value)}>{label}</button>{/each}
-        {#if pendingFilterShape !== null}<span id={pendingFilterShapeId} class="sr-only">{shapeStatusText ?? t('core.filter.select.pendingAnnouncement')}</span>{/if}
-        {#if shapeAnnouncement !== null}{#key shapeAnnouncement.transitionId}<span class="sr-only" role="status" aria-live="polite" aria-atomic="true"
-          data-control-feedback-status data-filter-shape-live>{shapeAnnouncement.message}</span>{/key}{/if}
-      </div>
-    {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const pendingFilterShapeId = `${placementId}-shape`}
+        {#if finiteAppearance}{@render external(shapeSeat)}{:else}
+          <!-- MOR-1689: same pending affordance the filter() snippet above uses —
+               data-pending on the in-flight choice only, a group announcement
+               while one is in flight, and the confirmed filterShape reading as
+               the sole selection source — PLUS the shared choice seam's
+               structural feedback: the lifecycle's data-command-phase and
+               aria-busy on the actual buttons, the status sentence naming the
+               requested target, and a transition-deduplicated polite live
+               region. Italic stays a secondary channel, never the only one. -->
+          {@const shapePhase = filterShapeFeedback?.phase}
+          <div class="filter-choice-group" data-testid="filter-shape" data-disabled-reason={reason(filterPassband.filterShape)}
+            data-command-phase={shapePhase}
+            aria-busy={shapeBusy}
+            aria-describedby={pendingFilterShape !== null ? pendingFilterShapeId : undefined}>
+            {#each FILTER_SHAPES as [value, label] (value)}<button type="button" class="filter-choice"
+              data-testid={`filter-shape-${value}`} title={controlTooltip('filterShape', disabledFieldReasonText(filterPassband.filterShape))} aria-pressed={shapeBehavior.available && shapeBehavior.isSelected(value)}
+              data-pending={pendingFilterShape === value} disabled={!shapeBehavior.available}
+              data-command-phase={shapePhase}
+              aria-busy={shapeBusy}
+              onclick={() => shapeBehavior.invoke(value)}>{label}</button>{/each}
+            {#if pendingFilterShape !== null}<span id={pendingFilterShapeId} class="sr-only">{shapeStatusText ?? t('core.filter.select.pendingAnnouncement')}</span>{/if}
+            {#if shapeAnnouncement !== null}{#key shapeAnnouncement.transitionId}<span class="sr-only" role="status" aria-live="polite" aria-atomic="true"
+              data-control-feedback-status data-filter-shape-live>{shapeAnnouncement.message}</span>{/key}{/if}
+          </div>
+        {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 {#snippet dataMode()}
   {#if filterPassband?.dataMode.availability.structural}
-    {#if finiteAppearance}{@render external(dataSeat)}{:else}
-      <div class={filterPassband.dataModeChoices.length > 1 ? 'filter-choice-group' : 'filter-readout'} data-testid="filter-data-mode"
-        {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}
-        role="group" aria-label={t('core.mobile.sheet.dataMode')} data-disabled-reason={reason(filterPassband.dataMode)}
-        data-data-mode-status={pendingDataMode !== null ? 'pending' : usable(filterPassband.dataMode) ? 'confirmed' : filterPassband.dataMode.reading.status === 'known' ? 'retained' : 'unknown'}
-        aria-describedby={pendingDataMode !== null ? pendingDataModeId : undefined}>
-        <span class="filter-level-name">{filterPassband.dataModeChoices.length > 1 ? t('core.mobile.sheet.dataMode') : 'DATA'}</span>
-        <output>{readingText(filterPassband.dataMode)}</output>
-        {#if filterPassband.dataModeChoices.length > 1}
-          {#each filterPassband.dataModeChoices as choice (choice.value)}<button type="button" class="filter-choice"
-            data-testid={`filter-data-mode-${choice.value}`} aria-pressed={dataBehavior.available && dataBehavior.isSelected(choice.value)}
-            data-shortcut-hint={dataShortcut() ?? undefined} title={controlTooltip('dataMode', disabledFieldReasonText(filterPassband.dataMode), dataShortcut())}
-            data-pending={pendingDataMode === choice.value} disabled={!dataBehavior.available}
-            onclick={() => dataBehavior.invoke(choice.value)}>{choice.label ?? (choice.value === 0 ? 'OFF' : `D${choice.value}`)}</button>{/each}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const pendingDataModeId = `${placementId}-data-mode`}
+        {#if finiteAppearance}{@render external(dataSeat)}{:else}
+          <div class={filterPassband.dataModeChoices.length > 1 ? 'filter-choice-group' : 'filter-readout'} data-testid="filter-data-mode"
+            {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}
+            role="group" aria-label={t('core.mobile.sheet.dataMode')} data-disabled-reason={reason(filterPassband.dataMode)}
+            data-data-mode-status={pendingDataMode !== null ? 'pending' : usable(filterPassband.dataMode) ? 'confirmed' : filterPassband.dataMode.reading.status === 'known' ? 'retained' : 'unknown'}
+            aria-describedby={pendingDataMode !== null ? pendingDataModeId : undefined}>
+            <span class="filter-level-name">{filterPassband.dataModeChoices.length > 1 ? t('core.mobile.sheet.dataMode') : 'DATA'}</span>
+            <output>{readingText(filterPassband.dataMode)}</output>
+            {#if filterPassband.dataModeChoices.length > 1}
+              {#each filterPassband.dataModeChoices as choice (choice.value)}<button type="button" class="filter-choice"
+                data-testid={`filter-data-mode-${choice.value}`} aria-pressed={dataBehavior.available && dataBehavior.isSelected(choice.value)}
+                data-shortcut-hint={dataShortcut() ?? undefined} title={controlTooltip('dataMode', disabledFieldReasonText(filterPassband.dataMode), dataShortcut())}
+                data-pending={pendingDataMode === choice.value} disabled={!dataBehavior.available}
+                onclick={() => dataBehavior.invoke(choice.value)}>{choice.label ?? (choice.value === 0 ? 'OFF' : `D${choice.value}`)}</button>{/each}
+            {/if}
+            {#if pendingDataMode !== null}<span id={pendingDataModeId} class="sr-only">{t('core.modePanel.dataMode.pendingAnnouncement')}</span>{/if}
+          </div>
         {/if}
-        {#if pendingDataMode !== null}<span id={pendingDataModeId} class="sr-only">{t('core.modePanel.dataMode.pendingAnnouncement')}</span>{/if}
-      </div>
-    {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 
 {#snippet standardMode()}
   {#if modeFilter?.currentMode.availability.structural}
-    {#if finiteAppearance}
-      {@render external(modeSeat)}
-    {:else}
-      <div class="standard-choice-grid" data-testid="standard-mode-choices"
-        role="radiogroup" aria-label="Mode" data-disabled-reason={reason(modeFilter.currentMode)}>
-        {#each standardModeChoices as choice (choice)}
-          <!-- MOR-2907 F7: the mode keys expose the confirmed selection —
-               the same radio vocabulary `agcKeys` (DspInstrumentHost) uses;
-               per-option false is the accepted choice-group form (ADR
-               addendum 2026-09-02 item 3). MOR-2907 F3: the pending target
-               rides the SAME armed seat/vocabulary `standardDataMode`'s
-               keys below use — display-only, never the selection source. -->
-          {@const isPending = pendingMode === choice}
-          {@const modeArmedId = `${pendingId}-mode-${choice}`}
-          <span data-testid={`standard-mode-${choice}`} data-pending={isPending}>
-            <HardwareButton
-              active={modeBehavior.available && modeBehavior.isSelected(choice)}
-              disabled={!modeBehavior.available} indicator="edge-left" color="cyan"
-              role="radio" ariaChecked={modeBehavior.isSelected(choice)}
-              armed={isPending} describedBy={isPending ? modeArmedId : undefined}
-              title={controlTooltip('mode', disabledFieldReasonText(modeFilter.currentMode), modeShortcut(choice))}
-              shortcutHint={modeShortcut(choice)}
-              onclick={() => modeBehavior.invoke(choice)}
-            >{choice}</HardwareButton>
-            {#if isPending}<span id={modeArmedId} class="sr-only">{t('core.modePanel.pendingAnnouncement')}</span>{/if}
-          </span>
-        {/each}
-      </div>
-    {/if}
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {#if finiteAppearance}
+          {@render external(modeSeat)}
+        {:else}
+          <div class="standard-choice-grid" data-testid="standard-mode-choices"
+            role="radiogroup" aria-label="Mode" data-disabled-reason={reason(modeFilter.currentMode)}>
+            {#each standardModeChoices as choice (choice)}
+              <!-- MOR-2907 F7: the mode keys expose the confirmed selection —
+                   the same radio vocabulary `agcKeys` (DspInstrumentHost) uses;
+                   per-option false is the accepted choice-group form (ADR
+                   addendum 2026-09-02 item 3). MOR-2907 F3: the pending target
+                   rides the SAME armed seat/vocabulary `standardDataMode`'s
+                   keys below use — display-only, never the selection source. -->
+              {@const isPending = pendingMode === choice}
+              {@const modeArmedId = `${placementId}-mode-${choice}`}
+              <span data-testid={`standard-mode-${choice}`} data-pending={isPending}>
+                <HardwareButton
+                  active={modeBehavior.available && modeBehavior.isSelected(choice)}
+                  disabled={!modeBehavior.available} indicator="edge-left" color="cyan"
+                  role="radio" ariaChecked={modeBehavior.isSelected(choice)}
+                  armed={isPending} describedBy={isPending ? modeArmedId : undefined}
+                  title={controlTooltip('mode', disabledFieldReasonText(modeFilter.currentMode), modeShortcut(choice))}
+                  shortcutHint={modeShortcut(choice)}
+                  onclick={() => modeBehavior.invoke(choice)}
+                >{choice}</HardwareButton>
+                {#if isPending}<span id={modeArmedId} class="sr-only">{t('core.modePanel.pendingAnnouncement')}</span>{/if}
+              </span>
+            {/each}
+          </div>
+        {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 
 {#snippet standardDataMode()}
   {#if filterPassband?.dataMode.availability.structural && filterPassband.dataModeChoices.length > 1}
-    {#if finiteAppearance}
-      {@render external(dataSeat)}
-    {:else}
-      <div class="standard-data-block" data-testid="standard-data-mode"
-        {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}
-        data-disabled-reason={reason(filterPassband.dataMode)}
-        data-data-mode-status={pendingDataMode !== null ? 'pending' : usable(filterPassband.dataMode) ? 'confirmed' : filterPassband.dataMode.reading.status === 'known' ? 'retained' : 'unknown'}>
-        <div class="standard-section-label">DATA</div>
-        <div class="standard-choice-grid" role="group" aria-label={t('core.mobile.sheet.dataMode')}>
-          {#each filterPassband.dataModeChoices as choice (choice.value)}
-            {@const isPending = pendingDataMode === choice.value}
-            <span data-testid={`standard-data-mode-${choice.value}`} data-pending={isPending}>
-              <HardwareButton
-                active={dataBehavior.available && dataBehavior.isSelected(choice.value)}
-                disabled={!dataBehavior.available} indicator="edge-left" color="cyan"
-                title={controlTooltip('dataMode', disabledFieldReasonText(filterPassband.dataMode), dataShortcut())}
-                shortcutHint={dataShortcut()}
-                armed={isPending} describedBy={isPending ? pendingDataModeId : undefined}
-                onclick={() => dataBehavior.invoke(choice.value)}
-              >{choice.label ?? (choice.value === 0 ? 'OFF' : `D${choice.value}`)}</HardwareButton>
-            </span>
-          {/each}
-        </div>
-        {#if pendingDataMode !== null}<span id={pendingDataModeId} class="sr-only">{t('core.modePanel.dataMode.pendingAnnouncement')}</span>{/if}
-        {#if filterPassband.modInputSource?.availability.structural}
-          <label class="standard-mod-input" data-testid="standard-mod-input"
-            data-disabled-reason={reason(filterPassband.modInputSource)}
-            data-mod-input-status={pendingModInput !== null ? 'pending' : usable(filterPassband.modInputSource) ? 'confirmed' : filterPassband.modInputSource.reading.status === 'known' ? 'retained' : 'unknown'}>
-            <span class="standard-section-label">{t('core.modePanel.modInputLabel')}</span>
-            {#key `${filterPassband.modInputSource.reading.status}:${filterPassband.modInputSource.reading.status === 'known' ? filterPassband.modInputSource.reading.value : ''}:${pendingModInput ?? ''}`}
-            <select data-testid="mod-input-select" title={controlTooltip('modInput', disabledFieldReasonText(filterPassband.modInputSource))} aria-label={t('core.modePanel.modInputAria')}
-              aria-describedby={pendingModInput !== null ? pendingModInputId : undefined}
-              data-pending-value={pendingModInput === null ? undefined : pendingModInput}
-              disabled={!usable(filterPassband.modInputSource)}
-              onchange={(event) => onModInputChange?.(Number(event.currentTarget.value))}>
-              <!-- MOR-2648: an unread select shows a blank, unlit choice —
-                   an empty option, never a dash or a fabricated value; the
-                   select's grid column keeps its width reserved. -->
-              {#if filterPassband.modInputSource.reading.status !== 'known'}<option value="" disabled selected></option>{/if}
-              {#each filterPassband.modInputChoices ?? [] as choice (choice.value)}
-                <option value={choice.value}
-                  selected={filterPassband.modInputSource.reading.status === 'known'
-                    && filterPassband.modInputSource.reading.value === choice.value}>{choice.label}</option>
+    <InstrumentPlacement>
+      {#snippet children(placementId)}
+        {@const pendingDataModeId = `${placementId}-data-mode`}
+        {@const pendingModInputId = `${placementId}-mod-input`}
+        {#if finiteAppearance}
+          {@render external(dataSeat)}
+        {:else}
+          <div class="standard-data-block" data-testid="standard-data-mode"
+            {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}
+            data-disabled-reason={reason(filterPassband.dataMode)}
+            data-data-mode-status={pendingDataMode !== null ? 'pending' : usable(filterPassband.dataMode) ? 'confirmed' : filterPassband.dataMode.reading.status === 'known' ? 'retained' : 'unknown'}>
+            <div class="standard-section-label">DATA</div>
+            <div class="standard-choice-grid" role="group" aria-label={t('core.mobile.sheet.dataMode')}>
+              {#each filterPassband.dataModeChoices as choice (choice.value)}
+                {@const isPending = pendingDataMode === choice.value}
+                <span data-testid={`standard-data-mode-${choice.value}`} data-pending={isPending}>
+                  <HardwareButton
+                    active={dataBehavior.available && dataBehavior.isSelected(choice.value)}
+                    disabled={!dataBehavior.available} indicator="edge-left" color="cyan"
+                    title={controlTooltip('dataMode', disabledFieldReasonText(filterPassband.dataMode), dataShortcut())}
+                    shortcutHint={dataShortcut()}
+                    armed={isPending} describedBy={isPending ? pendingDataModeId : undefined}
+                    onclick={() => dataBehavior.invoke(choice.value)}
+                  >{choice.label ?? (choice.value === 0 ? 'OFF' : `D${choice.value}`)}</HardwareButton>
+                </span>
               {/each}
-            </select>
-            {/key}
-            {#if pendingModInput !== null}<span id={pendingModInputId} class="sr-only">{t('core.modePanel.dataMode.pendingAnnouncement')}</span>{/if}
-          </label>
+            </div>
+            {#if pendingDataMode !== null}<span id={pendingDataModeId} class="sr-only">{t('core.modePanel.dataMode.pendingAnnouncement')}</span>{/if}
+            {#if filterPassband.modInputSource?.availability.structural}
+              <label class="standard-mod-input" data-testid="standard-mod-input"
+                data-disabled-reason={reason(filterPassband.modInputSource)}
+                data-mod-input-status={pendingModInput !== null ? 'pending' : usable(filterPassband.modInputSource) ? 'confirmed' : filterPassband.modInputSource.reading.status === 'known' ? 'retained' : 'unknown'}>
+                <span class="standard-section-label">{t('core.modePanel.modInputLabel')}</span>
+                {#key `${filterPassband.modInputSource.reading.status}:${filterPassband.modInputSource.reading.status === 'known' ? filterPassband.modInputSource.reading.value : ''}:${pendingModInput ?? ''}`}
+                <select data-testid="mod-input-select" title={controlTooltip('modInput', disabledFieldReasonText(filterPassband.modInputSource))} aria-label={t('core.modePanel.modInputAria')}
+                  aria-describedby={pendingModInput !== null ? pendingModInputId : undefined}
+                  data-pending-value={pendingModInput === null ? undefined : pendingModInput}
+                  disabled={!usable(filterPassband.modInputSource)}
+                  onchange={(event) => onModInputChange?.(Number(event.currentTarget.value))}>
+                  <!-- MOR-2648: an unread select shows a blank, unlit choice —
+                       an empty option, never a dash or a fabricated value; the
+                       select's grid column keeps its width reserved. -->
+                  {#if filterPassband.modInputSource.reading.status !== 'known'}<option value="" disabled selected></option>{/if}
+                  {#each filterPassband.modInputChoices ?? [] as choice (choice.value)}
+                    <option value={choice.value}
+                      selected={filterPassband.modInputSource.reading.status === 'known'
+                        && filterPassband.modInputSource.reading.value === choice.value}>{choice.label}</option>
+                  {/each}
+                </select>
+                {/key}
+                {#if pendingModInput !== null}<span id={pendingModInputId} class="sr-only">{t('core.modePanel.dataMode.pendingAnnouncement')}</span>{/if}
+              </label>
+            {/if}
+          </div>
         {/if}
-      </div>
-    {/if}
+      {/snippet}
+    </InstrumentPlacement>
   {/if}
 {/snippet}
 

@@ -2,23 +2,6 @@
 
 import { calibratedToSUnit, calibratedToDbm, formatDbm as formatDbmText } from '../meters/smeter-scale';
 
-// ── Tuning step presets (mode-aware) ──
-
-export const SSB_STEPS = [10, 50, 100, 500, 1000];
-export const CW_STEPS = [10, 50, 100, 500];
-export const AM_STEPS = [1000, 5000, 9000, 10000];
-export const FM_STEPS = [5000, 10000, 12500, 25000];
-export const DEFAULT_STEPS = [10, 50, 100, 500, 1000, 5000, 10000, 100000];
-
-export function getStepsForMode(m: string): number[] {
-  const upper = (m || '').toUpperCase();
-  if (upper === 'USB' || upper === 'LSB') return SSB_STEPS;
-  if (upper === 'CW' || upper === 'CW-R') return CW_STEPS;
-  if (upper === 'AM') return AM_STEPS;
-  if (upper === 'FM') return FM_STEPS;
-  return DEFAULT_STEPS;
-}
-
 export function formatStep(hz: number): string {
   if (hz >= 1000) return `${hz / 1000} kHz`;
   return `${hz} Hz`;
