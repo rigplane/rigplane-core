@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rigplane.diagnostics.redaction import (
+    YieldPacer,
     redact_credentials,
     redact_ips,
     redact_paths,
@@ -40,6 +41,7 @@ class LogsContributor:
         log_dir = ctx.log_dir
         if not log_dir.exists() or not log_dir.is_dir():
             return  # nothing to copy; bundle assembler records empty dir
+        pacer = YieldPacer()
         for basename in _LOG_BASENAMES:
             src = log_dir / basename
             if not src.exists() or not src.is_file():
@@ -51,6 +53,7 @@ class LogsContributor:
                     with tmp.open("w", encoding="utf-8") as fout:
                         for line in fin:
                             fout.write(_redact_line(line))
+                            pacer.tick()
                 os.replace(tmp, dst)
             except OSError as exc:
                 # Never fall back to an unredacted copy — that would leak PII.

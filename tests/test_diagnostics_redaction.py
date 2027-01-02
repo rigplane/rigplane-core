@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import pytest
 
+from rigplane.diagnostics import redaction
 from rigplane.diagnostics.redaction import (
     REDACTORS,
+    _SCRUB_LINES_PER_PIECE,
     redact_credentials,
+    redact_diagnostic_text,
     redact_hostnames,
     redact_ips,
+    redact_nonjson_pieces,
     redact_paths,
     redact_tokens,
 )
@@ -308,3 +312,112 @@ def test_realistic_log_line_no_false_positive() -> None:
     out = redact_credentials(out)
     out = redact_tokens(out)
     assert out == raw
+
+
+# --- Piecewise scrub parity (MOR-7232) -------------------------------
+
+
+def _whole_text_scrub(text: str) -> str:
+    """Independent oracle: the pre-MOR-7232 whole-text level-2 scrub."""
+    return redact_tokens(redact_credentials(text))
+
+
+def _filler_line(i: int) -> str:
+    """An ordinary log line: no trigger words, survives scrubbing unchanged."""
+    return f"2026-05-03T12:00:{i % 60:02d}Z id={i} radio=IC-7300 ok\n"
+
+
+def _text_with_border(secret: list[str], at_line: int, total: int = 60) -> str:
+    """Filler text with ``secret`` inserted so its first break hits a piece border."""
+    lines = [_filler_line(i) for i in range(total)]
+    lines[at_line:at_line] = secret
+    return "".join(lines)
+
+
+_PIECE = _SCRUB_LINES_PER_PIECE
+
+
+@pytest.mark.parametrize(
+    ("name", "secret", "at_line"),
+    [
+        (
+            "password-trailing-spaces",
+            ["password=" + " " * 1022 + "\n", "FAKE123\n"],
+            _PIECE - 1,
+        ),
+        ("password-then-separator", ["password\n", "= FAKE123\n"], _PIECE - 1),
+        ("bearer-next-line", ["Bearer\n", "FAKETEST-Bearer-9xYzQwEr\n"], _PIECE - 1),
+        (
+            "token-blank-gap",
+            ["token:\n", "\n", "\n", "\n", "K" * 40 + "\n"],
+            _PIECE - 1,
+        ),
+        ("aws-crlf", ["aws_secret_access_key =\r\n", "SecretVal\r\n"], _PIECE - 1),
+        ("non-ascii-password", ["épassword=\n", "example\n"], _PIECE - 1),
+        (
+            "private-key-with-password-before-footer",
+            [
+                "-----BEGIN PRIVATE KEY-----\n",
+                "FAKEPEM-BODY-12345\n",
+                "password=\n",
+                # Eaten as the password's value, so the block ends further down.
+                "-----END PRIVATE KEY-----\n",
+                *["FAKEPEM-BODY-67890\n"] * _PIECE,
+                "-----END PRIVATE KEY-----\n",
+            ],
+            _PIECE - 1,
+        ),
+    ],
+)
+def test_nonjson_pieces_match_whole_text_at_borders(
+    name: str, secret: list[str], at_line: int
+) -> None:
+    """Piecewise scrub is byte-identical to the whole-text scrub at every border."""
+    del name
+    text = _text_with_border(secret, at_line)
+    assert redact_nonjson_pieces(text) == _whole_text_scrub(text)
+    assert redact_diagnostic_text(text) == _whole_text_scrub(text)
+
+
+def test_private_key_block_across_pieces_is_redacted_whole() -> None:
+    """A text with a private key is not cut, so the whole block goes."""
+    text = _text_with_border(
+        [
+            "-----BEGIN PRIVATE KEY-----\n",
+            *["FAKEPEM-BODY-12345\n"] * _PIECE,
+            "-----END PRIVATE KEY-----\n",
+        ],
+        _PIECE - 1,
+    )
+    out = redact_nonjson_pieces(text)
+    assert out == _whole_text_scrub(text)
+    assert "<PRIVATE KEY REDACTED>" in out
+    assert "FAKEPEM-BODY-12345" not in out
+
+
+def test_a_pause_is_possible_after_every_piece(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every piece that used up the work budget is followed by one pause."""
+    clock = [0.0]
+    events: list[str] = []
+
+    def _slow_piece(text: str) -> str:
+        clock[0] += 2 * redaction.SCRUB_WORK_BUDGET_S
+        events.append("piece")
+        return text
+
+    monkeypatch.setattr(redaction, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(redaction, "sleep", lambda _s: events.append("pause"))
+    monkeypatch.setattr(redaction, "_scrub_piece", _slow_piece)
+    redact_nonjson_pieces("".join(_filler_line(i) for i in range(_PIECE * 4)))
+    assert events == ["piece", "pause"] * (len(events) // 2)
+    assert events.count("piece") >= 4
+
+
+def test_encoded_value_rule_applies_to_whole_text_only() -> None:
+    """A lone long encoded run is redacted; the same run among lines is kept."""
+    assert redact_nonjson_pieces("A" * 250) == "<REDACTED>"
+    text = "A" * 250 + "\nplain line\n"
+    assert redact_nonjson_pieces(text) == _whole_text_scrub(text)
+    assert "A" * 250 in redact_nonjson_pieces(text)
