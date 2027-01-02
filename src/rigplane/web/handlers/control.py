@@ -222,6 +222,7 @@ from ..runtime_helpers import (  # noqa: TID251
     projected_vfo_capability_tags,
     radio_ready,
     runtime_capabilities,
+    vfo_select_supported,
 )
 from ..transport import BackpressureSource, Connection  # noqa: TID251
 from ..transport.peer_link import Arrival  # noqa: TID251
@@ -253,6 +254,7 @@ from ...radio_protocol import (
     MemoryCapable,
     PowerControlCapable,
     ProviderOwnedStateCapable,
+    provider_state_vfo_scheme,
 )
 
 __all__ = ["ControlHello", "ControlHandler", "control_hello_message"]
@@ -476,6 +478,26 @@ def _level_for_power(value: Any, radio: Any) -> int:
         ),
     )
     return int(native)
+
+
+def _command_profile(
+    radio: "Radio | None", configured_model: str | None = None
+) -> RadioProfile | None:
+    """The profile that admits a VFO command: the radio's own, or its model's.
+
+    ``configured_model`` is tried last, the order in which the capability
+    documents find the profile they publish.
+    """
+    profile = getattr(radio, "profile", None)
+    if isinstance(profile, RadioProfile):
+        return profile
+    for model in (getattr(radio, "model", None), configured_model):
+        if isinstance(model, str) and model.strip():
+            try:
+                return resolve_radio_profile(model=model)
+            except KeyError:
+                continue
+    return None
 
 
 def _refuse_unsupported_receiver(radio: Any, receiver: int, *, operation: str) -> None:
@@ -3696,27 +3718,31 @@ class ControlHandler:
                 return {"on": on}
             case "set_vfo" | "select_vfo":
                 vfo = str(params.get("vfo", "A"))
+                # getattr: a few tests build the handler without __init__.
+                profile = _command_profile(radio, getattr(self, "_radio_model", None))
+                # MOR-7261: one shared rule with the published ``vfoSelect``.
+                # On a radio's own ``ab_shared`` profile the letters name its
+                # two receivers; a backend that owns its state answers itself.
+                names_receiver = (
+                    provider_state_vfo_scheme(radio) is None
+                    and profile is not None
+                    and profile.vfo_scheme == "ab_shared"
+                )
+                if (
+                    vfo.strip().upper() in ("A", "B", "VFOA", "VFOB")
+                    and not names_receiver
+                    and vfo_select_supported(radio, profile) is False
+                ):
+                    raise ValueError(
+                        f"command {name!r} is not supported by active profile"
+                    )
                 q.put(SelectVfo(vfo))
                 return {"vfo": vfo}
             case "vfo_swap" | "vfo_equalize":
-                profile = getattr(radio, "profile", None)
-                if not isinstance(profile, RadioProfile):
-                    model = getattr(radio, "model", None)
-                    try:
-                        profile = (
-                            resolve_radio_profile(model=model)
-                            if isinstance(model, str) and model.strip()
-                            else None
-                        )
-                    except KeyError:
-                        profile = None
-                declared = False
-                if isinstance(profile, RadioProfile):
-                    # One shared rule with capability projection
-                    # (``web/runtime_helpers.py:
-                    # projected_vfo_capability_tags``).
-                    declared = profile.supports_vfo_command(name)
-                if not declared:
+                profile = _command_profile(radio)
+                # One shared rule with capability projection
+                # (``web/runtime_helpers.py: projected_vfo_capability_tags``).
+                if profile is None or not profile.supports_vfo_command(name):
                     raise ValueError(
                         f"command {name!r} is not supported by active profile"
                     )

@@ -225,7 +225,7 @@
       evidence: 'reading',
       reading: field?.reading.status === 'known'
         ? { status: 'known', value: field.reading.value } : { status: 'unknown' },
-      ownerKey: 'filter-width-legacy', domain, enabled, request,
+      ownerKey: `filter-width:${rangeTarget('width')}`, domain, enabled, request,
     };
   }
   const filterWidthScalar = createContinuousScalar(
@@ -465,6 +465,67 @@
     return pbtOuterFeedback;
   }
 
+  // MOR-7265: the browser keeps a range gesture (a held thumb or arrow key)
+  // alive across a receiver, session or radio change. What is left of it is
+  // not for the new one, also when the first one comes back meanwhile.
+  type RangeRow = 'width' | FilterPassbandLevelField;
+  const RANGE_KEYS: ReadonlySet<string> = new Set([
+    'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End',
+  ]);
+  const heldRanges = new Map<RangeRow, { by: 'pointer' | 'key'; target: string; lost: boolean }>();
+
+  function rangeTarget(row: RangeRow): string {
+    const feedback = row === 'width' ? filterWidthFeedback : passbandFeedbackOf(row);
+    const active = view.activeReceiver;
+    return JSON.stringify([
+      feedback?.scope.receiver ?? (active.status === 'known' ? active.receiver : null),
+      feedback?.sessionEpoch, feedback?.providerGeneration,
+    ]);
+  }
+
+  $effect(() => {
+    for (const row of ['width', 'ifShift', 'pbtInner', 'pbtOuter'] as const) {
+      const target = rangeTarget(row);
+      const held = heldRanges.get(row);
+      if (held !== undefined && held.target !== target) held.lost = true;
+    }
+  });
+
+  function holdRange(row: RangeRow, by: 'pointer' | 'key'): void {
+    heldRanges.set(row, { by, target: rangeTarget(row), lost: false });
+  }
+  function releaseRange(row: RangeRow, by: 'pointer' | 'key'): void {
+    if (heldRanges.get(row)?.by === by) heldRanges.delete(row);
+  }
+
+  function rangeGesture(
+    row: RangeRow, lease: () => ContinuousScalarRendererLease | null, shown: () => number,
+  ) {
+    return {
+      onpointerdown: () => holdRange(row, 'pointer'),
+      onkeydown: (event: KeyboardEvent) => {
+        if (!event.repeat && RANGE_KEYS.has(event.key)) holdRange(row, 'key');
+      },
+      oninput: (event: Event & { currentTarget: HTMLInputElement }) => {
+        const held = heldRanges.get(row);
+        if (held !== undefined && (held.lost || held.target !== rangeTarget(row))) {
+          event.currentTarget.value = String(shown());
+          return;
+        }
+        lease()?.nativeInput(event.currentTarget.valueAsNumber);
+      },
+      onchange: () => {
+        lease()?.nativeChange();
+        releaseRange(row, 'pointer');
+      },
+      // A press that moved nothing fires no `change`, only `click`.
+      onclick: () => releaseRange(row, 'pointer'),
+      onkeyup: (event: KeyboardEvent) => {
+        if (RANGE_KEYS.has(event.key)) releaseRange(row, 'key');
+      },
+    };
+  }
+
   /** The width row's contract applied to a passband row: feedback evidence
    *  when the wiring seam supplies an AVAILABLE projection (values in the
    *  display unit, Hz), reading evidence otherwise — a held (stale) or
@@ -502,7 +563,7 @@
       evidence: 'reading',
       reading: enabled && value !== null && Number.isFinite(value)
         ? { status: 'known', value } : { status: 'unknown' },
-      ownerKey: `filter-passband-${field}`, domain, enabled, request,
+      ownerKey: `filter-passband-${field}:${rangeTarget(field)}`, domain, enabled, request,
     };
   }
 
@@ -673,6 +734,8 @@
             ondblclick={resetWidthRow}
           >Width</span>
           {#if !fixedWidth && widthWritable}
+            {@const gesture = rangeGesture('width', () => filterWidthLease,
+              () => filterWidthView.displayed ?? numberOf(modeFilter?.filterWidth, 0))}
             <input
               type="range"
               {...feedbackIntegratedRange}
@@ -686,7 +749,12 @@
               aria-valuenow={filterWidthView.canonical ?? undefined}
               aria-valuetext={filterWidthView.canonical === null
                 ? undefined : formatExactWidth(filterWidthView.canonical)}
-              oninput={(event) => filterWidthLease?.nativeInput(event.currentTarget.valueAsNumber)}
+              onpointerdown={gesture.onpointerdown}
+              onkeydown={gesture.onkeydown}
+              oninput={gesture.oninput}
+              onchange={gesture.onchange}
+              onclick={gesture.onclick}
+              onkeyup={gesture.onkeyup}
             />
           {/if}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -718,6 +786,8 @@
              pending target in Hz (MOR-1691: the thumb shows the operator's
              requested value until readback confirms or terminates). -->
         {@const pendingTarget = row.view.busy && row.view.target !== null ? row.view.target : null}
+        {@const gesture = rangeGesture(field, () => row.lease,
+          () => row.view.draft ?? pendingTarget ?? numberOf(filterPassband?.[field], min))}
           {#key display?.state}
           <input
             id={`${pendingFilterId}-${field}-input`} type="range" {min} {max} {step}
@@ -728,8 +798,12 @@
             disabled={!row.view.editable}
             data-command-phase={row.view.phase ?? undefined}
             aria-busy={row.view.busy}
-            oninput={(event) => row.lease?.nativeInput(event.currentTarget.valueAsNumber)}
-            onchange={() => row.lease?.nativeChange()}
+            onpointerdown={gesture.onpointerdown}
+            onkeydown={gesture.onkeydown}
+            oninput={gesture.oninput}
+            onchange={gesture.onchange}
+            onclick={gesture.onclick}
+            onkeyup={gesture.onkeyup}
           />
           {/key}
       {/snippet}
