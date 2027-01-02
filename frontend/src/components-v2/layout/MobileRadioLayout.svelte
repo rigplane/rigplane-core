@@ -2672,6 +2672,12 @@
     z-index: 149;
   }
 
+  /* The bar with PTT and UNKEY stays free: one touch must release the radio
+     while the step list is open (MOR-7259). */
+  .m-landscape .m-step-picker-backdrop {
+    top: var(--m-header-bottom, 0px);
+  }
+
   .m-step-picker {
     position: absolute;
     bottom: 100%;

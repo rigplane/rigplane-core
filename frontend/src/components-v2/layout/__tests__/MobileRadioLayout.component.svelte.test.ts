@@ -879,14 +879,21 @@ describe('MobileRadioLayout shares the tuning step (MOR-7259)', () => {
   });
 
   it('a picker choice drives the tune buttons: one shared store value', async () => {
-    const { setTuningStep } = await import('$lib/stores/tuning.svelte');
+    const { getTuningStep, setTuningStep } = await import('$lib/stores/tuning.svelte');
+    setTuningStep(5_000);
     (radio as unknown as { current: { active?: 'MAIN' | 'SUB' } | null }).current = { active: 'SUB' };
     const t = mountMobile();
-    t.querySelector<HTMLButtonElement>('.m-tune-step')!.click();
+    const opener = t.querySelector<HTMLButtonElement>('.m-tune-step')!;
+    expect(opener.textContent!.trim()).toBe('5kHz');
+    setTuningStep(10_000);
+    flushSync();
+    expect(opener.textContent!.trim()).toBe('10kHz');
+    opener.click();
     flushSync();
     const options = [...t.querySelectorAll<HTMLButtonElement>('.m-step-option')];
     options.find((option) => option.textContent!.trim() === '9kHz')!.click();
     flushSync();
+    expect(getTuningStep()).toBe(9_000);
     const callsBefore = radioIntentSpy.mock.calls.length;
     t.querySelectorAll<HTMLButtonElement>('.m-tune-btn')[2].click();
     flushSync();

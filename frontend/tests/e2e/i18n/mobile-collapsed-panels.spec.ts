@@ -324,6 +324,10 @@ test('the landscape step picker opens above an open panel (MOR-6398)', async ({ 
   await expect(picker).toBeVisible();
   expect(await page.evaluate(({ x, y }) =>
     document.elementFromPoint(x, y)?.classList.contains('m-step-picker-backdrop'), point)).toBe(true);
+  // MOR-7259: the first touch on UNKEY must reach it, not the open list's backdrop.
+  const unkey = (await page.locator('.m-ls-unkey').boundingBox())!;
+  expect(await page.evaluate(({ x, y }) => !!document.elementFromPoint(x, y)?.closest('.m-ls-unkey'),
+    { x: unkey.x + unkey.width / 2, y: unkey.y + unkey.height / 2 })).toBe(true);
   await page.touchscreen.tap(point.x, point.y);
   await expect(picker).toHaveCount(0);
   await expect(collapse).toBeVisible();
