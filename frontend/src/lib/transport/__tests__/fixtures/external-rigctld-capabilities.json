@@ -62,6 +62,7 @@
     "tx": true,
     "txBands": null,
     "vfoScheme": "single",
+    "vfoSelect": true,
     "webrtc": {
       "available": false,
       "enabled": false
