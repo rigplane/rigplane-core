@@ -6108,6 +6108,112 @@ describe('silent raw scope refuses click-to-tune', () => {
   });
 });
 
+// Clicks on the spectrum and the waterfall turn a position on the picture into
+// a frequency, so they need fresh pixels. A DX spot carries its own frequency.
+describe('MOR-7233 stale-picture click-to-tune guard', () => {
+  const spot = {
+    spotter: 'N0CALL', freq: 14_075_410, call: 'K1ABC', comment: 'test',
+    time_utc: '1200', timestamp: 1,
+  };
+
+  function currentFrameSetup(frequencyHz = 14_050_000) {
+    authorityHarness.state.current = authority({ frequencyHz });
+    runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
+    const target = mountPanel();
+    emitFrame();
+    return { target, ...prepareGeometry(target) };
+  }
+
+  function clickSpectrum(spectrum: HTMLElement, pointerId: number, clientX: number): void {
+    pointer(spectrum, 'pointerdown', pointerId, clientX);
+    pointer(spectrum, 'pointerup', pointerId, clientX);
+  }
+
+  function tapWaterfall(waterfall: HTMLElement, pointerId: number, clientX: number): void {
+    const canvas = waterfall.querySelector('canvas')!;
+    pointer(canvas, 'pointerdown', pointerId, clientX);
+    pointer(canvas, 'pointerup', pointerId, clientX);
+  }
+
+  it('sends nothing from a pixel-less frame, spectrum click and waterfall tap', () => {
+    const { spectrum, waterfall } = currentFrameSetup();
+    emitFrame({ pixels: null, sequence: 2 });
+    clickSpectrum(spectrum, 60, 100);
+    tapWaterfall(waterfall, 61, 100);
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing from a stale frame, spectrum click and waterfall tap', () => {
+    const { spectrum, waterfall } = currentFrameSetup();
+    scopeControllerHarness.stream('hardware').setFreshness('stale');
+    flushSync();
+    clickSpectrum(spectrum, 62, 100);
+    tapWaterfall(waterfall, 63, 100);
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+  });
+
+  it('drops a release whose frame went stale after press', () => {
+    const { spectrum } = currentFrameSetup();
+    pointer(spectrum, 'pointerdown', 64, 100);
+    scopeControllerHarness.stream('hardware').setFreshness('stale');
+    flushSync();
+    pointer(spectrum, 'pointerup', 64, 100);
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+  });
+
+  it('blocks clicks on the previous view after a regrant and tunes the first new frame', async () => {
+    authorityHarness.state.current = authority({ frequencyHz: 14_050_000 });
+    runtimeHarness.state.currentCaps = structuredClone(IC7300_CAPABILITIES);
+    const target = mountPanel();
+    emitFrame();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click();
+    flushSync();
+    await flushWaterfallPaint();
+    // The server grants another view while the old pixels are still shown:
+    // the grant carries no pixels and is stale by construction.
+    const stream = scopeControllerHarness.stream('hardware');
+    const sub = stream.subscription!;
+    stream.handleMessage({ type: 'granted', sourceId: sub.sourceId, receiver: sub.receiver,
+      view: { startHz: 14_025_000, endHz: 14_075_000 },
+      coverage: { startHz: 14_025_000, endHz: 14_075_000 }, width: 475, fps: 20,
+      ...(sub.requestSeq === undefined ? {} : { requestSeq: sub.requestSeq, requestState: 'settled' as const }) });
+    flushSync();
+    const { spectrum } = prepareGeometry(target);
+    clickSpectrum(spectrum, 65, 150);
+    expect(handlerHarness.vfo.onFreqChange).not.toHaveBeenCalled();
+    // The first frame of the new grant restores the current picture.
+    emitFrame({ startFreq: 14_025_000, endFreq: 14_075_000, sequence: 2 });
+    clickSpectrum(spectrum, 66, 150);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_063_000, 0);
+  });
+
+  it('tunes the current frame exactly once with frequency and receiver', () => {
+    const { spectrum, waterfall } = currentFrameSetup();
+    clickSpectrum(spectrum, 67, 104);
+    tapWaterfall(waterfall, 68, 100);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledTimes(2);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenNthCalledWith(1, 14_052_000, 0);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenNthCalledWith(2, 14_050_000, 0);
+  });
+
+  it('tunes a fresh frame that has pixels and is flagged out of range', () => {
+    const { spectrum } = currentFrameSetup();
+    emitFrame({ outOfRange: true, sequence: 2 });
+    clickSpectrum(spectrum, 69, 104);
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_052_000, 0);
+  });
+
+  it('still tunes a DX spot while the picture is not current', () => {
+    const { target } = currentFrameSetup();
+    scopeControllerHarness.stream('hardware').setFreshness('stale');
+    flushSync();
+    runtimeHarness.state.capturedDxMessage?.({ type: 'dx_spot', spot });
+    flushSync();
+    target.querySelector<HTMLButtonElement>('.dx-badge')!.click();
+    expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledExactlyOnceWith(14_075_000, 0);
+  });
+});
+
 // MOR-4256 — drag-to-tune live preview. The snapped drag candidate is a
 // reactive, display-only preview published at most once per animation
 // frame: in CENTER scope it leads the panorama target (spectrum, waterfall,

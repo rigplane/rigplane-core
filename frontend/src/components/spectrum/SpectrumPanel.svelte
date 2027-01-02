@@ -772,9 +772,9 @@
   let explicitView = $state<View | null>(null);
   let requestedView = $state.raw<View | null>(null);
   let panAnchorHz = $state<number | null>(null);
+  let pictureIsCurrent = $derived(frameGeometry?.hasPixels === true && frameGeometry.freshness === 'fresh');
   // parseCurrentScopeFrame requires wire coverage to lie inside the view.
-  let panBounds = $derived(frameGeometry?.hasPixels && frameGeometry.freshness === 'fresh'
-    && !frameGeometry.outOfRange ? frameGeometry.coverage : null);
+  let panBounds = $derived(pictureIsCurrent && !frameGeometry!.outOfRange ? frameGeometry!.coverage : null);
   let useProducerView = $derived(managed && !audioFft && displayGeometry?.receiver === null
     && displayGeometry.source !== 'radio');
   let proportionalIndicator = $derived(isRadioOwnedWindow || requestedView !== null || useProducerView);
@@ -1848,6 +1848,13 @@
     vfoHandlers.onFreqChange(frequency, current.receiver);
   }
 
+  // A click on the spectrum or the waterfall names a position on the picture,
+  // so it needs pixels of the current grant that are still fresh. A DX spot
+  // carries its own frequency and calls handleTune directly.
+  function handlePictureTune(hz: number): void {
+    if (pictureIsCurrent) handleTune(hz);
+  }
+
   // --- Wheel tuning and local pan ---
   let wheel = idleWheel;
   let wheelOrigin: HTMLElement | null = null;
@@ -2062,7 +2069,7 @@
     if (clickTune) {
       const fraction = Math.min(1, Math.max(0,
         (event.clientX - capture.elementLeft) / capture.geometry.elementWidth));
-      handleTune(clickView ? clickView.startHz + fraction * (clickView.endHz - clickView.startHz)
+      handlePictureTune(clickView ? clickView.startHz + fraction * (clickView.endHz - clickView.startHz)
         : viewportStartFreq + fraction * viewportSpanHz);
       return;
     }
@@ -2510,7 +2517,7 @@
           options={waterfallOptions}
           trace={traceStatus === 'recording' ? trace : null}
           waiting={scopeWaiting}
-          onFreqClick={audioFft || scopeGestureBlocked ? undefined : handleTune}
+          onFreqClick={audioFft || scopeGestureBlocked ? undefined : handlePictureTune}
           onRegisterClear={(fn) => { waterfallClear = fn; }}
           onRegisterSnapshot={(fn) => { waterfallSnapshot = fn; }}
           onRegisterPush={(fn) => {
