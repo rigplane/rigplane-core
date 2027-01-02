@@ -721,7 +721,7 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
       antennas: 2,
       capabilities: ['scope', 'audio', 'tx', 'dual_rx', 'rit', 'xit',
         'preamp', 'attenuator', 'rf_gain'],
-      modes: ['LSB', 'USB', 'CW'],
+      modes: ['LSB', 'USB', 'CW', 'AM'],
       filters: ['FIL1', 'FIL2', 'FIL3'],
       freqRanges: HAM_RANGES,
     } as Capabilities;
@@ -2611,12 +2611,20 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
     expect(names).toHaveLength(16);
   });
 
-  it('shows Standard no Broadcast tab on a radio that tunes none of the presets', () => {
-    vi.mocked(getCapabilities).mockReturnValue({
-      freqRanges: [{ start: 144_000_000, end: 148_000_000, label: '2m', bands: [] }], modes: ['AM'], filters: [],
-    } as never);
-    const panel = renderAll('desktop-v2').querySelector('.left-sidebar [data-panel-id="band"]')!;
-    expect(texts(panel, '.band-tab')).toEqual(['HAM']);
+  // IC-905 and IC-9700: VHF/UHF ham bands only. The undeclared layout takes
+  // the same unhosted path as the LCD sidebar.
+  it.each([
+    ['desktop-v2', ['HAM']], ['no-such-layout', ['HAM']], ['sdr-test', null],
+  ] as const)('a VHF/UHF radio: %s draws its ham bands and never an empty BANDS panel', (layout, expected) => {
+    const vhf = { freqRanges: [{
+      start: 144_000_000, end: 148_000_000, label: '2m',
+      bands: [{ name: '2m', start: 144_000_000, end: 148_000_000, default: 145_000_000 }],
+    }], modes: ['AM', 'FM'], filters: [] };
+    h.caps = { ...(h.caps as object), ...vhf };
+    vi.mocked(getCapabilities).mockReturnValue(vhf as never);
+    const panel = renderAll(layout as SkinId).querySelector('.left-sidebar [data-panel-id="band"]');
+    if (expected === null) expect(panel).toBeNull();
+    else expect(texts(panel, '.band-tab')).toEqual(expected);
   });
 
   it('an undeclared layout renders both HAM and Broadcast in the sidebar', () => {

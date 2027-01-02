@@ -98,6 +98,11 @@ afterEach(() => {
 
 const EMPTY_RANGES: FreqRange[] = [];
 
+const VHF_RANGE: FreqRange = {
+  start: 144_000_000, end: 148_000_000, label: '2m',
+  bands: [{ name: '2m', start: 144_000_000, end: 148_000_000, default: 145_000_000 }],
+};
+
 const NO_BANDS_RANGE: FreqRange[] = [
   { start: 1_000_000, end: 30_000_000, label: 'HF' },
 ];
@@ -306,11 +311,19 @@ describe('BandSelector HAM and Broadcast tabs', () => {
   });
 
   it.each([
-    ['a radio that tunes none of them', { freqRanges: [{ start: 144_000_000, end: 148_000_000, label: '2m' }], modes: ['AM'] }],
+    ['a radio that tunes none of them', { freqRanges: [VHF_RANGE], modes: ['AM'] }],
     ['a radio without AM', { freqRanges: HF_RANGES, modes: ['USB', 'CW'] }],
   ])('offers no broadcast presets to %s', (_radio, document) => {
     capabilitiesDocument = document;
     expect(tabs(mountPanel())).toEqual(['HAM']);
+  });
+
+  it.each([
+    ['its ham bands are shown elsewhere', VHF_RANGE, { hamBands: false }],
+    ['it declares no ham band', { ...VHF_RANGE, bands: [] }, {}],
+  ])('draws nothing for a radio without a preset when %s', (_why, range, props) => {
+    capabilitiesDocument = { freqRanges: [range], modes: ['AM'] };
+    expect(mountPanel(undefined, props).children).toHaveLength(0);
   });
 
   it('updates the tab and group labels when the locale switches to Russian', () => {

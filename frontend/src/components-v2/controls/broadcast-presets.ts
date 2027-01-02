@@ -1,3 +1,7 @@
+import { isFrequencyTunable } from '../../semantic/band-instruments';
+import type { Capabilities } from '$lib/types/capabilities';
+import { flattenBands } from './band-utils';
+
 export interface BroadcastPreset {
   name: string;        // "120m", "49m", etc.
   freq: number;        // Default frequency in Hz
@@ -39,4 +43,27 @@ export function findActiveBroadcastBand(freq: number): string | null {
     }
   }
   return null;
+}
+
+type PresetFacts = Pick<Capabilities, 'freqRanges'> & Partial<Pick<Capabilities, 'modes'>>;
+
+/**
+ * MOR-7235: a preset outside every declared tuning range, or in a mode the
+ * radio does not list, is absent. An empty list declares nothing (an external
+ * rigctld sends no ranges), so it excludes nothing.
+ */
+export function offeredPresets(
+  presets: readonly BroadcastPreset[], caps: PresetFacts | null,
+): BroadcastPreset[] {
+  const ranges = (caps?.freqRanges ?? []).map(({ start, end }) => ({ startHz: start, endHz: end }));
+  const modes = caps?.modes ?? [];
+  return presets.filter(({ freq, mode }) =>
+    (ranges.length === 0 || isFrequencyTunable(freq, ranges))
+    && (modes.length === 0 || modes.includes(mode)));
+}
+
+/** Whether the band tabs have any key to show: a ham band or a preset. */
+export function offersBandTabs(caps: PresetFacts | null, hamBands: boolean): boolean {
+  return (hamBands && flattenBands(caps?.freqRanges ?? []).length > 0)
+    || offeredPresets(ALL_BROADCAST, caps).length > 0;
 }

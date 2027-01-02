@@ -11,6 +11,7 @@
   import AntennaPanel from '../panels/AntennaPanel.svelte';
   import ScanPanel from '../panels/ScanPanel.svelte';
   import BandSelector from '../controls/BandSelector.svelte';
+  import { offersBandTabs } from '../controls/broadcast-presets';
   import RxAudioPanel from '../panels/RxAudioPanel.svelte';
   import DspPanel from '../panels/DspPanel.svelte';
   import TxPanel from '../panels/TxPanel.svelte';
@@ -113,9 +114,9 @@
 
   <!-- MOR-7235: a hosted layout places the shared `bandTabs` instrument here.
        Without a host, declared layouts keep the MOR-1367 suppression behavior and undeclared
-       layouts keep the legacy HAM fallback. The panel remains unconditional
-       because no semantic vocabulary owns the broadcast presets. -->
-  {#if drag.order.includes('band')}
+       layouts keep the legacy HAM fallback. A radio with neither a ham band nor
+       a preset to offer gets no panel. -->
+  {#if drag.order.includes('band') && offersBandTabs(caps, bandTabs !== undefined || !declared.has('band'))}
     <CollapsiblePanel title="BANDS" panelId="band"
       draggable={true} onDragStart={drag.handleDragStart}
       style={drag.dragStyle('band')}>

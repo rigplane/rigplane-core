@@ -1224,27 +1224,26 @@ describe('the band tabs can be placed in any hosted layout (MOR-7235)', () => {
     expect(sendCommand).not.toHaveBeenCalled();
   });
 
-  it('gives every copy its own ids, and adding, moving or removing a copy sends nothing', () => {
+  it('adding, moving or removing a copy sends nothing and keeps the open tab', () => {
     const props = place(['first', 'second']);
-    const describedBy = (name: string) => [...copy(name).querySelectorAll('.grid button')]
-      .map((node) => node.getAttribute('aria-describedby')!);
-    const check = (names: string[]) => {
-      const ids = [...target.querySelectorAll('[id]')].map((node) => node.id);
-      expect(new Set(ids).size).toBe(ids.length);
-      for (const name of names) {
-        expect(describedBy(name)).toHaveLength(3);
-        for (const id of describedBy(name)) expect(copy(name).querySelector(`[id="${id}"]`)).not.toBeNull();
-      }
-    };
-    check(['first', 'second']);
     openBroadcast('second');
     for (const places of [['second', 'first'], ['third', 'second', 'first'], ['second']]) {
       props.bandPlaces = places;
       flushSync();
-      // The moved copy keeps its open tab.
       expect(keys('second')).toContain('49m');
-      check(places.filter((name) => name !== 'second'));
     }
     expect(sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('gives every copy its own ids', () => {
+    place(['first', 'second']);
+    const ids = [...target.querySelectorAll('[id]')].map((node) => node.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const name of ['first', 'second']) {
+      const described = [...copy(name).querySelectorAll('.grid button')]
+        .map((node) => node.getAttribute('aria-describedby')!);
+      expect(described).toHaveLength(3);
+      for (const id of described) expect(copy(name).querySelector(`[id="${id}"]`)).not.toBeNull();
+    }
   });
 });

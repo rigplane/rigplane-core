@@ -7,9 +7,8 @@
   import { flattenBands, findActiveBand } from './band-utils';
   import { getShortcutHint } from '../layout/shortcut-hints';
   import {
-    BROADCAST_SW_BANDS, BROADCAST_LW_MW_BANDS, findActiveBroadcastBand, type BroadcastPreset,
+    BROADCAST_SW_BANDS, BROADCAST_LW_MW_BANDS, findActiveBroadcastBand, offeredPresets, offersBandTabs,
   } from './broadcast-presets';
-  import { isFrequencyTunable } from '../../semantic/band-instruments';
 
   import { deriveBandSelectorProps, getBandHandlers, getPresetHandlers } from '$lib/runtime/adapters/panel-adapters';
 
@@ -40,24 +39,12 @@
   let hasHamBands = $derived(hamBands || semanticHamBands !== undefined);
 
   let freqRanges = $derived(getCapabilities()?.freqRanges ?? []);
-  let modes = $derived(getCapabilities()?.modes ?? []);
-
-  /**
-   * MOR-7235: a preset outside every declared tuning range, or in a mode the
-   * radio does not list, is absent. An empty list declares nothing (an
-   * external rigctld sends no ranges), so it excludes nothing.
-   */
-  function offered(presets: readonly BroadcastPreset[]): BroadcastPreset[] {
-    const ranges = freqRanges.map(({ start, end }) => ({ startHz: start, endHz: end }));
-    return presets.filter(({ freq, mode }) =>
-      (ranges.length === 0 || isFrequencyTunable(freq, ranges))
-      && (modes.length === 0 || modes.includes(mode)));
-  }
   let broadcastGroups = $derived([
-    { heading: 'core.band.broadcast.lwmw' as const, presets: offered(BROADCAST_LW_MW_BANDS) },
-    { heading: 'core.band.broadcast.sw' as const, presets: offered(BROADCAST_SW_BANDS) },
+    { heading: 'core.band.broadcast.lwmw' as const, presets: offeredPresets(BROADCAST_LW_MW_BANDS, getCapabilities()) },
+    { heading: 'core.band.broadcast.sw' as const, presets: offeredPresets(BROADCAST_SW_BANDS, getCapabilities()) },
   ].filter(({ presets }) => presets.length > 0));
   let hasBroadcast = $derived(broadcastGroups.length > 0);
+  let offersAny = $derived(offersBandTabs(getCapabilities(), hasHamBands));
 
   let shownMode = $derived(
     !hasHamBands || (hasBroadcast && bandMode === 'broadcast') ? 'broadcast' : 'ham',
@@ -80,26 +67,28 @@
 
 </script>
 
-<div class="band-tabs">
-  {#if hasHamBands}
-    <button
-      class="band-tab"
-      class:active={shownMode === 'ham'}
-      title={controlTooltip('bandTabHam')}
-      onclick={(e: MouseEvent) => { bandMode = 'ham'; (e.currentTarget as HTMLElement)?.blur(); }}
-    >HAM</button>
-  {/if}
-  {#if hasBroadcast}
-    <button
-      class="band-tab"
-      class:active={shownMode === 'broadcast'}
-      title={controlTooltip('bandTabBroadcast')}
-      onclick={(e: MouseEvent) => { bandMode = 'broadcast'; (e.currentTarget as HTMLElement)?.blur(); }}
-    >{t('core.band.tab.broadcast')}</button>
-  {/if}
-</div>
+{#if offersAny}
+  <div class="band-tabs">
+    {#if hasHamBands}
+      <button
+        class="band-tab"
+        class:active={shownMode === 'ham'}
+        title={controlTooltip('bandTabHam')}
+        onclick={(e: MouseEvent) => { bandMode = 'ham'; (e.currentTarget as HTMLElement)?.blur(); }}
+      >HAM</button>
+    {/if}
+    {#if hasBroadcast}
+      <button
+        class="band-tab"
+        class:active={shownMode === 'broadcast'}
+        title={controlTooltip('bandTabBroadcast')}
+        onclick={(e: MouseEvent) => { bandMode = 'broadcast'; (e.currentTarget as HTMLElement)?.blur(); }}
+      >{t('core.band.tab.broadcast')}</button>
+    {/if}
+  </div>
+{/if}
 
-{#if shownMode === 'ham'}
+{#if offersAny && shownMode === 'ham'}
   <div class="grid">
     {#if semanticHamBands}
       {@render semanticHamBands(true)}
