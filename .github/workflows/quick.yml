@@ -663,6 +663,22 @@ jobs:
         # skipping.
         run: uv sync --all-extras
 
+      # The web Python subset below runs npm. `uv sync` installs the packages
+      # only when it builds the project (hatch_build.py), not when uv reuses a
+      # cached build, so the subset installs them itself.
+      - name: Set up Node.js for the web Python subset
+        if: needs.classify.outputs.web == 'true' && needs.classify.outputs.core != 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies for the web Python subset
+        if: needs.classify.outputs.web == 'true' && needs.classify.outputs.core != 'true'
+        working-directory: frontend
+        run: npm ci
+
       - name: Agent Review Gate parser tests
         if: needs.classify.outputs.ci == 'true'
         run: node --test .github/scripts/agent-review-gate.test.js
@@ -775,9 +791,7 @@ jobs:
         # Core selection already runs all of tests/ below — in
         # quick-python-tests (MOR-4373). A frontend change can also break a
         # test outside tests/web that reads frontend/ (MOR-7275), so every
-        # test module that names it runs too: a rule, not a list. Some of them
-        # run npm: "Install dependencies" has its packages, because `uv sync`
-        # builds the web UI with `npm ci` first (hatch_build.py).
+        # test module that names it runs too: a rule, not a list.
         if: needs.classify.outputs.web == 'true' && needs.classify.outputs.core != 'true'
         run: >-
           uv run pytest tests/web tests/test_web_*.py

@@ -611,6 +611,8 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn(
             "tests/architecture/test_ui_radio_control_contract.py", selected
         )
+        # Selected rows run npm; a cached `uv sync` would not install it.
+        self.assertIn("working-directory: frontend\n        run: npm ci", quick)
 
     def test_quick_halves_run_in_parallel_behind_the_required_aggregator(
         self,
@@ -711,7 +713,10 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # The full pytest suite moved to quick-python-tests (MOR-4373).
         self.assertNotIn("uv run pytest tests/ ", jobs["quick-python"])
         self.assertIn("uv run pytest tests/ ", jobs["quick-python-tests"])
-        self.assertNotIn("npm ci", jobs["quick-python"])
+        # The frontend chain stays in quick-frontend. The one `npm ci` here
+        # only gives the frontend-only Python subset its packages (MOR-7275).
+        self.assertEqual(jobs["quick-python"].count("run: npm ci"), 1)
+        self.assertNotIn("npm run ", jobs["quick-python"])
         aggregator = jobs["quick"]
         self.assertIn(
             "    needs: [classify, quick-frontend, quick-frontend-e2e, "
