@@ -1141,7 +1141,10 @@ class WriteOutcomes:
         owner = self._host._civ_request_tracker.oldest_owed_order
         for watch in self._watches.values():
             watch.accepted |= frame.command == 0xFB
-            watch.refused |= frame.command == 0xFA and owner == watch.order
+            if frame.command == 0xFA and owner == watch.order:
+                watch.refused = True
+                if echoes := self._echoes.get(watch.key):
+                    echoes.pop()  # The last write sent; refused, it has no echo.
 
     def settle(self, keys: tuple[_FieldKey, ...]) -> None:
         """Act on :meth:`note_frame` once the frame's value is in the store."""

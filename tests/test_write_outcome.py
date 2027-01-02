@@ -561,6 +561,29 @@ async def test_the_second_of_two_equal_echoes_is_no_answer(
 
 
 @pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("echo", "reconciled"),
+        ("apply", "reconciled"),
+        ("echo_only", "unverifiable"),
+        ("no_fb", "unverifiable"),
+    ],
+)
+async def test_a_refused_write_leaves_no_echo_to_wait_for(
+    station_for: Callable[..., _Station], mode: str, expected: str
+) -> None:
+    """The operator clicks the same again after a refusal."""
+    station = station_for()
+    station.rig.mode = "refuse"
+    _, _, first = await station.outcome(await station.click("set_nb", on=True))
+    station.rig.mode = mode
+
+    _, state, outcome = await station.outcome(await station.click("set_nb", on=True))
+
+    assert (first, outcome or state) == ("not_applied", expected)
+
+
+@pytest.mark.parametrize(
     ("asked_later", "expected"), [(False, "unverifiable"), (True, "reconciled")]
 )
 async def test_without_an_acknowledgement_the_first_equal_reading_may_be_an_echo(
