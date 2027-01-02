@@ -427,6 +427,9 @@ describe('typed non-PTT radio intents', () => {
       { name: 'set_compressor', params: { on: 1 } },
       { name: 'set_monitor_mute', params: { on: 1 } },
       { name: 'set_monitor_mute', params: { on: true, receiver: 0 } },
+      { name: 'set_digital_voice', params: { enabled: 1, receiver: 0 } },
+      { name: 'set_digital_voice', params: { enabled: true, receiver: 2 } },
+      { name: 'set_digital_voice', params: { receiver: 0 } },
       { name: 'set_af_level', params: { level: -0.01, receiver: 0 } },
       { name: 'set_af_level', params: { level: 1.01, receiver: 0 } },
       { name: 'set_af_level', params: { level: 10, receiver: 0 } },
@@ -562,10 +565,12 @@ describe('typed non-PTT radio intents', () => {
     // MOR-2583 PR2 adds the server-owned monitor MUTE (95 + 1).
     // MOR-2640 adds the NARROW toggle.
     // MOR-3624 adds the duplex offset stepper (96 + 1).
-    expect(intents.RADIO_INTENT_NAMES).toHaveLength(97);
-    expect(new Set(intents.RADIO_INTENT_NAMES).size).toBe(97);
+    // MOR-7151 adds the server-owned FreeDV switch (97 + 1).
+    expect(intents.RADIO_INTENT_NAMES).toHaveLength(98);
+    expect(new Set(intents.RADIO_INTENT_NAMES).size).toBe(98);
     expect(intents.RADIO_INTENT_NAMES).toContain('set_narrow');
     expect(intents.RADIO_INTENT_NAMES).toContain('set_monitor_mute');
+    expect(intents.RADIO_INTENT_NAMES).toContain('set_digital_voice');
     expect(intents.RADIO_INTENT_NAMES).toContain('reset_filter_width');
     expect(intents.RADIO_INTENT_NAMES).toContain('set_vfo_freq');
     expect(intents.RADIO_INTENT_NAMES).toContain('set_data3_mod_input');

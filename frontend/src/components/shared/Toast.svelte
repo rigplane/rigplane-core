@@ -5,6 +5,7 @@
   import { getRadioLinkState } from '$lib/stores/connection.svelte';
   import { makeCommandId } from '../../lib/types/protocol';
   import { t, messageFromReasonCode, type MessageParams } from '$lib/i18n';
+  import { digitalVoiceSwitchedOffToast } from '$lib/radio/digital-voice';
 
   interface ToastItem {
     id: string;
@@ -120,6 +121,19 @@
       typeof reason === 'string' && reason !== '' && !text.includes(reason)
         ? `${text} — ${reason}`
         : text;
+    // MOR-7151: `digitalVoiceSwitchedOff` carries a machine `reason` — the
+    // surviving reasons (a failing decoder, a receiver not in the RX
+    // stream) render as full translated toasts instead of interpolating
+    // the raw code. The `reason` param is dropped so it is not appended
+    // again below; anything unmapped keeps the generic template.
+    if (toast.code === 'digitalVoiceSwitchedOff') {
+      const mapped = digitalVoiceSwitchedOffToast(reason);
+      if (mapped !== null) {
+        const params = { ...(toast.params ?? {}) };
+        delete params.reason;
+        return messageFromReasonCode(mapped, params);
+      }
+    }
     if (toast.code) {
       return withCause(messageFromReasonCode(toast.code, toast.params));
     }

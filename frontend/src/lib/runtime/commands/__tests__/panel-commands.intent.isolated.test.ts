@@ -47,6 +47,7 @@ const h = vi.hoisted(() => ({
   setRxVolume: vi.fn(),
   setVolume: vi.fn(),
   setAudioConfig: vi.fn(),
+  setRxDigitalVoice: vi.fn(),
 }));
 
 vi.mock('$lib/transport/ws-client', () => ({
@@ -110,7 +111,7 @@ vi.mock('$lib/runtime/frontend-runtime', () => ({
 }));
 
 vi.mock('$lib/audio/audio-manager', () => ({
-  audioManager: { setAudioConfig: h.setAudioConfig },
+  audioManager: { setAudioConfig: h.setAudioConfig, setRxDigitalVoice: h.setRxDigitalVoice },
 }));
 
 vi.mock('$lib/stores/tuning.svelte', () => ({
@@ -151,6 +152,7 @@ import {
   resetCommandLifecycle,
 } from '$lib/stores/commands.svelte';
 import { setPendingFocus } from '$lib/radio/pending-focus';
+import { recordModeFilter, _resetModeFilterMemory } from '$lib/radio/mode-filter-memory';
 import { measuredPbtHzToRaw, measuredPbtRawToHz } from '$lib/radio/filter-controls';
 
 /** MOR-2513: the wire leaf is nullable; the accumulator scenarios below run
@@ -313,6 +315,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     h.setRxVolume.mockClear();
     h.setVolume.mockClear();
     h.setAudioConfig.mockClear();
+    h.setRxDigitalVoice.mockClear();
   });
 
   afterEach(() => {
@@ -387,6 +390,141 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     expectIntentTransport();
     expect(h.patchActiveReceiver).not.toHaveBeenCalled();
     expect(h.patchRadioState).not.toHaveBeenCalled();
+  });
+
+  describe('FreeDV mode switch (MOR-3139)', () => {
+    const dvRecord = (enabled: boolean) => ({
+      enabled, receiver: 0, sync: false, snr_db: null, tune_hint: 0, overloaded: false,
+    });
+
+    function withDigitalVoice() {
+      (h.caps?.capabilities as string[]).push('digital_voice');
+    }
+
+    it('choosing FreeDV sends the station switch and listens LIVE', () => {
+      withDigitalVoice();
+      makeModeHandlers().onModeChange('FreeDV');
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: true, receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).toHaveBeenCalledExactlyOnceWith(true);
+      expect(h.setRxLive).toHaveBeenCalledExactlyOnceWith(true);
+      expect(h.patchActiveReceiver).not.toHaveBeenCalled();
+      expect(h.patchRadioState).not.toHaveBeenCalled();
+    });
+
+    it('choosing FreeDV off USB sends the ordinary USB intent first, then the station switch', () => {
+      withDigitalVoice();
+      h.state = {
+        ...state(), main: { ...state().main, mode: 'CW' },
+      } as unknown as ServerState;
+      // The USB leg recalls the remembered filter, exactly like pressing
+      // USB. Pinned explicitly: the filter map is a session singleton
+      // sibling files also write, so the test sets its own entry.
+      _resetModeFilterMemory();
+      recordModeFilter('USB', 2);
+      makeModeHandlers().onModeChange('FreeDV');
+      expect(exactCalls()).toEqual([
+        ['set_mode', { mode: 'USB', filter: 2, receiver: 0 }],
+        ['set_digital_voice', { enabled: true, receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).toHaveBeenCalledExactlyOnceWith(true);
+      expect(h.setRxLive).toHaveBeenCalledExactlyOnceWith(true);
+    });
+
+    it('refuses FreeDV without the capability and sends nothing', () => {
+      makeModeHandlers().onModeChange('FreeDV');
+      expect(h.sendCommand).not.toHaveBeenCalled();
+      expect(h.setRxDigitalVoice).not.toHaveBeenCalled();
+      expect(h.setRxLive).not.toHaveBeenCalled();
+      expect(getCommandLifecycles()).toHaveLength(0);
+    });
+
+    it('choosing another mode while on turns FreeDV off first', () => {
+      withDigitalVoice();
+      h.state = { ...state(), digitalVoice: dvRecord(true) } as unknown as ServerState;
+      makeModeHandlers().onModeChange('CW');
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: false, receiver: 0 }],
+        ['set_mode', { mode: 'CW', receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).toHaveBeenCalledExactlyOnceWith(false);
+    });
+
+    it('a plain mode change while off sends no station switch', () => {
+      withDigitalVoice();
+      makeModeHandlers().onModeChange('CW');
+      expect(exactCalls()).toEqual([
+        ['set_mode', { mode: 'CW', receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).not.toHaveBeenCalled();
+      expect(h.setRxLive).not.toHaveBeenCalled();
+    });
+
+    it('pressing another mode while the enable is still pending switches off first', () => {
+      withDigitalVoice();
+      _resetModeFilterMemory();
+      makeModeHandlers().onModeChange('FreeDV');
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: true, receiver: 0 }],
+      ]);
+      // The enabled state has not arrived — the decoder must still be
+      // switched off before the mode write, or it keeps running.
+      makeModeHandlers().onModeChange('CW');
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: true, receiver: 0 }],
+        ['set_digital_voice', { enabled: false, receiver: 0 }],
+        ['set_mode', { mode: 'CW', receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).toHaveBeenNthCalledWith(1, true);
+      expect(h.setRxDigitalVoice).toHaveBeenNthCalledWith(2, false);
+    });
+
+    it('a preset while on switches the decoder off before its mode write', () => {
+      withDigitalVoice();
+      _resetModeFilterMemory();
+      h.state = { ...state(), digitalVoice: dvRecord(true) } as unknown as ServerState;
+      makePresetHandlers().onPresetSelect(14_074_000, 'USB', 2);
+      expect(exactCalls()).toEqual([
+        ['set_freq', { freq: 14_074_000, receiver: 0 }],
+        ['set_digital_voice', { enabled: false, receiver: 0 }],
+        ['set_mode', { mode: 'USB', filter: 2, receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).toHaveBeenCalledExactlyOnceWith(false);
+    });
+
+    it('a preset while the enable is still pending switches off before its mode write', () => {
+      withDigitalVoice();
+      _resetModeFilterMemory();
+      makeModeHandlers().onModeChange('FreeDV');
+      makePresetHandlers().onPresetSelect(14_074_000, 'USB', 2);
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: true, receiver: 0 }],
+        ['set_freq', { freq: 14_074_000, receiver: 0 }],
+        ['set_digital_voice', { enabled: false, receiver: 0 }],
+        ['set_mode', { mode: 'USB', filter: 2, receiver: 0 }],
+      ]);
+      expectIntentTransport();
+    });
+
+    it('a VFO mode change while on switches the decoder off before its mode write', () => {
+      withDigitalVoice();
+      _resetModeFilterMemory();
+      h.state = { ...state(), digitalVoice: dvRecord(true) } as unknown as ServerState;
+      makeVfoHandlers().onModeChange('CW', 0);
+      expect(exactCalls()).toEqual([
+        ['set_digital_voice', { enabled: false, receiver: 0 }],
+        ['set_mode', { mode: 'CW', receiver: 0 }],
+      ]);
+      expectIntentTransport();
+      expect(h.setRxDigitalVoice).toHaveBeenCalledExactlyOnceWith(false);
+    });
   });
 
   it('routes both preset callbacks through exact frequency-then-mode lifecycle records', () => {

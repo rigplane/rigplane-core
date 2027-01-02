@@ -143,6 +143,10 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
   "../../components-v2/panels/ModInputTxWarning.svelte": {
     "button data-testid=\"mod-input-dismiss\"": notTx("Dismisses UI; sends no TX command."),
   },
+  "../../components-v2/panels/FreedvPanel.svelte": {
+    "HardwareButton onclick={toggleHearRadio}": notTx("Switches this browser between decoded speech and the radio's own sound; local audio routing only, never keys TX."),
+    "HardwareButton onclick={tuneTowardSignal}": notTx("Nudges the receive frequency 30 Hz toward the signal via set_freq; ordinary receive tuning, never keys TX.", 2),
+  },
   "../../components-v2/panels/ModePanel.svelte": {
     "HardwareButton onclick={() => onModeChange(mode)}": notTx("Ordinary operating-mode selection; outside the TX-operation marker contract."),
   },

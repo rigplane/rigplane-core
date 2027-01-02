@@ -87,6 +87,9 @@
     compositionSurfaces, useSurfacePlan, zoneShowsSurface,
   } from '../../presentation/workspace/resolution';
   import { controlDisplaySteps } from '$lib/radio/filter-controls';
+  import {
+    digitalVoiceReceiver, hasDigitalVoice, isDigitalVoiceOn,
+  } from '$lib/radio/digital-voice';
   import AntennaSurface from '../../semantic/AntennaSurface.svelte';
   import AntennaInstrumentHost from '../../semantic/AntennaInstrumentHost.svelte';
   import BandSurface from '../../semantic/BandSurface.svelte';
@@ -1939,6 +1942,12 @@
   // FilterPanel.
   let filterShapeArmed = $derived(getFilterShapeArmed());
   let pendingFilterShape = $derived(filterShapeArmed.armed ? filterShapeArmed.value : null);
+  // MOR-3139: FreeDV facts for the semantic mode hosts below — decided
+  // HERE (this layer holds runtime.caps/runtime.state), never inside the
+  // hosts. Display only: the commands ride the same intent callbacks.
+  let digitalVoiceAvailable = $derived(hasDigitalVoice(runtime.caps));
+  let digitalVoiceOn = $derived(isDigitalVoiceOn(runtime.state));
+  let digitalVoiceRx = $derived(digitalVoiceReceiver(runtime.state));
   // MOR-1689: the full shape command-feedback projection for the semantic
   // host's shared choice seam — consulted only while the shape control is
   // structural in the SAME view the host renders from, so a radio without
@@ -2363,6 +2372,8 @@
         operationInput={vfoOperationInput ?? undefined}
         groupLabel={t('core.vfo.radioWideGroupLabel')}
         {hasDualReceiver}
+        {digitalVoiceOn}
+        digitalVoiceReceiver={digitalVoiceRx}
       />
     {/if}
   {/snippet}
@@ -2412,6 +2423,7 @@
   {#snippet vfoInstrumentComposition(vfoOperations: VfoOperationHandles)}
   <FilterInstrumentHost
     {...filterFiniteRendererSelection} {view} {pendingFilter} {pendingMode} {pendingFilterShape} {pendingDataMode} {pendingModInput}
+    {digitalVoiceAvailable} {digitalVoiceOn}
     {filterShapeFeedback}
     onModeChange={filterIntents.onModeChange}
     onFilterChange={filterIntents.onFilterChange}
@@ -2546,6 +2558,8 @@
               {receiveBandSegments}
               selectionPoolSize={view.vfos.length}
               showRadioWideFacts={false}
+              {digitalVoiceOn}
+              digitalVoiceReceiver={digitalVoiceRx}
               {groupLabel}
               onSelectVfo={selectVfo}
               onTuneFrequency={tuneFrequency}
@@ -2603,6 +2617,8 @@
         viewModel={mountedView}
         {receiveBandSegments}
         {appearance}
+        {digitalVoiceOn}
+        digitalVoiceReceiver={digitalVoiceRx}
         {vfoTiles}
         operationInput={vfoOperationInput ?? undefined}
         {operationControls}

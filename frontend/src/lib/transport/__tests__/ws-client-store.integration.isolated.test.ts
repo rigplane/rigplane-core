@@ -390,6 +390,49 @@ describe('ws-client → real radio store gate (integration)', () => {
     expect(connection.getRigConnected()).toBe(false);
   });
 
+  it('applies a digitalVoice-only delta on a delivery advance and refuses a lower delivery sequence', async () => {
+    const { wsClient, store, capabilities } = await loadModules();
+    capabilities.setCapabilities(makeCapabilities());
+    wsClient.connect('ws://test/api/v1/ws');
+    instances[0].simulateOpen();
+
+    const dvOn = { enabled: true, receiver: 0, sync: true, snr_db: 8, tune_hint: 0, overloaded: false };
+    const dvOff = { enabled: false, receiver: 0, sync: false, snr_db: null, tune_hint: 0, overloaded: false };
+    sendStateUpdate(
+      instances[0],
+      fullEnvelope(makeState({ revision: 5, stateRevision: 5, transportSeq: 10, digitalVoice: dvOn })),
+    );
+    expect(store.getRadioState()?.digitalVoice).toEqual(dvOn);
+
+    // Same state/freshness/observation/health revisions; only digitalVoice
+    // differs and publicStateSeq advances (10 → 11).
+    sendStateUpdate(
+      instances[0],
+      deltaEnvelope(
+        makeState({ revision: 5, stateRevision: 5, transportSeq: 10, publicStateSeq: 11 }),
+        { digitalVoice: dvOff },
+      ),
+    );
+
+    // Applied end to end: the ws-client envelope filter let the delivery
+    // advance through (``live-metadata.ts`` ``isStateAdvance`` now treats
+    // ``digitalVoice`` as live metadata) and the real store's
+    // ``setRadioState`` gate committed it.
+    expect(store.getRadioState()?.digitalVoice).toEqual(dvOff);
+
+    // A lower delivery sequence is still refused in both layers: no
+    // freshness/observation/health advance, so the store keeps the accepted
+    // digitalVoice value.
+    sendStateUpdate(
+      instances[0],
+      deltaEnvelope(
+        makeState({ revision: 5, stateRevision: 5, transportSeq: 9, publicStateSeq: 9 }),
+        { digitalVoice: dvOn },
+      ),
+    );
+    expect(store.getRadioState()?.digitalVoice).toEqual(dvOff);
+  });
+
   it('accepts a full with a lower delivery sequence when the semantic revision advances', async () => {
     const { wsClient, store, capabilities } = await loadModules();
     capabilities.setCapabilities(makeCapabilities());

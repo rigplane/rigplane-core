@@ -98,6 +98,14 @@ export function makeModeHandlers() {
   ] as const);
 }
 
+/** MOR-3139: the FreeDV receive panel's own handlers — the dial nudge that
+ *  retunes toward the signal, and the local "hear radio" audio toggle. */
+export function makeFreedvHandlers() {
+  return recorders('freedv', [
+    'onTuneTowardSignal', 'onToggleHearRadio',
+  ] as const);
+}
+
 /** MOR-1279: dual-RX audio routing (focus / stereo split / per-channel gain).
  *  `restoreFromStorage` is the one member with a real return value in the
  *  shipped module (it reads `localStorage` and answers the restored config)

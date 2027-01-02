@@ -1,6 +1,8 @@
 <script lang="ts">
   import { TRANSMIT_CAPABILITIES, TRANSMIT_KEY_CONTROLS_SELECTOR, type TransmitCapability } from '$lib/transmit-capabilities';
-  import { flushSync, getContext, onMount, tick, untrack } from 'svelte';
+  import { flushSync, getContext, mount, onMount, tick, unmount, untrack } from 'svelte';
+  import FreedvPanel from '../../components-v2/panels/FreedvPanel.svelte';
+  import { isDigitalVoiceOn } from '$lib/radio/digital-voice';
   import { hasCapability } from '$lib/stores/capabilities.svelte';
   import { getConnectionStatus, getRadioPowerOn } from '$lib/stores/connection.svelte';
   import { getLayoutMode } from '$lib/stores/layout.svelte';
@@ -688,6 +690,43 @@
 
   const hostApi = createDefaultLocalExtensionHostApi(registerExtension);
 
+  // MOR-3139: the built-in FreeDV receive panel. It rides the same host
+  // mechanism as external local extensions (same floating chrome, docking
+  // and round launcher pills) — no second floating-window mechanism. The
+  // title stays mixed-case: the host header uppercases it to FREEDV.
+  const FREEDV_EXTENSION_ID = 'freedv';
+  const freedvDescriptor: LocalExtensionDescriptor = {
+    id: FREEDV_EXTENSION_ID, entry: 'builtin:freedv', mount: 'floating-overlay', title: 'FreeDV',
+  };
+  function renderFreedvPanel(container: HTMLElement): () => void {
+    const component = mount(FreedvPanel, { target: container });
+    return () => unmount(component);
+  }
+  // It opens when FreeDV is switched on and is gone when FreeDV is off —
+  // driven by published state, not by the persisted dock layout.
+  let dvWasOn = false;
+  $effect(() => {
+    const on = isDigitalVoiceOn(runtime.state);
+    if (on && !extensions.some((candidate) => candidate.id === FREEDV_EXTENSION_ID)) {
+      extensions = [...extensions, freedvDescriptor];
+      registerExtension({
+        id: FREEDV_EXTENSION_ID,
+        title: 'FreeDV',
+        preferredSize: { width: 300, height: 280 },
+        render: renderFreedvPanel,
+      });
+    }
+    if (on && !dvWasOn) {
+      setDockMode(FREEDV_EXTENSION_ID, getLocalExtensionRestoreMode(dockLayout, FREEDV_EXTENSION_ID));
+    }
+    if (!on && dvWasOn) {
+      disposeExtension(FREEDV_EXTENSION_ID);
+      extensions = extensions.filter((candidate) => candidate.id !== FREEDV_EXTENSION_ID);
+      renderedExtensions = renderedExtensions.filter((candidate) => candidate.id !== FREEDV_EXTENSION_ID);
+    }
+    dvWasOn = on;
+  });
+
   /** A hidden panel never takes the keyboard: the radio's keys must reach Core. */
   function keyboardGatedApi(id: string | null): typeof hostApi {
     return {
@@ -743,8 +782,13 @@
     // behind the local endpoint and are never imported into the open frontend.
     void loadLocalExtensionManifest().then((manifest) => {
       if (!disposed) {
-        extensions = manifest?.extensions ?? [];
-        void loadExtensionAssets(extensions);
+        // MOR-3139: the built-in FreeDV panel is not a manifest asset — it
+        // survives the manifest load and never gets a script tag.
+        extensions = [
+          ...(manifest?.extensions ?? []),
+          ...extensions.filter(({ id }) => id === FREEDV_EXTENSION_ID),
+        ];
+        void loadExtensionAssets(extensions.filter(({ id }) => id !== FREEDV_EXTENSION_ID));
       }
     });
 
