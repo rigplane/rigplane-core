@@ -783,7 +783,7 @@
   "core.tooltips.desktop.dataMode": "デジタル通信ソフト用のモードです。音声を加工しません。",
   "core.tooltips.desktop.modInput": "このモードで送信する音声の入力元を選びます。",
   "core.tooltips.desktop.filterPreset": "このモード用に保存された受信フィルターです。",
-  "core.tooltips.desktop.filterPresetDefaults": "このモードにフィルタープリセットがある場合、その幅を初期値に戻します。",
+  "core.tooltips.desktop.filterPresetDefaults": "このモードのフィルタープリセットに初期値がある場合、その幅を初期値に戻します。",
   "core.tooltips.desktop.filterSettings": "フィルターの幅と形の設定を開きます。",
   "core.tooltips.desktop.filterWidth": "狭くすると隣の局を取り除けます。",
   "core.tooltips.desktop.ifShift": "近くの妨害からフィルターをずらします。",
