@@ -158,6 +158,8 @@ test('collapsed pills leave the last scroller row and the step picker reachable 
   }
 
   await page.locator('.m-tune-step').click();
+  // MOR-7259: a locked PTT must release on the first touch here too.
+  await expectClearance(page, 'step list open');
   const lastStep = page.locator('.m-step-option').last();
   await lastStep.scrollIntoViewIfNeeded();
   const stepBox = (await lastStep.boundingBox())!;
